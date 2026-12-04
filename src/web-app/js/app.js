@@ -128,6 +128,7 @@
     // Same element, same layout: only its transform changes (fitted in 2D, on the robot in 3D).
     if (tablet) tablet.root.style.visibility = '';
     lastMatrix = ''; lastVisible = null;
+    sceneCall('draw', v === '3d'); // Robot screen view covers the lobby: it keeps running (escorts), undrawn
     applyView(true);
     render();
   }
@@ -144,6 +145,7 @@
     lobby.classList.toggle('view-3d', S.view === '3d');
     renderViewBar();
     if (!S.sceneReady || quiet) return;
+    sceneCall('draw', S.view === '3d');
     if (S.view === '3d') { sceneCall('resume'); sceneCall('observe'); } else sceneCall('pause');
   }
   // 3D: map the live screen (a 768×512 DOM element) onto the robot screen's projected corners every frame.
@@ -181,7 +183,8 @@
     const shot = api.screenCorners();
     const src = [[0, 0], [SCREEN_W, 0], [SCREEN_W, SCREEN_H], [0, SCREEN_H]];
     const t = mul(basis(shot.corners), adj(basis(src)));
-    const n = t.map((x) => x / t[8]);
+    // 7 significant digits: sub-pixel exact, and a camera at rest gives the same string (no style write per frame)
+    const n = t.map((x) => +(x / t[8]).toPrecision(7));
     const matrix = `matrix3d(${n[0]},${n[3]},0,${n[6]},${n[1]},${n[4]},0,${n[7]},0,0,1,0,${n[2]},${n[5]},0,${n[8]})`;
     if (matrix !== lastMatrix) { tablet.root.style.transform = matrix; lastMatrix = matrix; }
     if (shot.facing !== lastVisible) { tablet.root.style.visibility = shot.facing ? '' : 'hidden'; lastVisible = shot.facing; }
@@ -566,7 +569,6 @@
       window.BellBotMaps.attach(sheet, slot, matches, selected, sheet.walking || sheet.action.kind === 'navigate',
         render, (id) => { sheet.selection = id; render(); });
     } else window.BellBotMaps.close();
-    if (layer.querySelector('#planCanvas')) drawPlan();
     const guide = tablet.content.querySelector('[data-guide-key]');
     const cameraPrompt = layer.querySelector('.scan-camera .scan-prompt h2');
     if (cameraPrompt) {
@@ -1115,6 +1117,7 @@
     return `<button class="capsule model-capsule ${compact ? 'icon-capsule' : ''}" data-act="modelMenu" aria-label="Model, ${esc(m.cloud ? m.label : m.name)}">${icon(m.cloud ? 'cloud' : 'cpu')}${compact ? '' : esc(label)}${modelProgressBadge()}</button>`;
   }
 
+  const ACTION_ICON = { checkin: 'key-round', keyFaceCheck: 'scan-face', indoor: 'footprints', map: 'map', nearby: 'map-pin', navigate: 'signpost', ride: 'car', stay: 'bed-double' };
   function buttonTitle(a) {
     return { checkin: 'Check in', keyFaceCheck: 'Quick face check', indoor: 'Show the way', map: 'Open map', nearby: 'See nearby places', navigate: 'View directions', ride: 'Review ride', stay: 'View stay' }[a.kind] || 'Reply';
   }
@@ -1137,9 +1140,9 @@
     } else if (reply && !tour) {
       top = `<div class="reply-bar"><button class="reply-text" data-act="history">${esc(reply.text)}</button>
         <div class="reply-actions">
-          ${reply.action ? `<button data-act="openReplyAction" id="guestReplyAction">${esc(buttonTitle(reply.action))}${icon('arrow-up-right')}</button>` : ''}
-          ${isPlayback() ? '' : `<button data-act="readReply" aria-label="Read aloud" id="guestReadAloud" ${canSubmit() ? '' : 'disabled'}>${icon('volume-2')}</button>`}
-          <button data-act="dismissReply" aria-label="Dismiss reply">${icon('x')}</button>
+          ${reply.action ? `<button class="tbtn primary" data-act="openReplyAction" id="guestReplyAction">${icon(ACTION_ICON[reply.action.kind] || 'arrow-up-right')}<span>${esc(buttonTitle(reply.action))}</span></button>` : ''}
+          ${isPlayback() ? '' : `<button class="tbtn glass round" data-act="readReply" aria-label="Read aloud" id="guestReadAloud" ${canSubmit() ? '' : 'disabled'}>${icon('volume-2')}</button>`}
+          <button class="tbtn glass round" data-act="dismissReply" aria-label="Dismiss reply">${icon('x')}</button>
         </div></div>`;
     }
     const suggestion = (title, ic, id, kind, value) => `<button class="suggestion capsule" data-act="suggest" data-text="${esc(title)}" data-kind="${kind}" data-value="${esc(value)}" id="${id}">
@@ -1477,24 +1480,29 @@
   function indoorPanel() {
     const ind = S.chat.indoor, name = FP.NAMES[ind.place];
     const metres = Math.round(FP.length(ind.route)), minutes = Math.max(1, Math.round(metres / 60));
-    let head, actions;
+    let title, note, actions;
     if (ind.state === 'offer') {
-      head = `<h1 class="large-title">Way to ${esc(name)}</h1><p class="body">About ${metres} m · ${minutes} min on foot. BellBot leads the way.</p>`;
-      actions = `<button class="btn-prominent indoor-go center" data-act="indoorGo" id="indoorGo">${icon('footprints')}<span>Take me there</span></button>
-        <button class="btn btn-plain" data-act="indoorClose">Not now</button>`;
+      title = `Way to ${esc(name)}`;
+      note = 'BellBot leads the way. Walk beside it.';
+      actions = `<button class="tbtn secondary" data-act="indoorClose">${icon('x')}<span>Not now</span></button><span class="spacer"></span>
+        <button class="tbtn primary wide" data-act="indoorGo" id="indoorGo">${icon('footprints')}<span>Take me there</span></button>`;
     } else if (ind.state === 'walking') {
-      head = `<h1 class="large-title">Walking to ${esc(name)}</h1><p class="body">${ind.key ? `Follow BellBot. Your key for room ${esc(ind.key)} is printing there.` : 'Follow BellBot. The arrow shows where it is.'}</p>`;
-      actions = `<p class="callout secondary indoor-status"><span class="spinner small"></span>On the way…</p>`;
+      title = `Walking to ${esc(name)}`;
+      note = ind.key ? `Follow BellBot. Your key for room ${esc(ind.key)} is printing there.` : 'Follow BellBot. The arrow shows where it is.';
+      actions = `<p class="indoor-status" role="status"><span class="spinner small"></span>On the way…</p>`;
     } else {
-      head = ind.key ? `<h1 class="large-title">Here’s your key for room ${esc(ind.key)}.</h1><p class="body">Take it from the tray. BellBot waits here or goes back to the lobby.</p>`
-        : `<h1 class="large-title">Here is ${esc(name)}.</h1><p class="body">BellBot goes back to the lobby when you are ready.</p>`;
-      actions = `<button class="btn-prominent indoor-go center" data-act="indoorBack" id="indoorBack">${icon('undo-2')}<span>Back to the lobby</span></button>
-        <button class="btn btn-plain" data-act="indoorClose">Stay here</button>`;
+      title = ind.key ? `Your key for room ${esc(ind.key)}` : `Here is ${esc(name)}`;
+      note = ind.key ? 'Take it from the tray. BellBot waits here or goes back to the lobby.' : 'BellBot goes back to the lobby when you are ready.';
+      actions = `<button class="tbtn secondary" data-act="indoorClose">${icon('check')}<span>Stay here</span></button><span class="spacer"></span>
+        <button class="tbtn primary wide" data-act="indoorBack" id="indoorBack">${icon('undo-2')}<span>Back to the lobby</span></button>`;
     }
-    return `<div class="overlay indoor-layer"><div class="indoor" role="dialog" aria-label="${esc(capital(name))}">
-      <div class="indoor-head">${head}</div>
+    const facts = ind.state === 'arrived' ? '' : `<div class="pd-chips"><span class="tchip">${icon('route')}About ${metres} m</span><span class="tchip">${icon('clock')}${minutes} min on foot</span></div>`;
+    return `<div class="overlay indoor-layer"><div class="indoor tsheet paper" role="dialog" aria-label="${esc(capital(name))}">
+      <header class="tsheet-head"><div class="tsheet-titles"><p class="eyebrow">${icon('map-pin')}Inside the hotel · Ground floor</p><h1 class="tsheet-title">${title}</h1>
+        <p class="indoor-note">${note}</p></div>${facts}</header>
       <div class="indoor-map" id="indoorMap">${FP.svg({ route: ind.route, goal: ind.place, robot: ind.robot, guest: ind.guest })}</div>
-      <div class="indoor-actions">${actions}</div></div></div>`;
+      <div class="fp-legend" aria-hidden="true"><span><i class="lg-robot"></i>BellBot</span><span><i class="lg-guest"></i>You</span><span><i class="lg-goal"></i>${esc(capital(name))}</span></div>
+      <footer class="tsheet-foot indoor-actions">${actions}</footer></div></div>`;
   }
   function redrawIndoor() {
     const ind = S.chat && S.chat.indoor, el = document.getElementById('indoorMap');
@@ -1651,29 +1659,29 @@
     const d = S.dash, snap = S.session.snapshot;
     const m = selectedModel();
     const cloud = m && m.cloud;
-    const stayCard = `<div class="hotel-card"><span class="label body">${icon('bed-double')}Your stay</span>
-      <p class="title2">${esc(snap.stay.roomName)}</p><p class="body">Checkout ${hotelDate(snap.stay.checkOut)}</p>
-      <button class="btn-bordered" data-act="sheet" data-kind="stay">View booking</button></div>`;
-    const carCard = `<div class="hotel-card"><span class="label body">${icon('car')}Your car</span>
-      <p class="title2">${esc(snap.car ? snap.car.destination : 'No car booked')}</p>
-      <p class="body">${snap.car ? hotelDate(snap.car.pickup, true) : 'Pickup from the hotel lobby'}</p>
-      <button class="btn-bordered" data-act="sheet" data-kind="${snap.car ? 'car' : 'carEditor'}">${snap.car ? 'View car reservation' : 'Arrange a car'}</button></div>`;
+    const stayCard = `<div class="hotel-card">${tile('stay', 'bed-double')}<span class="card-kicker">Your stay</span>
+      <p class="hero-title">${esc(snap.stay.roomName)}</p><p class="card-sub">Checkout ${hotelDate(snap.stay.checkOut)}</p>
+      <button class="tbtn secondary" data-act="sheet" data-kind="stay">${icon('bed-double')}<span>View booking</span></button></div>`;
+    const carCard = `<div class="hotel-card">${tile('car', 'car')}<span class="card-kicker">Your car</span>
+      <p class="hero-title">${esc(snap.car ? snap.car.destination : 'No car booked')}</p>
+      <p class="card-sub">${snap.car ? hotelDate(snap.car.pickup, true) : 'Pickup at the hotel entrance'}</p>
+      <button class="tbtn secondary" data-act="sheet" data-kind="${snap.car ? 'car' : 'carEditor'}">${icon('car')}<span>${snap.car ? 'View car reservation' : 'Arrange a car'}</span></button></div>`;
     const empty = !d.message.trim();
     return `<div class="bar-top">
-        <button class="btn" data-act="showChat">${icon('messages-square')}<span>Chat with BellBot</span></button><span class="grow"></span>
-        <button class="btn" data-act="modelMenu">${icon(cloud ? 'cloud' : 'cpu')}<span>${esc(m ? (cloud ? m.label : m.short) : '')}</span>${modelProgressBadge()}</button>
-        <button class="btn" data-act="endSession">${icon('lock')}<span>End session</span></button></div>
+        <button class="tbtn primary" data-act="showChat">${icon('messages-square')}<span>Chat with BellBot</span></button><span class="grow"></span>
+        <button class="tbtn secondary" data-act="modelMenu">${icon(cloud ? 'cloud' : 'cpu')}<span>${esc(m ? (cloud ? m.label : m.short) : '')}</span>${modelProgressBadge()}</button>
+        <button class="tbtn secondary" data-act="endSession">${icon('lock')}<span>End session</span></button></div>
       <div class="dash-body" data-keep-scroll="dash"><div class="dash">
-        <div style="display:flex;flex-direction:column;gap:6px"><h1 class="large-title">${esc(snap.stay.hotelName)}</h1><p class="body secondary">Guest concierge</p></div>
+        <div class="dash-head"><p class="eyebrow">Guest concierge</p><h1 class="tsheet-title">${esc(snap.stay.hotelName)}</h1></div>
         <div class="cards ${w < 660 ? 'stacked' : ''}">${stayCard}${carCard}</div>
         <div class="hotel-card ask">
-          <span class="headline" style="display:inline-flex;gap:8px;align-items:center">${icon('message-square-text')}Ask the concierge</span>
-          <button class="select-btn body" data-act="modelPicker">${esc(m ? m.pickerLabel : '')}${icon('chevrons-up-down')}</button>
-          ${cloud ? `<p class="callout" style="display:flex;gap:8px;align-items:center">${icon('cloud')}Sending shares the text you type below with Keera.</p>` : ''}
+          <span class="card-kicker">${icon('message-square-text')}Ask the concierge</span>
+          <button class="select-btn" data-act="modelPicker">${esc(m ? m.pickerLabel : '')}${icon('chevrons-up-down')}</button>
+          ${cloud ? `<p class="card-sub" style="display:flex;gap:8px;align-items:center">${icon('cloud')}Sending shares the text you type below with Keera.</p>` : ''}
           <textarea class="rounded-input" id="dashMessage" rows="1" placeholder="For example, “I’d like to extend my stay”" ${d.thinking ? 'disabled' : ''}>${esc(d.message)}</textarea>
-          <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-            <button class="btn-prominent fit" data-act="ask" id="dashAsk" style="min-height:34px;padding:7px 14px;border-radius:9px;font-weight:400" ${d.thinking || empty ? 'disabled' : ''}>${cloud ? 'Send to Keera' : 'Ask ' + esc(m ? m.name : '')}</button>
-            ${d.thinking ? `<span class="inline-progress"><span class="spinner small"></span><span class="caption">${cloud ? 'Waiting for Keera…' : 'Reading on this iPad…'}</span></span><button class="btn btn-plain" data-act="dashCancel">Cancel</button>` : ''}
+          <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
+            <button class="tbtn primary" data-act="ask" id="dashAsk" ${d.thinking || empty ? 'disabled' : ''}>${icon('arrow-up')}<span>${cloud ? 'Send to Keera' : 'Ask ' + esc(m ? m.name : '')}</span></button>
+            ${d.thinking ? `<span class="inline-progress"><span class="spinner small"></span><span class="card-sub">${cloud ? 'Waiting for Keera…' : 'Reading on this iPad…'}</span></span><button class="tbtn secondary" data-act="dashCancel">Cancel</button>` : ''}
           </div>
           ${d.result ? `<p class="callout" id="modelStatus">${esc(d.result)}</p>` : ''}
         </div>
@@ -1726,48 +1734,101 @@
     render();
   }
 
-  function row(label, value) { return `<div class="row"><span class="grow">${esc(label)}</span><span class="value">${esc(value)}</span></div>`; }
+  /* Touch sheets: one frame (header with Back and Close, scrolling body, action bar at the bottom), one card,
+     one button set (.tbtn primary mint, secondary glass, danger). */
+  const tbtn = (kind, act, label, ic = '', extra = '') => `<button class="tbtn ${kind}" data-act="${act}" ${extra}>${ic ? icon(ic) : ''}<span>${label}</span></button>`;
+  const closeButton = (act, label = 'Close') => `<button class="tbtn secondary" data-act="${act}">${icon('x')}<span>${label}</span></button>`;
+  const backButton = (act, extra = '', label = 'Back') => `<button class="tbtn secondary" data-act="${act}" ${extra}>${icon('chevron-left')}<span>${label}</span></button>`;
+  function touchSheet({ label, eyebrow = '', title, back = '', close, body, foot = '', cls = '', keep = 'sheet' }) {
+    return `<div class="overlay sheet-layer"><div class="tsheet ${cls}" role="dialog" aria-label="${esc(label)}">
+      <header class="tsheet-head">${back}<div class="tsheet-titles">${eyebrow ? `<p class="eyebrow">${eyebrow}</p>` : ''}<h1 class="tsheet-title">${title}</h1></div>${close}</header>
+      <div class="tsheet-body" data-keep-scroll="${keep}">${body}</div>${foot ? `<footer class="tsheet-foot">${foot}</footer>` : ''}</div></div>`;
+  }
+  const trow = (ic, label, value) => `<div class="trow">${icon(ic)}<span class="label">${esc(label)}</span><span class="value">${esc(value)}</span></div>`;
+  const tile = (kind, ic, cls = '') => `<span class="ptile k-${kind} ${cls}" aria-hidden="true">${icon(ic)}</span>`;
+  const nightsBetween = (a, b) => Math.round((Date.parse(b + 'T12:00:00Z') - Date.parse(a + 'T12:00:00Z')) / 864e5);
+  const stepper = (act, n, value, less, more, caption = '') => `<div class="tstepper">
+      <button class="tbtn secondary round" data-act="${act}" data-n="${-n}" aria-label="${less}">−</button>
+      <div class="tstepper-value"><output>${value}</output>${caption ? `<span>${caption}</span>` : ''}</div>
+      <button class="tbtn secondary round" data-act="${act}" data-n="${n}" aria-label="${more}">+</button></div>`;
+  // A demo estimate for the hotel car: drive time by destination; the fare is the one the review confirms.
+  function rideEstimate(destination) {
+    const d = String(destination || '').toLowerCase();
+    if (/airport|euroairport|flughafen|aéroport|aeroport/.test(d)) return 'About 20 min drive';
+    if (/\bsbb\b|station|bahnhof|gare/.test(d)) return 'About 8 min drive';
+    return d.trim() ? 'About 10–25 min in town' : 'Add a destination';
+  }
+  const vehicleCard = (sub) => `<div class="tcard ride-vehicle">${tile('car', 'car', 'wide')}
+      <div class="grow"><p class="card-title">Hotel car</p><p class="card-sub">Electric sedan · up to 3 guests · 3 bags</p>${sub ? `<p class="card-sub">${sub}</p>` : ''}</div></div>`;
 
   function reservationSheet() {
-    const s = S.sheet, snap = s.snapshot;
-    let body = '';
+    const s = S.sheet, snap = s.snapshot, stay = snap.stay, car = snap.car;
+    const close = closeButton('closeSheet');
+    const demo = '<p class="sample-note">Demo reservation. No payment, no real car and no dispatch.</p>';
+    let view;
     if (s.receipt) {
-      body = `<div class="group-card"><div class="row" style="color:var(--hotel-green)">${icon('circle-check')}<span>Saved on this iPad</span></div><div class="row"><span>${esc(s.receipt)}</span></div></div>`;
+      view = { label: 'Saved', title: 'All set', eyebrow: 'Guest services', close: '',
+        body: `<div class="tstack narrow"><div class="tcard done-card"><span class="done-mark" aria-hidden="true">${icon('check')}</span>
+          <p class="card-title">Saved on this iPad</p><p class="card-text">${esc(s.receipt)}</p></div>${demo}</div>`,
+        foot: `<span class="spacer"></span>${tbtn('primary wide', 'closeSheet', 'Done', 'check')}` };
     } else if (s.proposal) {
-      body = `<div class="group"><div class="group-title">Review your change</div><div class="group-card">
-        <div class="row"><span class="headline">${esc(s.proposal.title)}</span></div>
-        <div class="row"><span class="body">${esc(s.proposal.detail)}</span></div>
-        <div class="row"><span class="footnote secondary">Demo reservation. No payment or dispatch.</span></div>
-        <div class="row"><button class="btn-prominent fit" data-act="confirmProposal" style="min-height:34px;padding:7px 14px;border-radius:9px;font-weight:400">Confirm change</button></div>
-        <div class="row"><button class="btn-plain" data-act="dropProposal">Go back</button></div></div></div>`;
+      const cancel = /cancel/i.test(s.proposal.title || '') || s.screen === 'cancelCar';
+      const isCar = /car/i.test(s.proposal.title || '') && !cancel;
+      view = { label: 'Review your change', eyebrow: 'Review your change', title: esc(s.proposal.title), close,
+        body: `<div class="tstack narrow">${isCar ? vehicleCard(esc(rideEstimate(s.dropoff))) : ''}<div class="tcard review-card">${tile(cancel ? 'danger' : /car/i.test(s.proposal.title) ? 'car' : 'stay', cancel ? 'circle-x' : /car/i.test(s.proposal.title) ? 'car' : 'calendar-days')}
+          <p class="card-text">${esc(s.proposal.detail)}</p></div>${demo}</div>`,
+        foot: `${tbtn('secondary', 'dropProposal', 'Go back')}<span class="spacer"></span>${tbtn(cancel ? 'danger strong' : 'primary', 'confirmProposal', cancel ? 'Confirm cancellation' : 'Confirm change', 'check')}` };
     } else if (s.screen === 'stay') {
-      body = `<div class="group"><div class="group-title">Your booking</div><div class="group-card">
-        ${row('Guest', snap.stay.guestName)}${row('Reservation', snap.stay.confirmationCode)}${row('Room', snap.stay.roomName)}
-        ${row('Check-in', hotelDate(snap.stay.checkIn))}${row('Checkout', hotelDate(snap.stay.checkOut))}${row('Nightly rate', 'CHF ' + snap.stay.nightlyRateCHF)}
-        <div class="row"><button class="btn-plain" data-act="sheetScreen" data-kind="checkout">Change checkout</button></div></div></div>`;
+      const inDay = zurichDay(stay.checkIn), outDay = zurichDay(stay.checkOut), nights = nightsBetween(inDay, outDay);
+      const ride = car
+        ? `<div class="tcard link-card">${tile('car', 'car')}<div class="grow"><p class="card-title">Hotel car to ${esc(car.destination)}</p><p class="card-sub">Pickup ${esc(hotelDate(car.pickup, true))}</p></div>${tbtn('secondary', 'sheetScreen', 'View ride', '', 'data-kind="car"')}</div>`
+        : `<div class="tcard link-card">${tile('car', 'car')}<div class="grow"><p class="card-title">Need a ride?</p><p class="card-sub">A hotel car from the entrance</p></div>${tbtn('secondary', 'sheetScreen', 'Arrange a car', '', 'data-kind="carEditor"')}</div>`;
+      view = { label: 'Your stay', eyebrow: esc(stay.hotelName), title: 'Your stay', close,
+        body: `<div class="tstack narrow">
+          <div class="tcard stay-hero">${tile('stay', 'bed-double', 'wide')}<div class="grow"><p class="card-kicker">Room ${esc(stayRoom(S.session))}</p><p class="hero-title">${esc(stay.roomName)}</p>
+            <p class="card-sub">${esc(stay.guestName)}</p></div></div>
+          <div class="stay-dates"><div class="tcard"><span class="card-kicker">Check-in</span><b>${esc(hotelDate(stay.checkIn))}</b></div>
+            <span class="nights">${icon('moon')}${nights} ${nights === 1 ? 'night' : 'nights'}</span>
+            <div class="tcard"><span class="card-kicker">Checkout</span><b>${esc(hotelDate(stay.checkOut))}</b></div></div>
+          <div class="tcard rows">${trow('id-card', 'Reservation', stay.confirmationCode)}${trow('banknote', 'Nightly rate', 'CHF ' + stay.nightlyRateCHF)}${trow('calendar-days', 'Room total', 'CHF ' + nights * stay.nightlyRateCHF)}</div>
+          ${ride}</div>`,
+        foot: `${tbtn('secondary', 'closeSheet', 'Done')}<span class="spacer"></span>${tbtn('primary', 'sheetScreen', 'Change checkout', 'calendar-days', 'data-kind="checkout"')}` };
     } else if (s.screen === 'checkout') {
-      body = `<div class="group"><div class="group-title">Change checkout</div><div class="group-card">
-        <div class="row"><span class="grow">New checkout</span><span class="stepper"><button data-act="checkoutStep" data-n="-1" aria-label="Earlier">−</button><output>${dayLabel(s.checkout)}</output><button data-act="checkoutStep" data-n="1" aria-label="Later">+</button></span></div>
-        <div class="row"><button class="btn-plain" data-act="propose" data-kind="checkout">Review checkout change</button></div></div></div>`;
+      const nights = nightsBetween(zurichDay(stay.checkIn), s.checkout);
+      view = { label: 'Change checkout', eyebrow: 'Your stay', title: 'Change checkout', close,
+        back: backButton('sheetScreen', 'data-kind="stay"'),
+        body: `<div class="tstack narrow"><div class="tcard"><p class="card-kicker">New checkout day</p>
+          ${stepper('checkoutStep', 1, dayLabel(s.checkout), 'Earlier', 'Later', `${nights} ${nights === 1 ? 'night' : 'nights'} · CHF ${nights * stay.nightlyRateCHF} room total`)}</div>
+          <p class="sample-note">Now ${esc(hotelDate(stay.checkOut))}. You review the change before anything is saved.</p></div>`,
+        foot: `${backButton('sheetScreen', 'data-kind="stay"')}<span class="spacer"></span>${tbtn('primary', 'propose', 'Review change', 'arrow-right', 'data-kind="checkout"')}` };
+    } else if ((s.screen === 'car' || s.screen === 'cancelCar') && car) {
+      view = { label: 'Your ride', eyebrow: 'Hotel car', title: `Ride to ${esc(car.destination)}`, close,
+        body: `<div class="tstack narrow">${vehicleCard('')}
+          <div class="tcard rows">${trow('map-pin', 'From', `${stay.hotelName}, ${G.originName}`)}${trow('flag', 'To', car.destination)}
+            ${trow('clock', 'Pickup', hotelDate(car.pickup, true))}${trow('timer', 'Drive', rideEstimate(car.destination))}${trow('banknote', 'Fare', 'CHF ' + car.fareCHF)}</div>
+          <p class="sample-note">The car waits at the hotel entrance from five minutes before pickup. Demo ride, nothing is dispatched.</p></div>`,
+        foot: `${tbtn('danger', 'propose', 'Cancel ride', 'circle-x', 'data-kind="cancelCar"')}<span class="spacer"></span>
+          ${s.screen === 'car' ? tbtn('secondary', 'sheetScreen', 'Edit pickup', 'pencil', 'data-kind="carEditor"') : ''}${tbtn('primary', 'closeSheet', 'Done', 'check')}` };
     } else if (s.screen === 'car' || s.screen === 'cancelCar') {
-      const car = snap.car;
-      body = `<div class="group"><div class="group-title">Car reservation</div><div class="group-card">${car
-        ? `${row('Destination', car.destination)}${row('Pickup', hotelDate(car.pickup, true))}${row('Fare', 'CHF ' + car.fareCHF)}
-          ${s.screen === 'car' ? '<div class="row"><button class="btn-plain" data-act="sheetScreen" data-kind="carEditor">Edit pickup</button></div>' : ''}
-          <div class="row"><button class="btn-danger" data-act="propose" data-kind="cancelCar">Review cancellation</button></div>`
-        : '<div class="row">You have no car booked.</div><div class="row"><button class="btn-plain" data-act="sheetScreen" data-kind="carEditor">Arrange a car</button></div>'}</div></div>`;
+      view = { label: 'Your ride', eyebrow: 'Hotel car', title: 'No ride booked', close,
+        body: `<div class="tstack narrow">${vehicleCard('Book a car from the hotel entrance to anywhere in the region.')}</div>`,
+        foot: `${tbtn('secondary', 'closeSheet', 'Close')}<span class="spacer"></span>${tbtn('primary', 'sheetScreen', 'Arrange a car', 'car', 'data-kind="carEditor"')}` };
     } else {
-      body = `<div class="group"><div class="group-title">Hotel car</div><div class="group-card">
-        ${row('Pickup location', `${snap.stay.hotelName}, ${G.originName}`)}
-        <div class="row"><input class="text-input" id="dropoff" placeholder="e.g. EuroAirport Basel" aria-label="Destination" value="${esc(s.dropoff)}"></div>
-        <div class="row"><span class="grow">Pickup in Basel</span><span class="stepper"><button data-act="pickupDay" data-n="-1" aria-label="Previous day">−</button><output>${dayLabel(s.pickupDay)}</output><button data-act="pickupDay" data-n="1" aria-label="Next day">+</button></span></div>
-        <div class="row"><span class="grow"></span><span class="stepper"><button data-act="pickupTime" data-n="-15" aria-label="Earlier">−</button><output>${timeLabel(s.pickupMin)}</output><button data-act="pickupTime" data-n="15" aria-label="Later">+</button></span></div>
-        <div class="row"><button class="btn-plain" data-act="propose" data-kind="car">Review car reservation</button></div></div></div>`;
+      view = { label: 'Arrange a ride', eyebrow: 'Hotel car', title: car ? 'Change your ride' : 'Arrange a ride', close,
+        back: car ? backButton('sheetScreen', 'data-kind="car"') : '',
+        body: `<div class="tstack narrow">${vehicleCard('')}
+          <div class="tcard ride-where">
+            <div class="ride-stop">${icon('locate-fixed')}<div class="grow"><span class="card-kicker">Pickup</span><b>${esc(stay.hotelName)}, ${esc(G.originName)}</b></div></div>
+            <label class="ride-stop">${icon('flag')}<div class="grow"><span class="card-kicker">Destination</span>
+              <input class="touch-input" id="dropoff" placeholder="e.g. EuroAirport Basel" aria-label="Destination" value="${esc(s.dropoff)}" autocomplete="off"></div></label></div>
+          <div class="ride-when"><div class="tcard"><p class="card-kicker">Pickup day</p>${stepper('pickupDay', 1, dayLabel(s.pickupDay), 'Previous day', 'Next day')}</div>
+            <div class="tcard"><p class="card-kicker">Pickup time · Basel</p>${stepper('pickupTime', 15, timeLabel(s.pickupMin), 'Earlier', 'Later')}</div></div>
+          <div class="tcard estimate">${icon('banknote')}<div class="grow"><span class="card-kicker">Estimate</span><b>CHF ${car ? esc(car.fareCHF) : 85} · fixed hotel fare</b></div>
+            ${icon('timer')}<div class="grow"><span class="card-kicker">Trip</span><b>${esc(rideEstimate(s.dropoff))}</b></div></div></div>`,
+        foot: `${car ? backButton('sheetScreen', 'data-kind="car"') : tbtn('secondary', 'closeSheet', 'Close')}<span class="spacer"></span>${tbtn('primary', 'propose', 'Review ride', 'arrow-right', 'data-kind="car"')}` };
     }
-    if (s.error) body += `<div class="group-card"><div class="row error-text">${esc(s.error)}</div></div>`;
-    return `<div class="overlay"><div class="sheet paper tall" role="dialog" aria-label="Guest services" style="--tint:var(--hotel-green);color:var(--arrival-ink)">
-      <div class="sheet-head"><button class="btn btn-plain left" data-act="closeSheet">${s.receipt ? 'Done' : 'Close'}</button><span class="sheet-title">Guest services</span><span></span></div>
-      <div class="sheet-body"><div style="display:flex;flex-direction:column;gap:22px">${body}</div></div></div></div>`;
+    if (s.error) view.body += `<div class="tcard error-card narrow" role="alert">${icon('circle-alert')}<span>${esc(s.error)}</span></div>`;
+    return touchSheet({ ...view, cls: 'paper form' });
   }
 
   async function propose(kind) {
@@ -1808,7 +1869,8 @@
     const m = S.chat.map;
     const query = m.action.value || '';
     const matches = G.results(query);
-    const selected = matches.find((s) => s.id === m.selection) || matches[0];
+    const picked = matches.find((s) => s.id === m.selection);
+    const selected = picked || matches[0];
     const showsRoute = m.action.kind === 'navigate' || m.walking;
     const canRequestRoute = !localOnly() && !(S.models?.forcedOffline ?? S.info.forcedOffline) && navigator.onLine;
     const online = /^https?:$/.test(location.protocol) && canRequestRoute;
@@ -1816,77 +1878,73 @@
     const live = online && m.live?.status === 'ready';
     const route = live && m.live.request === selected?.id && m.live.route;
     const routeFailed = live && m.live.request === selected?.id && m.live.routeError;
-    let directions = '';
-    if (showsRoute && selected) {
+    // A list of places until the guest picks one (or there is only one, or directions were asked for one place).
+    const detail = !!picked || matches.length === 1;
+    let directions = '', routeLink = '';
+    if (detail && showsRoute) {
       const steps = route ? (route.legs || []).flatMap((leg) => (leg.steps || []).map((step) => step.instructions).filter(Boolean)) : selected.directions;
-      const heading = route ? `Walk from ${G.originName}` : live && !routeFailed ? 'Finding a walking route…' : `Offline walking guide from ${G.originName}`;
+      const heading = route ? `Walk from ${G.originName}` : live && !routeFailed ? 'Finding a walking route…' : `Walking route from ${G.originName}`;
       const navigation = new URL('https://www.google.com/maps/dir/');
       navigation.search = new URLSearchParams({ api: '1', origin: `${G.origin.lat},${G.origin.lng}`,
         destination: `${selected.location.lat},${selected.location.lng}`, travelmode: 'walking', dir_action: 'navigate' });
-      directions = `<p class="headline" aria-live="polite" style="color:#1a4f40;display:flex;gap:8px;align-items:center">${icon('footprints')}${esc(heading)}</p>
-        ${routeFailed ? '<p class="caption secondary">Google walking directions are unavailable. Showing the hotel’s saved directions.</p>' : ''}
-        ${route || !live || routeFailed ? `<div class="steps-list">${steps.map((d, i) => `<div><b>${i + 1}.</b><span>${esc(d)}</span></div>`).join('')}</div>` : ''}
-        ${route ? '<p class="caption secondary">Google’s walking routes are in beta and may omit sidewalks or pedestrian paths.</p>' : ''}
-        ${route ? (route.warnings || []).map((warning) => `<p class="caption secondary">${esc(warning)}</p>`).join('') : ''}
-        ${online ? `<a class="btn-bordered" style="align-self:flex-start" href="${esc(navigation.href)}" target="_blank" rel="noopener noreferrer">Continue in Google Maps</a>` : ''}`;
+      directions = `<section class="route-card"><p class="route-head" aria-live="polite">${icon('footprints')}${esc(heading)}</p>
+        ${routeFailed ? '<p class="sample-note">Google walking directions are unavailable. Showing the hotel’s saved directions.</p>' : ''}
+        ${route || !live || routeFailed ? `<ol class="route-steps">${steps.map((d, i) => `<li><span class="n">${i + 1}</span><span>${esc(d)}</span></li>`).join('')}
+          <li class="arrive"><span class="n">${icon('flag')}</span><span>Arrive at ${esc(selected.name)}</span></li></ol>` : ''}
+        ${route ? '<p class="sample-note">Google’s walking routes are in beta and may omit sidewalks or pedestrian paths.</p>' : ''}
+        ${route ? (route.warnings || []).map((warning) => `<p class="sample-note">${esc(warning)}</p>`).join('') : ''}</section>`;
+      if (online) routeLink = `<a class="tbtn secondary" href="${esc(navigation.href)}" target="_blank" rel="noopener noreferrer">${icon('arrow-up-right')}<span>Continue in Google Maps</span></a>`;
     }
-    let details;
-    if (selected) {
-      details = `<p class="headline">${query ? `Results for “${esc(query)}”` : 'Explore nearby places'}</p>
-        <div class="chips">${matches.map((s) => `<button class="chip ${s.id === selected.id ? 'on' : ''}" data-act="pickStop" data-id="${esc(s.id)}">${icon(s.icon)}${esc(s.name)}</button>`).join('')}</div>
-        <hr class="hr"><p class="title2 bold">${esc(selected.name)}</p>
-        <p class="subheadline">${esc(selected.category)} · ${route ? esc([route.localizedValues?.duration, route.localizedValues?.distance].filter(Boolean).join(' · ')) : `About ${selected.minutes} min on foot · ${selected.meters} m from the hotel (guide estimate)`}</p>
-        ${nativeRoute ? `<button class="btn-bordered" data-act="googleRoute" data-id="${esc(selected.id)}" style="align-self:flex-start">Get walking route from Google Maps</button>` : ''}
-        ${showsRoute ? directions
-        : `<button class="btn-bordered" data-act="walk" style="--tint:#1a4f40;align-self:flex-start">${icon('footprints')}Show walking directions</button>`}`;
+    const walkText = (s) => `${s.minutes} min walk · ${s.meters >= 1000 ? (s.meters / 1000).toFixed(1) + ' km' : s.meters + ' m'}`;
+    const placeMeta = (s) => {
+      const o = G.openNow(s);
+      return `<span class="${o.open ? 'open' : 'closed'}">${esc(o.text)}</span>${s.rating ? `<span>${icon('star', 'star')}${s.rating.toFixed(1)}</span>` : ''}${s.priceText ? `<span>${esc(s.priceText)}</span>` : ''}`;
+    };
+    let side, foot, title;
+    if (!selected) {
+      title = 'No places found';
+      side = `<div class="tcard empty-card">${icon('map-pin')}<p class="card-title">No local matches for “${esc(query)}”</p>
+        <p class="card-text">The hotel’s guide covers central Basel. Ask BellBot for Basel SBB, the Kunstmuseum, cafés or pharmacies.</p></div>`;
+      foot = `<span class="spacer"></span>${tbtn('primary', 'closeMap', 'Done', 'check')}`;
+    } else if (!detail) {
+      title = query ? `${esc(capital(query))} nearby` : m.action.kind === 'navigate' ? 'Where to?' : 'Around the hotel';
+      side = `<p class="list-note">${matches.length} places · walking times from ${esc(G.hotelName)}</p>
+        ${matches.map((s) => `<button class="place-card" data-act="pickStop" data-id="${esc(s.id)}">${tile(s.kind, s.icon)}
+          <span class="pc-main"><span class="pc-name">${esc(s.name)}</span><span class="pc-sub">${esc(s.category)} · ${walkText(s)}</span>
+          <span class="pc-meta">${placeMeta(s)}</span></span>${icon('chevron-right', 'pc-go')}</button>`).join('')}
+        <p class="sample-note">Hours, prices and ratings are sample details for this demo.</p>`;
+      foot = `<span class="spacer"></span>${tbtn('primary', 'closeMap', 'Done', 'check')}`;
     } else {
-      details = `<p class="headline">No local matches for “${esc(query)}”</p>
-        <p class="subheadline">The bundled guide covers central Basel. Try Basel SBB, Kunstmuseum Basel, cafés or pharmacies.</p>`;
+      const o = G.openNow(selected);
+      const walk = route ? esc([route.localizedValues?.duration, route.localizedValues?.distance].filter(Boolean).join(' · ')) : walkText(selected);
+      title = showsRoute ? 'Walking directions' : esc(selected.category);
+      side = `<div class="place-detail">${tile(selected.kind, selected.icon, 'hero')}
+        <div><h2 class="pd-title">${esc(selected.name)}</h2><p class="pd-sub">${esc(selected.category)} · ${G.originName} ${icon('arrow-right', 'inline')} ${walk}</p></div>
+        <div class="pd-chips"><span class="tchip ${o.open ? 'good' : 'warn'}">${icon('clock')}${esc(o.text)}</span>
+          ${selected.rating ? `<span class="tchip">${icon('star', 'star')}${selected.rating.toFixed(1)}</span>` : ''}${selected.priceText ? `<span class="tchip">${icon('banknote')}${esc(selected.priceText)}</span>` : ''}</div>
+        ${showsRoute ? directions : `<p class="pd-blurb">${esc(selected.blurb || '')}</p>
+          <div class="facts"><div class="fact">${icon('footprints')}<div><b>${selected.minutes} min</b><span>on foot</span></div></div>
+            <div class="fact">${icon('route')}<div><b>${selected.meters >= 1000 ? (selected.meters / 1000).toFixed(1) + ' km' : selected.meters + ' m'}</b><span>from the hotel</span></div></div>
+            <div class="fact">${icon('clock')}<div><b>${esc(selected.hoursText)}</b><span>sample hours</span></div></div></div>`}
+        <p class="sample-note">Hours, prices and ratings are sample details for this demo.</p></div>`;
+      foot = `${matches.length > 1 ? backButton('placesBack', '', 'All places') : ''}<span class="spacer"></span>
+        ${nativeRoute ? tbtn('secondary', 'googleRoute', 'Google walking route', 'navigation', `data-id="${esc(selected.id)}"`) : ''}${routeLink}
+        ${showsRoute ? tbtn('primary', 'closeMap', 'Done', 'check') : tbtn('primary', 'walk', 'Show the way', 'footprints')}`;
     }
+    const routeStop = detail && showsRoute ? selected : null;
     const pins = matches.map((s) => {
-      const end = s.path[s.path.length - 1];
-      return `<button class="pin ${selected && s.id === selected.id ? 'on' : ''}" style="left:${end.x}%;top:${end.y}%" data-act="pickStop" data-id="${esc(s.id)}" aria-label="${esc(s.name)}"><span>${icon(s.icon)}</span></button>`;
+      const end = s.path[s.path.length - 1], on = detail && selected && s.id === selected.id;
+      return `<button class="map-pin k-${s.kind} ${on ? 'on' : ''}" style="left:${end.x}%;top:${end.y}%" data-act="pickStop" data-id="${esc(s.id)}" aria-label="${esc(s.name)}"><span>${icon(s.icon)}</span>${on ? `<em>${esc(s.name)}</em>` : ''}</button>`;
     }).join('');
-    const hotelPin = `<span class="pin hotel" style="left:${G.hotel.x}%;top:${G.hotel.y}%" aria-label="Your hotel, ${G.hotelName}, at ${G.originName}"><span>${icon('bed-double')}</span></span>`;
-    const plan = `<div class="plan"><canvas id="planCanvas" data-route="${showsRoute && selected ? esc(selected.id) : ''}"></canvas>${pins}${hotelPin}</div>`;
-    const mapLabel = live ? 'Google Maps' : online && (!m.live || m.live.status === 'loading') ? 'Loading Google Maps…' : 'Offline city guide';
-    return `<div class="overlay"><div class="sheet tall" role="dialog" aria-label="Places" style="color:var(--label)">
-      <div class="sheet-head"><span></span><span class="sheet-title">Places</span><button class="btn btn-plain right" data-act="closeMap" style="font-weight:600">Done</button></div>
-      <div class="sheet-body" data-keep-scroll="map"><div style="display:flex;flex-direction:column;gap:14px">
-        <h1 class="large-title">Central Basel</h1>
-        <div class="caption secondary" style="display:flex;justify-content:space-between"><span style="display:inline-flex;gap:6px;align-items:center">${icon('map')}${mapLabel}</span>${live ? '' : '<span>Schematic · North up</span>'}</div>
-        <div ${online ? 'id="googleMapSlot"' : ''}>${live ? '' : plan}</div>
-        ${details}</div></div></div></div>`;
-  }
-
-  function drawPlan() {
-    const canvas = document.getElementById('planCanvas');
-    if (!canvas) return;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const w = canvas.clientWidth, h = canvas.clientHeight;
-    canvas.width = w * dpr; canvas.height = h * dpr;
-    const ctx = canvas.getContext('2d');
-    ctx.scale(dpr, dpr);
-    const pr = (p) => [p.x * w / 100, p.y * h / 100];
-    const path = (pts) => { ctx.beginPath(); pts.forEach((p, i) => (i ? ctx.lineTo(...pr(p)) : ctx.moveTo(...pr(p)))); };
-    const stroke = (pts, color, width) => { path(pts); ctx.strokeStyle = color; ctx.lineWidth = width; ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.stroke(); };
-    const area = (pts, color) => { path(pts); ctx.closePath(); ctx.fillStyle = color; ctx.fill(); };
-    const P = (x, y) => ({ x, y });
-    const label = (name, x, y) => { ctx.fillStyle = '#454545'; ctx.font = '600 11px Inter, sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(name, ...pr(P(x, y))); };
-    const water = 'rgb(166,209,217)', park = 'rgb(194,212,181)';
-    ctx.fillStyle = 'rgb(235,230,217)'; ctx.fillRect(0, 0, w, h);
-    area([P(13, 21), P(24, 18), P(26, 24), P(17, 28)], park);
-    area([P(37, 73), P(47, 72), P(45, 83), P(38, 81)], park);
-    area([P(22, -10), P(46, 8), P(53, 13), P(66, 21), P(79, 36), P(104, 48), P(100, 55), P(75, 42), P(62, 27), P(49, 19), P(42, 14), P(19, -2)], water);
-    stroke([G.schifflaende, G.bridge, P(60, 8)], '#fff', 5);
-    stroke([P(6, 57), P(28, 53), G.barfuesserplatz, P(60, 64), P(77, 67)], '#fff', 3);
-    stroke([P(27, 94), P(43, 90), G.station, P(73, 86)], '#fff', 4);
-    for (const s of G.stops) stroke(s.path, 'rgba(255,255,255,.96)', 5);
-    const route = G.stops.find((s) => s.id === canvas.dataset.route);
-    if (route) { stroke(route.path, '#fff', 8); stroke(route.path, 'rgb(18,94,79)', 4); }
-    label('Mittlere Brücke', 51, 9); label('Schifflände', 34, 21); label('Kleinbasel', 77, 13); label('Rhine', 86, 43);
-    label('Spalentor', 11, 38); label(G.originName, 39, 39); label('Münster', 61, 46); label('Barfüsserplatz', 47, 60);
-    label('Kunstmuseum', 73, 61); label('Basel SBB', 54, 96);
+    const you = `<span class="you-dot" style="left:${G.hotel.x}%;top:${G.hotel.y}%" role="img" aria-label="You are here: ${G.hotelName}, ${G.originName}"><em>You are here</em></span>`;
+    const labels = G.mapLabels.map(([t, x, y, k]) => `<span class="cm-label ${k}" style="left:${x}%;top:${y}%">${esc(t)}</span>`).join('');
+    const plan = `<div class="city-map">${G.mapSVG(routeStop)}${labels}${pins}${you}</div>`;
+    const mapLabel = live ? 'Google Maps' : online && (!m.live || m.live.status === 'loading') ? 'Loading Google Maps…' : 'Offline city guide · North up';
+    return touchSheet({ label: 'Places', eyebrow: `${icon('map')}Central Basel`, title, close: closeButton('closeMap'), cls: 'places', keep: 'map-sheet',
+      body: `<div class="places-body"><div class="places-map"><div class="map-fill" ${online ? 'id="googleMapSlot"' : ''}>${live ? '' : plan}</div>
+          <span class="map-badge">${icon('map')}${mapLabel}</span></div>
+        <div class="places-side" data-keep-scroll="map">${side}</div></div>`,
+      foot });
   }
 
   /* ------------------------------------------------------------ editor + history sheets */
@@ -1895,24 +1953,19 @@
     const m = selectedModel();
     const sendLabel = c.working ? 'Cancel' : (m && m.cloud ? 'Send to Keera' : 'Send');
     const disabled = !c.working && (!c.draft.trim() || c.voice.state !== 'idle');
-    return `<div class="overlay" style="align-items:flex-end"><div class="sheet paper" role="dialog" aria-label="${c.voiceDraft ? 'Review transcript' : 'Type a message'}" style="margin-bottom:24px">
-      <div class="sheet-head"><button class="btn btn-plain left" data-act="closeEditor">Close</button><span class="sheet-title">${c.voiceDraft ? 'Review transcript' : 'Type a message'}</span><span></span></div>
-      <div class="sheet-body" style="display:flex;flex-direction:column;gap:16px;align-items:flex-start;padding-top:12px">
-        <textarea class="composer" id="guestDraft" rows="3" placeholder="Message BellBot">${esc(c.draft)}</textarea>
-        <button class="btn-prominent fit" data-act="${c.working ? 'cancel' : 'send'}" id="guestSend" style="min-height:44px;padding:0 14px;border-radius:10px;font:600 15px/20px var(--sans)" ${disabled ? 'disabled' : ''}>${icon(c.working ? 'x' : 'arrow-up')}${sendLabel}</button>
-      </div></div></div>`;
+    const title = c.voiceDraft ? 'Review transcript' : 'Type a message';
+    return touchSheet({ label: title, eyebrow: 'Message BellBot', title, close: closeButton('closeEditor'), cls: 'paper compact',
+      body: `<textarea class="composer" id="guestDraft" rows="3" placeholder="Message BellBot">${esc(c.draft)}</textarea>`,
+      foot: `<span class="spacer"></span><button class="tbtn ${c.working ? 'secondary' : 'primary'} wide" data-act="${c.working ? 'cancel' : 'send'}" id="guestSend" ${disabled ? 'disabled' : ''}>${icon(c.working ? 'x' : 'arrow-up')}<span>${sendLabel}</span></button>` });
   }
 
   function historySheet() {
     const c = S.chat;
-    const rows = c.lines.map((l) => `<div class="msg ${l.guest ? 'guest' : ''}"><span class="who">${l.guest ? 'You' : 'BellBot'}</span><span class="body" style="user-select:text">${esc(l.text)}</span>
-      ${l.action ? `<button class="subheadline semibold" data-act="historyAction" data-id="${l.id}" style="${l.guest ? 'color:#fff' : ''}">${esc(buttonTitle(l.action))}${icon('arrow-up-right')}</button>` : ''}
-      ${!l.guest ? `<button class="caption" data-act="historyRead" data-id="${l.id}" ${!canSubmit() && !isPlayback() ? 'disabled' : ''}>${icon('volume-2')}${isPlayback() ? 'Stop playback' : 'Read aloud'}</button>` : ''}</div>`).join('');
-    return `<div class="overlay"><div class="sheet paper tall" role="dialog" aria-label="Conversation"><div class="history-body">
-      <button class="btn btn-plain" data-act="closeHistory" style="align-self:flex-start">${icon('chevron-left')}Back to BellBot</button>
-      <h1 class="title-bold">Conversation</h1>
-      ${c.lines.length ? `<div class="history-list" data-keep-scroll="history">${rows}</div>` : `<p class="body" style="color:var(--muted)">Your conversation will appear here.</p>`}
-    </div></div></div>`;
+    const rows = c.lines.map((l) => `<div class="msg ${l.guest ? 'guest' : ''}"><span class="who">${l.guest ? 'You' : 'BellBot'}</span><span class="msg-text" style="user-select:text">${esc(l.text)}</span>
+      ${l.action || !l.guest ? `<div class="msg-actions">${l.action ? `<button class="tbtn primary small" data-act="historyAction" data-id="${l.id}">${icon(ACTION_ICON[l.action.kind] || 'arrow-up-right')}<span>${esc(buttonTitle(l.action))}</span></button>` : ''}
+      ${!l.guest ? `<button class="tbtn secondary small" data-act="historyRead" data-id="${l.id}" ${!canSubmit() && !isPlayback() ? 'disabled' : ''}>${icon('volume-2')}<span>${isPlayback() ? 'Stop playback' : 'Read aloud'}</span></button>` : ''}</div>` : ''}</div>`).join('');
+    return touchSheet({ label: 'Conversation', eyebrow: 'BellBot', title: 'Conversation', back: backButton('closeHistory', '', 'Back to BellBot'), close: '', cls: 'paper', keep: 'history-sheet',
+      body: c.lines.length ? `<div class="history-list" data-keep-scroll="history">${rows}</div>` : '<p class="card-text muted">Your conversation will appear here.</p>' });
   }
 
   /* ------------------------------------------------------------ menus */
@@ -2203,8 +2256,20 @@
   window.addEventListener('checkinvoicechange', () => { if (S.screen === 'gate') render(); });
   N.on('session.opened', (p) => openConcierge(p));
   N.on('voice.state', (v) => { if (S.chat) { Object.assign(S.chat.voice, v); chatActiveAt = Date.now(); render(); } });
-  N.on('concierge.delta', (p) => { if (S.chat && S.chat.streamLine) { S.chat.streamLine.text = String(p && p.text || ''); render(); } });
-  N.on('voice.partial', (p) => { if (S.chat && S.chat.voice.state === 'recording') { S.chat.partial = String(p && p.text || ''); render(); } });
+  // Streamed words and live captions change one line of text: patch it when it is on screen, else render.
+  const patchText = (selector, text) => {
+    const el = tablet && tablet.kind === 'chat' && tablet.content.querySelector(selector);
+    if (!el || !text) return false;
+    el.textContent = text;
+    return true;
+  };
+  N.on('concierge.delta', (p) => {
+    const c = S.chat;
+    if (!c || !c.streamLine) return;
+    c.streamLine.text = String(p && p.text || '');
+    if (c.showingHistory || c.lines[c.lines.length - 1] !== c.streamLine || !patchText('.reply-text', c.streamLine.text)) render();
+  });
+  N.on('voice.partial', (p) => { if (S.chat && S.chat.voice.state === 'recording') { S.chat.partial = String(p && p.text || ''); if (!patchText('.live-caption', S.chat.partial)) render(); } });
   N.on('voice.endpoint', (event) => {
     const c = S.chat;
     if (!c) return;
@@ -2466,6 +2531,7 @@
       case 'indoorClose': cancelAnimationFrame(simulated); c.indoor = null; return render();
       case 'indoorBack': c.indoor = null; sceneCall('goTo', 'dock'); return render();
       case 'pickStop': c.map.selection = el.dataset.id; return render();
+      case 'placesBack': c.map.selection = null; c.map.walking = false; return render();
       case 'googleRoute':
         return call('maps.openRoute', { id: el.dataset.id }).catch((e) => {
           if (S.chat !== c) return;

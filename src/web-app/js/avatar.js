@@ -157,12 +157,15 @@
     let current = mood || 'ready';
     let raf = 0;
     let last = 0;
+    // The host's size, kept by an observer: reading clientWidth every frame forces a layout after each render().
+    let w = host.clientWidth, h = host.clientHeight;
+    const sized = new ResizeObserver(() => { w = host.clientWidth; h = host.clientHeight; });
+    sized.observe(host);
     function frame(ms) {
       raf = requestAnimationFrame(frame);
       if (ms - last < 1000 / 30 - 2) return; // 30 fps like the SwiftUI TimelineView
       last = ms;
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const w = host.clientWidth, h = host.clientHeight;
       if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
         canvas.width = Math.round(w * dpr);
         canvas.height = Math.round(h * dpr);
@@ -172,7 +175,7 @@
     raf = requestAnimationFrame(frame);
     return {
       setMood(m) { current = m; },
-      destroy() { cancelAnimationFrame(raf); canvas.remove(); },
+      destroy() { cancelAnimationFrame(raf); sized.disconnect(); canvas.remove(); },
     };
   };
 })();

@@ -86,9 +86,81 @@
     s.location = { lat, lng };
   }
 
+  /* Web-only card details for the touch screen (not in the Swift guide): a tile style, sample opening hours,
+     price level (0 free … 3 upscale) and rating, and one line about the place. Shown on screen as sample details. */
+  const D = (kind, hours, price, rating, blurb) => ({ kind, hours, price, rating, blurb });
+  const details = {
+    'Basel SBB': D('transit', null, null, null, 'Basel’s main railway station, with trains across Switzerland and over the border to France and Germany.'),
+    'Kunstmuseum Basel': D('culture', [600, 1080], 2, 4.7, 'One of the oldest public art collections in the world, from Holbein to Picasso.'),
+    'Confiserie Schiesser': D('food', [480, 1110], 2, 4.5, 'A tea room above the market square. Try a slice of cake and Basler Läckerli.'),
+    'Confiserie Bachmann': D('food', [450, 1110], 1, 4.4, 'Pastries, chocolate and coffee by the Rhine, a short walk from Schifflände.'),
+    'Coop Vitality Apotheke Am Marktplatz': D('health', [480, 1110], null, 4.2, 'Medicine, travel essentials and advice from a pharmacist, just off the square.'),
+    'Basler Münster': D('culture', [600, 1020], 0, 4.8, 'The red sandstone cathedral above the Rhine, with a cloister and two towers.'),
+    'Pfalz': D('nature', null, 0, 4.8, 'A shaded terrace behind the Münster, looking out over the Rhine and Kleinbasel.'),
+    'Mittlere Brücke': D('water', null, 0, 4.6, 'The city’s oldest Rhine crossing, with a view up and down the river.'),
+    'Restaurant Löwenzorn': D('food', [690, 1380], 3, 4.5, 'Swiss dishes in a historic house in the Old Town, with a courtyard garden.'),
+    'University Botanical Garden': D('nature', [480, 1080], 0, 4.6, 'A quiet garden with a tropical greenhouse, beside the Spalentor gate.'),
+    'Spalentor': D('culture', null, 0, 4.7, 'A medieval city gate with a colourful tiled roof, once the road to Alsace.'),
+  };
+  const clockFmt = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'Europe/Zurich' });
+  const hhmm = (m) => String(Math.floor(m / 60) % 24).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');
+  const PRICE = ['Free', 'Inexpensive', 'Moderate', 'Upscale'];
+  for (const s of stops) {
+    Object.assign(s, details[s.name]);
+    s.hoursText = s.hours ? `${hhmm(s.hours[0])}–${hhmm(s.hours[1])}` : 'Open 24 hours';
+    s.priceText = s.price == null ? '' : PRICE[s.price];
+  }
+  /** Open now? From the sample hours, in Basel time. */
+  function openNow(stop, now = new Date()) {
+    const h = stop.hours;
+    if (!h) return { open: true, text: 'Open 24 hours' };
+    const [hh, mm] = clockFmt.format(now).split(':').map(Number);
+    const m = hh * 60 + mm;
+    return m >= h[0] && m < h[1] ? { open: true, text: `Open · closes ${hhmm(h[1])}` } : { open: false, text: `Closed · opens ${hhmm(h[0])}` };
+  }
+
+  /* The stylised city map under the pins: SVG in the same 0–100 percent space as the stop paths, stretched to
+     the map box (strokes keep their width), so HTML pins and labels sit on top at the same percentages. */
+  const pts = (list) => list.map((p) => `${p.x},${p.y}`).join(' ');
+  const street = (list, cls) => `<polyline points="${pts(list)}" class="${cls}" vector-effect="non-scaling-stroke"/>`;
+  const MAJOR = [
+    [P(18, 4), P(40, 19), P(48, 24), P(60, 31), P(72, 45), P(100, 58)],
+    [hotel, P(42, 42), barfuesserplatz, P(55, 63), P(50, 80), station],
+    [P(0, 57), P(28, 53), barfuesserplatz, P(60, 64), P(77, 67), P(100, 70)],
+    [P(0, 94), P(27, 94), P(43, 90), station, P(73, 86), P(100, 84)],
+    [P(12, 14), P(10, 32), P(10, 45), P(20, 62), P(35, 75), P(50, 80), P(68, 78), P(82, 62), P(84, 48)],
+    [P(55, 2), P(70, 12), P(100, 26)],
+  ];
+  const MINOR = [
+    [P(54, 50), museum, P(80, 58)], [hotel, P(46, 41), P(53, 44), cathedral, P(62, 39)], [hotel, P(35, 36), P(27, 37), P(20, 36), gate, P(0, 33)],
+    [P(30, 38), P(28, 40), P(26, 52)], [P(62, 7), P(72, 0)], [P(76, 16), P(88, 4)], [P(66, 21), P(92, 35)], [P(86, 32), P(100, 12)],
+    [schifflaende, hotel, P(36, 35)], [P(0, 75), P(20, 62)], [P(68, 78), P(78, 92)], [P(82, 62), P(100, 63)], [P(42, 42), P(30, 46), P(28, 53)],
+  ];
+  function mapSVG(routeStop) {
+    const route = routeStop ? street(routeStop.path, 'cm-route-casing') + street(routeStop.path, 'cm-route') : '';
+    return `<svg class="city-map-svg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+      <rect width="100" height="100" class="cm-land"/>
+      <polygon points="30,0 100,0 100,46 75,40 62,25 49,17 42,12" class="cm-kleinbasel"/>
+      <polygon points="8,17 19,15 20,27 9,28" class="cm-park"/><polygon points="36,72 47,71 45,83 37,81" class="cm-park"/>
+      <polygon points="76,22 90,29 86,36 73,30" class="cm-park"/>
+      <polygon points="22,-10 46,8 53,13 66,21 79,36 104,48 100,55 75,42 62,27 49,19 42,14 19,-2" class="cm-water"/>
+      <rect x="0" y="96.5" width="100" height="4" class="cm-rail"/>
+      ${MAJOR.map((s) => street(s, 'cm-casing')).join('')}${MINOR.map((s) => street(s, 'cm-minor')).join('')}
+      ${MAJOR.map((s) => street(s, 'cm-street')).join('')}
+      ${street([schifflaende, bridge, P(60, 8)], 'cm-bridge')}${street([P(70, 42), P(80, 31)], 'cm-bridge')}
+      ${route}
+    </svg>`;
+  }
+  // [text, x %, y %, style]
+  const mapLabels = [
+    ['Rhine', 87, 44, 'water'], ['Kleinbasel', 80, 11, 'district'], ['Altstadt', 24, 47, 'district'],
+    ['Mittlere Brücke', 53, 7, ''], ['Barfüsserplatz', 41, 59, ''], ['Münsterplatz', 68, 45, ''], ['Spalentor', 10, 40, ''],
+  ];
+
   window.BaselGuide = {
     origin: { lat: 47.55843, lng: 7.58767 },
     hotelName: 'Maison du Rhin', originName: 'Marktplatz',
     hotel, station, bridge, schifflaende, barfuesserplatz, cathedral, museum, gate, stops, results,
+    openNow, mapSVG, mapLabels,
   };
 })();
