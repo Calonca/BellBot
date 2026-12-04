@@ -32,6 +32,7 @@ build/
 .swiftpm/
 DerivedData/
 Models/*.gguf
+Models/*.onnx
 Models/*.part
 Vendor/
 xcuserdata/

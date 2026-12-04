@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
-"""Provision whisper.cpp for the dev server, so a fresh clone transcribes with no configuration.
+"""Provision whisper.cpp and the Kokoro guest voice for the dev server, so a fresh clone transcribes
+and speaks with no configuration.
 
     import voice_setup
     server, model, error = voice_setup.ensure_whisper(voice_setup.Progress())
+    python, model, voices, error = voice_setup.ensure_kokoro(voice_setup.Progress())
+
+ensure_kokoro() (see "Kokoro" below) does for the hotel voice what ensure_whisper() does for speech
+recognition: a venv under .build-voice/kokoro-venv with the pinned kokoro-onnx dependency set, and the
+two pinned weights in Models/. It needs python3 -m venv and a network, nothing to compile.
 
 What it does, in order:
   1. WHISPER_SERVER and WHISPER_MODEL, when both are set (environment, or twin.local.json, which
@@ -25,6 +31,7 @@ import hashlib
 import os
 import shutil
 import subprocess
+import sys
 import tarfile
 import threading
 import time
@@ -104,14 +111,14 @@ def _matches(path, expected):
         return False
 
 
-def _remaining(deadline):
+def _remaining(deadline, timeout=TIMEOUT, what="speech recognition setup"):
     left = deadline - time.monotonic()
     if left <= 0:
-        raise _SetupError("speech recognition setup took longer than %d s" % TIMEOUT)
+        raise _SetupError("%s took longer than %d s" % (what, timeout))
     return left
 
 
-def _download(url, dest, expected, progress, label, span, deadline):
+def _download(url, dest, expected, progress, label, span, deadline, what="speech recognition setup"):
     """Fetch url into dest, .part then rename, refusing anything whose sha256 is not the pinned one."""
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     part = dest + ".part"
@@ -123,7 +130,7 @@ def _download(url, dest, expected, progress, label, span, deadline):
             total = int(response.headers.get("Content-Length") or 0)
             done = 0
             while True:
-                _remaining(deadline)
+                _remaining(deadline, TIMEOUT, what)
                 block = response.read(1 << 20)
                 if not block:
                     break
@@ -308,11 +315,251 @@ def ensure_whisper(progress=None, cfg=None):
         return server, model, None
 
 
+# --------------------------------------------------------------------------------------- Kokoro
+#
+# The guest voice: Kokoro v1.0 int8 on the CPU through kokoro-onnx, the same model family the iPad app
+# ships (Kokoro-82M, Apache-2.0; the espeak-ng data it phonemizes with is GPL-3.0). The two weights are
+# the kokoro-onnx release assets its own README points at, which is what src/web-twin/kokoro_worker.py
+# loads. They are NOT the bytes pinned for the iPad in Sources/Concierge/VoiceBench/VoiceModelFiles.swift:
+# that export's voices.bin is 28,200,960 bytes with sha256 1c5a5b98…, this release's is 28,214,398 bytes
+# with a different hash, so the sha256 below is of what this repo actually downloads.
+KOKORO_ONNX = "0.4.7"
+KOKORO_VENV = os.path.join(CACHE, "kokoro-venv")
+KOKORO_MARKER = os.path.join(KOKORO_VENV, ".bellbot-kokoro-pins")
+KOKORO_INSTALL_LOG = os.path.join(CACHE, "kokoro-install.log")
+KOKORO_MODEL_NAME = "kokoro-v1.0.int8.onnx"
+KOKORO_MODEL_URL = ("https://github.com/thewh1teagle/kokoro-onnx/releases/download/"
+                    "model-files-v1.0/kokoro-v1.0.int8.onnx")
+KOKORO_MODEL_SIZE = 92361271
+KOKORO_MODEL_SHA256 = "6e742170d309016e5891a994e1ce1559c702a2ccd0075e67ef7157974f6406cb"
+KOKORO_VOICES_NAME = "voices-v1.0.bin"
+KOKORO_VOICES_URL = ("https://github.com/thewh1teagle/kokoro-onnx/releases/download/"
+                     "model-files-v1.0/voices-v1.0.bin")
+KOKORO_VOICES_SIZE = 28214398
+KOKORO_VOICES_SHA256 = "bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d"
+# kokoro-onnx 0.4.7 and its whole installed dependency set, pinned by version so pip's resolver has
+# nothing to decide. 0.4.7 is the newest release whose requires_python admits this host's Python 3.14
+# (0.4.8 and later cap at <3.14); onnxruntime 1.32.0 is the release with an aarch64 manylinux cp314
+# wheel, and espeakng-loader 0.2.4 ships an aarch64 wheel too. Captured from the working environment
+# with pip freeze, so it is the closure pip actually installed, not a guess.
+KOKORO_PINS = (
+    "kokoro-onnx==0.4.7",
+    "onnxruntime==1.32.0",
+    "numpy==2.5.5",
+    "espeakng-loader==0.2.4",
+    "phonemizer-fork==3.3.1",
+    "colorlog==6.9.0",
+    "attrs==26.1.0",
+    "dlinfo==2.0.0",
+    "joblib==1.6.0",
+    "segments==2.4.0",
+    "typing-extensions==4.16.0",
+    "babel==2.19.0",
+    "cloudpickle==3.1.3",
+    "csvw==4.2.0",
+    "flatbuffers==25.12.19",
+    "isodate==0.7.2",
+    "jsonschema==4.26.0",
+    "jsonschema-specifications==2025.9.1",
+    "language-tags==1.3.2",
+    "packaging==26.4",
+    "protobuf==7.36.2",
+    "pyparsing==3.3.3",
+    "python-dateutil==4.0.0",
+    "rdflib==7.6.0",
+    "referencing==0.37.0",
+    "regex==2026.12.2",
+    "rfc3986==1.5.0",
+    "rpds-py==2026.9.1",
+    "termcolor==3.3.0",
+    "tzdata==2026.6",
+    "uritemplate==4.2.0",
+)
+# venv creation, pip install and both downloads, all inside one deadline.
+KOKORO_TIMEOUT = 900
+
+_KOKORO_LOCK = threading.Lock()
+
+
+def kokoro_python(venv=None):
+    """The interpreter inside the provisioned venv (POSIX layout: this repo's hosts are macOS/Linux)."""
+    return os.path.join(venv or KOKORO_VENV, "bin", "python")
+
+
+def default_kokoro():
+    """(python, model, voices) where provisioning puts them, whether or not they exist yet."""
+    return (kokoro_python(), os.path.join(MODELS, KOKORO_MODEL_NAME),
+            os.path.join(MODELS, KOKORO_VOICES_NAME))
+
+
+def _pins_digest():
+    return hashlib.sha256("\n".join(KOKORO_PINS).encode()).hexdigest()
+
+
+def _sized(path, expected, size):
+    """True when path is the pinned file: same length and same sha256 (no hashing when the length is wrong)."""
+    try:
+        return os.path.isfile(path) and os.path.getsize(path) == size and _sha256(path) == expected
+    except OSError:
+        return False
+
+
+def _venv_ready():
+    """True when the venv below was installed from exactly the pins above: the marker is written last."""
+    python = kokoro_python()
+    try:
+        with open(KOKORO_MARKER) as f:
+            recorded = f.read().strip()
+    except OSError:
+        return False
+    return recorded == _pins_digest() and os.path.isfile(python) and os.access(python, os.X_OK)
+
+
+def _provision_venv(progress, deadline):
+    """Create the venv if it is missing, install the pinned set, then prove the worker's import works."""
+    python = kokoro_python()
+    if not os.path.isfile(python):
+        host = sys.executable or shutil.which("python3")
+        if not host:
+            raise _SetupError("python3 is not installed")
+        progress.update(phase="venv", percent=6, message="creating the Kokoro environment")
+        os.makedirs(CACHE, exist_ok=True)
+        try:
+            subprocess.run([host, "-m", "venv", KOKORO_VENV], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=_remaining(deadline, KOKORO_TIMEOUT, "the hotel voice setup"), check=True)
+        except _SetupError:
+            raise
+        except subprocess.TimeoutExpired:
+            raise _SetupError("creating the Kokoro environment took longer than %d s" % KOKORO_TIMEOUT) from None
+        except (subprocess.CalledProcessError, OSError):
+            raise _SetupError("python3 -m venv failed; is the venv module installed?") from None
+        if not os.path.isfile(python):
+            raise _SetupError("the Kokoro environment has no %s" % _rel(python))
+    progress.update(phase="install", percent=12, message="installing kokoro-onnx " + KOKORO_ONNX)
+    os.makedirs(CACHE, exist_ok=True)
+    command = [python, "-m", "pip", "install", "--disable-pip-version-check", "--no-input",
+               "--no-cache-dir"] + list(KOKORO_PINS)
+    with open(KOKORO_INSTALL_LOG, "wb") as log:
+        log.write(("$ " + " ".join(command) + "\n").encode())
+        log.flush()
+        try:
+            subprocess.run(command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                           timeout=_remaining(deadline, KOKORO_TIMEOUT, "the hotel voice setup"), check=True)
+        except _SetupError:
+            raise
+        except subprocess.TimeoutExpired:
+            raise _SetupError("installing the Kokoro environment took longer than %d s, see %s"
+                              % (KOKORO_TIMEOUT, _rel(KOKORO_INSTALL_LOG))) from None
+        except subprocess.CalledProcessError:
+            raise _SetupError("pip could not install the Kokoro environment, see %s" % _rel(KOKORO_INSTALL_LOG)) from None
+        except OSError as e:
+            raise _SetupError("could not run %s (%s)" % (_rel(python), e.strerror or e)) from None
+    progress.update(phase="install", percent=26, message="checking the Kokoro environment")
+    try:
+        probe = subprocess.run([python, "-c", "import kokoro_onnx, onnxruntime; print('ok')"],
+                               stdin=subprocess.DEVNULL, capture_output=True,
+                               timeout=_remaining(deadline, KOKORO_TIMEOUT, "the hotel voice setup"))
+    except _SetupError:
+        raise
+    except subprocess.TimeoutExpired:
+        raise _SetupError("checking the Kokoro environment took longer than %d s" % KOKORO_TIMEOUT) from None
+    except OSError as e:
+        raise _SetupError("could not run %s (%s)" % (_rel(python), e.strerror or e)) from None
+    if probe.returncode != 0:
+        with open(KOKORO_INSTALL_LOG, "ab") as log:
+            log.write(b"\n$ import kokoro_onnx, onnxruntime\n" + (probe.stderr or b"")[-2000:] + b"\n")
+        raise _SetupError("the Kokoro environment does not import onnxruntime, see %s"
+                          % _rel(KOKORO_INSTALL_LOG))
+    with open(KOKORO_MARKER, "w") as f:  # written last: its digest is what makes the fast path safe
+        f.write(_pins_digest() + "\n")
+    return python
+
+
+def ensure_kokoro(progress=None, cfg=None):
+    """Return (python, model, voices, error). error is None on success, a short sentence otherwise.
+
+    Precedence, the same shape as ensure_whisper():
+      1. KOKORO_PYTHON, KOKORO_MODEL and KOKORO_VOICES when set (environment, or twin.local.json,
+         which src/web-twin/server.py's load_config merges into cfg): used as they are, nothing is
+         downloaded. All three or none.
+      2. An already provisioned cache: the venv under .build-voice/, the weights in Models/. Both
+         git-ignored.
+      3. Otherwise it builds the venv, installs the pinned set, and downloads the two weights.
+
+    Safe to call repeatedly and from a thread: the work happens once, under a lock, and every step
+    either finds what is already there or leaves it in place.
+    """
+    progress = progress or Progress()
+    with _KOKORO_LOCK:
+        settings = cfg or {}
+        chosen = [(label, (settings.get(label) or os.environ.get(label) or "").strip())
+                  for label in ("KOKORO_PYTHON", "KOKORO_MODEL", "KOKORO_VOICES")]
+        if any(path for _, path in chosen):
+            # (a) an explicit choice: use it as it is, never download over it.
+            if not all(path for _, path in chosen):
+                return None, None, None, "set all of KOKORO_PYTHON, KOKORO_MODEL and KOKORO_VOICES, or none"
+            paths = [os.path.expanduser(path) for _, path in chosen]
+            for (label, _), path in zip(chosen, paths):
+                if not os.path.isfile(path):
+                    return None, None, None, "%s points to %s, which does not exist" % (label, path)
+            progress.update(phase="configured", percent=100,
+                            message="configured by KOKORO_PYTHON/KOKORO_MODEL/KOKORO_VOICES")
+            return paths[0], paths[1], paths[2], None
+
+        # (b) an already provisioned cache.
+        python, model, voices = default_kokoro()
+        if (_venv_ready() and _sized(model, KOKORO_MODEL_SHA256, KOKORO_MODEL_SIZE)
+                and _sized(voices, KOKORO_VOICES_SHA256, KOKORO_VOICES_SIZE)):
+            progress.update(phase="cached", percent=100, message="found in %s" % _rel(CACHE))
+            return python, model, voices, None
+
+        # (c) provision what is missing, within one deadline for the whole first run.
+        deadline = time.monotonic() + KOKORO_TIMEOUT
+        progress.update(phase="start", percent=3, message="preparing the hotel voice")
+        try:
+            os.makedirs(CACHE, exist_ok=True)
+            os.makedirs(MODELS, exist_ok=True)
+            if not _venv_ready():
+                _provision_venv(progress, deadline)
+            if _sized(model, KOKORO_MODEL_SHA256, KOKORO_MODEL_SIZE):
+                progress.update(percent=82, message="found " + KOKORO_MODEL_NAME)
+            else:
+                _download(KOKORO_MODEL_URL, model, KOKORO_MODEL_SHA256, progress,
+                          KOKORO_MODEL_NAME, (30, 82), deadline, "the hotel voice setup")
+                if not _sized(model, KOKORO_MODEL_SHA256, KOKORO_MODEL_SIZE):
+                    raise _SetupError("%s is not the pinned file" % KOKORO_MODEL_NAME)
+            if _sized(voices, KOKORO_VOICES_SHA256, KOKORO_VOICES_SIZE):
+                progress.update(percent=98)
+            else:
+                _download(KOKORO_VOICES_URL, voices, KOKORO_VOICES_SHA256, progress,
+                          KOKORO_VOICES_NAME, (82, 98), deadline, "the hotel voice setup")
+                if not _sized(voices, KOKORO_VOICES_SHA256, KOKORO_VOICES_SIZE):
+                    raise _SetupError("%s is not the pinned file" % KOKORO_VOICES_NAME)
+        except _SetupError as e:
+            progress.update(phase="failed", message=str(e))
+            return None, None, None, str(e)
+        except Exception as e:  # never a traceback in /api/dev/status
+            reason = "hotel voice setup failed (%s)" % e
+            progress.update(phase="failed", message=reason)
+            return None, None, None, reason
+        progress.update(phase="ready", percent=100, message="ready")
+        return python, model, voices, None
+
+
 if __name__ == "__main__":  # python3 src/web-twin/voice_setup.py: provision, and say where things landed
     status = Progress()
     server_bin, model_file, failure = ensure_whisper(status)
     print(status.snapshot()["message"])
     print("server: %s" % (server_bin or "-"))
     print("model:  %s" % (model_file or "-"))
+    voice = Progress()
+    kokoro_python_bin, kokoro_model, kokoro_voices, kokoro_failure = ensure_kokoro(voice)
+    print("kokoro: %s" % voice.snapshot()["message"])
+    print("python: %s" % (kokoro_python_bin or "-"))
+    print("kokoro model:  %s" % (kokoro_model or "-"))
+    print("kokoro voices: %s" % (kokoro_voices or "-"))
     if failure:
         raise SystemExit("whisper setup failed: " + failure)
+    if kokoro_failure:
+        raise SystemExit("Kokoro setup failed: " + kokoro_failure)
