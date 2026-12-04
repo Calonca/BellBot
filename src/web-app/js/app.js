@@ -212,6 +212,7 @@
   /* ------------------------------------------------------------ state */
   const START_SCREEN = 'home'; // BellBot's face; check-in is one tap (or one recognition) away
   const S = {
+    camera: null, // browser: 'active' | 'noModel' | 'unavailable', from the recognition loop
     recognize: { greeted: {}, quietUntil: 0, greeting: null, invite: '', invitedAt: 0 },
     tabletOpen: false, expanded: false, sceneReady: false,
     view: initialView(), // 2d: the guest's screen full size · 3d: the lobby seen by an observer, the screen on the robot
@@ -241,13 +242,21 @@
     return !S.enterReference && !S.reference && !S.arrival.reservation && S.arrival.check.state === 'idle';
   }
 
+  // In the browser the arrival camera is the real webcam of the recognition loop: one status (S.camera) drives
+  // this line and the Camera on dot, so they never disagree. The iPad reports its own (kiosk.status).
+  const CAMERA_TEXT = { active: 'Arrival camera active', noModel: 'Arrival camera · no face model', unavailable: 'Arrival camera unavailable' };
   function showKioskStatus() {
     const el = document.getElementById('kioskStatus');
     if (!el) return;
-    const label = kioskState === 'unavailable' ? 'Arrival camera unavailable' :
-      kioskState === 'watching' ? (N.backend === 'dev' ? 'Arrival camera · simulated' : 'Arrival camera active') : '';
+    let label;
+    if (N.backend === 'dev') label = recognizeRunning && S.camera ? CAMERA_TEXT[S.camera] : '';
+    else label = kioskState === 'unavailable' ? 'Arrival camera unavailable' : kioskState === 'watching' ? 'Arrival camera active' : '';
     el.textContent = label;
-    el.hidden = !kioskWanted || !label;
+    el.hidden = N.backend === 'dev' ? !label : (!kioskWanted || !label);
+    if (N.backend === 'dev' && S.screen === 'home' && tablet && tablet.content.querySelector('.home-ui')) {
+      const dot = document.getElementById('cameraOn'), html = homeUI();
+      if (dot && !html.includes(dot.outerHTML)) tablet.content.querySelector('.home-ui').innerHTML = html;
+    }
   }
 
   function syncKioskWatch() {
@@ -736,7 +745,8 @@
   function homeUI() {
     const line = S.recognize.invite ? `<p class="home-line" id="homeInvite" role="status">${esc(S.recognize.invite)}</p>` : '';
     // the browser runs its own recognition camera; on the iPad the arrival watcher reports through kioskStatus
-    const dot = N.backend === 'dev' ? '<span class="camera-on" id="cameraOn" title="Camera on"><i></i>Camera on</span>' : '';
+    const camText = S.camera === 'noModel' ? 'No face model' : S.camera === 'unavailable' ? 'Camera off' : 'Camera on';
+    const dot = N.backend === 'dev' ? `<span class="camera-on ${S.camera && S.camera !== 'active' ? 'off' : ''}" id="cameraOn"><i></i>${camText}</span>` : '';
     return `${line}<div class="home-bar">${dot}<span class="grow"></span>
       <button class="capsule home-checkin ${S.recognize.invite ? 'invite' : ''}" data-act="goCheckIn" id="homeCheckIn">${icon('key-round')}Check in</button></div>`;
   }
@@ -774,8 +784,10 @@
         try { r = await call('face.recognize', {}); } catch (e) { r = { status: 'unavailable', message: errorText(e) }; }
         if (!watching()) break;
         const off = !!r && (r.status === 'unavailable' || r.status === 'noCamera');
-        const dot = document.getElementById('cameraOn');
-        if (dot) dot.classList.toggle('off', off);
+        if (r && r.status !== 'paused') {
+          S.camera = r.status === 'noCamera' ? 'unavailable' : r.status === 'unavailable' ? 'noModel' : 'active';
+          showKioskStatus();
+        }
         if (r && r.status !== 'paused' && !off) {
           const guests = r.recognized || (r.status === 'recognized' ? [r] : []);
           const unknown = r.unknown !== undefined ? r.unknown : (r.status === 'unknown' ? 1 : 0);
@@ -805,6 +817,7 @@
       }
     } finally {
       recognizeRunning = false;
+      showKioskStatus();
       if (!watching()) call('face.recognizeStop').catch(() => {});
       else syncRecognize();
     }
