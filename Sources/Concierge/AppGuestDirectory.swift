@@ -9,8 +9,21 @@ enum AppGuestDirectory {
     }
 
     /// Demo stays the web UI handed over with `arrival.useDemoStay` (Operator setup → Demo guests), by reference.
-    /// Memory only: the page hands a stay over again at every booking lookup.
-    static var demoStays = [String: GuestReservation]()
+    /// Saved on the device, so the lobby camera still recognises an enrolled demo guest after a restart.
+    static var demoStays: [String: GuestReservation] = loadDemoStays() {
+        didSet { try? JSONEncoder().encode(demoStays).write(to: demoStaysFile(), options: [.atomic, .completeFileProtection]) }
+    }
+
+    private static func demoStaysFile() throws -> URL {
+        try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+            .appendingPathComponent("DemoStays.json")
+    }
+
+    private static func loadDemoStays() -> [String: GuestReservation] {
+        guard let data = try? Data(contentsOf: demoStaysFile()),
+              let stays = try? JSONDecoder().decode([String: GuestReservation].self, from: data) else { return [:] }
+        return stays
+    }
 
     /// The bundled stays plus the demo stays handed over in this run. A demo stay never replaces a bundled one.
     static func load() throws -> GuestDirectory {
