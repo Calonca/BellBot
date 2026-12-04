@@ -186,7 +186,7 @@
     try {
       const html = await (await fetch('../robot-sim/index.html')).text();
       const base = new URL('../robot-sim/', location.href).href;
-      const head = '<head><base href="' + base + '"><script>window.bellbotEmbed=true;window.bellbotCheckInHost=true;' +
+      const head = '<head><base href="' + base + '"><style>#open-tablet{display:none!important}</style><script>window.bellbotEmbed=true;window.bellbotCheckInHost=true;' +
         'addEventListener("bellbot",function(e){parent.postMessage({bellbotScene:e.detail},"*")});<\/script>';
       window.addEventListener('message', (e) => { if (e.source === scene.contentWindow && e.data) onSceneEvent(e.data.bellbotScene); });
       scene.srcdoc = html.replace('<head>', head);

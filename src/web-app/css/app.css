@@ -369,7 +369,7 @@ p { margin: 0; }
 .lobby.view-2d .lobby-image, .lobby.view-2d .lobby-scene { display: none; }
 .lobby.view-3d .tablet-dim { display: none; }
 .tablet.in3d { left: 0; top: 0; transform-origin: 0 0; border-radius: 0; will-change: transform; box-shadow: none; }
-.view-toggle { position: fixed; top: 10px; left: 50%; transform: translateX(-50%); z-index: 90; display: flex; gap: 8px; align-items: center; }
+.view-toggle { position: fixed; left: 10px; bottom: 40px; z-index: 90; display: flex; gap: 8px; align-items: center; }
 .view-toggle[hidden] { display: none; }
 .view-toggle .segmented { display: flex; padding: 3px; border-radius: 999px; background: var(--stage); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .18); }
 .view-toggle button { display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 0 14px; border-radius: 999px; color: rgba(255, 255, 255, .85); font: 600 14px/1 var(--sans); }
