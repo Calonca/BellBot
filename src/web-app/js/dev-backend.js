@@ -1525,7 +1525,7 @@
   const methods = {
     'app.info': async () => {
       await Promise.all([ready, durableReady]);
-      return { backend: 'dev', localOnly: false, forcedOffline: !!ctl.offline, version: 'dev', openTablet: new URLSearchParams(location.search).has('tablet'), durable: durableBackend() };
+      return { backend: 'dev', localOnly: false, forcedOffline: !!ctl.offline, version: 'dev', openTablet: new URLSearchParams(location.search).has('tablet'), durable: durableBackend(), visitorChat: true };
     },
     'gate.load': async () => {
       // DepthScanner.load(): arm the gate. The durable service is asked which records it holds; it is
@@ -1624,6 +1624,13 @@
     },
     // The demo guest opens the same full stay as a checked-in guest (Keera models included), not an on-device-only one.
     'session.openSample': () => openSession('ML-2048', true),
+    // A visitor (no booking, not checked in) talks with BellBot: no stay, no ledger, no key. The concierge
+    // methods work as for a guest; stay.* and keys.issue refuse, as with no session (the page never calls them).
+    'session.openVisitor': () => {
+      if (ledger) fail('End this guest’s session first.');
+      sessionModel = defaultSessionModel();
+      emit('session.opened', { snapshot: null, guest: null, visitor: true, localOnly: false, sampleChat: false });
+    },
     'session.end': clearVisit,
     'kiosk.watch': ({ enabled, checkIn }) => {
       kioskCheckIn = !!checkIn;

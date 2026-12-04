@@ -819,12 +819,42 @@
      A face that matches nobody for ~2 s → a short line, then the check-in page. No face → idle. */
   let recognizeRunning = false;
   function homeUI() {
-    const line = S.recognize.invite ? `<p class="home-line" id="homeInvite" role="status">${esc(S.recognize.invite)}</p>` : '';
+    const ask = visitorChat();
+    const line = S.recognize.invite ? `<p class="home-line ${ask ? 'above-ask' : ''}" id="homeInvite" role="status">${esc(S.recognize.invite)}</p>` : '';
     // the browser runs its own recognition camera; on the iPad the arrival watcher reports through kioskStatus
     const camText = S.camera === 'noModel' ? 'No face model' : S.camera === 'unavailable' ? 'Camera off' : 'Camera on';
     const dot = N.backend === 'dev' ? `<span class="camera-on ${S.camera && S.camera !== 'active' ? 'off' : ''}" id="cameraOn"><i></i>${camText}</span>` : '';
-    return `${line}<div class="home-bar">${dot}<span class="grow"></span>
-      <button class="capsule home-checkin ${S.recognize.invite ? 'invite' : ''}" data-act="goCheckIn" id="homeCheckIn">${icon('key-round')}Check in</button></div>`;
+    // Check in sits top right; anyone (no booking needed) can ask BellBot from the big mic at the bottom.
+    return `${line}<div class="home-top">${dot}<span class="grow"></span>
+      <button class="capsule home-checkin ${S.recognize.invite ? 'invite' : ''}" data-act="goCheckIn" id="homeCheckIn">${icon('key-round')}Check in</button></div>
+      ${ask ? `<div class="home-bar"><button class="home-ask" data-act="askBellBot" id="homeAsk"><span class="disc">${icon('mic')}</span><span class="headline">Ask BellBot</span></button></div>` : ''}`;
+  }
+  // Visitor chat: hotel info and wayfinding without a stay. Shown only when the backend says it has it (app.info).
+  const visitorChat = () => !!S.info.visitorChat;
+  const isVisitor = () => !!S.session?.visitor;
+  let visitorListen = false; // opened from the mic or Space: start listening as soon as the chat is up
+  async function openVisitor() {
+    if (S.session || S.arrivalPending || !visitorChat()) return;
+    visitorListen = true;
+    S.recognize.invite = '';
+    try { await call('session.openVisitor'); }
+    catch (e) {
+      visitorListen = false;
+      if (/^Unknown method/.test(errorText(e))) S.info.visitorChat = false;
+      render();
+    }
+  }
+  // What a visitor asks for that belongs to a stay: say so and offer Check in.
+  const CHECK_IN_FIRST = {
+    key: 'I can print a room key once you’re checked in. Tap Check in to start.',
+    ride: 'I can book a hotel ride once you’re checked in. Tap Check in to start.',
+    stay: 'Your stay details show here once you’re checked in. Tap Check in to start.',
+  };
+  function checkInFirst(kind, readAloud) {
+    const c = S.chat, text = CHECK_IN_FIRST[kind] || CHECK_IN_FIRST.stay;
+    c.lines.push(line(false, text, { kind: 'checkin', value: '' }));
+    render();
+    if (readAloud && c.readVoiceReplies) play(text);
   }
   /** Shows a line and a prominent Check in button on the face; spoken at most once per 20 s. */
   function invite(text) {
@@ -881,20 +911,23 @@
           if (looks.length > 2 * LOOKS) looks.shift();
           const recent = looks.slice(-LOOKS);
           const current = S.session && S.session.guest && S.session.guest.bookingReference;
+          // A visitor has no stay to match: a known guest takes over only once the chat is idle,
+          // and unfamiliar faces (the visitor's own among them) never end it.
+          const visitor = isVisitor();
           if (current !== seenRef) { seenRef = current; seenAt = Date.now(); }
           if (current && guests.some((g) => g.reference === current)) seenAt = Date.now();
-          const currentGone = () => !current || (Date.now() - seenAt > 8000 && !chatBusy());
+          const currentGone = () => visitor ? !chatBusy() : !current || (Date.now() - seenAt > 8000 && !chatBusy());
           // Known guests seen steadily (2 of the last 5 looks) who are not the current guest.
           const ready = S.screen === 'gate' || S.recognize.invite ? [] : guests.filter((g) => g.reference !== current &&
             recent.filter((l) => l.refs.has(g.reference)).length >= HITS);
-          if (current && !currentGone()) {
+          if ((current || visitor) && !currentGone()) {
             // Someone joins the guest who is talking: greet them in the same chat, once per session.
-            for (const g of ready) if (!S.recognize.greeted[g.reference]) onJoined(g);
+            if (current) for (const g of ready) if (!S.recognize.greeted[g.reference]) onJoined(g);
           } else if (ready.length) {
             // Two or more at once: one session (the first guest's), greeted together.
             if (await onRecognized(ready[0], ready.slice(1))) looks.length = 0;
           }
-          if (S.screen !== 'gate' && unknown && recent.filter((l) => l.unknown > 0).length >= HITS && !guests.length) {
+          if (!visitor && S.screen !== 'gate' && unknown && recent.filter((l) => l.unknown > 0).length >= HITS && !guests.length) {
             if (!current && Date.now() > S.recognize.quietUntil) {
               if (S.gate.checkedInGuest) call('session.end').catch(() => {});
               onUnknown();
@@ -963,7 +996,8 @@
   function onUnknown() {
     if (S.screen === 'gate') return;
     if (S.screen !== 'home' || S.session) { clearGuestUI(); S.screen = 'home'; }
-    invite('Hello! I don’t think we’ve met. Tap Check in to start.');
+    invite(visitorChat() ? 'Hello! I don’t think we’ve met. Tap Check in to start, or just ask me.'
+      : 'Hello! I don’t think we’ve met. Tap Check in to start.');
     render();
   }
   function kioskDeparture() {
@@ -978,7 +1012,7 @@
     endSession(false);
     S.screen = 'gate';
     render();
-    return runArrival('arrival.lookup', { reference });
+    if (reference) return runArrival('arrival.lookup', { reference }); // a visitor starts at the booking code
   }
 
   /* Browser only: yellow developer shortcuts in the bottom-right corner, not part of the guest UI. */
@@ -1073,7 +1107,7 @@
     const reply = last && !last.guest && last.id !== c.dismissedReply ? last : null;
     const showSuggestions = (!reply || ['map', 'nearby', 'navigate'].includes(reply.action?.kind)) && !c.notice && canSubmit();
     const brand = `<div class="stage-brand"><span class="bell-badge">${icon('bell')}</span>
-      <div><div class="brand-name">BellBot</div>${compact ? '' : `<div class="brand-sub">${G.hotelName} · Basel</div>`}</div></div>`;
+      <div><div class="brand-name">BellBot</div>${isVisitor() ? '<div class="brand-sub" id="visitorTag">Visitor</div>' : compact ? '' : `<div class="brand-sub">${G.hotelName} · Basel</div>`}</div></div>`;
     const header = `<div class="stage-header">${brand}<div class="status-area" role="status" aria-live="polite">${keyStatus()}</div>${modelControl(compact)}
       <button class="capsule icon-capsule" data-act="guestMenu" aria-label="Guest services">${icon('ellipsis')}</button></div>`;
 
@@ -1124,6 +1158,10 @@
     const c = S.chat;
     const v = action.value || '';
     let text;
+    if (isVisitor() && (action.kind === 'ride' || action.kind === 'stay')) {
+      c.lines.push(line(false, CHECK_IN_FIRST[action.kind], { kind: 'checkin', value: '' }));
+      return;
+    }
     switch (action.kind) {
       case 'map': text = v ? `Open the map to look for ${v}.` : 'Open the map to explore the area.'; break;
       case 'nearby': text = `Search the map for ${v} nearby.`; break;
@@ -1314,6 +1352,7 @@
   }
   function lostKey(reason, readAloud) {
     const c = S.chat, session = S.session;
+    if (session?.visitor) return checkInFirst('key', readAloud);
     if (session?.faceAuth) return printRoomKey(reason, readAloud && c.readVoiceReplies);
     const text = 'I can print a new key at reception, but first I need a quick face check to make sure it’s you.';
     const ref = session?.guest?.bookingReference;
@@ -1586,6 +1625,8 @@
 
   /* ------------------------------------------------------------ reservation sheet: ReservationSheet */
   function openSheet({ kind, place }) {
+    S.menu = null;
+    if (!S.session?.snapshot) return checkInFirst(kind === 'carEditor' || kind === 'car' ? 'ride' : 'stay'); // visitor
     const snap = S.session.snapshot;
     const pickup = snap.car ? snap.car.pickup : new Date(Date.now() + 3600e3).toISOString();
     S.sheet = {
@@ -1666,7 +1707,7 @@
   }
   async function refreshSnapshot() {
     const session = S.session;
-    if (!session) return;
+    if (!session || session.visitor) return;
     try {
       const snap = await call('stay.snapshot');
       if (S.session !== session) return;
@@ -1813,12 +1854,13 @@
       const c = S.chat;
       const dis = canSubmit() ? '' : 'disabled';
       const item = (act, ic, label, extra = '') => `<button data-act="${act}" ${extra}><span class="check">${icon(ic)}</span><span class="grow">${label}</span></button>`;
-      items = item('showDashboard', 'bed-double', 'Stay and car dashboard')
+      const visitor = isVisitor(); // no stay: no dashboard, ride or stay; Check in instead
+      items = (visitor ? '' : item('showDashboard', 'bed-double', 'Stay and car dashboard'))
         + item('exploreMap', 'map', 'Explore the map', dis)
         + item('prepare', 'map-pin', 'Find nearby places', `${dis} data-kind="nearby"`)
         + item('prepare', 'signpost', 'Get directions', `${dis} data-kind="directions"`)
-        + item('prepare', 'car', 'Arrange a ride', `${dis} data-kind="ride"`)
-        + item('viewStay', 'bed-double', 'View stay', dis)
+        + (visitor ? item('visitorCheckIn', 'key-round', 'Check in')
+          : item('prepare', 'car', 'Arrange a ride', `${dis} data-kind="ride"`) + item('viewStay', 'bed-double', 'View stay', dis))
         + '<div class="sep"></div>'
         + `<button data-act="toggleRead"><span class="grow">${N.backend === 'native' ? 'Read replies aloud' : 'Read voice replies aloud'}</span><span class="switch ${c.readVoiceReplies ? 'on' : ''}"></span></button>`
         + (localOnly() || S.info.forcedOffline ? '' : `<button data-act="toggleHotelSpeech" ${dis}><span class="grow">Send audio and reply text to hotel speech service</span><span class="switch ${c.voice.useHotelSpeech ? 'on' : ''}"></span></button>`)
@@ -1997,7 +2039,10 @@
     const greeting = S.recognize.greeting;
     S.recognize.greeting = null;
     // Face-authenticated: opened by face recognition (it leaves a greeting) or after a face scan in this visit.
-    const faceKind = payload.sampleChat ? null : greeting ? 'recognized' : pendingFaceAuth;
+    const faceKind = payload.sampleChat || payload.visitor ? null : greeting ? 'recognized' : pendingFaceAuth;
+    const listen = !!payload.visitor && visitorListen;
+    visitorListen = false;
+    if (payload.visitor) chatActiveAt = Date.now();
     payload.faceAuth = faceKind;
     pendingFaceAuth = null;
     const keyWait = keyAfterFaceCheck;
@@ -2013,6 +2058,7 @@
     render();
     if (keyReason) printRoomKey(keyReason);
     else if (greeting) play(greeting.text);
+    else if (listen) toggleRecording(); // the visitor tapped the mic (or pressed Space): the mic opens at once
   }
   function clearGuestUI() {
     visitVersion++;
@@ -2042,6 +2088,13 @@
     if (leaving) S.recognize.greeted[leaving] = Date.now();
     if (close) closeTablet(); else render();
   }
+  // A visitor chat left alone (no turn for 90 s, no map or walk open) returns to BellBot's face.
+  const VISITOR_IDLE_MS = 90000;
+  setInterval(() => {
+    const c = S.chat;
+    if (!isVisitor() || S.screen !== 'concierge' || !c || c.map || c.indoor || c.showingEditor || S.menu) return;
+    if (!chatBusy() && Date.now() - chatActiveAt > VISITOR_IDLE_MS) endSession(false);
+  }, 5000);
 
   /* ------------------------------------------------------------ events from the backend */
   N.on('kiosk.status', ({ state }) => { kioskState = state; showKioskStatus(); });
@@ -2137,11 +2190,14 @@
   try { if (scene.contentDocument?.readyState === 'complete') scene.contentWindow.addEventListener('keydown', spaceKey); } catch (e) { /* not loaded */ }
   document.addEventListener('keydown', spaceKey);
   function spaceKey(e) {
-    if (e.code !== 'Space' || e.repeat || e.ctrlKey || e.metaKey || e.altKey || !S.chat || S.screen !== 'concierge') return;
+    if (e.code !== 'Space' || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+    // On BellBot's face, Space is the Ask BellBot mic: a visitor chat that starts listening.
+    const home = S.screen === 'home' && !S.session && visitorChat() && !S.devSheet;
+    if (!home && (!S.chat || S.screen !== 'concierge')) return;
     const t = e.target;
     if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT|BUTTON)$/.test(t.tagName))) return;
     e.preventDefault();
-    act('voice'); // the mic button's own action: start, finish, or stop a reply in progress
+    act(home ? 'askBellBot' : 'voice'); // the mic button's own action: start, finish, or stop a reply in progress
   }
   app.addEventListener('click', (e) => {
     const el = e.target.closest('[data-act]');
@@ -2224,6 +2280,8 @@
       case 'closeSetup': S.screen = S.setupFrom === 'home' ? 'home' : 'gate'; S.setup = null; return render();
       case 'goCheckIn': S.automaticArrival = false; S.screen = 'gate'; S.recognize.invite = ''; return render();
       case 'goHome': return endSession(false);
+      case 'askBellBot': return openVisitor();
+      case 'visitorCheckIn': S.menu = null; return startCheckIn('');
       case 'addDemoGuest': {
         const f = S.setup.demoForm;
         return setupAction('operator.addDemoGuest', { name: f.name, reference: f.reference, nights: 2 },
@@ -2364,6 +2422,7 @@
   (async () => {
     try { Object.assign(S.info, await call('app.info')); } catch (e) { /* defaults */ }
     if (S.info.openTablet && !S.tabletOpen) openTablet();
+    if (S.info.visitorChat && S.screen === 'home') render(); // shows the Ask BellBot mic
   })();
   (async () => {
     try { S.downloads = await call('models.downloads'); } catch (e) { /* the line stays hidden */ }

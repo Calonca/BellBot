@@ -441,15 +441,27 @@ button.dev-badge { pointer-events: auto; opacity: 1; cursor: pointer; border: 0;
 /* home: BellBot's face while the camera quietly looks for a known guest */
 .chat.home { position: relative; }
 .home-ui { position: absolute; inset: 0; pointer-events: none; }
-.home-bar { position: absolute; left: 0; right: 0; bottom: 64px; display: flex; justify-content: center; }
-.home-bar .grow { display: none; }
-.camera-on { position: absolute; top: 24px; right: 28px; display: inline-flex; align-items: center; gap: 6px; font: 500 12px/1 var(--sans); color: rgba(255, 255, 255, .55); }
+/* top row: camera state on the left, the Check in capsule (big, top right) */
+.home-top { position: absolute; top: 22px; left: 28px; right: 24px; display: flex; align-items: center; gap: 12px; }
+.home-top .grow { flex: 1; }
+.home-bar { position: absolute; left: 0; right: 0; bottom: 48px; display: flex; justify-content: center; }
+.camera-on { display: inline-flex; align-items: center; gap: 6px; font: 500 12px/1 var(--sans); color: rgba(255, 255, 255, .55); }
 .camera-on i { width: 7px; height: 7px; border-radius: 50%; background: #5ee6a8; }
 .camera-on.off i { background: #777; }
-.home-checkin { pointer-events: auto; display: inline-flex; align-items: center; gap: 8px; padding: 12px 20px; color: #fff; font: 600 17px/1 var(--sans); }
-.home-checkin svg { width: 18px; height: 18px; }
-.home-checkin.invite { background: #5ee6d0; color: #052420; box-shadow: none; padding: 16px 28px; font-size: 20px; }
+.home-checkin { pointer-events: auto; display: inline-flex; align-items: center; gap: 12px; min-height: 64px; padding: 0 30px 0 26px;
+  color: #fff; font: 600 23px/1 var(--sans); box-shadow: inset 0 0 0 1.5px rgba(143, 245, 230, .55); }
+.home-checkin svg { width: 25px; height: 25px; color: var(--mint); }
+/* an unfamiliar face is in view: the capsule lights up */
+.home-checkin.invite { background: var(--mint); color: var(--glass); box-shadow: 0 0 0 5px transparent, 0 0 0 6px rgba(143, 245, 230, .42); }
+.home-checkin.invite svg { color: currentColor; }
+/* Ask BellBot: the chat's round mic, for anyone in front of BellBot */
+.home-ask { pointer-events: auto; display: flex; flex-direction: column; align-items: center; gap: 10px; color: #fff; }
+.home-ask .disc { width: 84px; height: 84px; border-radius: 50%; display: grid; place-items: center; background: var(--mint); color: var(--glass);
+  box-shadow: 0 0 0 5px transparent, 0 0 0 6px rgba(143, 245, 230, .42); }
+.home-ask .disc svg { width: 34px; height: 34px; }
+.home-ask .headline { font: 600 18px/22px var(--sans); text-shadow: 0 1px 8px rgba(0, 0, 0, .5); }
 .home-line { position: absolute; left: 24px; right: 24px; bottom: 128px; text-align: center; color: #fff; font: 500 20px/1.35 var(--sans); text-shadow: 0 1px 8px rgba(0, 0, 0, .5); }
+.home-line.above-ask { bottom: 188px; }
 /* browser-only developer shortcuts, bottom-right */
 .dev-bar { position: fixed; right: 10px; bottom: 10px; z-index: 100; display: flex; gap: 8px; align-items: center; }
 .dev-bar .dev-badge { position: static; }
