@@ -919,28 +919,12 @@
       return true;
     } catch (e) { S.recognize.greeting = null; return false; }
   }
+  // An unfamiliar face never opens check-in by itself: BellBot's face stays, with a line and a Check in button.
   function onUnknown() {
     if (S.screen === 'gate') return;
-    const avatar = !REDUCED && tablet?.content.querySelector('.avatar-host .avatar-canvas');
-    let backdrop;
-    if (avatar?.width && avatar.height) {
-      backdrop = document.createElement('canvas');
-      backdrop.className = 'guest-arrival-face';
-      backdrop.setAttribute('aria-hidden', 'true');
-      backdrop.width = avatar.width;
-      backdrop.height = avatar.height;
-      backdrop.getContext('2d').drawImage(avatar, 0, 0);
-    }
-    clearGuestUI();
-    S.gate = { loaded: true };
-    S.automaticArrival = true;
-    S.screen = 'gate';
-    setView('2d', true);
+    if (S.screen !== 'home' || S.session) { clearGuestUI(); S.screen = 'home'; }
+    invite('Hello! I don’t think we’ve met. Tap Check in to start.');
     render();
-    if (backdrop) {
-      tablet.content.prepend(backdrop);
-      setTimeout(() => backdrop.remove(), 420);
-    }
   }
   function kioskDeparture() {
     clearGuestUI();
