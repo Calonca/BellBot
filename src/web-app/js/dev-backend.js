@@ -872,6 +872,7 @@
     r.recorder = new MediaRecorder(r.stream);
     r.recorder.ondataavailable = (e) => e.data.size && rec === r && r.chunks.push(e.data);
     r.recorder.start(400);
+    r.startedAt = performance.now();
   }
   let rec = null, playback = null, voiceAttempt = 0;
   function voiceStop() {
@@ -882,9 +883,25 @@
     try { speechSynthesis.cancel(); } catch (e) { /* none */ }
     if (voice.state !== 'idle') setVoice('idle');
   }
+  // Full duplex: one microphone stream for the whole conversation. It keeps listening while BellBot
+  // thinks and speaks (echo cancellation keeps BellBot's own voice out), so the guest can interrupt.
+  function stopPlayback() {
+    voiceAttempt++;
+    if (playback) { playback.stop(); playback = null; }
+    try { speechSynthesis.cancel(); } catch (e) { /* none */ }
+  }
+  const micAlive = () => rec && !rec.typed && rec.stream && rec.stream.active && rec.recorder;
+  function bargeIn() {
+    const was = voice.state;
+    stopPlayback(); // the recorder keeps its last seconds: the guest's first words are in them
+    setVoice('recording');
+    emit('voice.bargein', { from: was });
+  }
   async function voiceStart() {
     // Talk in standby asks for the same turn back: the recorder never stopped, so nothing new opens.
     if (voice.state === 'standby' && rec) { setVoice('recording'); return; }
+    // The microphone is still open from the last turn: a new turn starts on it, nothing is asked again.
+    if (micAlive() && ['idle', 'preparingSpeech', 'speaking'].includes(voice.state)) { stopPlayback(); freshRecorder(rec); setVoice('recording'); return; }
     voiceStop();
     if (voice.useHotelSpeech && ctl.offline) fail('This session is running in offline-only mode.');
     const current = voiceAttempt;
@@ -898,7 +915,7 @@
     rec = { chunks: [], typed: !useMic, transcribe: server.stt };
     if (useMic) {
       let stream;
-      try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); } catch (e) {
+      try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } }); } catch (e) {
         rec = null;
         fail('BellBot cannot hear you: the browser did not give it the microphone. Allow the microphone in the address bar and tap anywhere to try again, or tap “Type instead” to write your message.');
       }
@@ -908,7 +925,7 @@
         rec.recorder = new MediaRecorder(stream);
         rec.recorder.ondataavailable = (e) => e.data.size && rec && rec.chunks.push(e.data);
         rec.recorder.start(400); // 400 ms slices so partial transcripts can be sent while the guest speaks
-        rec.meter = meterLevel(stream, current);
+        rec.meter = meterLevel(stream);
         // Partial transcripts need the transcriber; without one the recording is still taken.
         if (rec.transcribe) rec.partials = setInterval(() => partialTranscript(rec, current), 1300);
         // A spoken turn is capped at 30 s of speech, counted from when the guest started, not from arming.
@@ -920,17 +937,17 @@
   // Sends the mic volume (0–1) as voice.level about 20 times a second, like the iPad's recorder meter.
   // Streams words while the guest speaks: re-transcribes the audio so far, one request at a time.
   async function partialTranscript(r, attempt) {
-    if (!r || r.busy || attempt !== voiceAttempt || voice.state !== 'recording' || r.chunks.length === r.sent) return;
+    if (!r || r.busy || r !== rec || voice.state !== 'recording' || r.chunks.length === r.sent) return;
     r.busy = true;
     r.sent = r.chunks.length;
     try {
       const blob = new Blob(r.chunks, { type: r.recorder.mimeType || 'audio/webm' });
       const res = await (await fetch('/api/stt?lang=en', { method: 'POST', body: blob })).json();
-      if (attempt === voiceAttempt && voice.state === 'recording' && res.ok && res.text) emit('voice.partial', { text: res.text.trim() });
+      if (r === rec && voice.state === 'recording' && res.ok && res.text) emit('voice.partial', { text: res.text.trim() });
     } catch (e) { /* the final transcript still runs */ }
     r.busy = false;
   }
-  function meterLevel(stream, attempt) {
+  function meterLevel(stream) {
     const ac = new AudioContext();
     ac.resume().catch(() => {});
     const an = ac.createAnalyser();
@@ -945,9 +962,17 @@
       const level = Math.max(0, Math.min(1, (db + 55) / 40));
       emit('voice.level', { level });
       const now = performance.now();
+      const attempt = rec && rec.stream === stream ? voiceAttempt : -1; // this stream is still the live mic
       // A new posture starts the silence clock again: the count that stands a turn by belongs to the
       // spell of listening, not to the recording object.
-      if (voice.state !== seenState) { seenState = voice.state; quietSince = now; }
+      if (voice.state !== seenState) { seenState = voice.state; quietSince = now; spoke = false; loudSince = 0; }
+      // Barge-in: the guest speaks while BellBot thinks or talks. A higher bar, held for 250 ms, so a
+      // cough or what echo cancellation leaves of BellBot's own voice does not cut it off.
+      if (attempt >= 0 && ['idle', 'preparingSpeech', 'speaking'].includes(voice.state)) {
+        if (level > 0.5) { loudSince = loudSince || now; if (now - loudSince > 250) { bargeIn(); seenState = 'recording'; spoke = true; quietSince = now; loudSince = 0; } }
+        else { loudSince = 0; if (rec && now - (rec.startedAt || 0) > 3000) freshRecorder(rec); } // ≤3 s of pre-roll
+        return;
+      }
       // End of speech: after the guest has spoken, 400 ms of quiet ends the turn; speech that
       // returns inside the grace window keeps the same turn, as it does on the iPad.
       if (level > 0.35) {
@@ -970,7 +995,7 @@
         else if (voice.state === 'standby' && now - quietSince > 60000) { quietSince = now - 5001; freshRecorder(rec); }
       }
     }, 50);
-    let spoke = false, endedAt = 0, quietSince = performance.now(), seenState = voice.state;
+    let spoke = false, endedAt = 0, quietSince = performance.now(), seenState = voice.state, loudSince = 0;
     return () => { clearInterval(timer); ac.close().catch(() => {}); };
   }
   async function voiceFinish() {
@@ -991,9 +1016,10 @@
         r.recorder.stop();
         await done;
       }
-      if (r.meter) r.meter();
-      clearInterval(r.partials);
-      r.stream.getTracks().forEach((t) => t.stop());
+      // The stream and its meter stay open: the guest may interrupt the reply this turn starts.
+      const turnChunks = r.chunks, turnType = r.recorder.mimeType || 'audio/webm';
+      freshRecorder(r);
+      r.turnBlob = new Blob(turnChunks, { type: turnType });
       if (current !== voiceAttempt) fail('Cancelled.');
       setVoice('transcribing');
       if (!r.transcribe) {
@@ -1013,7 +1039,7 @@
           : `The dev server could not set up speech recognition${s.sttDetail ? ': ' + s.sttDetail : ''}, or type what you said.`);
         if (current !== voiceAttempt) fail('Cancelled.');
       } else {
-        const blob = new Blob(r.chunks, { type: r.recorder.mimeType || 'audio/webm' });
+        const blob = r.turnBlob;
         let res;
         try { res = await (await fetch('/api/stt?lang=en', { method: 'POST', body: blob })).json(); } catch (e) { res = { ok: false }; }
         if (current !== voiceAttempt) fail('Cancelled.');
@@ -1023,8 +1049,7 @@
       }
     }
     if (current !== voiceAttempt) fail('Cancelled.');
-    rec = null;
-    voiceStop();
+    if (r.typed) { rec = null; voiceStop(); } else setVoice('idle'); // the live mic keeps listening
     if (!text || !text.trim()) fail('No speech was recognized. Try again or type your message.');
     return { text: text.trim() };
   }
@@ -1053,7 +1078,7 @@
     .then((r) => (r.ok ? r.blob() : null)).then((b) => (b ? URL.createObjectURL(b) : null)).catch(() => null);
   // A voice that takes sentences as they arrive: each is rendered at once and played in order.
   function streamSpeaker() {
-    voiceStop();
+    stopPlayback();
     const current = voiceAttempt;
     setVoice('preparingSpeech');
     const kokoro = server.tts && !localOnly;
@@ -1096,7 +1121,7 @@
     };
   }
   async function voiceSpeak({ text }) {
-    voiceStop();
+    stopPlayback();
     if (voice.useHotelSpeech && ctl.offline) fail('This session is running in offline-only mode.');
     const current = voiceAttempt;
     setVoice('preparingSpeech');
