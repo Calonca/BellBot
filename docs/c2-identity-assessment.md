@@ -96,15 +96,20 @@ Everything else that can go wrong resolves to `inconclusive`, never to `match`:
 - no extractable portrait on the document;
 - liveness never passed, in which case C1b does not run at all.
 
-### The demo constraint
+### The demo, and what it does and does not prove
 
-A synthetic passport fixture cannot demonstrate this stage: a generated portrait has no live presenter, so there is no true positive to show. Before promising a demo of document-to-person matching, pick one:
+A generated document carrying a **real portrait of a real presenter** is a genuine true positive. Only the document is fake: the name, number and MRZ are invented, while the face in the portrait and the face in front of the sensor are the same consenting person. This repository has a hackathon-scoped mock ID generator for exactly that, and three team members are enough to run the whole matrix.
 
-1. Re-shoot the fixture with a consenting volunteer's real portrait, plainly labelled as a test credential. The only honest true positive.
-2. Show a true negative only — a live person against a stranger's portrait. It still proves the gate fires, and is worth having regardless.
-3. Show live-to-live enrolment and return, which already exists, and describe document-to-person as designed but not demonstrated.
+| Test | Setup | Must produce |
+|---|---|---|
+| True positive | Generated document carrying the presenter's own portrait, that presenter live at the sensor | `match`, may reach `checkedIn` |
+| True negative | Generated document carrying a different team member's portrait, wrong presenter live | `noMatch`, `refuse` |
+| Replay | A printed or on-screen copy of the enrolled presenter's portrait held up to the camera | liveness fails, `refuse`, C1b never runs |
+| Degraded probe | The true positive in low light, off-axis, or wearing glasses | `inconclusive`, escalate, never `match` |
 
-Do not present a photograph of a portrait matched against a live stranger as a pass.
+The replay case is the one that shows the liveness gate is not decorative. The degraded case is the one that shows the band between the thresholds does something.
+
+**What a pass does not prove: that the document is genuine.** The generated document has no NFC chip and no issuer signature, so this demonstrates portrait comparison, not document authenticity. Issuer verification needs a compatible reader and trusted issuer certificates, which this demo does not have. Say that plainly rather than letting a green match imply more than it does.
 
 ### Privacy
 
