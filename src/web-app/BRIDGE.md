@@ -218,12 +218,12 @@ The page drives the 3D lobby (`src/robot-sim`, `window.bellbot`) directly in a b
   - `ready`, `openCheckIn`.
   - `pose` `{ x, z, yaw, gx, gz, place, moving }`: about 10 times a second while BellBot moves, then once when it stops.
     `x, z` in metres on the floor; `yaw` in radians (heading `sin(yaw), cos(yaw)`); `gx, gz` the guest.
-  - `departed` `{ place }`, `arrived` `{ place }`.
+  - `departed` `{ place, path }` (path: `[[x, z], …]` actually driven, around the guest), `arrived` `{ place }`.
 - Places: `breakfast`, `gym`, `lifts`, `reception`, `lounge`, `entrance`, `hall`, `room214`, `corridor`, `dock`
   (robot-sim `NODES` / `ALIASES`; the page's copy is `js/floorplan.js`).
 - Flow: a `concierge.route` action `navigate` / `map` / `nearby` (or a "where is / take me to" text) naming an indoor place
   opens the floor plan with the route instead of the city map. "Take me there" calls `escort`; `pose` events move the arrow;
   `arrived` shows "Here is …" and speaks it with `voice.speak`. "Back to the lobby" calls `goTo('dock')`.
   Without `pose` events (no scene), the map animates the walk on its own.
-- Native gap: the app's `lobby.call` allow-list must include `escort`, `followRobot`, `observe` and `dolly`,
+- Native gap: the app's `lobby.call` allow-list must include `escort`, `plan`, `followRobot`, `observe` and `dolly`,
   and `lobby.event` must forward `pose`, `departed` and `arrived` (it forwards every robot-sim message today).

@@ -371,6 +371,7 @@ p { margin: 0; }
 .lobby.view-2d .lobby-scene { opacity: 0 !important; pointer-events: none; }
 .lobby.view-3d .tablet-dim { display: none; }
 .lobby.view-3d { touch-action: none; overscroll-behavior: none; }
+.lobby .tablet { left: 0; top: 0; transform-origin: 0 0; will-change: transform; }
 .tablet.in3d { left: 0; top: 0; transform-origin: 0 0; touch-action: manipulation; border-radius: 0; will-change: transform; box-shadow: none; }
 .view-toggle { position: fixed; left: 10px; bottom: 40px; z-index: 90; display: flex; gap: 8px; align-items: center; }
 .view-toggle[hidden] { display: none; }
@@ -409,4 +410,3 @@ p { margin: 0; }
 /* Third person view: occluders over the live screen, and the still copy used while switching views. */
 .lobby-front { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 3; pointer-events: none; }
 .lobby.view-2d .lobby-front { display: none; }
-.view-still { pointer-events: none; z-index: 4; }

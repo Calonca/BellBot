@@ -84,11 +84,9 @@
     history.replaceState(null, '', url);
     if (!animate) { switchView(v); sceneCall(v === '3d' ? 'observe' : 'pause'); return; }
     if (v === '3d') {
-      const still = snapshot();
       sceneCall('resume');
-      sceneCall('flyTo', 'observer', FLY_MS, true); // starts at the screen, then flies out
+      sceneCall('flyTo', 'observer', FLY_MS, true); // starts with the screen fitted to the window, then flies out
       switchView('3d');
-      fadeOut(still, 420);
     } else {
       flight = { target: '2d', timer: 0 };
       S.pendingView = '2d';
@@ -97,17 +95,16 @@
       flight.timer = setTimeout(() => {
         flight = null;
         S.pendingView = null;
-        const still = snapshot();
         switchView('2d');
         sceneCall('pause');
-        fadeOut(still, 260);
       }, FLY_MS + 40);
     }
   }
   function switchView(v) {
     S.view = v;
     zoomed = false;
-    if (tablet) { tablet.root.style.transform = ''; tablet.root.style.visibility = ''; }
+    // Same element, same layout: only its transform changes (fitted in 2D, on the robot in 3D).
+    if (tablet) tablet.root.style.visibility = '';
     lastMatrix = ''; lastVisible = null;
     applyView(true);
     render();
@@ -119,26 +116,18 @@
     if (!S.sceneReady || quiet) return;
     if (S.view === '3d') { sceneCall('resume'); sceneCall('observe'); } else sceneCall('pause');
   }
-  // A still copy of the guest's screen as it looks now (canvases copied), laid over the live one.
-  function snapshot() {
-    if (!tablet) return null;
-    const copy = tablet.root.cloneNode(true);
-    copy.querySelectorAll('[id]').forEach((el) => el.removeAttribute('id'));
-    const from = tablet.root.querySelectorAll('canvas'), to = copy.querySelectorAll('canvas');
-    from.forEach((c, i) => { try { to[i].getContext('2d').drawImage(c, 0, 0); } catch (e) { /* empty canvas */ } });
-    copy.classList.add('view-still');
-    copy.setAttribute('aria-hidden', 'true');
-    lobbyUI.appendChild(copy);
-    return copy;
-  }
-  function fadeOut(el, ms) {
-    if (!el) return;
-    el.style.transition = `opacity ${ms}ms ease-in-out`;
-    requestAnimationFrame(() => requestAnimationFrame(() => { el.style.opacity = '0'; }));
-    setTimeout(() => el.remove(), ms + 60);
-  }
   // 3D: map the live screen (a 768×512 DOM element) onto the robot screen's projected corners every frame.
-  const SCREEN_W = 768, SCREEN_H = 512;
+  // The guest's screen is laid out once at the robot screen's aspect (512:342), sized from the window so
+  // text stays readable; only window resizes change it, never the view switch.
+  const SCREEN_ASPECT = 512 / 342;
+  let SCREEN_W = 768, SCREEN_H = 513;
+  function screenLayout() {
+    const W = window.innerWidth, H = window.innerHeight;
+    SCREEN_W = Math.round(Math.max(768, Math.min(1366, Math.min(W, H * SCREEN_ASPECT))));
+    SCREEN_H = Math.round(SCREEN_W / SCREEN_ASPECT);
+    const scale = Math.min(W / SCREEN_W, H / SCREEN_H);
+    return { scale, x: (W - SCREEN_W * scale) / 2, y: (H - SCREEN_H * scale) / 2 };
+  }
   function adj(m) {
     return [m[4] * m[8] - m[5] * m[7], m[2] * m[7] - m[1] * m[8], m[1] * m[5] - m[2] * m[4],
       m[5] * m[6] - m[3] * m[8], m[0] * m[8] - m[2] * m[6], m[2] * m[3] - m[0] * m[5],
@@ -254,6 +243,11 @@
     if (msg.type === 'openCheckIn' && !S.tabletOpen) openTablet();
     if (msg.type === 'pose') indoorPose(msg);
     if (msg.type === 'arrived') indoorArrived(msg.place);
+    // the path BellBot actually drives (around the guest), for the floor map
+    if (msg.type === 'departed' && Array.isArray(msg.path) && S.chat && S.chat.indoor && S.chat.indoor.state === 'walking' && msg.place === S.chat.indoor.place) {
+      S.chat.indoor.route = msg.path;
+      redrawIndoor();
+    }
   }
   async function loadScene() {
     if (REDUCED) return;
@@ -346,11 +340,19 @@
     tablet.root.classList.toggle('in3d', in3d);
     tablet.dim.classList.toggle('roomy', roomy);
     tablet.root.classList.toggle('roomy', false);
-    tablet.root.classList.toggle('full', !in3d);
-    const w = in3d ? SCREEN_W : W;
-    const h = in3d ? SCREEN_H : H;
+    tablet.root.classList.toggle('full', false);
+    const fit = screenLayout();
+    const w = SCREEN_W, h = SCREEN_H;
     tablet.root.style.width = w + 'px';
     tablet.root.style.height = h + 'px';
+    if (!in3d) {
+      const t = `translate(${fit.x}px, ${fit.y}px) scale(${fit.scale})`;
+      if (tablet.root.style.transform !== t) tablet.root.style.transform = t;
+      // letterbox in the screen's own background
+      const first = tablet.content.firstElementChild;
+      const bg = first ? getComputedStyle(first).backgroundColor : '';
+      lobby.style.background = bg && bg !== 'rgba(0, 0, 0, 0)' ? bg : '#020611';
+    } else lobby.style.background = '';
     tablet.header.hidden = true; // the guest's screen has no host chrome in either view
     const badge = tablet.root.querySelector('#sampleChatGuest');
     badge.hidden = !S.session?.sampleChat;
@@ -777,7 +779,9 @@
   function offerIndoor(place, readAloud, reopen) {
     const c = S.chat;
     const robot = currentPose();
-    c.indoor = { place, state: 'offer', robot, guest: robot.gx !== undefined ? { x: robot.gx, z: robot.gz } : null, route: FP.route([robot.x, robot.z], place) };
+    let route = null;
+    try { const api = scene.contentWindow && scene.contentWindow.bellbot; route = api && api.plan && api.plan(place); } catch (e) { /* not reachable */ }
+    c.indoor = { place, state: 'offer', robot, guest: robot.gx !== undefined ? { x: robot.gx, z: robot.gz } : null, route: route || FP.route([robot.x, robot.z], place) };
     if (!reopen) {
       const text = `I can take you to ${FP.NAMES[place]}. The way is on the map.`;
       c.lines.push(line(false, text, { kind: 'indoor', value: place }));

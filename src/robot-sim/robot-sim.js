@@ -35,8 +35,10 @@ scene.fog = new THREE.Fog(0x0a1020, 14, 30);
 const camera = new THREE.PerspectiveCamera(40, 1, 0.05, 60);
 
 // small environment map for glossy highlights
+// (a render target belongs to one WebGL context: a second renderer builds its own from envScene)
+const envScene = new THREE.Scene();
 (() => {
-  const env = new THREE.Scene();
+  const env = envScene;
   env.add(new THREE.Mesh(new THREE.SphereGeometry(10, 24, 12), new THREE.MeshBasicMaterial({ color: 0x1a2236, side: THREE.BackSide })));
   const panel = (c, x, y, z, w, h) => {
     const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ color: c, side: THREE.DoubleSide }));
@@ -558,10 +560,43 @@ function robotGoTo(placeId) {
   const id = resolvePlace(placeId);
   if (!id) { emit('error', { message: 'unknown place', place: placeId }); return Promise.resolve(false); }
   if (R.onArrive) R.onArrive(false);
-  R.path = findPath(R.pos, id); R.place = id; R.faceYaw = null; R.lookGuest = false;
-  emit('departed', { place: id });
+  R.path = planPath(id); R.place = id; R.faceYaw = null; R.lookGuest = false;
+  emit('departed', { place: id, path: [R.pos, ...R.path].map((p) => [+p.x.toFixed(3), +p.z.toFixed(3)]) });
   return new Promise((res) => { R.onArrive = res; });
 }
+/* BellBot never drives through the guest: a leg that passes closer than CLEAR to them gets a waypoint
+   beside them, on the side the leg already leans to. */
+const GUEST_R = .45, ROBOT_R = .3, CLEAR = GUEST_R + ROBOT_R;
+function segmentDistance(p, a, b) {
+  const abx = b.x - a.x, abz = b.z - a.z, l2 = abx * abx + abz * abz || 1e-9;
+  const t = clamp(((p.x - a.x) * abx + (p.z - a.z) * abz) / l2, 0, 1);
+  return { d: Math.hypot(a.x + abx * t - p.x, a.z + abz * t - p.z), t };
+}
+function avoidGuest(start, pts) {
+  if (!guest.visible) return pts;
+  const out = pts.slice();
+  for (let pass = 0; pass < 3; pass++) {
+    let a = start, hit = -1;
+    for (let i = 0; i < out.length; i++) {
+      const { d, t } = segmentDistance(G.pos, a, out[i]);
+      if (d < CLEAR && t > 0 && t < 1) { hit = i; break; }
+      a = out[i];
+    }
+    if (hit < 0) break;
+    const prev = hit ? out[hit - 1] : start, next = out[hit];
+    const dx = next.x - prev.x, dz = next.z - prev.z, L = Math.hypot(dx, dz) || 1;
+    let px = -dz / L, pz = dx / L;   // perpendicular to the leg
+    const side = (G.pos.x - prev.x) * px + (G.pos.z - prev.z) * pz;
+    if (side > 0 || (side === 0 && out[hit + 1] && (out[hit + 1].x - G.pos.x) * px + (out[hit + 1].z - G.pos.z) * pz < 0)) { px = -px; pz = -pz; }
+    const r = CLEAR + .2;
+    // two waypoints: abreast of the guest, slightly before and after, so the robot passes beside them
+    const ux = dx / L, uz = dz / L;
+    out.splice(hit, 0, new V3(G.pos.x + px * r - ux * .35, 0, G.pos.z + pz * r - uz * .35),
+      new V3(G.pos.x + px * r + ux * .35, 0, G.pos.z + pz * r + uz * .35));
+  }
+  return out;
+}
+function planPath(id) { return avoidGuest(R.pos, findPath(R.pos, id)); }
 function remainingLength() {
   let L = 0, p = R.pos;
   for (const q of R.path) { L += p.distanceTo(q); p = q; }
@@ -623,7 +658,7 @@ function updateGuest(dt) {
   let target = null, stopAt = .05;
   if (G.follow) {
     // keep about a metre behind the robot, on its trail
-    if (G.pos.distanceTo(R.pos) > 1.15) { target = trailPointBehind(1.0); stopAt = .12; }
+    if (G.pos.distanceTo(R.pos) > 1.3) { target = trailPointBehind(1.2); stopAt = .12; }
   }
   else if (G.path.length) {
     target = G.path[0];
@@ -641,6 +676,21 @@ function updateGuest(dt) {
     }
   }
   if (!wantV && G.lookRobot) G.yaw += wrapAngle(Math.atan2(R.pos.x - G.pos.x, R.pos.z - G.pos.z) - G.yaw) * damp(5, dt);
+  // never walk into BellBot: no step that brings the guest closer than the clearance
+  if (wantV && G.pos.distanceTo(R.pos) < CLEAR + .1) {
+    const toward = Math.sin(G.yaw) * (R.pos.x - G.pos.x) + Math.cos(G.yaw) * (R.pos.z - G.pos.z);
+    if (toward > 0) wantV = 0;
+  }
+  // step aside when BellBot's next leg would pass through the guest (e.g. it turns back to the dock)
+  if (!G.follow && !G.path.length && R.path.length && guest.visible) {
+    const { d } = segmentDistance(G.pos, R.pos, R.path[0]);
+    if (d < CLEAR * .8 && G.pos.distanceTo(R.pos) < 2) {
+      const dx = R.path[0].x - R.pos.x, dz = R.path[0].z - R.pos.z, L = Math.hypot(dx, dz) || 1;
+      let px = -dz / L, pz = dx / L;
+      if ((G.pos.x - R.pos.x) * px + (G.pos.z - R.pos.z) * pz < 0) { px = -px; pz = -pz; }
+      G.path = [new V3(G.pos.x + px * (CLEAR - d + .15), 0, G.pos.z + pz * (CLEAR - d + .15))];
+    }
+  }
   G.v += (wantV - G.v) * damp(6, dt);
   G.pos.x += Math.sin(G.yaw) * G.v * dt; G.pos.z += Math.cos(G.yaw) * G.v * dt;
   G.phase += G.v * dt * 5.5;
@@ -873,7 +923,7 @@ let frameHook = null;
 /* Occluders over the host's screen: the host lays its live DOM screen over BellBot's screen, above this page.
    A second, transparent canvas (owned by the host, above that DOM) draws only what lies between the camera
    and the screen plane, inside the screen's rectangle, so the guest's body hides the screen as it should. */
-let front = null;
+let front = null, frontHidden = null, frontEnv = null;
 const frontPlane = new THREE.Plane(), frontSize = new THREE.Vector2();
 function renderFront() {
   const c = front.domElement, w = c.clientWidth, h = c.clientHeight;
@@ -896,10 +946,24 @@ function renderFront() {
   front.clippingPlanes = [frontPlane];
   front.setScissor(x0, h - y1, x1 - x0, y1 - y0);
   front.setScissorTest(true);
-  const bg = scene.background;
+  // Only solid occluders: no glows, sprites or see-through materials (they would tint the screen), and none
+  // of BellBot's own screen assembly.
+  if (!frontHidden) {
+    frontHidden = [hinge];
+    scene.traverse((o) => {
+      if (o === hinge || guest.getObjectById(o.id)) return;
+      if (o.isSprite || o.isPoints || o.isLine || (o.material && (Array.isArray(o.material) ? o.material.some((m) => m.transparent) : o.material.transparent))) frontHidden.push(o);
+    });
+  }
+  const was = frontHidden.map((o) => o.visible);
+  frontHidden.forEach((o) => { o.visible = false; });
+  const bg = scene.background, env = scene.environment;
   scene.background = null;
+  scene.environment = frontEnv;
   front.render(scene, camera);
   scene.background = bg;
+  scene.environment = env;
+  frontHidden.forEach((o, i) => { o.visible = was[i]; });
 }
 function useFrontCanvas(canvas) {
   if (front) { front.dispose(); front = null; }
@@ -912,6 +976,10 @@ function useFrontCanvas(canvas) {
   front.outputColorSpace = renderer.outputColorSpace;
   front.shadowMap.enabled = renderer.shadowMap.enabled;
   front.shadowMap.type = renderer.shadowMap.type;
+  // the main environment map lives in the main context; without its own copy the front pass renders darker
+  const pm = new THREE.PMREMGenerator(front);
+  frontEnv = pm.fromScene(envScene, 0.04).texture;
+  pm.dispose();
 }
 let lastPoseAt = 0, poseWasMoving = false;
 function robotPose() {
@@ -1012,7 +1080,7 @@ function screenPose(out) {
   out.focus.copy(tabletCenter);
   out.az = Math.atan2(tabletNormal.x, tabletNormal.z);
   out.el = Math.asin(clamp(tabletNormal.y, -1, 1));
-  out.dist = Math.min(width / (2 * t * camera.aspect), height / (2 * t)); // the screen covers the window
+  out.dist = Math.max(width / (2 * t * camera.aspect), height / (2 * t)); // the screen fits the window, like the Robot screen view
   return out;
 }
 function setGuestAlpha(a) {
@@ -1411,6 +1479,8 @@ window.bellbot = {
   screenCorners: () => screenCorners(),
   /** Lead the guest to a place (escort). Resolves true on arrival. Emits `pose` while moving, then `arrived`. */
   escort: (place) => escortTo(place),
+  /** The path BellBot would drive to `place` now (around the guest), as [[x, z], ...] from its position. */
+  plan: (place) => { const id = resolvePlace(place); return id ? [R.pos, ...planPath(id)].map((p) => [p.x, p.z]) : null; },
   /** The guest figure follows BellBot a step behind (true) or stops (false). */
   followRobot: (on) => { G.follow = on !== false; G.lookRobot = !G.follow; },
   /** BellBot's and the guest's position and heading on the floor (x, z in metres; yaw in radians). */
