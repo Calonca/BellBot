@@ -5,8 +5,12 @@
   const native = bridge?.backend === 'native';
   const synthesis = native ? null : window.speechSynthesis;
   let localVoice = null;
+  let serverVoice = false;
+  let audio = null;
+  let audioURL = null;
   let available = false;
   let muted = !native;
+  let guestMuted = false;
   let active = true;
   let activation = 0;
   let promptKey = null;
@@ -20,7 +24,11 @@
     if (!playback) return;
     playback = null;
     if (native) bridge.call('arrival.stopPrompt').catch(() => {});
-    else synthesis.cancel();
+    else {
+      synthesis.cancel();
+      if (audio) { audio.pause(); audio.src = ''; audio = null; }
+      if (audioURL) { URL.revokeObjectURL(audioURL); audioURL = null; }
+    }
   }
 
   function stop() {
@@ -48,13 +56,51 @@
         attempted = false;
         if (activation !== startingActivation) play();
       }).catch(failed);
-    } else {
+    } else if (localVoice) {
       current.voice = localVoice;
       current.lang = localVoice.lang;
       current.onend = () => { if (playback === current) playback = null; };
       current.onerror = failed;
       try { synthesis.speak(current); } catch { failed(); }
+    } else {
+      speakWithServer(current, failed);
     }
+  }
+
+  /* A browser with no installed voice still has the dev server's Kokoro behind /api/tts. */
+  function speakWithServer(current, failed) {
+    fetch('/api/tts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: promptText, lang: 'en' }),
+    })
+      .then(response => (response.ok ? response.blob() : null))
+      .then(blob => {
+        if (!blob || playback !== current) return;
+        if (audioURL) URL.revokeObjectURL(audioURL);
+        audioURL = URL.createObjectURL(blob);
+        audio = new Audio(audioURL);
+        audio.onended = () => { if (playback === current) playback = null; };
+        audio.onerror = failed;
+        return audio.play().catch(failed);
+      })
+      .catch(failed);
+  }
+
+  function probeServerVoice(tries = 0) {
+    fetch('/api/dev/status')
+      .then(response => (response.ok ? response.json() : null))
+      .then(status => {
+        const tts = status && status.tts;
+        if (tts === true) {
+          serverVoice = true;
+          refreshAvailability();
+          if (!guestMuted) setMuted(false);
+          return;
+        }
+        if (tts === 'preparing' && tries < 12) setTimeout(() => probeServerVoice(tries + 1), 2500);
+      })
+      .catch(() => {});
   }
 
   function setAvailable(value) {
@@ -79,16 +125,20 @@
 
   function refreshVoices() {
     localVoice = synthesis?.getVoices().find(voice => voice.localService && /^en(?:[-_]|$)/i.test(voice.lang));
-    setAvailable(Boolean(localVoice && window.SpeechSynthesisUtterance));
+    refreshAvailability();
+  }
+
+  function refreshAvailability() {
+    setAvailable(Boolean((localVoice && window.SpeechSynthesisUtterance) || serverVoice));
   }
 
   window.CheckInVoice = {
     get enabled() { return available && !muted; },
     get muted() { return muted; },
     available: () => available,
-    setMuted,
+    setMuted(value) { guestMuted = true; setMuted(value); },
     toggle() {
-      if (available) setMuted(!muted);
+      if (available) { guestMuted = true; setMuted(!muted); }
       return available && !muted;
     },
     prompt(key, text) {
@@ -113,6 +163,7 @@
   } else {
     refreshVoices();
     synthesis?.addEventListener('voiceschanged', refreshVoices);
+    probeServerVoice();
   }
   window.addEventListener('pagehide', stop);
   document.addEventListener('visibilitychange', () => {
