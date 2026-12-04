@@ -99,7 +99,9 @@ struct LobbyGuestExperience<Content: View>: View {
         .onPreferenceChange(GuestFaceVisibleKey.self) { guestFaceVisible = $0 }
         .onAppear {
             scene.onEvent = { event in
-                if event["type"] as? String == "openCheckIn", phase == .active { tabletOpen = true }
+                if event["type"] as? String == "openCheckIn", UIApplication.shared.applicationState == .active {
+                    tabletOpen = true
+                }
             }
         }
         .onDisappear { scene.onEvent = nil }
