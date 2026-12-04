@@ -15,8 +15,6 @@ struct HotelConciergeApp: App {
                 GuestSessionView(bootstrapError: bootstrapError, engine: engine,
                                  opensSampleChat: opensSampleChat, closeTablet: closeTablet)
             }
-                // Fetch the default models while the operator sets up and the first guest registers.
-                .onAppear { DefaultModelDownloads.shared.start() }
                 .task {
                     guard Self.testID == nil else { return }
                     #if BELLBOT_TEST_GUEST
@@ -29,7 +27,9 @@ struct HotelConciergeApp: App {
                 }
                 .hybridWebUI(engine: engine)
                 .onChange(of: phase, initial: true) { _, phase in
-                    if phase == .active { KeeraKeyTransfer.startIfRequested() }
+                    guard phase == .active else { return }
+                    DefaultModelDownloads.shared.start()
+                    KeeraKeyTransfer.startIfRequested()
                 }
         }
     }
@@ -118,14 +118,11 @@ private struct GuestSessionView: View {
         .onDisappear { endSession() }
         .onAppear {
             if !opensSampleChat, let bootstrapError { error = bootstrapError }
-            DefaultModelDownloads.shared.start()
         }
         .tint(colorScheme == .dark ? .accentColor : Color(red: 0.13, green: 0.37, blue: 0.31))
         .onChange(of: scenePhase) { _, phase in
             if phase == .background || (phase == .inactive && store != nil && !WayfinderVoice.requestingMicrophonePermission) { lockGuestSession() }
             if phase == .background { showingSetup = false }
-            // A download stalled by the lock screen continues here, so the next arrival finds it ready.
-            if phase == .active { DefaultModelDownloads.shared.start() }
         }
         .alert("BellBot", isPresented: Binding(get: { error != nil },
             set: { if !$0 { error = nil } })) {

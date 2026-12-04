@@ -419,8 +419,15 @@
 
   // The default models the iPad fetches on its own while the hotel sets up and the guest registers.
   function downloadLine() {
-    const row = (S.downloads.models || []).find((m) => m.state !== 'ready') || null;
+    const models = S.downloads.models || [];
+    const row = models.find((m) => m.state !== 'ready') || models[0];
     if (!row) return '';
+    if (row.state === 'ready') {
+      return `<div class="progress-label left" id="defaultModelProgress">${icon('circle-check')}<span class="body">${esc(row.title)} · Ready on this iPad</span></div>`;
+    }
+    if (row.state === 'failed') {
+      return `<button class="btn-plain" data-act="openSetup">Check ${esc(row.title)} download in Operator setup</button>`;
+    }
     const percent = Math.round(((row.done || 0) / Math.max(row.total || 1, 1)) * 100);
     const text = row.state === 'downloading' ? `Preparing ${row.title} · ${percent}%`
       : row.state === 'verifying' ? `Verifying ${row.title}`
