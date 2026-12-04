@@ -42,11 +42,14 @@ Colleagues on the build Mac’s Wi-Fi can request and download signed builds fro
 
 Use a Mac with full Xcode 16.3 or later, an installed iOS SDK, an Apple development signing team and a paired TrueDepth iPad running iPadOS 17 or later with Developer Mode enabled. For newer iPadOS versions, use a compatible Xcode. Keep the iPad connected and unlocked during installation.
 
+Choose the app to install over USB. Each command builds and signs locally, installs its own app, prints the name and build number reported by the iPad, and launches it. Both apps can stay on the same iPad.
+
 ```sh
-scripts/install-ipad.sh
+scripts/install-ipad.sh --native   # BellBot
+scripts/install-ipad.sh --web      # BellBot Web
 ```
 
-The Mac downloads checksum-pinned llama.cpp, Apertus Mini, whisper.cpp and English Whisper weights when needed. The installer embeds them, signs the app and launches a hardware check with cloud connections disabled. The iPad needs no model downloads or API keys for the demo. Set `IPAD_UDID` or `DEVELOPMENT_TEAM` to select a different device or team. Open BellBot from the Home Screen for a regular launch.
+The Mac downloads checksum-pinned llama.cpp, Apertus Mini, whisper.cpp and English Whisper weights when needed. The iPad needs no model downloads or API keys for the demo. Set `IPAD_UDID` or `DEVELOPMENT_TEAM` to select a different device or team. Running `scripts/install-ipad.sh` without an interface flag starts the native offline hardware check and waits for the guest walkthrough.
 
 For the selfie demo, tap **Take a selfie** at guest arrival. Review your picture and tap **Use selfie**. BellBot generates a **NO REAL ID · SPECIMEN** card for Mira Rhein on the iPad. Tap **Use this demo ID** to have local Apertus assess its generated fields, then **Continue to face check** and follow the TrueDepth head turn. A match opens a disposable Basel stay. Ending the session discards the demo reservation. The selfie and card stay in memory. The card follows the [event generator’s specimen format](https://github.com/Calonca/BellBot/blob/feat/guest-arrival/Tests/HelblingScanner/alex-morgan.png).
 

@@ -2,10 +2,23 @@
 # Build for a paired physical iPad and launch the locally signed app.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-case "${1:-}" in
-  ""|--configure-keera) ;;
-  *) echo "Usage: scripts/install-ipad.sh [--configure-keera]" >&2; exit 2 ;;
-esac
+usage() {
+  echo "Usage: scripts/install-ipad.sh [--native | --web] [--configure-keera]"
+  echo "Select BellBot or BellBot Web. With no interface flag, run the BellBot guest walkthrough."
+}
+variant=
+configure_keera=0
+for arg in "$@"; do
+  case "$arg" in
+    --native|--web)
+      if [[ -n "$variant" ]]; then usage >&2; exit 2; fi
+      variant=${arg#--}
+      ;;
+    --configure-keera) configure_keera=1 ;;
+    --help|-h) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+  esac
+done
 if [[ -z ${DEVELOPER_DIR:-} && -d /Applications/Xcode.app/Contents/Developer ]]; then
   export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 fi
@@ -18,17 +31,12 @@ scripts/prepare-runtime.sh
 scripts/prepare-speech.sh
 bash scripts/prepare-voice-bench.sh
 
-team=${DEVELOPMENT_TEAM:-}
-if [[ -z "$team" ]]; then
-  # The organizational unit in a development certificate is its signing team.
-  team=$(security find-certificate -c 'Apple Development' -p |
-    openssl x509 -noout -subject -nameopt sep_multiline | awk -F= '/^[[:space:]]*OU=/{print $2; exit}') || team=""
-fi
-if [[ ! "$team" =~ ^[A-Z0-9]{10}$ ]]; then
-  echo "Select an Apple development team in Xcode or provide DEVELOPMENT_TEAM." >&2
-  exit 1
-fi
 build_dir=.build-ipad
+web_ui=NO
+if [[ "$variant" == web ]]; then
+  build_dir="$build_dir/web"
+  web_ui=YES
+fi
 mkdir -p "$build_dir"
 device=${IPAD_UDID:-}
 if [[ -z "$device" ]]; then
@@ -48,27 +56,23 @@ print(wired[0])
 PY
 )
 fi
-bundle_id=${CONCIERGE_BUNDLE_ID:-ch.maisonlimmat.concierge.demo.$(printf '%s' "$team" | tr '[:upper:]' '[:lower:]')}
-xcodebuild -project Concierge.xcodeproj -scheme Concierge -configuration Release \
-  -destination "id=$device" -derivedDataPath "$build_dir" \
-  -allowProvisioningUpdates -allowProvisioningDeviceRegistration \
-  DEVELOPMENT_TEAM="$team" PRODUCT_BUNDLE_IDENTIFIER="$bundle_id" build
+BELLBOT_WEB_UI_DEFAULT="$web_ui" scripts/build-shared-ipad.sh "$build_dir" "$device"
 app="$build_dir/Build/Products/Release-iphoneos/Concierge.app"
-test -s "$app/ApertusMini.gguf"
-test -s "$app/ggml-tiny.en-q5_1.bin"
-test -f "$app/Frameworks/llama.framework/llama"
-test -f "$app/Frameworks/whisper.framework/whisper"
-codesign --verify --deep --strict "$app"
+bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")
 xcrun devicectl device install app --device "$device" "$app"
-check_id=$(uuidgen)
-launch=(xcrun devicectl device process launch --quiet --device "$device" --terminate-existing "$bundle_id")
+python3 scripts/confirm-ipad-install.py "$device" "$app/Info.plist"
+launch=(xcrun devicectl device process launch --quiet --device "$device" --terminate-existing "$bundle_id" -- -BellBotWebUI "$web_ui")
 if [[ -n ${BELLBOT_SPEECH_CONFIG_FILE:-} ]]; then
   export DEVICECTL_CHILD_BELLBOT_SPEECH_BOOTSTRAP
   DEVICECTL_CHILD_BELLBOT_SPEECH_BOOTSTRAP=$(cat "$BELLBOT_SPEECH_CONFIG_FILE")
 fi
-export DEVICECTL_CHILD_BELLBOT_FORCE_OFFLINE=1
-export DEVICECTL_CHILD_BELLBOT_OFFLINE_CHECK="$check_id"
-if [[ ${1:-} == --configure-keera ]]; then
+if [[ -z "$variant" ]]; then
+  check_id=$(uuidgen)
+  export DEVICECTL_CHILD_BELLBOT_FORCE_OFFLINE=1
+  export DEVICECTL_CHILD_BELLBOT_OFFLINE_CHECK="$check_id"
+  export DEVICECTL_CHILD_CONCIERGE_FLOW_CHECK="$check_id"
+fi
+if (( configure_keera )); then
   if [[ -t 0 ]]; then
     IFS= read -rs -p "Keera API key for this iPad: " gateway_key
     echo >&2
@@ -76,12 +80,13 @@ if [[ ${1:-} == --configure-keera ]]; then
     IFS= read -r gateway_key
   fi
   if [[ -z "$gateway_key" ]]; then echo "Keera key is empty." >&2; exit 2; fi
-  DEVICECTL_CHILD_BELLBOT_KEERA_BOOTSTRAP_KEY="$gateway_key" DEVICECTL_CHILD_CONCIERGE_FLOW_CHECK="$check_id" "${launch[@]}"
+  DEVICECTL_CHILD_BELLBOT_KEERA_BOOTSTRAP_KEY="$gateway_key" "${launch[@]}"
   unset gateway_key
 else
-  DEVICECTL_CHILD_CONCIERGE_FLOW_CHECK="$check_id" "${launch[@]}"
+  "${launch[@]}"
 fi
 unset DEVICECTL_CHILD_BELLBOT_SPEECH_BOOTSTRAP
+if [[ -n "$variant" ]]; then exit 0; fi
 echo "On first check-in, present the demo passport and confirm the stay. Enroll if prompted, then verify your face."
 echo "Waiting for the on-device booking and car test (Ctrl-C leaves the app installed)."
 echo "The independent hardware check is saved to Documents/offline-$check_id.txt."
