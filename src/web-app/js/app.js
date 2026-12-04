@@ -1556,7 +1556,7 @@
       case 'closeMenu': S.menu = null; return render();
       case 'pickModel': S.menu = null; S.models.selected = el.dataset.id; if (c) cancelChat(); if (S.dash) { S.dash.result = ''; S.dash.token++; S.dash.thinking = false; } render(); return call('models.select', { id: el.dataset.id }).catch(() => {});
       case 'refreshModels': return call('models.refresh').then((m) => { if (m) S.models = m; render(); }).catch(() => {});
-      case 'showDashboard': S.menu = null; c.token++; c.working = false; call('concierge.cancel').catch(() => {}); c.showingChat = false; return render();
+      case 'showDashboard': S.menu = null; c.showingChat = false; return cancelChat();
       case 'showChat': S.dash.token++; S.dash.thinking = false; c.showingChat = true; return render();
       case 'exploreMap': S.menu = null; return openAction({ kind: 'map', value: '' });
       case 'prepare': {
