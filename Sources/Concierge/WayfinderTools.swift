@@ -102,7 +102,7 @@ struct WayfinderRouter {
     // substitute a nearby landmark or echo a noun from the prompt examples.
     private static func explicitLocalAction(for input: String, matching selected: Tool? = nil) throws -> WayfinderAction? {
         let patterns: [(Tool, String)] = [
-            (.nearby, #"^(?:find |show me |search for )?nearby\s+(.+?)$"#),
+            (.nearby, #"^(?:find |show me |search for )?(?:a |an )?nearby\s+(.+?)$"#),
             (.nearby, #"^(?:find |show me |search for )?(.+?)\s+(?:nearby|near me|near the hotel|around here)$"#),
             (.navigate, #"^(?:walking directions to|directions to|how (?:can|do) I (?:walk|get) to|navigate to)\s+(.+?)$"#),
             (.ride, #"^(?:(?:please )?(?:book|arrange|call|get|order)(?: me)? (?:a )?(?:taxi|ride|cab|car)|I need a (?:taxi|ride|cab|car)) to\s+(.+?)$"#),
