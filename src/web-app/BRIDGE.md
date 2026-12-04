@@ -214,6 +214,16 @@ AttemptRecord = {
   in a camera overlay placed at the `face.preview` rect; controls for "the guest" and "another person".
 - The browser simulates one capture of the specimen’s photo side. The iPad shows live framing guidance, reads the printed fields and portrait from that side using Apple Vision, and assesses the fields using local Apertus.
 - Local models (`local:*`) are not available in a browser: `available: false`.
+- **Browser speech detection.** In the browser, Silero VAD v5 (`js/voice-activity.js`, model fetched by
+  `scripts/get-face-models.sh`) decides when the guest speaks, not loudness: speech starts after 250 ms
+  above 0.5, ends after 400 ms below 0.35; `voice.endpoint`/`voice.resumed` keep the iPad's semantics.
+  Only audio from 300 ms before speech starts goes to `/api/stt`, as a 16 kHz WAV. A transcript is dropped
+  quietly (`{ noSpeech: true }`) when every whisper segment has `no_speech_prob > 0.6` or
+  `avg_logprob < -1.0`, or when it is a known hallucination ("Thank you.", "you", "Thanks for watching",
+  "Subtitles by…") on less than 0.6 s of speech. Without the model, a stricter loudness gate decides and
+  the Voice models sheet says so (the phrase filter then applies at any length). The iPad path is unchanged; it could adopt the same three steps:
+  a VAD on the audio plane's frames instead of the level threshold in the TurnGate, trimming the
+  leading silence before whisper, and the same segment and phrase filter on its transcripts.
 - **Durable variant (optional, `src/web-durable/`).** The dev backend may delegate the attempts
   record and the stay ledger to a Node service that speaks this method table over HTTP
   (`POST /durable/call {method, args}`). Same names, same payloads, with two additions: every

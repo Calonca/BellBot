@@ -25,7 +25,8 @@
   function load() {
     if (!loading) loading = (async () => {
       if (!(await present('sface.onnx')) || !(await present('yunet.onnx'))) return false;
-      if (!window.ort) await script(BASE + 'ort.wasm.min.js');
+      // One runtime for the page: the voice detector may be loading it already.
+      if (!window.ort) await (window.bellbotOrt || (window.bellbotOrt = script(BASE + 'ort.wasm.min.js')));
       const ort = window.ort;
       ort.env.wasm.wasmPaths = new URL(BASE, location.href).href;
       ort.env.wasm.numThreads = 1;

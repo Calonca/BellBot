@@ -824,7 +824,7 @@
   function voiceStop() {
     voiceAttempt++;
     if (rec?.cancelTranscript) rec.cancelTranscript();
-    if (rec) { if (rec.meter) rec.meter(); clearInterval(rec.partials); try { rec.recorder && rec.recorder.state !== 'inactive' && rec.recorder.stop(); } catch (e) { /* stopped */ } rec.stream && rec.stream.getTracks().forEach((t) => t.stop()); clearTimeout(rec.timer); rec = null; }
+    if (rec) { if (rec.meter) rec.meter(); clearInterval(rec.partials); rec.capture && rec.capture.stop(); rec.stream && rec.stream.getTracks().forEach((t) => t.stop()); clearTimeout(rec.timer); rec = null; }
     if (playback) { playback.stop(); playback = null; }
     try { speechSynthesis.cancel(); } catch (e) { /* none */ }
     if (voice.state !== 'idle') setVoice('idle');
@@ -839,9 +839,13 @@
     if (current !== voiceAttempt) fail('Cancelled.');
     // The real microphone is asked for even when this dev server cannot transcribe: the guest gets the
     // browser's permission prompt and the level meter either way, and a refusal is reported, not hidden.
-    const useMic = !localOnly && ctl.mic !== 'typed' && navigator.mediaDevices && window.MediaRecorder;
-    rec = { chunks: [], typed: !useMic, transcribe: server.stt };
+    const useMic = !localOnly && ctl.mic !== 'typed' && navigator.mediaDevices && window.AudioContext && window.BellBotVAD;
+    rec = { typed: !useMic, transcribe: server.stt };
     if (useMic) {
+      // Silero VAD decides when the guest speaks; without its model, a stricter loudness gate does.
+      const vad = await window.BellBotVAD.load();
+      if (current !== voiceAttempt) fail('Cancelled.');
+      rec.vad = vad;
       let stream;
       try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); } catch (e) {
         rec = null;
@@ -850,14 +854,11 @@
       if (current !== voiceAttempt) { stream && stream.getTracks().forEach((t) => t.stop()); fail('Cancelled.'); }
       if (stream) {
         rec.stream = stream;
-        rec.recorder = new MediaRecorder(stream);
-        rec.recorder.ondataavailable = (e) => e.data.size && rec && rec.chunks.push(e.data);
-        rec.recorder.start(400); // 400 ms slices so partial transcripts can be sent while the guest speaks
-        rec.meter = meterLevel(stream, current, rec);
+        rec.meter = meterLevel(stream, current, rec); // also records the audio as 16 kHz PCM (rec.capture)
         // Partial transcripts need the transcriber; without one the recording is still taken.
         if (rec.transcribe) rec.partials = setInterval(() => partialTranscript(rec, current), 1300);
         // 30 s cap on a turn, counted only once the guest has started speaking; silence just keeps listening.
-        const cap = () => { if (rec && voice.state === 'recording') { if (!rec.spoke) { rec.timer = setTimeout(cap, 30000); return; } rec.recorder.stop(); setVoice('recorded'); } };
+        const cap = () => { if (rec && voice.state === 'recording') { if (!rec.spoke) { rec.timer = setTimeout(cap, 30000); return; } rec.capture.stop(); setVoice('recorded'); } };
         rec.timer = setTimeout(cap, 30000);
       } else rec.typed = true;
     }
@@ -868,48 +869,80 @@
   async function partialTranscript(r, attempt) {
     // Nothing is sent to the transcriber before the guest has started speaking: silence gives Whisper nothing
     // to read and it invents words ("you", "Thank you.").
-    if (!r || !r.spoke || r.busy || attempt !== voiceAttempt || r.chunks.length === r.sent) return;
+    if (!r || !r.spoke || r.busy || attempt !== voiceAttempt || !r.capture || r.capture.samples() === r.sent) return;
     r.busy = true;
-    r.sent = r.chunks.length;
+    r.sent = r.capture.samples();
     try {
-      const blob = new Blob(r.chunks, { type: r.recorder.mimeType || 'audio/webm' });
-      const res = await (await fetch('/api/stt?lang=en', { method: 'POST', body: blob })).json();
-      const words = res.ok ? spokenText(res.text) : '';
+      const res = await (await fetch('/api/stt?lang=en', { method: 'POST', body: r.capture.wav(r.from) })).json();
+      const words = res.ok ? heardWords(res, r) : '';
       if (attempt === voiceAttempt && voice.state === 'recording' && words) emit('voice.partial', { text: words });
     } catch (e) { /* the final transcript still runs */ }
     r.busy = false;
   }
   // Whisper's markers for silence or noise ("[BLANK_AUDIO]", "(silence)", "[Music]") are not words.
   const spokenText = (t) => String(t || '').replace(/\[[^\]]*\]|\([^)]*\)|\*[^*]*\*/g, ' ').replace(/\s+/g, ' ').trim();
+  // Whisper invents these on a breath or a click: dropped on speech this short, or always behind the loudness gate.
+  const HALLUCINATIONS = /^(thank you( (so much|very much))?|thanks( for watching)?|thank you for watching|you|bye|okay|so|subtitles? by.*|.*amara\.org.*)$/i;
+  // The words of a transcript, or '' when Whisper itself says they are not speech: every segment has a
+  // high no-speech probability or a low average log probability, or a known hallucination on short audio.
+  function heardWords(res, r) {
+    const text = spokenText(res.text);
+    if (!text) return '';
+    const segs = Array.isArray(res.segments) ? res.segments : [];
+    if (segs.length && segs.every((g) => g.noSpeechProb > 0.6 || g.avgLogprob < -1.0)) return '';
+    if ((!r.vad || (r.speechMs || 0) < 600) && HALLUCINATIONS.test(text.replace(/[.!?,…\s]+$/g, '').trim())) return '';
+    return text;
+  }
+  // Sends the mic volume (0–1) as voice.level about 20 times a second, like the iPad's recorder meter.
+  // Whether the guest is speaking comes from Silero VAD (r.vad) on 32 ms frames: speech starts after 250 ms
+  // above 0.5 and ends after 400 ms below 0.35. Without the model, loudness decides, with a higher bar.
   function meterLevel(stream, attempt, r) {
     const ac = new AudioContext();
     const an = ac.createAnalyser();
     an.fftSize = 1024;
     ac.createMediaStreamSource(stream).connect(an);
     const buf = new Float32Array(an.fftSize);
+    let spoke = false, endedAt = 0, run = 0, runFrom = 0, quiet = 0;
+    // One step of the turn gate: `on` is clear speech, `off` clear silence, `ms` the step, `at` its last sample.
+    const gate = (on, off, ms, at) => {
+      const now = performance.now();
+      if (on) {
+        if (!run) runFrom = at - Math.round(ms * 16);
+        run += ms;
+        quiet = 0;
+        if (spoke) r.speechMs += ms;
+        else if (run >= 250) {
+          spoke = true;
+          r.speechMs = (r.speechMs || 0) + run;
+          // Whisper gets the audio from 300 ms before the speech began, not the silence before it.
+          if (!r.spoke) r.from = Math.max(0, runFrom - 0.3 * 16000);
+          r.spoke = true;
+          if (endedAt && now - endedAt < 1600) { endedAt = 0; emit('voice.resumed', {}); }
+        }
+      } else if (!spoke) run = 0;
+      else if (!off) { quiet = 0; r.speechMs += ms; }
+      else if ((quiet += ms) > 400 && attempt === voiceAttempt && voice.state === 'recording') {
+        // End of speech: 400 ms of quiet ends the turn; speech that returns inside the grace window
+        // keeps the same turn, as it does on the iPad.
+        spoke = false;
+        run = 0;
+        endedAt = now;
+        emit('voice.endpoint', {});
+      }
+    };
+    r.capture = window.BellBotVAD.capture(stream, ({ prob, end }) => {
+      if (r.vad && prob !== null) gate(prob > 0.5, prob < 0.35, 32, end);
+    });
     const timer = setInterval(() => {
       an.getFloatTimeDomainData(buf);
       let sum = 0;
       for (const x of buf) sum += x * x;
       const db = 20 * Math.log10(Math.sqrt(sum / buf.length) + 1e-6);
       const level = Math.max(0, Math.min(1, (db + 55) / 40));
-      emit('voice.level', { level });
-      // End of speech: after the guest has spoken, 400 ms of quiet ends the turn; speech that
-      // returns inside the grace window keeps the same turn, as it does on the iPad.
-      const now = performance.now();
-      if (level > 0.35) {
-        spoke = true;
-        quietSince = now;
-        if (r) r.spoke = true;
-        if (endedAt && now - endedAt < 1600) { endedAt = 0; emit('voice.resumed', {}); }
-      } else if (spoke && level < 0.2 && now - quietSince > 400 && attempt === voiceAttempt && voice.state === 'recording') {
-        spoke = false;
-        endedAt = now;
-        emit('voice.endpoint', {});
-      }
+      emit('voice.level', { level: r.vad && !spoke ? Math.min(level, 0.3) : level });
+      if (!r.vad) gate(level > 0.5, level < 0.2, 50, r.capture.samples());
     }, 50);
-    let spoke = false, endedAt = 0, quietSince = performance.now();
-    return () => { clearInterval(timer); ac.close().catch(() => {}); };
+    return () => { clearInterval(timer); r.capture.stop(); ac.close().catch(() => {}); };
   }
   async function voiceFinish() {
     if (!rec || !['recording', 'recorded'].includes(voice.state)) fail('The microphone couldn’t record. Try again or type your message.');
@@ -924,11 +957,6 @@
       setVoice('transcribing');
       await sleep(300);
     } else {
-      if (r.recorder.state !== 'inactive') {
-        const done = new Promise((res) => { r.recorder.onstop = res; });
-        r.recorder.stop();
-        await done;
-      }
       if (r.meter) r.meter();
       clearInterval(r.partials);
       r.stream.getTracks().forEach((t) => t.stop());
@@ -957,13 +985,18 @@
           : `The dev server could not set up speech recognition${s.sttDetail ? ': ' + s.sttDetail : ''}, or type what you said.`);
         if (current !== voiceAttempt) fail('Cancelled.');
       } else {
-        const blob = new Blob(r.chunks, { type: r.recorder.mimeType || 'audio/webm' });
         let res;
-        try { res = await (await fetch('/api/stt?lang=en', { method: 'POST', body: blob })).json(); } catch (e) { res = { ok: false }; }
+        try { res = await (await fetch('/api/stt?lang=en', { method: 'POST', body: r.capture.wav(r.from) })).json(); } catch (e) { res = { ok: false }; }
         if (current !== voiceAttempt) fail('Cancelled.');
         // The dev server's own sentence (still preparing, or why whisper is missing) beats a guess.
         if (!res.ok) { voiceStop(); fail(res.error || 'The microphone couldn’t record. Try again or type your message.'); }
-        text = spokenText(res.text);
+        text = heardWords(res, r);
+        if (!text && spokenText(res.text)) {
+          // Whisper heard noise and wrote words for it: the turn ends quietly, as for silence.
+          rec = null;
+          voiceStop();
+          return { text: '', noSpeech: true };
+        }
       }
     }
     if (current !== voiceAttempt) fail('Cancelled.');
@@ -1444,6 +1477,7 @@
       if (visit !== visitEpoch) return;
       const html = `<div class="overlay"><div class="dev-sheet" role="dialog" aria-label="Voice models"><h3>Voice models (dev)</h3>
         <p>Kokoro on the dev server: ${server.tts ? 'ready' : 'not configured'}. whisper: ${server.stt ? 'ready' : 'not configured'}. Browser voice: ${'speechSynthesis' in window ? 'available' : 'none'}.</p>
+        <p>Speech detection: ${(await window.BellBotVAD.load()) ? 'Silero VAD in the browser.' : 'Silero VAD model missing (run scripts/get-face-models.sh), so a loudness gate decides; noise may pass it.'}</p>
         <p>The iPad's voice bench (Chatterbox, system voices) is native only.</p><button class="cancel" data-act="dev:close">Close</button></div></div>`;
       return emit('dev.sheet', html);
     }
