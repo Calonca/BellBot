@@ -742,22 +742,28 @@
   }
   function syncRecognize() {
     if (N.backend !== 'dev') return; // face.recognize is a native TODO; the iPad uses kiosk.watch
-    if (S.screen === 'home' && !S.session && !recognizeRunning) recognizeLoop();
+    if (watching() && !recognizeRunning) recognizeLoop();
   }
-  const onHome = () => S.screen === 'home' && !S.session && S.tabletOpen;
+  // The camera runs whenever BellBot's face is on screen: the start screen, and a guest's session (chat or
+  // dashboard), so a new person can take over. Not during check-in, the face scan, setup or a hidden tab.
+  const watching = () => S.tabletOpen && !document.hidden &&
+    ((S.screen === 'home' && !S.session) || (S.screen === 'concierge' && !!S.session && !S.session.sampleChat));
+  document.addEventListener('visibilitychange', () => syncRecognize());
   // No lock on one face: people move, so every look counts on its own. A guest is accepted when they match in
   // 2 of the last 5 looks; an unmatched face in 2 of the last 5 looks is an unknown visitor. Several faces at once
-  // are fine. When nobody is in view for a few looks, the invitation goes away.
+  // are fine. When nobody is in view for a few looks, the invitation goes away. During a session, a different
+  // known guest takes over once the current one has not been seen for 5 looks (~2 s); an unknown face ends the
+  // session (back to the face with a Check in button) once the current guest has been gone for 10 looks.
   const LOOKS = 5, HITS = 2;
   async function recognizeLoop() {
     recognizeRunning = true;
     const looks = [];
     let empty = 0;
     try {
-      while (onHome()) {
+      while (watching()) {
         let r = null;
         try { r = await call('face.recognize', {}); } catch (e) { r = { status: 'unavailable', message: errorText(e) }; }
-        if (!onHome()) break;
+        if (!watching()) break;
         const off = !!r && (r.status === 'unavailable' || r.status === 'noCamera');
         const dot = document.getElementById('cameraOn');
         if (dot) dot.classList.toggle('off', off);
@@ -765,13 +771,23 @@
           const guests = r.recognized || (r.status === 'recognized' ? [r] : []);
           const unknown = r.unknown !== undefined ? r.unknown : (r.status === 'unknown' ? 1 : 0);
           looks.push({ refs: new Set(guests.map((g) => g.reference)), unknown });
-          if (looks.length > LOOKS) looks.shift();
-          let opened = false;
+          if (looks.length > 2 * LOOKS) looks.shift();
+          const recent = looks.slice(-LOOKS);
+          const current = S.session && S.session.guest && S.session.guest.bookingReference;
+          const currentGone = (n) => !current || !looks.slice(-n).some((l) => l.refs.has(current));
           for (const g of guests) {
-            if (looks.filter((l) => l.refs.has(g.reference)).length >= HITS && await onRecognized(g)) { opened = true; break; }
+            if (g.reference === current || recent.filter((l) => l.refs.has(g.reference)).length < HITS) continue;
+            if (current && (looks.length < LOOKS || !currentGone(LOOKS))) continue;
+            if (await onRecognized(g)) { looks.length = 0; break; }
           }
-          if (opened) break;
-          if (looks.filter((l) => l.unknown > 0).length >= HITS && Date.now() > S.recognize.quietUntil) onUnknown();
+          if (recent.filter((l) => l.unknown > 0).length >= HITS && !guests.length) {
+            if (!current && Date.now() > S.recognize.quietUntil) onUnknown();
+            else if (current && looks.length >= 2 * LOOKS && currentGone(2 * LOOKS)) {
+              endSession(false);
+              onUnknown();
+              looks.length = 0;
+            }
+          }
           if (!guests.length && !unknown) {
             if (++empty >= 6 && S.recognize.invite) { S.recognize.invite = ''; render(); }
           } else empty = 0;
@@ -780,7 +796,8 @@
       }
     } finally {
       recognizeRunning = false;
-      call('face.recognizeStop').catch(() => {});
+      if (!watching()) call('face.recognizeStop').catch(() => {});
+      else syncRecognize();
     }
   }
   async function onRecognized(r) {
@@ -791,7 +808,11 @@
     S.recognize.greeting = r.checkedIn
       ? { text: `Hi ${first}!` }
       : { text: `Welcome, ${r.guestName}, shall we check you in?`, action: { kind: 'checkin', value: r.reference } };
-    try { await call('face.openRecognized', { reference: r.reference }); return true; } catch (e) { S.recognize.greeting = null; return false; }
+    try {
+      if (S.session) { await call('session.end').catch(() => {}); clearGuestUI(); render(); } // the new guest takes over
+      await call('face.openRecognized', { reference: r.reference });
+      return true;
+    } catch (e) { S.recognize.greeting = null; return false; }
   }
   function onUnknown() { if (!S.recognize.invite) invite('Hello! I don’t think we’ve met. Tap Check in to start.'); }
   // From the recognized guest's chat: leave the session and go straight into check-in for their booking.
@@ -920,7 +941,7 @@
 
     const recording = st === 'recording' || st === 'recorded';
     const bottom = `<div class="bottom-row">
-      <button data-act="compose" id="guestCompose" ${canSubmit() ? '' : 'disabled'}>${icon('keyboard')}${c.draft ? 'Edit draft' : 'Type a message'}</button>
+      <span class="bottom-balance" aria-hidden="true"></span>
       <span class="grow"></span>${recording ? '<button data-act="cancel" aria-label="Discard recording">Discard</button>' : ''}<span class="grow"></span>
       <button data-act="history" id="guestHistory" aria-label="Conversation history" ${st === 'recording' || st === 'transcribing' ? 'disabled' : ''}>${icon('history')}History</button></div>`;
     return `<div class="chat-ui ${w < 600 ? 'narrow' : ''}">${header}<div class="stage-spacer"></div>

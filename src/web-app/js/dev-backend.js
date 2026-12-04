@@ -1103,7 +1103,7 @@
      Real when face-models/ is installed (YuNet + SFace in the browser), compared only with guests who enrolled
      in this browser; otherwise "not configured". Nothing is kept for a face that matches nobody. */
   const MATCH = 0.363; // SFace's demo cosine threshold: a starting point, not a calibrated operating point
-  const recognizer = { video: null, stream: null, as: null, last: null };
+  const recognizer = { video: null, stream: null, as: null, last: new Map() };
   async function enrollEmbedding(video) {
     try {
       const F = window.bellbotFace;
@@ -1118,9 +1118,17 @@
       recognizer.video.muted = true; recognizer.video.playsInline = true;
       recognizer.video.className = 'recognize-video';
     }
-    const host = document.getElementById('recognizePreview');
-    if (host && recognizer.video.parentNode !== host) host.appendChild(recognizer.video);
-    if (recognizer.stream) return true;
+    // Kept in the page (tiny and invisible): Chrome may stop updating a detached or off-screen video's frames.
+    if (!recognizer.video.isConnected) {
+      recognizer.video.style.cssText = 'position:fixed;left:0;top:0;width:2px;height:2px;opacity:0.01;pointer-events:none;z-index:-1';
+      document.body.appendChild(recognizer.video);
+    }
+    // a stream whose track ended (device released, tab suspended, another capture) is restarted
+    if (recognizer.stream && recognizer.stream.getVideoTracks().some((t) => t.readyState === 'live')) {
+      if (recognizer.video.paused) recognizer.video.play().catch(() => {});
+      return true;
+    }
+    if (recognizer.stream) { recognizer.stream.getTracks().forEach((t) => t.stop()); recognizer.stream = null; }
     if (!navigator.mediaDevices || ctl.webcam === false) return false;
     try {
       recognizer.stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480, facingMode: 'user' } });
@@ -1132,16 +1140,16 @@
   function recognizeStop() {
     if (recognizer.stream) recognizer.stream.getTracks().forEach((t) => t.stop());
     recognizer.stream = null;
-    if (recognizer.video) { recognizer.video.srcObject = null; recognizer.video.remove(); }
+    if (recognizer.video) recognizer.video.srcObject = null;
   }
   function recognized(ref) {
     const r = lookup(ref);
-    recognizer.last = { ref, at: Date.now() };
+    recognizer.last.set(ref, Date.now());
     return { status: 'recognized', reference: ref, guestName: r ? r.guestName : ref, checkedIn: !!record(ref) };
   }
   // One look at the camera: every face in view, each matched on its own (people move; nothing is held).
   async function recognize() {
-    if (ledger || gate.busy) return { status: 'paused' };
+    if (gate.busy) return { status: 'paused' }; // the face scan has the camera; a session does not pause it
     if (recognizer.as) { // dev: report this guest for a few looks, as a real face in view would be
       const ref = recognizer.as.ref;
       if (--recognizer.as.looks <= 0) recognizer.as = null;
@@ -1387,10 +1395,9 @@
     'face.recognizeStop': () => recognizeStop(),
     // Opens the session of the guest face.recognize just reported (within 30 s), never any other reference.
     'face.openRecognized': async ({ reference }) => {
-      const last = recognizer.last;
-      recognizer.last = null;
-      if (!last || last.ref !== reference || Date.now() - last.at > 30000) fail('Look at the camera again.');
-      recognizeStop();
+      const at = recognizer.last.get(reference);
+      if (!at || Date.now() - at > 30000) fail('Look at the camera again.');
+      if (ledger) fail('End the current session first.');
       await openSession(reference);
     },
     // dev only: the next face.recognize reports this guest, as if the camera had recognized them

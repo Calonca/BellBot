@@ -444,3 +444,4 @@ button.dev-badge { pointer-events: auto; opacity: 1; cursor: pointer; border: 0;
   #demoIDCard, #demoIDCard * { visibility: visible !important; }
   #demoIDCard { position: fixed; left: 20mm; top: 20mm; width: 110mm; box-shadow: 0 0 0 1px #000; }
 }
+.bottom-balance { min-width: 96px; } /* voice is the input; this keeps History and Discard where they were */
