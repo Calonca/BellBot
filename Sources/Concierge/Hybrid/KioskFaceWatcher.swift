@@ -28,6 +28,16 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
     private var blankSince: TimeInterval?
     private var noImage = false
 
+    /// Name every face in the debug preview (set while the page shows the camera debug panel).
+    var labelsFaces = false {
+        didSet { if !labelsFaces { preview.labels = [:] } }
+    }
+    private let labeler = FaceLabeler()
+    private var labeling = false
+    private var lastLabelTime: TimeInterval = -.infinity
+    private var knownFaces = [(name: String, embedding: [Double])]()
+    private var knownFacesLoadedAt: TimeInterval = -.infinity
+
     private var departureArmed = false
     private var emptySince: TimeInterval?
     private var lastEmptyCheck: TimeInterval?
@@ -76,6 +86,8 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
         capture?.delegate = nil
         capture?.pause()
         capture = nil
+        preview.labels = [:]
+        lastLabelTime = -.infinity
         preview.clear()
         resetImageEvidence()
         interrupted = false
@@ -252,6 +264,7 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
             resetImageEvidence()
             onFrameState("live", faces.count)
             setDepartureArmed(true)
+            labelFaces(frame, faces)
         }
         guard faces.count == 1, let face = faces.first else {
             resetFace()
@@ -308,6 +321,56 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
         }
     }
 
+    // MARK: Debug labels
+
+    /// About every 0.6 s, embeds each tracked face and names the closest enrolled guest, as the browser does:
+    /// "Name · 0.83" at or above the portrait threshold, otherwise "Unknown (closest Name · 0.41)".
+    private func labelFaces(_ frame: ARFrame, _ faces: [ARFaceAnchor]) {
+        guard labelsFaces, !labeling, frame.timestamp - lastLabelTime >= 0.6, let token = runID,
+              let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                .first(where: { $0.activationState == .foregroundActive }),
+              scene.interfaceOrientation != .unknown else { return }
+        lastLabelTime = frame.timestamp
+        if frame.timestamp - knownFacesLoadedAt > 5 {
+            knownFaces = SignedStayStore.knownFaces()
+            knownFacesLoadedAt = frame.timestamp
+        }
+        let interface = scene.interfaceOrientation
+        let size = scene.coordinateSpace.bounds.size
+        let display = frame.displayTransform(for: interface, viewportSize: size)
+        let x = display.a * display.d - display.b * display.c < 0 ? -display.a : display.a
+        let orientation: CGImagePropertyOrientation = abs(x) > abs(display.b)
+            ? (x > 0 ? .up : .down) : (display.b > 0 ? .right : .left)
+        // Each anchor's center in the unrotated buffer (top-left normalized), as ScanPreviewFeed.projection does.
+        let centers = faces.map { face -> CGPoint in
+            let p = face.transform.columns.3
+            let s = frame.camera.projectPoint(SIMD3(p.x, p.y, p.z), orientation: interface, viewportSize: size)
+            return CGPoint(x: s.x / size.width, y: s.y / size.height).applying(display.inverted())
+        }
+        let ids = faces.map(\.identifier)
+        let known = knownFaces
+        let pixels = frame.capturedImage
+        let labeler = labeler
+        labeling = true
+        Task { [weak self] in
+            let vectors = await labeler.embeddings(pixels, orientation: orientation, centers: centers)
+            guard let self else { return }
+            self.labeling = false
+            guard self.runID == token, self.labelsFaces, !self.interrupted else { return }
+            var labels = [UUID: String]()
+            for (id, vector) in zip(ids, vectors) { labels[id] = Self.label(vector, known: known) }
+            self.preview.labels = labels
+        }
+    }
+
+    private static func label(_ vector: [Double]?, known: [(name: String, embedding: [Double])]) -> String {
+        guard let vector else { return "Face not clear" }
+        let scored = known.map { ($0.name, zip($0.embedding, vector).reduce(0.0) { $0 + $1.0 * $1.1 }) }
+        guard let best = scored.max(by: { $0.1 < $1.1 }) else { return "Unknown" }
+        let score = String(format: "%.2f", best.1)
+        return best.1 >= PortraitFaceMatcher.Result.threshold ? "\(best.0) · \(score)" : "Unknown (closest \(best.0) · \(score))"
+    }
+
     private func classify() throws -> Decision? {
         var match: DemoGuestBinding?
         for guest in try AppGuestDirectory.load().bindings {
@@ -345,5 +408,18 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
         guard capture === session else { return }
         closeCamera()
         onStatus("unavailable")
+    }
+}
+
+/// Runs the face model off the main thread, one frame at a time, and keeps it loaded between frames.
+private actor FaceLabeler {
+    private var matcher: PortraitFaceMatcher?
+
+    func embeddings(_ pixels: CVPixelBuffer, orientation: CGImagePropertyOrientation, centers: [CGPoint]) -> [[Double]?] {
+        if matcher == nil { matcher = try? PortraitFaceMatcher() }
+        guard let matcher,
+              let vectors = try? matcher.embeddings(livePixelBuffer: pixels, orientation: orientation, rawCenters: centers)
+        else { return centers.map { _ in nil } }
+        return vectors
     }
 }

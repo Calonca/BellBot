@@ -392,6 +392,7 @@ final class DepthScanner: NSObject, ObservableObject, @preconcurrency ARSessionD
                 }
                 try current.verifyReturn(samples: samples, guest: guest, trustedKey: SignedStayStore.issuer())
                 try SignedStayStore.record(for: guest, attempt: attempt, outcome: .matched)
+                rememberAppearance(of: guest, frame: frame, face: face)
                 let completion = authenticate
                 stop("Guest verified.")
                 #if BELLBOT_TEST_GUEST
@@ -413,6 +414,7 @@ final class DepthScanner: NSObject, ObservableObject, @preconcurrency ARSessionD
             do {
                 let stay = try SignedArrivalProof.enrollDemo(guest: guest, samples: samples, trustedKey: SignedStayStore.issuer())
                 try SignedStayStore.record(for: guest, attempt: attempt, outcome: .matched, enrolling: stay)
+                rememberAppearance(of: guest, frame: frame, face: face)
                 let completion = authenticate
                 stop("Demo guest enrolled. Guest checked in.")
                 demoStay = false
@@ -465,6 +467,7 @@ final class DepthScanner: NSObject, ObservableObject, @preconcurrency ARSessionD
                 let stay = try SignedArrivalProof.enroll(id: id, guest: guest, samples: captured,
                                                         portraitMatch: result.isMatch, trustedKey: SignedStayStore.issuer())
                 try SignedStayStore.record(for: guest, attempt: token, outcome: .matched, enrolling: stay)
+                self.rememberAppearance(of: guest, image: image, projection: projection)
                 let completion = self.authenticate
                 self.stop("Signed portrait matched. Guest checked in.")
                 self.signedID = nil
@@ -486,6 +489,24 @@ final class DepthScanner: NSObject, ObservableObject, @preconcurrency ARSessionD
                     self.stop("Face verification could not finish. Try a fresh scan or ask reception for help.")
                 }
             }
+        }
+    }
+
+    /// After a verified scan, keep what the guest looks like so the lobby camera's debug view can name them.
+    private func rememberAppearance(of guest: DemoGuestBinding, frame: ARFrame, face: ARFaceAnchor) {
+        guard let projection = feed.projection(frame: frame, face: face) else { return }
+        rememberAppearance(of: guest, image: frame.capturedImage, projection: projection)
+    }
+
+    private func rememberAppearance(of guest: DemoGuestBinding, image: CVPixelBuffer,
+                                    projection: (orientation: CGImagePropertyOrientation, center: CGPoint)) {
+        Task {
+            let vector = await Task.detached(priority: .utility) {
+                try? PortraitFaceMatcher().liveEmbedding(livePixelBuffer: image, orientation: projection.orientation,
+                                                         expectedRawFaceCenter: projection.center)
+            }.value
+            guard let vector else { return }
+            try? SignedStayStore.rememberAppearance(vector, for: guest)
         }
     }
 

@@ -121,6 +121,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
 
     private func releaseKioskPage() {
         debugPreviewRect = nil
+        kioskWatcher.labelsFaces = false
         kioskRequested = false
         kioskCheckIn = false
         kioskPageReady = false
@@ -278,6 +279,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             }
             if method == "face.debugPreview" {
                 debugPreviewRect = rect
+                kioskWatcher.labelsFaces = rect != nil
                 let state: [String: Any] = ["status": debugStatus, "faces": debugFaces]
                 if rect != nil { emit("face.debugState", state) }
                 return state
