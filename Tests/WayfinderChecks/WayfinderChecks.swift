@@ -14,8 +14,8 @@ import Foundation
                 precondition(Set(names) == ["map", "navigate", "nearby", "ride", "stay", "clarify"])
             }
             for (tool, value, expected) in [
-                ("nearby", "coffee", WayfinderAction.nearby("coffee")), ("map", "Kunsthaus", .map("Kunsthaus")),
-                ("navigate", "Zürich HB", .navigate("Zürich HB")), ("ride", "Airport", .ride("Airport")),
+                ("nearby", "coffee", WayfinderAction.nearby("coffee")), ("map", "Kunstmuseum Basel", .map("Kunstmuseum Basel")),
+                ("navigate", "Basel SBB", .navigate("Basel SBB")), ("ride", "EuroAirport Basel", .ride("EuroAirport Basel")),
                 ("clarify", "Where to?", .clarify("Where to?")), ("stay", "", .stay)
             ] {
                 let fields = value.isEmpty ? [:] : ["value": value]
@@ -24,7 +24,7 @@ import Foundation
             }
             for (tool, fields) in [
                 ("charge", [:]), ("stay", ["value": "wrong"]), ("ride", ["value": " "]),
-                ("ride", ["value": "Airport", "confirm": "yes"]), ("map", ["value": String(repeating: "a", count: 161)])
+                ("ride", ["value": "EuroAirport Basel", "confirm": "yes"]), ("map", ["value": String(repeating: "a", count: 161)])
             ] {
                 let unexpected = try? WayfinderRouter.decode(response(model, tool, fields), model: model)
                 precondition(unexpected == nil)
@@ -33,14 +33,14 @@ import Foundation
         print("Wayfinder schemas and strict decoding passed for all four Keera selections.")
         if CommandLine.arguments.dropFirst().first == "--live" {
             guard let key = readLine(), !key.isEmpty else { throw KeeraKeyStore.Failure.missing }
-            let request = try WayfinderRouter.request("Show me a map of Zürich HB", model: .eightB, apiKey: key)
+            let request = try WayfinderRouter.request("Show me a map of Basel SBB", model: .eightB, apiKey: key)
             let data = try await KeeraClient.send(request)
             let result = try WayfinderRouter.decode(data, model: .eightB)
             guard case .map(let value) = result,
-                  ["zürich hb", "zurich hb", "zürich hauptbahnhof", "zurich hauptbahnhof"].contains(value.lowercased()) else {
+                  ["basel sbb", "bahnhof basel sbb", "basel sbb station"].contains(value.lowercased()) else {
                 throw WayfinderRouter.Failure.selection
             }
-            print("Live Keera 8B native tool: map · Zürich HB")
+            print("Live Keera 8B native tool: map · Basel SBB")
         } else if let path = CommandLine.arguments.dropFirst().first {
             let engine = ApertusEngine(modelURL: URL(fileURLWithPath: path))
             let question = "How do you say thank you in German?"
@@ -57,9 +57,9 @@ import Foundation
             }
             print("\(followUp) -> \(french)")
             for (input, target) in [
-                ("Show me Kunsthaus Zürich on the map", WayfinderAction.map("Kunsthaus Zürich")), ("Find nearby cafés", .nearby("cafés")),
-                ("Walking directions to Zürich HB", .navigate("Zürich HB")), ("Book a taxi to Zürich Airport", .ride("Zürich Airport")),
-                ("Could you show me a map of Zürich HB?", .map("Zürich HB")),
+                ("Show me Kunstmuseum Basel on the map", WayfinderAction.map("Kunstmuseum Basel")), ("Find nearby cafés", .nearby("cafés")),
+                ("Walking directions to Basel SBB", .navigate("Basel SBB")), ("Book a taxi to EuroAirport Basel", .ride("EuroAirport Basel")),
+                ("Could you show me a map of Basel SBB?", .map("Basel SBB")),
                 ("Show my hotel reservation", .stay)
             ] {
                 let actual = try await WayfinderRouter().route(input, model: nil, engine: engine)

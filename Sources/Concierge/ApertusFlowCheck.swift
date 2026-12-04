@@ -13,10 +13,10 @@ enum ApertusFlowCheck {
         let calendar = ReservationStore.calendar
         let checkout = calendar.date(byAdding: .day, value: 1, to: store.snapshot.stay.checkOut)!
         let pickup = calendar.date(byAdding: .day, value: 1, to: store.snapshot.stay.checkIn)!
-        let destination = "Zurich airport"
+        let destination = "EuroAirport Basel"
         let cases: [(String, HotelAction?)] = [
             ("I’d like to extend my stay", .changeCheckout),
-            ("Book a car to Zurich airport", .bookCar),
+            ("Book a car to EuroAirport Basel", .bookCar),
             ("What car have I booked?", .showCar),
             ("Please cancel my car reservation", .cancelCar),
             ("Show my hotel reservation", .list),

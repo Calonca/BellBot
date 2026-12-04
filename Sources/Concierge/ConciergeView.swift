@@ -130,7 +130,7 @@ struct ConciergeView: View {
         guard let checkID, checkStatus == nil else { return }
         checking = true
         defer { checking = false }
-        checkStatus = "Testing a sample checkout and airport pickup on this iPad…"
+        checkStatus = "Testing a sample checkout and a ride to EuroAirport Basel on this iPad…"
         let report: String
         do {
             try Task.checkCancellation()
@@ -310,9 +310,9 @@ private struct ReservationSheet: View {
                         }
                     case .carEditor:
                         Section("Hotel car") {
-                            LabeledContent("Pickup location", value: snapshot.stay.hotelName)
-                            TextField("Destination", text: $dropoff)
-                            DatePicker("Pickup in Zurich", selection: $pickup)
+                            LabeledContent("Pickup location", value: "\(snapshot.stay.hotelName), \(BaselWalkingGuide.originName)")
+                            TextField("Destination", text: $dropoff, prompt: Text("e.g. EuroAirport Basel"))
+                            DatePicker("Pickup in Basel", selection: $pickup)
                             Button("Review car reservation") {
                                 prepare { try store.proposeCar(pickup: pickup, destination: dropoff) }
                             }

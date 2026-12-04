@@ -56,7 +56,7 @@ struct WayfinderRouter {
         }
         if let explicit = try Self.explicitLocalAction(for: input) { return explicit }
         func conversation() async throws -> WayfinderAction {
-            let instruction = "You are BellBot, the concierge at Maison Limmat in Zürich. Answer the guest directly in their language in one or two short sentences. If you don’t know a hotel detail, say so. Never claim to have made a reservation."
+            let instruction = "You are BellBot, the concierge at \(BaselWalkingGuide.hotelName) on \(BaselWalkingGuide.originName) in Basel. Answer the guest directly in their language in one or two short sentences. If you don’t know a hotel detail, say so. Never claim to have made a reservation."
             return .reply(try await engine.reply(to: input, system: instruction, history: history))
         }
         // Free-form questions go straight to the chat model, with recent conversation.

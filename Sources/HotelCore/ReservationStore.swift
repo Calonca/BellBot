@@ -74,7 +74,7 @@ public final class ReservationStore {
         self.now = now
         let day = Self.calendar.startOfDay(for: now())
         let guest = DemoGuestBinding.sample
-        let stay = HotelStay(guestName: guest.guestName, hotelName: "Maison Limmat",
+        let stay = HotelStay(guestName: guest.guestName, hotelName: BaselWalkingGuide.hotelName,
                              roomName: "River View King", confirmationCode: guest.bookingReference,
                              checkIn: day, checkOut: Self.day(3, after: day), nightlyRateCHF: 260)
         let seed = ReservationSnapshot(stay: stay, car: nil, revision: UUID())
@@ -105,14 +105,14 @@ public final class ReservationStore {
         let change = ReservationProposal.Change.car(car)
         try validate(change, against: snapshot)
         return ReservationProposal(title: snapshot.car == nil ? "Book a car" : "Change car reservation",
-            detail: "From \(snapshot.stay.hotelName) to \(car.destination) on \(Self.format(pickup, time: true)) (Zurich time). Fixed fare CHF \(car.fareCHF).",
+            detail: "From \(snapshot.stay.hotelName) to \(car.destination) on \(Self.format(pickup, time: true)) (Basel time). Fixed fare CHF \(car.fareCHF).",
             revision: snapshot.revision, change: change)
     }
 
     public func proposeCarCancellation() throws -> ReservationProposal {
         guard let car = snapshot.car else { throw ReservationError.missingCar }
         return ReservationProposal(title: "Cancel car reservation",
-            detail: "Cancel the pickup to \(car.destination) on \(Self.format(car.pickup, time: true)) (Zurich time). Cancellation fee CHF 0.",
+            detail: "Cancel the pickup to \(car.destination) on \(Self.format(car.pickup, time: true)) (Basel time). Cancellation fee CHF 0.",
             revision: snapshot.revision, change: .cancelCar)
     }
 

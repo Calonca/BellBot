@@ -65,7 +65,7 @@ private struct GuestSessionView: View {
                 var properties = URLResourceValues()
                 properties.isExcludedFromBackup = true
                 try localDirectory.setResourceValues(properties)
-                let reservation = try ReservationStore(fileURL: directory.appendingPathComponent("stay.json"))
+                let reservation = try ReservationStore(fileURL: directory.appendingPathComponent("basel-stay.json"))
                 let stay = reservation.snapshot.stay
                 guard guest == .sample, guest.bookingReference == stay.confirmationCode,
                       guest.guestName == stay.guestName else {

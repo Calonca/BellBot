@@ -25,18 +25,18 @@ enum OfflineDemoCheck {
                 }
                 steps.append("Apertus Mini: " + reply)
                 let requests: [(String, WayfinderAction)] = [
-                    ("Show me a map of Zürich HB", .map("Zürich HB")),
+                    ("Show me a map of Basel SBB", .map("Basel SBB")),
                     ("Find nearby cafés", .nearby("cafés")),
-                    ("Directions to Zürich HB", .navigate("Zürich HB")),
-                    ("Book a car to Zurich airport", .ride("Zurich airport"))
+                    ("Directions to Basel SBB", .navigate("Basel SBB")),
+                    ("Book a car to EuroAirport Basel", .ride("EuroAirport Basel"))
                 ]
                 for (message, expected) in requests {
                     guard try await router.route(message, model: nil, engine: engine) == expected else {
                         throw CheckFailure("Unexpected action for the synthetic request “\(message)”.")
                     }
                 }
-                try ZurichWalkingGuide.checkOfflineRoute()
-                steps.append("Bundled station map, nearby cafés, walking directions and ride proposal passed.")
+                try BaselWalkingGuide.checkOfflineRoute()
+                steps.append("Basel SBB map and walk from Marktplatz, nearby cafés and EuroAirport Basel ride proposal passed.")
                 steps.append(try await ApertusFlowCheck.run(engine: engine))
                 report = (["PASS · Offline iPad demo"] + steps).joined(separator: "\n")
             } catch {
