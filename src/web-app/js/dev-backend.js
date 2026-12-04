@@ -587,7 +587,7 @@
      guest registers. A browser cannot install one, so this replays the same progress so the line on
      the welcome screen and the row in Operator setup can be reviewed here. */
   // The default set, named once, mirroring DefaultModels in the app.
-  const DEFAULT_MODEL = { id: 'apertus-v1.5-8b-text', title: 'Apertus v1.5 8B', repo: 'Colby/apertus-v1.5-8b-text-Q4_K_M-GGUF', total: 5059027136 };
+  const DEFAULT_MODEL = { id: 'apertus-v1.5-8b-text', title: 'Apertus v1.5 8B', short: '8B', repo: 'Colby/apertus-v1.5-8b-text-Q4_K_M-GGUF', total: 5059027136 };
   const downloads = { ready: false, done: 0, total: DEFAULT_MODEL.total, timer: null };
   // One place decides the twin's default model, mirroring DefaultModels.selection in the app.
   // A configured Keera model stands in for it only because a browser cannot run an on-device one.

@@ -401,8 +401,10 @@ class DevHandler(twin.Handler):
         text = str(req.get("text") or "").strip()
         if not text or len(text) > 1200:
             return {"ok": False, "error": "Enter a request of up to 1,200 characters."}
-        model = self._model(req.get("model"))
-        native = model in NATIVE_TOOLS
+        model = self._model(req.get("model") or os.environ.get("DEV_ROUTE_MODEL") or "route-model")
+        # A local OpenAI-compatible server (llama-server) may not emit native tool calls: DEV_ROUTE_JSON=1
+        # asks for the JSON object form instead.
+        native = model in NATIVE_TOOLS and not os.environ.get("DEV_ROUTE_JSON")
         prompt = ROUTER_INSTRUCTION
         if not native:
             prompt += ("\nReply with one JSON object with keys name and arguments. arguments is an object with one "
