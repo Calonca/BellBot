@@ -165,6 +165,7 @@ AttemptRecord = {
 | `operator.removeKeeraKey` | – | `{ message }` | Device-owner auth, `KeeraKeyStore.remove` |
 | `operator.saveSpeech` | `{ address, token }` | `{ message }` | Device-owner auth, `HotelSpeechService.save()` |
 | `operator.setWebUI` | `{ on }` | – | Writes the `BellBotWebUI` user default; `false` returns to the native SwiftUI root |
+| `lobby.document` | – | string | Reads the bundled robot-sim HTML for the same-origin lobby frame. |
 | `lobby.call` | `{ fn, args: [] }` | – | Native only: runs `window.bellbot[fn](...args)` in the robot-sim frame when the page cannot reach it directly (`fn` from a fixed allow-list: focusTablet, leaveTablet, pause, resume, face, say, listen, goTo) |
 
 ## Events
@@ -204,17 +205,17 @@ AttemptRecord = {
 
 ## Lobby scene (robot-sim) and indoor wayfinding
 
-The page drives the 3D lobby (`src/robot-sim`, `window.bellbot`) directly in a browser, and through
-`lobby.call` / `lobby.event` on the iPad.
+The page loads the bundled 3D lobby in a same-origin iframe and drives its `window.bellbot` API directly.
+On iPad, `lobby.document` supplies its HTML when the guest first selects Third person view.
 
 - Views: "Robot screen" (`?view=2d`, what the guest sees) and "Third person view" (`?view=3d`, the lobby seen by an observer,
-  with the live screen mapped onto BellBot's screen). The iPad stays on "Robot screen".
-- `lobby.call` functions used by the page: `focusTablet`, `leaveTablet`, `pause`, `resume`, `face`, `listen`, `goTo`,
+  with the live screen mapped onto BellBot's screen). The iPad starts on "Robot screen" and returns there for live face capture.
+- Scene functions used by the page: `focusTablet`, `leaveTablet`, `pause`, `resume`, `face`, `listen`, `goTo`,
   `observe`, `dolly`, `escort`, `followRobot`.
   - `escort(place)`: BellBot walks the waypoint graph to `place`, the guest figure follows a step behind.
   - `followRobot(on)`: the guest figure follows BellBot or stops.
-  - Browser only (needs a same-origin frame): `screenCorners()`, `onFrame(fn)`, `pose()`.
-- `lobby.event` types used by the page:
+  - Same-origin frame methods: `screenCorners()`, `onFrame(fn)`, `pose()`.
+- Scene event types used by the page:
   - `ready`, `openCheckIn`.
   - `pose` `{ x, z, yaw, gx, gz, place, moving }`: about 10 times a second while BellBot moves, then once when it stops.
     `x, z` in metres on the floor; `yaw` in radians (heading `sin(yaw), cos(yaw)`); `gx, gz` the guest.
@@ -225,5 +226,3 @@ The page drives the 3D lobby (`src/robot-sim`, `window.bellbot`) directly in a b
   opens the floor plan with the route instead of the city map. "Take me there" calls `escort`; `pose` events move the arrow;
   `arrived` shows "Here is …" and speaks it with `voice.speak`. "Back to the lobby" calls `goTo('dock')`.
   Without `pose` events (no scene), the map animates the walk on its own.
-- Native gap: the app's `lobby.call` allow-list must include `escort`, `plan`, `followRobot`, `observe` and `dolly`,
-  and `lobby.event` must forward `pose`, `departed` and `arrived` (it forwards every robot-sim message today).

@@ -22,7 +22,8 @@ function emit(type, data) {
 /* ------------------------------------------------------------------ renderer */
 const stage = document.getElementById('stage');
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+// The iPad composites the scene and its foreground canvas at tablet size.
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, window.webkit?.messageHandlers?.bellbotNative ? 1 : 2));
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.1;
 renderer.shadowMap.enabled = true;

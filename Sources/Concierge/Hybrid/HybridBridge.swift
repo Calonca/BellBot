@@ -227,6 +227,9 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         case "operator.setWebUI":
             HybridUISetting.shared.set(args["on"] as? Bool ?? false)
             return nil
+        case "lobby.document":
+            guard let scene = HybridBundle.robotScene else { throw HybridFailure("The bundled lobby is unavailable.") }
+            return try String(contentsOf: scene, encoding: .utf8)
         case "lobby.call": try lobby.call(string(args["fn"]), args["args"] as? [Any] ?? []); return nil
         default:
             throw HybridFailure("Unknown method \(method).")

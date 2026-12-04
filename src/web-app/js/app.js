@@ -47,14 +47,19 @@
   function initialView() {
     const v = new URLSearchParams(location.search).get('view');
     if (v === '2d' || v === '3d') return v;
-    return N.backend === 'native' ? '2d' : '3d';
+    return N.backend === 'native' || REDUCED ? '2d' : '3d';
   }
   const viewBar = document.createElement('div');
   viewBar.className = 'view-toggle';
   document.body.appendChild(viewBar);
+  const sceneStatus = document.createElement('span');
+  sceneStatus.className = 'scene-status';
+  sceneStatus.setAttribute('role', 'status');
+  viewBar.after(sceneStatus);
+  let sceneLoading = false;
   let zoomed = false;
   function renderViewBar() {
-    viewBar.hidden = N.backend === 'native' || REDUCED; // 3D needs the lobby frame on the same origin
+    viewBar.hidden = N.backend === 'native' && !!S.gate.busy; // Keep the live camera preview in screen coordinates.
     viewBar.innerHTML = `<div class="segmented" role="group" aria-label="View">
         <button data-view="2d" class="${(S.pendingView || S.view) === '2d' ? 'on' : ''}" aria-pressed="${(S.pendingView || S.view) === '2d'}" title="What the guest sees on BellBot’s screen">${icon('square')}Robot screen</button>
         <button data-view="3d" class="${(S.pendingView || S.view) === '3d' ? 'on' : ''}" aria-pressed="${(S.pendingView || S.view) === '3d'}" title="The lobby seen by an observer, with BellBot’s live screen">${icon('box')}Third person view</button></div>`;
@@ -69,8 +74,17 @@
   // observer shot, or back in; a still copy of the screen cross-fades so nothing jumps.
   const FLY_MS = +new URLSearchParams(location.search).get('flyMs') || 900; // ?flyMs= slows it down for checks
   let flight = null; // { target, timer }
-  function setView(v) {
-    const animate = S.sceneReady && !REDUCED && tablet;
+  function setView(v, immediate = false) {
+    sceneStatus.textContent = '';
+    S.pendingView = null;
+    if (v === '3d' && !S.sceneReady) {
+      S.pendingView = v;
+      sceneStatus.textContent = 'Opening lobby…';
+      renderViewBar();
+      loadScene();
+      return;
+    }
+    const animate = S.sceneReady && !immediate && !REDUCED && tablet;
     if (flight) { clearTimeout(flight.timer); flight = null; }
     if (S.view === v) {
       S.pendingView = null;
@@ -79,10 +93,16 @@
       renderViewBar();
       return;
     }
-    const url = new URL(location.href);
-    url.searchParams.set('view', v);
-    history.replaceState(null, '', url);
-    if (!animate) { switchView(v); sceneCall(v === '3d' ? 'observe' : 'pause'); return; }
+    if (location.protocol !== 'file:') {
+      const url = new URL(location.href);
+      url.searchParams.set('view', v);
+      history.replaceState(null, '', url);
+    }
+    if (!animate) {
+      switchView(v);
+      applyView();
+      return;
+    }
     if (v === '3d') {
       sceneCall('resume');
       sceneCall('flyTo', 'observer', FLY_MS, true); // starts with the screen fitted to the window, then flies out
@@ -234,9 +254,16 @@
   function onSceneEvent(msg) {
     if (!msg || typeof msg.type !== 'string') return;
     if (msg.type === 'ready') {
+      sceneLoading = false;
+      sceneStatus.textContent = '';
       hookScene();
       S.sceneReady = true;
       scene.classList.add('ready');
+      if (S.pendingView === '3d') {
+        S.pendingView = null;
+        setView('3d');
+        return;
+      }
       applyView();
       render();
     }
@@ -249,23 +276,31 @@
       redrawIndoor();
     }
   }
+  window.addEventListener('message', (e) => {
+    if (e.source === scene.contentWindow && e.data) onSceneEvent(e.data.bellbotScene);
+  });
+  function sceneUnavailable() {
+    sceneLoading = false;
+    S.pendingView = null;
+    switchView('2d');
+    sceneStatus.textContent = 'Lobby unavailable. Tap Third person view to retry.';
+  }
+  scene.addEventListener('load', () => {
+    if (sceneLoading && scene.hasAttribute('srcdoc') && !scene.contentWindow?.bellbot) sceneUnavailable();
+  });
   async function loadScene() {
-    if (REDUCED) return;
-    if (N.backend === 'native') {
-      // The app injects the embed flags into this frame and forwards its events as `lobby.event`.
-      N.on('lobby.event', onSceneEvent);
-      scene.src = '../robot-sim/index.html?embed=1';
-      return;
-    }
-    // Browser: same-origin srcdoc so the page can set the host flags before the scene script runs.
+    if (sceneLoading || S.sceneReady) return;
+    sceneLoading = true;
     try {
-      const html = await (await fetch('../robot-sim/index.html')).text();
+      // srcdoc inherits the host origin, so the scene can project the live tablet every frame.
+      const html = N.backend === 'native'
+        ? await call('lobby.document')
+        : await (await fetch('../robot-sim/index.html')).text();
       const base = new URL('../robot-sim/', location.href).href;
       const head = '<head><base href="' + base + '"><style>#open-tablet,.bubble{display:none!important}#stage{touch-action:none}</style><script>window.bellbotEmbed=true;window.bellbotCheckInHost=true;' +
         'addEventListener("bellbot",function(e){parent.postMessage({bellbotScene:e.detail},"*")});<\/script>';
-      window.addEventListener('message', (e) => { if (e.source === scene.contentWindow && e.data) onSceneEvent(e.data.bellbotScene); });
-      scene.srcdoc = html.replace('<head>', head);
-    } catch (e) { /* the lobby image stays */ }
+      scene.srcdoc = html.replace('<head>', () => head);
+    } catch (e) { sceneUnavailable(); }
   }
 
   function openTablet() {
@@ -1375,7 +1410,7 @@
   }
 
   /* ------------------------------------------------------------ events from the backend */
-  N.on('gate.state', (g) => { S.gate = g; if (S.screen === 'gate') render(); });
+  N.on('gate.state', (g) => { S.gate = g; renderViewBar(); if (S.screen === 'gate') render(); });
   N.on('arrival.state', (a) => { S.arrival = a; if (S.screen === 'gate') render(); });
   N.on('session.opened', (p) => openConcierge(p));
   N.on('voice.state', (v) => { if (S.chat) { Object.assign(S.chat.voice, v); render(); } });
@@ -1461,7 +1496,9 @@
       case 'confirm': return guard(() => call('arrival.confirm'));
       case 'help': S.showingHelp = true; return render();
       case 'closeHelp': S.showingHelp = false; return render();
-      case 'faceBegin': return call('face.begin').catch((e) => { if (errorText(e) !== 'Cancelled.') { S.gate.message = errorText(e); render(); } });
+      case 'faceBegin':
+        if (N.backend === 'native') setView('2d', true);
+        return call('face.begin').catch((e) => { if (errorText(e) !== 'Cancelled.') { S.gate.message = errorText(e); render(); } });
       case 'faceCancel': return call('face.cancel').catch(() => {});
       case 'newArrival': S.reference = ''; S.note = ''; return call('gate.startNewArrival').catch(() => {});
       case 'gateRetry': return call('gate.retry').catch(() => {});
@@ -1586,7 +1623,7 @@
   if (N.backend === 'dev') document.body.insertAdjacentHTML('beforeend', '<div class="dev-badge">Browser · dev backend</div>');
   applyView();
   render();
-  loadScene();
+  if (S.view === '3d' || (N.backend === 'dev' && !REDUCED)) loadScene();
 
   (async () => {
     try { Object.assign(S.info, await call('app.info')); } catch (e) { /* defaults */ }
