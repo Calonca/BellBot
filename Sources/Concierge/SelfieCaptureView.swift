@@ -74,7 +74,7 @@ struct SelfieCaptureView: UIViewControllerRepresentable {
         fileprivate var callbacks: SelfieCaptureView?
         fileprivate var closed = false
         private let session = AVCaptureSession()
-        private let queue = DispatchQueue(label: "BellBot.selfie.camera")
+        private static let cameraQueue = DispatchQueue(label: "BellBot.selfie.camera")
         private let output = AVCapturePhotoOutput()
         private lazy var preview = AVCaptureVideoPreviewLayer(session: session)
         private var rotation: AVCaptureDevice.RotationCoordinator?
@@ -154,7 +154,7 @@ struct SelfieCaptureView: UIViewControllerRepresentable {
 
         private func start() {
             let session = session, output = output
-            queue.async { [self] in
+            Self.cameraQueue.async { [self] in
                 guard let camera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
                     ?? AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front),
                       let input = try? AVCaptureDeviceInput(device: camera) else {
@@ -218,7 +218,7 @@ struct SelfieCaptureView: UIViewControllerRepresentable {
                 shutter.isEnabled = false
                 retake.isEnabled = false
                 prompt.text = "Creating your demo ID…"
-                queue.async {
+                Self.cameraQueue.async {
                     let cardJPEG = try? SelfieSpecimen.render(portraitJPEG: acceptedPhoto)
                     DispatchQueue.main.async {
                         guard !self.closed else { return }
@@ -291,10 +291,11 @@ struct SelfieCaptureView: UIViewControllerRepresentable {
             acceptedPhoto = nil
             review.image = nil
             shutter.isEnabled = false
-            queue.async {
+            // The next selfie session starts on this queue after teardown. The card can display immediately.
+            Self.cameraQueue.async {
                 if session.isRunning { session.stopRunning() }
-                DispatchQueue.main.async { if let callback { deliver(callback) } }
             }
+            if let callback { deliver(callback) }
         }
 
         @objc private func cancelled() { finish { $0.onCancel() } }
