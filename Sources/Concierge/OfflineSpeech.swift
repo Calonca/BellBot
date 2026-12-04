@@ -2,10 +2,10 @@ import AVFoundation
 import Foundation
 
 enum VoiceError: LocalizedError {
-    case unconfigured, configuration, microphone, recording, empty, unavailable(Int), invalidAudio, missingVoice, missingModel, offlineOnly
+    case unconfigured, configuration, microphone, recording, empty, unavailable(Int), invalidAudio, missingVoice(String), missingModel, offlineOnly
     var errorDescription: String? {
         switch self {
-        case .missingVoice: return "No English system voice is installed on this iPad."
+        case .missingVoice(let language): return "No system voice is installed for \(language)."
         case .missingModel: return "The bundled English speech model is missing. Reinstall BellBot."
         case .offlineOnly: return "This session is running in offline-only mode."
         case .unconfigured: return "Voice is unavailable until the hotel sets up its speech service. You can type a message."
@@ -23,12 +23,14 @@ enum OfflineSpeech {
     static let bundledModel = Bundle.main.url(forResource: "ggml-tiny.en-q5_1", withExtension: "bin")
     static let testSentence = "Welcome to the hotel. Your room is ready."
 
-    static func utterance(for text: String) throws -> AVSpeechUtterance {
+    static func utterance(for text: String, locale: String = "en-US") throws -> AVSpeechUtterance {
+        let language = locale.split(separator: "-").first
         let voices = AVSpeechSynthesisVoice.speechVoices().filter {
-            $0.language == "en-US" && $0.identifier.hasPrefix("com.apple.")
+            $0.language.split(separator: "-").first == language && $0.identifier.hasPrefix("com.apple.")
         }
-        guard let voice = voices.first(where: { $0.name == "Samantha" }) ?? voices.first else {
-            throw VoiceError.missingVoice
+        let preferred = voices.filter { $0.language == locale }
+        guard let voice = preferred.first(where: { $0.name == "Samantha" }) ?? preferred.first ?? voices.first else {
+            throw VoiceError.missingVoice(locale)
         }
         let utterance = AVSpeechUtterance(string: text)
         utterance.voice = voice
@@ -74,9 +76,17 @@ private final class RenderedSpeechFile: @unchecked Sendable {
     private var file: AVAudioFile?
     private let url: URL
 
-    init(url: URL, continuation: CheckedContinuation<Void, Error>) {
-        self.url = url
+    init(url: URL) { self.url = url }
+
+    func begin(_ continuation: CheckedContinuation<Void, Error>) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !Task.isCancelled else {
+            continuation.resume(throwing: CancellationError())
+            return false
+        }
         self.continuation = continuation
+        return true
     }
 
     func accept(_ buffer: AVAudioBuffer) {
@@ -86,7 +96,10 @@ private final class RenderedSpeechFile: @unchecked Sendable {
         do {
             guard let pcm = buffer as? AVAudioPCMBuffer else { throw VoiceError.invalidAudio }
             if pcm.frameLength > 0 {
-                if file == nil { file = try AVAudioFile(forWriting: url, settings: pcm.format.settings) }
+                if file == nil {
+                    file = try AVAudioFile(forWriting: url, settings: pcm.format.settings,
+                                           commonFormat: pcm.format.commonFormat, interleaved: pcm.format.isInterleaved)
+                }
                 try file?.write(from: pcm)
             } else {
                 guard file != nil else { throw VoiceError.invalidAudio }
@@ -95,10 +108,10 @@ private final class RenderedSpeechFile: @unchecked Sendable {
         } catch { finish(.failure(error)) }
     }
 
-    func timeout() {
+    func fail(_ error: Error) {
         lock.lock()
         defer { lock.unlock() }
-        finish(.failure(VoiceError.invalidAudio))
+        finish(.failure(error))
     }
 
     private func finish(_ result: Result<Void, Error>) {
@@ -109,17 +122,33 @@ private final class RenderedSpeechFile: @unchecked Sendable {
 }
 
 extension OfflineSpeech {
+    @MainActor static func render(_ utterance: AVSpeechUtterance, to url: URL) async throws {
+        let synthesizer = AVSpeechSynthesizer()
+        let sink = RenderedSpeechFile(url: url)
+        let timeout = Task {
+            try await Task.sleep(nanoseconds: 20_000_000_000)
+            sink.fail(VoiceError.invalidAudio)
+        }
+        defer {
+            timeout.cancel()
+            synthesizer.stopSpeaking(at: .immediate)
+        }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                guard sink.begin(continuation) else { return }
+                synthesizer.write(utterance) { sink.accept($0) }
+            }
+            try Task.checkCancellation()
+        } onCancel: {
+            sink.fail(CancellationError())
+        }
+    }
+
     @MainActor static func check(model: URL? = bundledModel) async throws -> String {
         let utterance = try utterance(for: testSentence)
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".caf")
         defer { try? FileManager.default.removeItem(at: url) }
-        let synthesizer = AVSpeechSynthesizer()
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let sink = RenderedSpeechFile(url: url, continuation: continuation)
-            synthesizer.write(utterance) { sink.accept($0) }
-            DispatchQueue.global().asyncAfter(deadline: .now() + 20) { sink.timeout() }
-        }
-        withExtendedLifetime(synthesizer) {}
+        try await render(utterance, to: url)
         return try await transcribe(url, model: model)
     }
 }

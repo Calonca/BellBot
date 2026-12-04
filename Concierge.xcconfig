@@ -11,3 +11,5 @@ CODE_SIGN_ENTITLEMENTS = Concierge.entitlements
 INFOPLIST_FILE = Concierge-Info.plist
 GENERATE_INFOPLIST_FILE = NO
 LD_RUNPATH_SEARCH_PATHS = $(inherited) @executable_path/Frameworks
+CLANG_CXX_LANGUAGE_STANDARD = c++17
+OTHER_LDFLAGS = $(inherited) -framework CoreML -framework Accelerate -framework Foundation -lc++
