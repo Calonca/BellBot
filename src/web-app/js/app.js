@@ -667,8 +667,8 @@
     const { reservation: room, check, signedID, stagedIDAvailable } = S.arrival;
     const scan = guideAction('Scan my ID', 'scan', room ? 'passportScan' : 'scanToFindBooking', 'scanID');
     const change = guideLink('Use a different booking', 'startOver', 'changeBooking');
-    // a demo guest added in Operator setup (browser): the demo issuer signs an ID in their name
-    const demoID = S.arrival.demoGuest ? guideAction(`Issue a demo ID for ${S.arrival.demoGuest.guestName}`, 'id-card', 'issueDemoID', 'issueDemoID') : '';
+    // a demo guest added in Operator setup (browser) scans the demo ID card the front desk issued them
+    const demoID = S.arrival.demoGuest ? guideAction('Scan your demo ID', 'scan', 'passportScan', 'scanID') : '';
     if (check.state === 'reading') {
       return guidedScreen({ key: 'reading', step: 2, title: 'One moment.', speech: 'One moment while I check your ID against your booking.',
         caption: 'I’m checking your ID against your booking.', body: `<p id="passportProgress" class="guide-working" role="status"><span class="spinner small"></span>${esc(check.progressText || 'Checking on this iPad…')}</p>`,
@@ -699,9 +699,14 @@
         actions: guideAction('Yes, that’s my stay', 'check', 'passportConfirm', 'confirm') + guideLink('That’s not my stay', 'startOver', 'changeBooking') });
     }
     if (room) {
+      if (demoID) {
+        return guidedScreen({ key: 'identify', step: 2, title: 'Scan your demo ID.', speech: 'Please scan the demo ID the front desk gave you.',
+          caption: `Booking ${room.reference} is a demo stay. Scan the demo ID the front desk gave you; BellBot then compares it with your face.`,
+          actions: demoID + change });
+      }
       return guidedScreen({ key: 'identify', step: 2, title: 'Let’s check your ID.', speech: 'I found your booking. Have your ID ready and open the camera.',
         caption: `I found booking ${room.reference}. Show me the photo side of your ID first.`,
-        actions: demoID ? demoID + change : scan + guideLink('Choose a signed ID instead', 'chooseID', 'signedIDImport') });
+        actions: scan + guideLink('Choose a signed ID instead', 'chooseID', 'signedIDImport') });
     }
     if (S.enterReference) {
       return guidedScreen({ key: 'reference', step: 1, title: 'What’s your booking reference?', speech: 'What’s your booking reference? You can find it in your confirmation.',
@@ -1588,13 +1593,14 @@
       const list = s.demoGuests.map((g) => rowEl(`<span class="grow"><span>${esc(g.guestName)}</span> <span class="mono footnote">${esc(g.reference)}</span>
           ${g.demo ? '<span class="demo-tag">Demo</span>' : '<span class="footnote">sample</span>'}${g.enrolled ? ' <span class="footnote">· face enrolled</span>' : ''}
           <br><span class="footnote">${esc(g.room)} · ${g.nights} ${g.nights === 1 ? 'night' : 'nights'}</span></span>
+          ${g.demo ? `<button class="btn-plain" data-act="showDemoID" data-ref="${esc(g.reference)}" ${busy ? 'disabled' : ''}>Demo ID</button>` : ''}
           ${g.demo ? `<button class="btn-danger" data-act="removeDemoGuest" data-ref="${esc(g.reference)}" ${busy ? 'disabled' : ''}>Remove</button>` : ''}`)).join('');
       demo = group('Demo guests', list
         + rowEl(field('givenName', 'First name', 'maxlength="40"') + field('surname', 'Last name', 'maxlength="40"'))
         + rowEl(field('reference', 'Booking code (optional, e.g. BASEL-01)', 'maxlength="16" autocapitalize="characters"') + field('nights', 'Nights', 'inputmode="numeric" maxlength="2" style="max-width:90px"'))
         + rowEl(field('room', 'Room (optional)', 'maxlength="40"') + `<select class="text-input" data-demo="language" id="demoGuest_language" ${busy ? 'disabled' : ''}>${[['en', 'English'], ['de', 'Deutsch'], ['fr', 'Français'], ['it', 'Italiano']].map(([v, l]) => `<option value="${v}" ${f.language === v ? 'selected' : ''}>${l}</option>`).join('')}</select>`)
         + rowEl(`<button class="btn-plain" data-act="addDemoGuest" id="addDemoGuest" ${busy ? 'disabled' : ''}>Add demo guest</button>`),
-        'Demo guests live in this browser only. They check in with their code (or Scan ID), get a demo ID from the demo issuer and enroll their face. Removing one forgets their face enrollment.');
+        'Demo guests live in this browser only. Adding one issues their demo ID (Demo ID: a QR card to print or show on a phone). They check in with their code or by scanning that card, then enroll their face. Removing one voids the ID and forgets their face enrollment.');
     }
     return `<div class="page-head"><button class="btn btn-plain" data-act="closeSetup">Done</button><span class="headline">Operator setup</span><span style="width:44px"></span></div>
       <div class="page-body" data-keep-scroll="setup"><div class="inner">${demo}${issuer}${eightB}${tests}${keera}${speech}${ui}
@@ -1610,6 +1616,20 @@
       if (setup.status.speechAddress) setup.speechAddress = setup.status.speechAddress;
     } catch (e) { setup.status = {}; setup.message = errorText(e); }
     if (S.setup === setup) render();
+  }
+  // The demo ID card the operator hands the guest: printable, or shown on a phone for the robot's camera.
+  async function showDemoID(reference) {
+    try {
+      const c = await call('operator.demoIDCard', { reference });
+      const until = new Date(c.expiresAt).toLocaleDateString('en-CH', { dateStyle: 'medium' });
+      S.dialog = { title: 'Demo ID', message: '', actions: `<div class="demo-id-card" id="demoIDCard">
+          <div class="demo-id-head"><span class="demo-tag">Demo</span><span>${esc(G.hotelName)} · demo issuer</span></div>
+          <div class="demo-id-body">${window.BellBotQR.svg(c.token, 168)}
+            <div><p class="demo-id-name">${esc(c.guestName)}</p><p class="mono">${esc(c.reference)}</p><p class="footnote">Valid until ${esc(until)}</p>
+            <p class="footnote">Not an identity document.</p></div></div></div>
+        <button data-act="printDemoID">Print</button><button data-act="closeDialog">Close</button>` };
+    } catch (e) { S.setup.message = errorText(e); }
+    render();
   }
   async function setupAction(method, args, done) {
     const s = S.setup;
@@ -1827,7 +1847,8 @@
           (r) => { S.setup.demoForm = { language: 'en' }; S.setup.message = `Added demo guest with booking code ${r.reference}.`; });
       }
       case 'removeDemoGuest': return setupAction('operator.removeDemoGuest', { reference: el.dataset.ref });
-      case 'issueDemoID': return runArrival('arrival.issueDemoID');
+      case 'showDemoID': return showDemoID(el.dataset.ref);
+      case 'printDemoID': return window.print();
       case 'issuerKey': return setupAction('operator.chooseIssuerKey', { staged: !!el.dataset.staged }, (r) => { if (r && r.message) S.setup.issuerStatus = r.message; });
       case 'importEightB': S.setup.importError = null; return setupAction('operator.importEightB');
       case 'cancelImport': return call('operator.cancelImport').catch(() => {});

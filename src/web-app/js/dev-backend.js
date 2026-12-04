@@ -131,6 +131,7 @@
     if (ledger && ledger.stay.confirmationCode === ref) fail('End this guest’s session first.');
     store.set('walkins', addedGuests().filter((w) => w.reference !== ref));
     saveRecord(ref, null); // forgets their face enrollment too
+    const ids = demoIDs(); delete ids[ref]; store.set('demoids', ids); // and voids their demo ID
     saveAttempts(ref, null);
     ledgers.delete(ref);
     if (arrival && arrival.reservation && arrival.reservation.reference === ref) resetArrival(true), pushArrival();
@@ -140,14 +141,59 @@
       demo: isDemoGuest(r), enrolled: !!record(r.reference) }));
   }
   // The demo issuer signs an ID for the walk-in's own stay, so the identity check compares the same name.
-  function issueDemoID() {
-    const a = arrival, stay = a.reservation;
-    if (!stay || !isDemoGuest(stay)) fail('A demo ID can only be issued for a demo guest added in Operator setup.');
+  /* Demo IDs: the operator issues one per demo guest in Operator setup (a card with a QR code); the guest scans it
+     at step 2. Signed by the browser's demo issuer: a fixed, public demo secret, so this proves nothing outside
+     the demo, but a typed or edited code does not pass. */
+  const DEMO_ISSUER = 'bellbot-demo-issuer-v1';
+  const b64url = (str) => btoa(String.fromCharCode(...new TextEncoder().encode(str))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const unb64url = (str) => new TextDecoder().decode(Uint8Array.from(atob(str.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0)));
+  async function demoSign(body) {
+    const h = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(DEMO_ISSUER + '.' + body));
+    return Array.from(new Uint8Array(h).slice(0, 8), (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  const demoIDs = () => store.get('demoids', {});
+  async function issueDemoIDFor(stay) {
     const [givenName, ...rest] = stay.guestName.split(' ');
-    a.signedID = { reference: stay.reference, passport: { givenName, surname: rest.join(' '), documentEnding: stay.documentEnding }, expiresAt: Date.now() + 24 * 3600e3 };
-    a.scanned = null;
-    if (a.check.state === 'assessed' && samePassport(a.passport, a.signedID.passport)) return pushArrival();
-    readPassport(a.signedID.passport);
+    const body = b64url(JSON.stringify({ r: stay.reference, g: givenName, s: rest.join(' '), e: stay.documentEnding, x: Date.now() + 7 * 24 * 3600e3 }));
+    const token = 'BELLBOT-DEMOID.' + body + '.' + await demoSign(body);
+    store.set('demoids', { ...demoIDs(), [stay.reference]: token });
+    return token;
+  }
+  async function readDemoID(token) {
+    const [tag, body, sig] = String(token || '').split('.');
+    if (tag !== 'BELLBOT-DEMOID' || !body || sig !== await demoSign(body)) fail('This demo ID is not signed by the hotel’s demo issuer. Ask the front desk.');
+    let c;
+    try { c = JSON.parse(unb64url(body)); } catch (e) { fail('This demo ID could not be read.'); }
+    if (!(c.x > Date.now())) fail('This demo ID has expired. Ask the front desk for a new one.');
+    const stay = lookup(c.r);
+    if (!stay) fail('This demo ID belongs to a stay this hotel no longer has.');
+    return { stay, signedID: { reference: stay.reference, passport: { givenName: c.g, surname: c.s, documentEnding: c.e }, expiresAt: c.x } };
+  }
+  async function demoIDCard(reference) {
+    const stay = lookup(reference);
+    if (!stay || !isDemoGuest(stay)) fail('Only demo guests have demo IDs.');
+    let token = demoIDs()[stay.reference];
+    try { if (token) await readDemoID(token); } catch (e) { token = null; }
+    if (!token) token = await issueDemoIDFor(stay);
+    return { token, guestName: stay.guestName, reference: stay.reference, expiresAt: JSON.parse(unb64url(token.split('.')[1])).x };
+  }
+  // Step 2 for a demo stay, or "Scan ID" with demo IDs issued: the mock camera offers the issued cards.
+  async function scanDemoID() {
+    const a = arrival, issued = Object.entries(demoIDs()).filter(([ref]) => lookup(ref));
+    const key = await chooser('Mock ID camera', 'Hold up the demo ID card the front desk gave you.',
+      issued.map(([ref]) => ['demo:' + ref, `Demo ID · ${lookup(ref).guestName} · ${ref}`]).concat([['specimen', 'Another ID (specimen card)']]));
+    if (!key || a !== arrival) return { status: 'cancelled' };
+    if (key === 'specimen') return null;
+    const { stay, signedID } = await readDemoID(demoIDs()[key.slice(5)]);
+    if (a.reservation && a.reservation.reference !== stay.reference) fail('This demo ID belongs to another booking. Change the booking or ask the front desk.');
+    if (!a.reservation) {
+      if (await returning(stay)) return { status: 'returning' };
+      a.reservation = stay;
+    }
+    a.signedID = signedID;
+    a.scanned = signedID.passport;
+    readPassport(signedID.passport);
+    return { status: 'read' };
   }
   const binding = (r) => ({ guestName: r.guestName, bookingReference: r.reference });
   const passportName = (p) => [p.givenName, p.surname].filter(Boolean).join(' ');
@@ -466,6 +512,10 @@
     const a = arrival;
     const forced = ctl.id !== 'normal' ? ctl.id : null;
     if (pendingChooser) fail('Finish the current capture first.');
+    if (!forced && (isDemoGuest(a.reservation) || (!a.reservation && Object.keys(demoIDs()).some((ref) => lookup(ref))))) {
+      const r = await scanDemoID();
+      if (r) return r;
+    }
     const defaultKey = a.reservation?.reference === 'ML-3176' ? 'noa' : 'alex';
     const key = await captureSpecimen('front', defaultKey, forced);
     if (!key || a !== arrival) return { status: 'cancelled' };
@@ -1259,7 +1309,7 @@
     }
     box.querySelector('#dcBackground').addEventListener('click', () => { emit('app.phase', { phase: 'background' }); voiceStop(); });
     box.querySelector('#dcForget').addEventListener('click', async () => {
-      store.set('records', {}); store.set('attempts', {}); store.set('walkins', []); ledgers.clear();
+      store.set('records', {}); store.set('attempts', {}); store.set('walkins', []); store.set('demoids', {}); ledgers.clear();
       // The durable service keeps its records: forget them for the stay in hand too, explicitly.
       const held = (arrival && arrival.reservation && arrival.reservation.reference) || (gate.checkedInGuest && gate.checkedInGuest.bookingReference) || null;
       if (durableUp() && held) {
@@ -1356,9 +1406,9 @@
     },
     'arrival.startSelfie': () => startSelfie(),
     'operator.demoGuests': () => demoGuestList(),
-    'operator.addDemoGuest': (args) => { const st = addDemoGuest(args || {}); return { reference: st.reference }; },
+    'operator.addDemoGuest': async (args) => { const st = addDemoGuest(args || {}); await issueDemoIDFor(st); return { reference: st.reference }; },
+    'operator.demoIDCard': ({ reference }) => demoIDCard(reference),
     'operator.removeDemoGuest': ({ reference }) => { removeDemoGuest(reference); },
-    'arrival.issueDemoID': () => { issueDemoID(); return { status: 'accepted' }; },
     'arrival.scanID': () => scanID(),
     'arrival.chooseSignedID': async () => {
       if (!arrival.reservation) return { status: 'cancelled' };
