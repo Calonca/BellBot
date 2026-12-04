@@ -76,7 +76,8 @@ LANG_NAMES = {"en": "English", "de": "German", "fr": "French", "it": "Italian"}
 REASONS = ["mrzCheckDigit", "nameMismatch", "dobMismatch", "expired", "docNumberMismatch",
            "bookingMismatch", "sexMismatch", "nationalityMismatch", "mrzVizMismatch", "portraitMismatch"]
 VERDICTS = ["consistent", "needsReview", "inconsistent"]
-KOKORO_VOICES = {"en": ("en-us", "af_heart"), "fr": ("fr-fr", "ff_siwis"), "it": ("it", "if_sara")}
+KOKORO_VOICES = {"en": ("en-us", "af_heart"), "fr": ("fr-fr", "ff_siwis"), "it": ("it", "if_sara"),
+                 "es": ("es", "ef_dora"), "pt": ("pt-br", "pf_dora")}
 
 
 def _today():
@@ -426,7 +427,7 @@ class WhisperSTT:
         dur = max(0.0, (len(wav_bytes) - 44) / 32000)
         fields = [("response_format", "verbose_json"), ("temperature", "0.0"), ("language", lang or "auto")]
         if dur < 24:  # a shorter encoder window for short clips, as in the team's live STT
-            fields.append(("audio_ctx", str(min(1500, max(256, int(dur * 50) + 128)))))
+            fields.append(("audio_ctx", str(min(1500, max(768, int(dur * 50) + 128)))))  # under ~768 whisper loops and misreads the language
         parts = [(f"--{bd}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n"
                   "Content-Type: audio/wav\r\n\r\n").encode() + wav_bytes]
         parts += [f"\r\n--{bd}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}".encode() for k, v in fields]

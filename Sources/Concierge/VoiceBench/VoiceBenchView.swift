@@ -3,7 +3,7 @@ import UIKit
 
 /// Developer screen: download open text-to-speech models, run them on this iPad and compare speed and memory.
 struct VoiceBenchView: View {
-    @StateObject private var downloader = ModelDownloader()
+    @ObservedObject private var downloader = ModelDownloader.shared
     @StateObject private var player = VoiceBenchPlayer()
     @State private var worker = VoiceBenchWorker()
     @State private var selectedID = VoiceModelID.system

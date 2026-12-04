@@ -29,6 +29,7 @@ struct HotelConciergeApp: App {
                 .onChange(of: phase, initial: true) { _, phase in
                     guard phase == .active else { return }
                     DefaultModelDownloads.shared.start()
+                    GuestVoiceDefault.start()
                     KeeraKeyTransfer.startIfRequested()
                 }
         }

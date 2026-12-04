@@ -598,6 +598,7 @@ const GUEST_HEAD_Y = 1.66;
 const NODES = {
   dock: [-.6, -3.1, 0],
   reception: [1.7, -2.7, null],
+  keyDesk: [2.35, -2.75, -Math.PI / 2],   // beside the key-card encoder; the guest stands at KEY_GUEST
   entrance: [-3.3, 2.7, null],
   hall: [0, 1.4, null],
   lounge: [-2.6, -.5, null],
@@ -612,7 +613,7 @@ const NODES = {
   gym: [17.1, 2.5, null],
 };
 const EDGES = [
-  ['dock', 'reception'], ['dock', 'hall'], ['dock', 'bk_mid'], ['reception', 'hall'], ['reception', 'lifts'],
+  ['dock', 'reception'], ['dock', 'hall'], ['dock', 'bk_mid'], ['reception', 'hall'], ['reception', 'lifts'], ['reception', 'keyDesk'],
   ['hall', 'entrance'], ['hall', 'lounge'], ['hall', 'bk_mid'], ['hall', 'lifts'], ['hall', 'corridor'],
   ['lounge', 'entrance'], ['lounge', 'bk_mid'], ['bk_mid', 'breakfast'], ['lifts', 'corridor'],
   ['corridor', 'c210'], ['c210', 'c212'], ['c212', 'room214'], ['room214', 'c215'], ['c215', 'gym'],
@@ -620,7 +621,7 @@ const EDGES = [
 const ALIASES = {
   desk: 'reception', 'front desk': 'reception', lobby: 'hall', door: 'entrance', exit: 'entrance', outside: 'entrance',
   restaurant: 'breakfast', 'breakfast room': 'breakfast', fitness: 'gym', elevator: 'lifts', elevators: 'lifts', lift: 'lifts',
-  seating: 'lounge', home: 'dock', '214': 'room214', 'room 214': 'room214',
+  seating: 'lounge', home: 'dock', keydesk: 'keyDesk', '214': 'room214', 'room 214': 'room214',
 };
 const nodePos = (id) => new V3(NODES[id][0], 0, NODES[id][1]);
 const ADJ = {};
@@ -975,7 +976,7 @@ function segmentDistance(p, a, b) {
   return { d: Math.hypot(a.x + abx * t - p.x, a.z + abz * t - p.z), t };
 }
 function robotSpec() {
-  return { r: ROBOT_PLAN_R, lane: true, discs: guest.visible ? [navDisc(G.pos, G.yaw, G.v * .6)] : [] };
+  return { r: ROBOT_PLAN_R, lane: true, discs: [...(guest.visible ? [navDisc(G.pos, G.yaw, G.v * .6)] : []), ...crowdDiscs(null, BODY_GAP + .05)] };
 }
 /** BellBot's way to a place: the grid plan around furniture and the guest (the waypoint graph if
     the grid has none). */
@@ -1041,7 +1042,7 @@ function updateRobot(dt) {
   R.v += clamp(wantV - R.v, -DEC * dt * 1.5, ACC * dt);
   if (R.v < 0) R.v = 0;
   const nx = R.pos.x + Math.sin(R.yaw) * R.v * dt, nz = R.pos.z + Math.cos(R.yaw) * R.v * dt;
-  if (R.v > 0 && !navFits(R.pos, nx, nz, ROBOT_BODY, guest.visible ? G.pos : null)) { R.v = 0; R.blocked += dt; }
+  if (R.v > 0 && !(navFits(R.pos, nx, nz, ROBOT_BODY, guest.visible ? G.pos : null) && crowdFits(R.pos, nx, nz, BODY_GAP, null))) { R.v = 0; R.blocked += dt; }
   else { R.pos.x = nx; R.pos.z = nz; if (R.v > 0) R.blocked = 0; }
   const lastT = R.trail[R.trail.length - 1];
   if (!lastT || lastT.distanceTo(R.pos) > .05) { R.trail.push(R.pos.clone()); if (R.trail.length > 400) R.trail.shift(); }
@@ -1086,7 +1087,7 @@ function yieldSpot() {
   }
   return best;
 }
-function guestSpec() { return { r: GUEST_PLAN_R, lane: false, discs: [navDisc(R.pos, R.yaw, .2 + R.v * .8)] }; }
+function guestSpec() { return { r: GUEST_PLAN_R, lane: false, discs: [navDisc(R.pos, R.yaw, .2 + R.v * .8), ...crowdDiscs(null, PERSON_GAP + .05)] }; }
 function updateGuest(dt) {
   // make way when BellBot's next metres pass through the guest (it turns back past them, e.g. in
   // the corridor); wait there until it has gone by
@@ -1133,14 +1134,14 @@ function updateGuest(dt) {
     for (const turn of [0, .5, -.5, 1, -1]) {
       const sp = turn ? G.v * .6 : G.v, a = G.yaw + turn;
       const x = G.pos.x + Math.sin(a) * sp * dt, z = G.pos.z + Math.cos(a) * sp * dt;
-      if (navFits(G.pos, x, z, body, R.pos)) { G.pos.x = x; G.pos.z = z; moved = true; break; }
+      if (navFits(G.pos, x, z, body, R.pos) && crowdFits(G.pos, x, z, PERSON_GAP, null)) { G.pos.x = x; G.pos.z = z; moved = true; break; }
     }
     if (!moved) { G.v = 0; G.routeAt = 0; }   // blocked: wait, and plan again
   }
   G.phase += G.v * dt * 5.5;
   const swing = Math.sin(G.phase) * Math.min(1, G.v * 1.2) * .5;
   guest.userData.legs[0].rotation.x = swing; guest.userData.legs[1].rotation.x = -swing;
-  guest.userData.arms[0].rotation.x = -swing * .8; guest.userData.arms[1].rotation.x = swing * .8;
+  guest.userData.arms[0].rotation.x = -swing * .8; guest.userData.arms[1].rotation.x = swing * .8 - (G.reach || 0) * 1.25;
   guest.position.set(G.pos.x, Math.abs(Math.cos(G.phase)) * .025 * Math.min(1, G.v), G.pos.z);
   guest.rotation.y = G.yaw;
   // the robot waits when the escorted guest falls behind
@@ -1148,6 +1149,252 @@ function updateGuest(dt) {
 }
 navBuild(navFootprints());
 if (NAV_DEBUG) navDebugInit();
+
+/* ------------------------------------------------------------------ crowd
+   A few other hotel guests make the lobby busy: they walk between plausible spots, pause, sit in the
+   lounge, and two of them chat by the front windows. They plan on the same grid, with BellBot, the
+   guest and each other as moving discs (planned again about once a second), only step where they
+   fit, keep off the dock and the reception desk front, and make way when BellBot's or the guest's
+   way passes them. They are scenery: escort, recognition and pose events never look at them, and
+   their clothes are muted so the guest stands out. ?crowd=0 starts without them; bellbot.crowd(n). */
+const PERSON_GAP = 2 * GUEST_BODY + .05;           // closest two people come
+const SEATS = [   // seat centre, top height and facing of the armchairs and the sofa built above
+  { x: -3.7, z: .9, y: .52, yaw: -2.4 }, { x: -3.7, z: -2.1, y: .52, yaw: -.7 },
+  { x: -5.3, z: -1.1, y: .48, yaw: Math.PI / 2 }, { x: -5.3, z: -.1, y: .48, yaw: Math.PI / 2 },
+];
+const SPOTS = {
+  entrance: [-3.3, 3.7], hallN: [-.9, 3.7], hallW: [-2.3, 1.9], window: [-4.9, 2.6], lifts1: [4.85, -3.2], lifts2: [4.85, -1.4],
+  breakfast: [-4, -4.15], east: [3.6, -.6], c211: [9, 2.95], c212: [10.5, 2.05], c213: [11.5, 2.95], c215: [14, 2.95],
+};
+// spots the crowd keeps clear: BellBot's dock, the reception spot and the desk front by the encoder and the scanner
+const KEEP_OUT = [[-.6, -3.1], [1.7, -2.7], [1.55, -2.85], [2.35, -2.75], [2.9, -2.85]]; // dock, reception, key tray, keyDesk, scanner
+const KEEP_OUT_DISCS = KEEP_OUT.map(([x, z]) => ({ ax: x, az: z, bx: x, bz: z, hard: .55, soft: .6 }));
+const ROLES = [   // in the order bellbot.crowd(n) adds them
+  { coat: 0x5a6470, pants: 0x2a2d33, hair: 0x6a5a48, skin: 0xc89878, h: 1.04, vmax: .95, spots: ['entrance', 'lifts1', 'lifts2', 'c213', 'c211'], suitcase: true },
+  { coat: 0x7a7266, pants: 0x34302c, hair: 0x9a9590, skin: 0xe0b898, h: .95, vmax: .75, spots: ['breakfast', 'lifts2', 'c212', 'east'], seats: [0, 1] },
+  { coat: 0x4a5a56, pants: 0x262a2c, hair: 0x1a1410, skin: 0x9a6a4c, h: 1.0, chat: [3.0, 4.0] },
+  { coat: 0x6a6276, pants: 0x2c2a30, hair: 0x3a2a20, skin: 0xd8b090, h: .92, chat: [3.7, 3.62] },
+  { coat: 0x84806e, pants: 0x30302a, hair: 0x2a201a, skin: 0xb88868, h: 1.07, vmax: .55, spots: ['hallN', 'hallW', 'window', 'east', 'c215'], phone: true },
+  { coat: 0x56606c, pants: 0x2a2c30, hair: 0xb0a8a0, skin: 0xe8c0a0, h: .97, sofa: 2 },
+];
+const PG = {   // shared geometry (one draw each per person, few triangles)
+  leg: new THREE.CapsuleGeometry(.065, .7, 3, 8), torso: new THREE.CapsuleGeometry(.19, .5, 3, 10), arm: new THREE.CapsuleGeometry(.05, .5, 3, 6),
+  head: new THREE.SphereGeometry(.12, 14, 10), hair: new THREE.SphereGeometry(.125, 14, 6, 0, Math.PI * 2, 0, Math.PI * .55),
+  bag: new THREE.BoxGeometry(.2, .5, .36), handle: new THREE.BoxGeometry(.02, .32, .02), phone: new THREE.BoxGeometry(.06, .012, .11),
+};
+const crowdMat = (c) => new THREE.MeshStandardMaterial({ color: c, roughness: .85 });
+let rngState = 20261204;
+const rnd = () => { rngState = (rngState * 1664525 + 1013904223) >>> 0; return rngState / 4294967296; };
+function makePerson(role) {
+  const g = new THREE.Group(); g.scale.setScalar(role.h); scene.add(g); navSkip.add(g);
+  const coat = crowdMat(role.coat), pants = crowdMat(role.pants), skin = crowdMat(role.skin), hair = crowdMat(role.hair);
+  const legs = [], arms = [];
+  for (const s of [-1, 1]) {
+    const hip = new THREE.Group(); hip.position.set(s * .1, .86, 0); g.add(hip);
+    const leg = new THREE.Mesh(PG.leg, pants); leg.position.y = -.42; hip.add(leg); legs.push(hip);
+    const sh = new THREE.Group(); sh.position.set(s * .25, 1.45, 0); g.add(sh);
+    const arm = new THREE.Mesh(PG.arm, coat); arm.position.y = -.3; sh.add(arm); arms.push(sh);
+  }
+  const torso = new THREE.Mesh(PG.torso, coat); torso.position.y = 1.2; torso.scale.z = .7; torso.castShadow = true; g.add(torso);
+  const head = new THREE.Mesh(PG.head, skin); head.position.y = 1.66; g.add(head);
+  const hr = new THREE.Mesh(PG.hair, hair); hr.position.set(0, 1.675, -.01); hr.rotation.x = -.25; g.add(hr);
+  if (role.suitcase) {   // pulled along on the left
+    const bag = new THREE.Group(); bag.position.set(-.36, 0, -.12); g.add(bag);
+    const b = new THREE.Mesh(PG.bag, crowdMat(0x30343a)); b.position.y = .27; bag.add(b);
+    const hd = new THREE.Mesh(PG.handle, M.steel); hd.position.set(0, .66, -.1); bag.add(hd);
+  }
+  if (role.phone) { const ph = new THREE.Mesh(PG.phone, M.dark); ph.position.set(0, -.58, .06); arms[1].add(ph); }
+  return {
+    role, g, legs, arms, on: false, pos: new V3(), yaw: 0, v: 0, phase: rnd() * 6, state: 'pause', t: rnd() * 4,
+    target: null, seat: -1, sit: 0, from: new V3(), route: [], routeGoal: null, routeAt: 0, yieldTo: null, spot: null,
+  };
+}
+const crowd = ROLES.map(makePerson);
+function personHome(p) {
+  const r = p.role;
+  p.v = 0; p.route = []; p.routeGoal = null; p.yieldTo = null; p.target = null; p.sit = 0;
+  if (r.sofa !== undefined || r.seats) {
+    const s = SEATS[r.sofa !== undefined ? r.sofa : r.seats[0]];
+    p.seat = SEATS.indexOf(s); p.state = 'seated'; p.sit = 1; p.t = r.sofa !== undefined ? 1e9 : 4 + rnd() * 6;
+    p.pos.set(s.x, 0, s.z); p.yaw = s.yaw;
+  } else if (r.chat) { p.state = 'chat'; p.pos.set(r.chat[0], 0, r.chat[1]); }
+  else { const s = SPOTS[r.spots[0]]; p.spot = r.spots[0]; p.pos.set(s[0], 0, s[1]); p.state = 'pause'; p.t = 1 + rnd() * 3; }
+}
+function setCrowd(n) {
+  n = clamp(Math.round(+n || 0), 0, crowd.length);
+  crowd.forEach((p, i) => {
+    const on = i < n;
+    if (on && !p.on) personHome(p);
+    p.on = on; p.g.visible = on;
+  });
+  // the chatting pair faces each other
+  const [a, b] = [crowd[2], crowd[3]];
+  a.yaw = Math.atan2(b.pos.x - a.pos.x, b.pos.z - a.pos.z); b.yaw = a.yaw + Math.PI;
+  return n;
+}
+/** Moving discs of the crowd for someone's plan (not `except`). */
+function crowdDiscs(except, hard) {
+  const out = [];
+  for (const p of crowd) if (p.on && p !== except) out.push({ ax: p.pos.x, az: p.pos.z, bx: p.pos.x + Math.sin(p.yaw) * p.v * .5, bz: p.pos.z + Math.cos(p.yaw) * p.v * .5, hard, soft: .4 });
+  return out;
+}
+/** Does a step from p to (x, z) keep `gap` from everyone in the crowd (but `except`)? Stepping away is fine. */
+function crowdFits(p, x, z, gap, except) {
+  for (const q of crowd) {
+    if (!q.on || q === except) continue;
+    const d1 = Math.hypot(x - q.pos.x, z - q.pos.z);
+    if (d1 < gap && d1 < Math.hypot(p.x - q.pos.x, p.z - q.pos.z)) return false;
+  }
+  return true;
+}
+// BellBot's next 3 m and the guest's walk, as polylines
+function crowdWays() {
+  const ways = [], cut = (start, pts) => {
+    const w = [start]; let L = 0;
+    for (const b of pts) { L += w[w.length - 1].distanceTo(b); w.push(b); if (L > 3) break; }
+    if (w.length > 1) ways.push(w);
+  };
+  if (R.path.length) cut(R.pos, R.path);
+  if (guest.visible && G.route.length) cut(G.pos, G.route);
+  return ways;
+}
+function wayDist(pos, ways) {
+  let d = 9;
+  for (const w of ways) for (let i = 1; i < w.length; i++) d = Math.min(d, segmentDistance(pos, w[i - 1], w[i]).d);
+  return d;
+}
+function crowdYieldSpot(p, ways) {
+  let best = null, bs = 1e9;
+  const q = new V3();
+  for (let r = .2; r <= 1.8; r += .2) for (let a = 0; a < 12; a++) {
+    q.set(p.pos.x + Math.cos(a * Math.PI / 6) * r, 0, p.pos.z + Math.sin(a * Math.PI / 6) * r);
+    if (navClearance(q.x, q.z) < GUEST_PLAN_R) continue;
+    let crowded = false;
+    for (const o of crowd) if (o.on && o !== p && o.pos.distanceTo(q) < PERSON_GAP + .2) crowded = true;
+    if (crowded) continue;
+    const s = r - 2 * Math.min(wayDist(q, ways), 1);
+    if (s < bs) { bs = s; best = q.clone(); }
+  }
+  return best;
+}
+function pickTarget(p) {
+  const r = p.role, taken = (x, z) => crowd.some((o) => o.on && o !== p && ((o.target && Math.hypot(o.target.x - x, o.target.z - z) < 1) || Math.hypot(o.pos.x - x, o.pos.z - z) < 1));
+  if (r.seats && p.spot !== 'seat' && rnd() < .4) {
+    const free = r.seats.filter((i) => !crowd.some((o) => o.on && o !== p && o.seat === i));
+    if (free.length) {
+      const i = free[Math.floor(rnd() * free.length)], s = SEATS[i];
+      p.seat = i; p.spot = 'seat';
+      return new V3(s.x + Math.sin(s.yaw) * .62, 0, s.z + Math.cos(s.yaw) * .62);
+    }
+  }
+  const opts = r.spots.filter((k) => k !== p.spot && !taken(SPOTS[k][0], SPOTS[k][1]));
+  if (!opts.length) return null;
+  const k = opts[Math.floor(rnd() * opts.length)];
+  p.spot = k; p.seat = -1;
+  return new V3(SPOTS[k][0] + (rnd() - .5) * .3, 0, SPOTS[k][1] + (rnd() - .5) * .3);
+}
+const crowdFrustum = new THREE.Frustum(), crowdM = new THREE.Matrix4(), crowdSphere = new THREE.Sphere(new V3(), 1.1);
+function updateCrowd(dt) {
+  if (!crowd.some((p) => p.on)) return;
+  crowdFrustum.setFromProjectionMatrix(crowdM.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
+  const ways = crowdWays();
+  for (const p of crowd) if (p.on) updatePerson(p, dt, ways);
+}
+function updatePerson(p, dt, ways) {
+  const r = p.role;
+  let goal = null, stopAt = .1, wantV = 0;
+  // sitting down and standing up are scripted (the seat is furniture)
+  if (p.state === 'sit' || p.state === 'stand') {
+    p.sit = clamp(p.sit + (p.state === 'sit' ? dt : -dt) / .8, 0, 1);
+    const s = SEATS[p.seat], front = new V3(s.x + Math.sin(s.yaw) * .62, 0, s.z + Math.cos(s.yaw) * .62);
+    p.pos.copy(front).lerp(new V3(s.x, 0, s.z), p.sit);
+    p.yaw += wrapAngle(s.yaw - p.yaw) * damp(8, dt);
+    if (p.state === 'sit' && p.sit >= 1) { p.state = 'seated'; p.t = 6 + rnd() * 8; }
+    if (p.state === 'stand' && p.sit <= 0) { p.state = 'pause'; p.t = .5 + rnd(); p.seat = -1; }
+  } else if (p.state === 'seated') {
+    p.t -= dt;
+    // stand up only when nobody passes close by and the spot in front of the seat is free
+    const s = SEATS[p.seat], fx = s.x + Math.sin(s.yaw) * .62, fz = s.z + Math.cos(s.yaw) * .62;
+    if (p.t <= 0 && wayDist(p.pos, ways) > 1.5 && Math.hypot(fx - R.pos.x, fz - R.pos.z) > BODY_GAP + .2 &&
+      (!guest.visible || Math.hypot(fx - G.pos.x, fz - G.pos.z) > PERSON_GAP + .2) &&
+      !crowd.some((o) => o.on && o !== p && Math.hypot(fx - o.pos.x, fz - o.pos.z) < PERSON_GAP + .2)) p.state = 'stand';
+  } else {
+    // make way for BellBot and the guest; wait until they have gone by
+    const near = wayDist(p.pos, ways);
+    if (p.yieldTo) {
+      const behind = !R.path.length || Math.sin(R.yaw) * (p.pos.x - R.pos.x) + Math.cos(R.yaw) * (p.pos.z - R.pos.z) < 0;
+      if (near > BODY_GAP + .3 && behind) p.yieldTo = null;
+    } else if (ways.length && near < BODY_GAP + .2 && (p.pos.distanceTo(R.pos) < 4 || p.pos.distanceTo(G.pos) < 4)) {
+      p.yieldTo = crowdYieldSpot(p, ways); p.routeGoal = null;
+    }
+    if (p.yieldTo) goal = p.yieldTo;
+    else if (p.state === 'chat') {
+      const home = new V3(r.chat[0], 0, r.chat[1]);
+      if (p.pos.distanceTo(home) > .15) goal = home;
+    } else if (p.state === 'walk') goal = p.target;
+    else if (p.state === 'pause') {
+      p.t -= dt;
+      if (p.t <= 0) { p.target = pickTarget(p); if (p.target) { p.state = 'walk'; goal = p.target; p.routeGoal = null; } else p.t = 1 + rnd() * 2; }
+    }
+  }
+  if (goal) {
+    if (!p.routeGoal || p.routeGoal.distanceTo(goal) > .25 || simTime > p.routeAt) {
+      p.routeAt = simTime + .9 + rnd() * .3; p.routeGoal = goal.clone();
+      const discs = [navDisc(R.pos, R.yaw, .2 + R.v * .8), ...crowdDiscs(p, PERSON_GAP + .05), ...KEEP_OUT_DISCS];
+      if (guest.visible) discs.push({ ax: G.pos.x, az: G.pos.z, bx: G.pos.x + Math.sin(G.yaw) * G.v * .5, bz: G.pos.z + Math.cos(G.yaw) * G.v * .5, hard: PERSON_GAP + .05, soft: .4 });
+      p.route = navPlan(p.pos, goal, { r: GUEST_PLAN_R, lane: false, discs }) || [];
+    }
+    while (p.route.length > 1 && p.pos.distanceTo(p.route[0]) < .2) p.route.shift();
+    if (p.pos.distanceTo(goal) <= stopAt) {
+      p.route = [];
+      if (goal === p.target && !p.yieldTo) {
+        p.target = null;
+        if (p.spot === 'seat') { p.state = 'sit'; p.sit = 0; }
+        else { p.state = 'pause'; p.t = (r.phone ? 5 : 2) + rnd() * 5; }
+      }
+    } else if (p.route.length) {
+      const tgt = p.route[0], err = wrapAngle(Math.atan2(tgt.x - p.pos.x, tgt.z - p.pos.z) - p.yaw);
+      p.yaw = wrapAngle(p.yaw + clamp(err * 6, -3, 3) * dt);
+      let rem = p.pos.distanceTo(tgt);
+      for (let i = 1; i < p.route.length; i++) rem += p.route[i - 1].distanceTo(p.route[i]);
+      wantV = Math.min(r.vmax || .8, Math.sqrt(2 * 1.2 * Math.max(0, rem - stopAt)) + .06) * Math.max(0, Math.cos(err));
+    }
+  } else if (p.state === 'chat') {
+    const o = crowd[crowd.indexOf(p) === 2 ? 3 : 2];
+    if (o.on) p.yaw += wrapAngle(Math.atan2(o.pos.x - p.pos.x, o.pos.z - p.pos.z) - p.yaw) * damp(4, dt);
+  } else if (p.yieldTo && R.path.length) p.yaw += wrapAngle(Math.atan2(R.pos.x - p.pos.x, R.pos.z - p.pos.z) - p.yaw) * damp(4, dt);
+  if (p.state !== 'sit' && p.state !== 'stand' && p.state !== 'seated') {
+    p.v += (wantV - p.v) * damp(5, dt);
+    if (p.v > .001) {
+      let moved = false;
+      for (const turn of [0, .5, -.5, 1, -1]) {
+        const sp = turn ? p.v * .6 : p.v, a = p.yaw + turn;
+        const x = p.pos.x + Math.sin(a) * sp * dt, z = p.pos.z + Math.cos(a) * sp * dt;
+        if (navFits(p.pos, x, z, GUEST_BODY, R.pos) && (!guest.visible || navFitsGap(p.pos, x, z, G.pos, PERSON_GAP)) && crowdFits(p.pos, x, z, PERSON_GAP, p)) {
+          p.pos.x = x; p.pos.z = z; moved = true; break;
+        }
+      }
+      if (!moved) { p.v = 0; p.routeAt = 0; }
+    }
+  } else p.v = 0;
+  // pose, only when on screen
+  p.g.position.set(p.pos.x, 0, p.pos.z); p.g.rotation.y = p.yaw;
+  crowdSphere.center.set(p.pos.x, .9, p.pos.z);
+  if (!crowdFrustum.intersectsSphere(crowdSphere)) return;
+  p.phase += p.v * dt * 5.5;
+  const swing = Math.sin(p.phase) * Math.min(1, p.v * 1.2) * .5, sit = p.sit;
+  const seatY = p.seat >= 0 ? SEATS[p.seat].y : .5;
+  p.g.position.y = sit ? -sit * (.86 * r.h - seatY) : Math.abs(Math.cos(p.phase)) * .02 * Math.min(1, p.v);
+  p.legs[0].rotation.x = swing - 1.05 * sit; p.legs[1].rotation.x = -swing - 1.05 * sit;
+  const talk = p.state === 'chat' && !p.yieldTo ? Math.sin(simTime * 2.2 + p.phase) * .25 : 0;
+  p.arms[0].rotation.x = -swing * .8 - .35 * sit + (r.suitcase ? .35 : 0) - Math.max(0, talk);
+  p.arms[1].rotation.x = r.phone ? -1.25 : swing * .8 - .35 * sit + Math.min(0, talk);
+}
+function navFitsGap(p, x, z, o, gap) {
+  const d1 = Math.hypot(x - o.x, z - o.z);
+  return !(d1 < gap && d1 < Math.hypot(p.x - o.x, p.z - o.z));
+}
+setCrowd(params.get('crowd') === '0' ? 0 : crowd.length);
 
 /* ------------------------------------------------------------------ face drawing (from the pitch, 2/3 scale canvas) */
 function drawFace(t) {
@@ -1450,6 +1697,41 @@ async function escortTo(place) {
   G.follow = false; G.lookRobot = true;
   if (ok) { lookAtGuest(); shotTalk(1.2, .35, 4.0); }
   return ok;
+}
+/* Key walk: BellBot leads the guest to the encoder; the guest stands at the tray, BellBot beside them.
+   The camera follows both, frames guest + encoder at the desk, and the guest reaches for the card. */
+const KEY_GUEST = new V3(1.55, 0, -2.82);
+async function keyEscort() {
+  const token = ++keyWalkToken;
+  leaveTablet();
+  if (!guest.visible || G.pos.distanceTo(R.pos) > 2.5) setGuest(R.pos.x + Math.sin(R.yaw) * .9, R.pos.z + Math.cos(R.yaw) * .9, R.yaw + Math.PI);
+  G.path = []; G.follow = true; G.lookRobot = false; R.lookGuest = false; cam.hold = null; cam.userUntil = 0;
+  shot(.35, .5, 4.2);   // a chase shot from the lobby side: the lobby camera keeps BellBot and the guest in frame
+  const ok = await robotGoTo('keyDesk');
+  if (token !== keyWalkToken) return false;
+  // the guest steps up to the tray, facing the desk
+  cam.hold = new V3(1.8, 1.0, -3.1); shot(-.45, .55, 2.5);   // over the guest's shoulder: guest, tray and BellBot
+  await guestWalk([KEY_GUEST]);
+  if (token !== keyWalkToken) return false;
+  G.lookRobot = false; G.yaw = Math.PI; lookAtGuest();
+  while (encoder.job && !encoder.job.done && token === keyWalkToken) await new Promise((r) => setTimeout(r, 100));
+  if (token !== keyWalkToken) return false;
+  // reach for the card, take it, turn back to BellBot
+  await animate(REDUCED ? 1 : 700, (k) => { G.reach = k; });
+  collectKey();
+  await animate(REDUCED ? 1 : 600, (k) => { G.reach = 1 - k; });
+  G.reach = 0; G.lookRobot = true;
+  shotTalk(1.1, .35, 3.4); cam.hold = null;
+  emit('keyCollected', {});
+  return ok;
+}
+let keyWalkToken = 0;
+function animate(ms, fn) {
+  const t0 = performance.now();
+  return new Promise((res) => {
+    const step = () => { const k = Math.min(1, (performance.now() - t0) / ms); fn(k); if (k < 1) setTimeout(step, 30); else res(); };
+    step();
+  });
 }
 const screenCorner = new V3(), toCamera = new V3();
 function screenCorners() {
@@ -1779,6 +2061,7 @@ function frame() {
 
   updateRobot(dt);
   updateGuest(dt);
+  updateCrowd(dt);
   navDebugDraw();
 
   // screen tilt: toward the guest's head when engaged, else a resting angle
@@ -1908,6 +2191,10 @@ window.bellbot = {
   lookAtGuest: () => lookAtGuest(),
   /** Show or hide the guest figure (the app may prefer only the robot). */
   showGuest: (on) => { guest.visible = on !== false; },
+  /** Other hotel guests walking and sitting around the lobby: `n` of them (0 to 6; ?crowd=0 starts with none). Returns the count. */
+  crowd: (n) => setCrowd(n),
+  /** Where the crowd is: [{ x, z, seated }] (seated: on a chair or the sofa). */
+  crowdPoses: () => crowd.filter((p) => p.on).map((p) => ({ x: p.pos.x, z: p.pos.z, seated: p.sit > 0 })),
   runDemo: (name, arg) => runDemo(name, arg),
   stopDemo: () => stopDemo(),
   /** Pause or resume rendering (the page also pauses itself when hidden). */
@@ -1927,6 +2214,9 @@ window.bellbot = {
   screenCorners: () => screenCorners(),
   /** Lead the guest to a place (escort). Resolves true on arrival. Emits `pose` while moving, then `arrived`. */
   escort: (place) => escortTo(place),
+  /** Key walk: lead the guest to the key-card encoder (guest at the tray, BellBot beside them); once the card is in
+      the tray the guest takes it. Emits `arrived` { place: 'keyDesk' } for BellBot, then `keyCollected`. */
+  keyEscort: () => keyEscort(),
   /** The path BellBot would drive to `place` now (around the guest), as [[x, z], ...] from its position. */
   plan: (place) => { const id = resolvePlace(place); return id ? [R.pos, ...planPath(id)].map((p) => [p.x, p.z]) : null; },
   /** Distance (m) from a floor point to the nearest furniture or wall footprint, capped at 1.2 (for checks). */

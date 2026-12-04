@@ -28,6 +28,19 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
     private var blankSince: TimeInterval?
     private var noImage = false
 
+    /// Name every face in the debug preview (set while the page shows the camera debug panel).
+    var labelsFaces = false {
+        didSet { if !labelsFaces { preview.labels = [:] } }
+    }
+    private let labeler = FaceLabeler()
+    private var labeling = false
+    private var lastLabelTime: TimeInterval = -.infinity
+    private var knownFaces = [(guest: DemoGuestBinding, embedding: [Double])]()
+    /// The enrolled guest the face model last saw at the kiosk, and how many reads in a row agreed.
+    private var appearance: DemoGuestBinding?
+    private var appearanceStreak = 0
+    private var knownFacesLoadedAt: TimeInterval = -.infinity
+
     private var departureArmed = false
     private var emptySince: TimeInterval?
     private var lastEmptyCheck: TimeInterval?
@@ -76,6 +89,8 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
         capture?.delegate = nil
         capture?.pause()
         capture = nil
+        preview.labels = [:]
+        lastLabelTime = -.infinity
         preview.clear()
         resetImageEvidence()
         interrupted = false
@@ -110,6 +125,8 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
     private func resetFace() {
         faceID = nil
         reported = nil
+        appearance = nil
+        appearanceStreak = 0
         resetSamples()
     }
 
@@ -252,6 +269,7 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
             resetImageEvidence()
             onFrameState("live", faces.count)
             setDepartureArmed(true)
+            labelFaces(frame, faces)
         }
         guard faces.count == 1, let face = faces.first else {
             resetFace()
@@ -289,7 +307,9 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
         samples.append(sample)
         guard samples.count == 12 else { return }
         do {
-            let decision = try classify()
+            var decision = try classify()
+            // Depth from across the lobby is strict; the face model already recognised this guest.
+            if decision == .unknown, let appearance { decision = .returning(appearance) }
             samples.removeAll()
             // Require two consecutive agreeing windows, including when no stay is enrolled.
             guard let decision, decision == pending else {
@@ -306,6 +326,80 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
             closeCamera()
             onStatus("unavailable")
         }
+    }
+
+    // MARK: Debug labels
+
+    /// About every 0.6 s, embeds each tracked face and names the closest enrolled guest, as the browser does:
+    /// "Name · 0.83" at or above the portrait threshold, otherwise "Unknown (closest Name · 0.41)".
+    private func labelFaces(_ frame: ARFrame, _ faces: [ARFaceAnchor]) {
+        guard !labeling, frame.timestamp - lastLabelTime >= 0.6, let token = runID,
+              let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                .first(where: { $0.activationState == .foregroundActive }),
+              scene.interfaceOrientation != .unknown else { return }
+        lastLabelTime = frame.timestamp
+        if frame.timestamp - knownFacesLoadedAt > 5 {
+            knownFaces = SignedStayStore.knownFaces()
+            knownFacesLoadedAt = frame.timestamp
+        }
+        let interface = scene.interfaceOrientation
+        let size = scene.coordinateSpace.bounds.size
+        let display = frame.displayTransform(for: interface, viewportSize: size)
+        let x = display.a * display.d - display.b * display.c < 0 ? -display.a : display.a
+        let orientation: CGImagePropertyOrientation = abs(x) > abs(display.b)
+            ? (x > 0 ? .up : .down) : (display.b > 0 ? .right : .left)
+        // Each anchor's center in the unrotated buffer (top-left normalized), as ScanPreviewFeed.projection does.
+        let centers = faces.map { face -> CGPoint in
+            let p = face.transform.columns.3
+            let s = frame.camera.projectPoint(SIMD3(p.x, p.y, p.z), orientation: interface, viewportSize: size)
+            return CGPoint(x: s.x / size.width, y: s.y / size.height).applying(display.inverted())
+        }
+        let ids = faces.map(\.identifier)
+        let known = knownFaces
+        let pixels = frame.capturedImage
+        let labeler = labeler
+        labeling = true
+        Task { [weak self] in
+            let vectors = await labeler.embeddings(pixels, orientation: orientation, centers: centers)
+            guard let self else { return }
+            self.labeling = false
+            guard self.runID == token, !self.interrupted else { return }
+            if self.labelsFaces {
+                var labels = [UUID: String]()
+                for (id, vector) in zip(ids, vectors) { labels[id] = Self.label(vector, known: known) }
+                self.preview.labels = labels
+            }
+            if vectors.count == 1, let vector = vectors[0] { self.noteAppearance(vector, known: known) }
+        }
+    }
+
+    private static func closest(_ vector: [Double], known: [(guest: DemoGuestBinding, embedding: [Double])])
+        -> (guest: DemoGuestBinding, score: Double)? {
+        known.map { ($0.guest, zip($0.embedding, vector).reduce(0.0) { $0 + $1.0 * $1.1 }) }.max { $0.1 < $1.1 }
+    }
+
+    private static func label(_ vector: [Double]?, known: [(guest: DemoGuestBinding, embedding: [Double])]) -> String {
+        guard let vector else { return "Face not clear" }
+        guard let best = closest(vector, known: known) else { return "Unknown" }
+        let name = best.guest.guestName, score = String(format: "%.2f", best.score)
+        return best.score >= PortraitFaceMatcher.Result.threshold ? "\(name) · \(score)" : "Unknown (closest \(name) · \(score))"
+    }
+
+    /// Two agreeing reads of one face name a returning guest, so the page offers their stay instead of check-in.
+    /// Opening the stay still needs the live TrueDepth verification.
+    private func noteAppearance(_ vector: [Double], known: [(guest: DemoGuestBinding, embedding: [Double])]) {
+        guard let best = Self.closest(vector, known: known), best.score >= PortraitFaceMatcher.Result.threshold else {
+            appearance = nil
+            appearanceStreak = 0
+            return
+        }
+        appearanceStreak = appearance == best.guest ? appearanceStreak + 1 : 1
+        appearance = best.guest
+        guard appearanceStreak >= 2, reported != .returning(best.guest),
+              (try? SignedStayStore.attempts(for: best.guest).blocked) == false else { return }
+        reported = .returning(best.guest)
+        pending = nil
+        onDecision(best.guest)
     }
 
     private func classify() throws -> Decision? {
@@ -345,5 +439,18 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
         guard capture === session else { return }
         closeCamera()
         onStatus("unavailable")
+    }
+}
+
+/// Runs the face model off the main thread, one frame at a time, and keeps it loaded between frames.
+private actor FaceLabeler {
+    private var matcher: PortraitFaceMatcher?
+
+    func embeddings(_ pixels: CVPixelBuffer, orientation: CGImagePropertyOrientation, centers: [CGPoint]) -> [[Double]?] {
+        if matcher == nil { matcher = try? PortraitFaceMatcher() }
+        guard let matcher,
+              let vectors = try? matcher.embeddings(livePixelBuffer: pixels, orientation: orientation, rawCenters: centers)
+        else { return centers.map { _ in nil } }
+        return vectors
     }
 }

@@ -441,7 +441,13 @@ class DevHandler(twin.Handler):
             return self._json({"ok": False, "error": "Enter a request."}, 400)
         if not t.secrets.available:
             return self._json({"ok": False, "error": "Enter a valid Keera API key."}, 503)
-        msgs = [{"role": "system", "content": ANSWER_SYSTEM}]
+        system = ANSWER_SYSTEM
+        lang = re.sub(r"[^a-z]", "", str(req.get("lang") or ""))[:3]
+        names = {"en": "English", "de": "German", "fr": "French", "it": "Italian", "es": "Spanish", "pt": "Portuguese"}
+        if lang in names:
+            # Whisper heard the guest in this language: answer in it, even if the words came out mixed.
+            system += "\nThe guest speaks " + names[lang] + ": answer in " + names[lang] + "."
+        msgs = [{"role": "system", "content": system}]
         for h in (req.get("history") or [])[-6:]:
             if isinstance(h, dict) and isinstance(h.get("text"), str) and h["text"].strip():
                 msgs.append({"role": "user" if h.get("guest") else "assistant", "content": h["text"][:600]})

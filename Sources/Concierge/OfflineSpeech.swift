@@ -29,7 +29,9 @@ enum OfflineSpeech {
             $0.language.split(separator: "-").first == language && $0.identifier.hasPrefix("com.apple.")
         }
         let preferred = voices.filter { $0.language == locale }
-        guard let voice = preferred.first(where: { $0.name == "Samantha" }) ?? preferred.first ?? voices.first else {
+        // A premium or enhanced voice (Settings › Accessibility › Spoken Content) beats compact Samantha.
+        let natural = preferred.filter { $0.quality != .default }.max { $0.quality.rawValue < $1.quality.rawValue }
+        guard let voice = natural ?? preferred.first(where: { $0.name == "Samantha" }) ?? preferred.first ?? voices.first else {
             throw VoiceError.missingVoice(locale)
         }
         let utterance = AVSpeechUtterance(string: text)

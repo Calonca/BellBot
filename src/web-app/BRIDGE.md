@@ -121,7 +121,7 @@ AttemptRecord = {
 
 | Method | Args | Result | Native implementation (reuse) |
 |---|---|---|---|
-| `app.info` | – | `{ backend, localOnly, forcedOffline, version, openTablet? }` | Bundle version; `BELLBOT_FORCE_OFFLINE`. `openTablet: true` opens the tablet at start (dev: `?tablet=1`). |
+| `app.info` | – | `{ backend, localOnly, forcedOffline, version, openTablet?, visitorChat? }` | Bundle version; `BELLBOT_FORCE_OFFLINE`. `openTablet: true` opens the tablet at start (dev: `?tablet=1`). `visitorChat: true` shows the Ask BellBot mic on the face screen (dev: true; native: not yet, see `session.openVisitor`). |
 | `gate.load` | – | `GateState` | `DepthScanner.load()` |
 | `gate.startNewArrival` | – | – | `DepthScanner.startNewArrival()`; also resets the arrival state |
 | `gate.retry` | – | – | `DepthScanner.load()` |
@@ -154,6 +154,7 @@ AttemptRecord = {
 | `arrival.startOver` | – | – | `startOver()`: also clears the reservation |
 | `arrival.confirm` | – | – | `session.confirm(passport)` → `DepthScanner.confirmCheckIn(binding, id: signedID, mode: .enrolledGuest)` |
 | `session.openSample` | – | – | Open Alex Morgan’s ML-2048 chat in a fresh local-only sample stay and emit `session.opened`. |
+| `session.openVisitor` | – | – | Opens a chat for a visitor with no booking: emits `session.opened` with `{ snapshot: null, guest: null, visitor: true, localOnly, sampleChat: false }`. No stay, no ledger, no key: the page answers stay, ride, key and checkout requests with "check in first" and a Check in button, and never calls `stay.*` or `keys.issue`. `concierge.*` and `voice.*` work as for a guest; `session.end` closes it. Rejects "End this guest’s session first." while a stay is open. Dev: implemented. Native: TODO. `route`/`classify` guard on `store != nil` and the visit flags (`kioskWatcher.setDepartureArmed`, the inactive-phase `endSession`) key on `store`; add a `visitorOpen` flag beside `store`, accept it in those guards, clear it in `endSession`, then answer `visitorChat: true` in `app.info`. Until then the page hides the mic (and also hides it on `Unknown method`). |
 | `session.end` | – | – | Stop voice and scanning, reset arrival, and drop the open stay. Discard the temporary ledger for a sample chat or selfie stay. |
 | `stay.snapshot` | – | `Snapshot` | `ReservationStore.snapshot` |
 | `stay.propose` | `{ kind: "checkout", date }` \| `{ kind: "car", pickup, destination }` \| `{ kind: "cancelCar" }` | `{ id, title, detail }` | `proposeCheckout` / `proposeCar` / `proposeCarCancellation`; keep the proposal by `id`. Reject with `ReservationError` text. `date` is noon UTC of the chosen Zurich day. |
@@ -185,7 +186,7 @@ AttemptRecord = {
 | `operator.saveSpeech` | `{ address, token }` | `{ message }` | Device-owner auth, `HotelSpeechService.save()` |
 | `operator.setWebUI` | `{ on }` | – | Writes the `BellBotWebUI` user default; `false` returns to the native SwiftUI root |
 | `lobby.document` | – | string | Reads the bundled robot-sim HTML for the same-origin lobby frame. |
-| `lobby.call` | `{ fn, args: [] }` | – | Native only: runs `window.bellbot[fn](...args)` in the robot-sim frame when the page cannot reach it directly (`fn` from a fixed allow-list: focusTablet, leaveTablet, pause, resume, face, say, listen, goTo; TODO: add printKey, collectKey) |
+| `lobby.call` | `{ fn, args: [] }` | – | Native only: runs `window.bellbot[fn](...args)` in the robot-sim frame when the page cannot reach it directly (`fn` from a fixed allow-list: focusTablet, leaveTablet, pause, resume, face, say, listen, goTo; TODO: add printKey, collectKey, keyEscort) |
 
 ## Events
 
@@ -193,7 +194,7 @@ AttemptRecord = {
 |---|---|---|
 | `gate.state` | `GateState` | Any change of the scanner state (coalesce to one per run loop) |
 | `arrival.state` | `ArrivalState` | Any change of reservation, assessment or signed ID |
-| `session.opened` | `{ snapshot: Snapshot, guest: { guestName, bookingReference }, localOnly, sampleChat, demoGuest? }` | A verified stay, selfie stay or Alex Morgan sample chat opened. Browser: sample chat shows a "Chatting as Alex Morgan" dev pill, a demo guest (`demoGuest: true`) a "Demo guest · name" pill; and returns to the lobby when locked. |
+| `session.opened` | `{ snapshot: Snapshot, guest: { guestName, bookingReference }, localOnly, sampleChat, demoGuest? }`, or for a visitor `{ snapshot: null, guest: null, visitor: true, localOnly, sampleChat: false }` | A verified stay, selfie stay or Alex Morgan sample chat opened. Browser: sample chat shows a "Chatting as Alex Morgan" dev pill, a demo guest (`demoGuest: true`) a "Demo guest · name" pill; and returns to the lobby when locked. |
 | `voice.state` | `VoiceStatus` | Voice state changes |
 | `concierge.delta` | `{ text }` | While `concierge.answer` streams: the answer so far |
 | `voice.partial` | `{ text }` | While recording: the words heard so far (replaces the previous partial) |
@@ -241,7 +242,9 @@ On iPad, `lobby.document` supplies its HTML when the guest first selects Third p
 - Views: "Robot screen" (`?view=2d`, what the guest sees) and "Third person view" (`?view=3d`, the lobby seen by an observer,
   with the live screen mapped onto BellBot's screen). The iPad starts on "Robot screen" and returns there for live face capture.
 - Scene functions used by the page: `focusTablet`, `leaveTablet`, `pause`, `resume`, `face`, `listen`, `goTo`,
-  `observe`, `dolly`, `escort`, `followRobot`, `printKey`, `collectKey`.
+  `observe`, `dolly`, `escort`, `followRobot`, `printKey`, `collectKey`, `keyEscort`.
+  - `keyEscort()`: BellBot leads the guest to `keyDesk` (beside the encoder); the guest steps up to the tray, takes the
+    card once printed (`collectKey`) and BellBot stays there. Emits `arrived` `{ place: 'keyDesk' }`, then `keyCollected`.
   - `printKey({ room })`: the key-card encoder on the reception desk writes a card (LED blinks, a blank card goes in,
     writing glow and progress, the card comes out into the tray). In Third person view the camera frames the desk meanwhile,
     then returns. Emits `keyPrinting` `{ room }`, then `keyPrinted` `{ room }`; resolves `true` when done.
