@@ -101,7 +101,7 @@ actor VoiceBenchWorker {
     static let guestVoice = VoiceBenchWorker()
 
     private static var installedGuestModel: VoiceModelSpec? {
-        [VoiceModelCatalog.kokoroInt8, VoiceModelCatalog.kokoroFP32].first { spec in
+        [VoiceModelCatalog.guestDefault, VoiceModelCatalog.kokoroInt8, VoiceModelCatalog.kokoroFP32].first { spec in
             spec.isAvailable && spec.files.allSatisfy { VoiceBenchStorage.isComplete($0, for: spec.id) }
         }
     }
@@ -111,13 +111,19 @@ actor VoiceBenchWorker {
     func synthesizeGuestReply(_ text: String) throws -> SynthesisOutput? {
         try Task.checkCancellation()
         guard let spec = Self.installedGuestModel,
-              let voice = spec.voices.first(where: { $0.key == "3" && $0.languages.contains(.en) }) else {
+              let voice = spec.voices.first(where: { $0.key == VoiceModelCatalog.guestDefaultVoiceKey && $0.languages.contains(.en) }) else {
             unload()
             return nil
         }
         if loaded != spec.id { _ = try load(spec, compute: .cpu) }
         try Task.checkCancellation()
         return try engine?.synthesize(text: text, language: .en, voice: voice)
+    }
+
+    /// Loads the installed guest voice now, so BellBot's first spoken line does not wait for it.
+    func warmGuestVoice() {
+        guard let spec = Self.installedGuestModel, loaded != spec.id else { return }
+        _ = try? load(spec, compute: .cpu)
     }
 
     func load(_ spec: VoiceModelSpec, compute: VoiceCompute) throws -> LoadReport {
