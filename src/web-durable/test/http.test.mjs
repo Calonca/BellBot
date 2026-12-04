@@ -30,7 +30,7 @@ test('status and a call end to end', async (t) => {
   const status = await fetch(running.url + '/durable/status').then((r) => r.json());
   assert.equal(status.available, true);
   assert.equal(status.piDurable, '1.8.0');
-  assert.deepEqual(status.owns, ['attempts', 'stay']);
+  assert.deepEqual(status.owns, ['attempts', 'stay', 'turns']);
   assert.ok(status.store.endsWith('state.sqlite'));
 
   const args = { reference: 'ML-2048', requestId: 'http-1', result: 'noMatch' };

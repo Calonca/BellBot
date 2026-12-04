@@ -24,7 +24,9 @@ export const PI_DURABLE_VERSION = createRequire(import.meta.url)('@earendil-work
 export const MAX_STRIKES = 3;      // three quality failures send the guest to the desk
 export const MAX_HISTORY = 100;    // entries kept per stay, oldest dropped first
 export const MAX_REQUESTS = 200;   // request ids remembered for exactly-once
-export const OWNS = ['attempts', 'stay'];
+export const MAX_TURNS = 400;      // turn-journal entries read back per stay
+export const MAX_TRANSCRIPT = 8000; // characters kept of one guest phrase
+export const OWNS = ['attempts', 'stay', 'turns'];
 
 /* Texts mirror IdentityAttempts.guestText and ReservationError in the Swift app (BRIDGE.md).
    The browser renders attempts through src/web-app/js/attempts.js, the declared source of
@@ -78,14 +80,46 @@ const RequestDoc = defineDocFamily({
 
 const IndexDoc = defineDoc({
   kind: 'bellbot.index',
-  version: 1,
+  version: 2,
   scope: 'session',
-  initial: () => ({ stays: [], requests: [], conversations: {} }),
+  initial: () => ({ stays: [], requests: [], conversations: {}, turns: {}, openTurns: {} }),
+  // v1 knew nothing about turns; the two maps are additive, so nothing else moves.
+  migrate: (value) => ({ stays: [], requests: [], conversations: {}, turns: {}, openTurns: {}, ...value }),
   checkpointWhen: () => false,
 });
 
 /** One line of a stay's history. Append-only: this kind is only ever appended. */
 const LedgerEntry = defineEntry('bellbot.ledger');
+
+/* The OPEN turn: the only mutable part of a conversation turn. Once the endpoint confirms the
+   phrase, turn.commit appends an immutable entry and this record is never written again. */
+const TurnDoc = defineDocFamily({
+  kind: 'bellbot.turn',
+  version: 1,
+  scope: 'session',
+  family: true,
+  initial: (seed) => ({
+    turnId: String(seed.turnId),
+    requestId: String(seed.turnId),
+    stayReference: String(seed.stayReference),
+    startedAtMs: Number(seed.startedAtMs),
+    startedAt: String(seed.startedAt),
+    state: 'open',
+    transcript: null,
+    endedAtMs: null,
+    endedAt: null,
+    offsets: null,
+    resumes: 0,
+    backchannels: 0,
+    spokenClauses: 0,
+    interruptedReason: null,
+  }),
+  checkpointWhen: () => false,
+});
+
+/** One line of a stay's turn journal: turn.committed, reply.spoken, reply.truncated,
+    turn.interrupted. Its own conversation, so turn ids never enter the request journal. */
+const TurnEntry = defineEntry('bellbot.turns');
 
 /* ------------------------------------------------------------------ helpers */
 
@@ -168,6 +202,73 @@ function requireReference(args) {
   return ref;
 }
 
+/* Turn arguments are read by name, and offsets only accept the named ones: a level meter or a
+   partial transcript sent alongside them is dropped, never stored. A turn names its stay
+   `stayReference`, because the turn id, not the stay, is the identity of the call. */
+function requireStayReference(args) {
+  return requireReference({ reference: args.stayReference }).toString();
+}
+function requireTurnId(args) {
+  const id = args.turnId;
+  if (typeof id !== 'string' || id.length === 0 || id.length > 200) {
+    throw new BridgeError('turnId must be a string of 1..200 characters.');
+  }
+  return id;
+}
+
+function requireMs(value, name) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) throw new BridgeError(name + ' must be a number of milliseconds.');
+  return Math.round(value);
+}
+
+function requireTranscript(value) {
+  if (typeof value !== 'string') throw new BridgeError('A transcript is required to commit a turn.');
+  const text = value.trim();
+  if (!text || text.length > MAX_TRANSCRIPT) throw new BridgeError('A transcript of 1..' + MAX_TRANSCRIPT + ' characters is required.');
+  return text;
+}
+
+function requireReplyText(value) {
+  if (typeof value !== 'string') throw new BridgeError('The reply text is required.');
+  const text = value.trim();
+  if (!text || text.length > MAX_TRANSCRIPT) throw new BridgeError('A reply of 1..' + MAX_TRANSCRIPT + ' characters is required.');
+  return text;
+}
+
+function requireClauses(value, text) {
+  if (value === undefined || value === null) return [text];
+  if (!Array.isArray(value) || value.length === 0) throw new BridgeError('clauses must be a non-empty array of strings.');
+  const clauses = value.map((c) => String(c));
+  if (clauses.some((c) => !c || c.length > MAX_TRANSCRIPT)) throw new BridgeError('Every clause must be a string of 1..' + MAX_TRANSCRIPT + ' characters.');
+  return clauses;
+}
+
+function requireClauseIndex(value) {
+  if (!Number.isInteger(value) || value < 0) throw new BridgeError('clauseIndex must be a non-negative integer.');
+  return value;
+}
+
+const TURN_OFFSETS = ['endOfSpeechMs', 'finalTranscriptMs', 'commitMs', 'firstAudioMs', 'lastAudioMs'];
+
+/** Times are millisecond offsets from the turn start; nothing else may ride along. */
+function requireOffsets(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'object' || Array.isArray(value)) throw new BridgeError('offsets must be an object of millisecond offsets.');
+  const offsets = {};
+  for (const [key, ms] of Object.entries(value)) {
+    if (!TURN_OFFSETS.includes(key)) throw new BridgeError('offsets.' + key + ' is not a turn offset; only ' + TURN_OFFSETS.join(', ') + ' are durable.');
+    if (typeof ms !== 'number' || !Number.isFinite(ms)) throw new BridgeError('offsets.' + key + ' must be a number of milliseconds.');
+    offsets[key] = Math.round(ms);
+  }
+  return offsets;
+}
+
+/** The wall clock a journal entry was written at, and how far into the turn that was. */
+const stamped = (entry, startedAtMs) => {
+  const at = nowIso();
+  return { ...entry, at, atMs: Math.round(Date.parse(at) - startedAtMs) };
+};
+
 /* ------------------------------------------------------------------ the store */
 
 export class DurableStore {
@@ -200,6 +301,21 @@ export class DurableStore {
     return plain(page.items.map((item) => ({ id: item.id, ...item.data }))).reverse();
   }
 
+  /** The append-only turn journal, oldest first: its own conversation, its own dedupe. */
+  async readTurnJournal(reference) {
+    const index = await this.#index();
+    const conversationId = index.turns[String(reference)];
+    if (!conversationId) return [];
+    const page = await this.#session.commit(async (tx) => tx.scanEntries({ conversationId }, MAX_TURNS), this.#ctx);
+    return plain(page.items.map((item) => ({ id: item.id, ...item.data }))).reverse();
+  }
+
+  /** What the crash-recovery reader folds a stay's turns into: committed and interrupted
+      turns only, in journal order. A turn that never committed is not history. */
+  async turnHistory(reference) {
+    return foldTurns(await this.readTurnJournal(reference));
+  }
+
   /* -------------------------------------------------------- reads (never mutate) */
 
   async #attempts(ref) {
@@ -212,6 +328,10 @@ export class DurableStore {
 
   async #stay(ref) {
     return this.#session.snapshot(StayDoc, ref, this.#ctx);
+  }
+
+  async #turn(turnId) {
+    return this.#session.snapshot(TurnDoc, turnId, this.#ctx);
   }
 
   /* -------------------------------------------------------- the journal */
@@ -264,6 +384,66 @@ export class DurableStore {
     }
     const appended = await tx.appendEntry(LedgerEntry, conversationId, { data: { ...entry, at: entry.at || nowIso() } });
     return { record, appended, conversationId };
+  }
+
+  /* -------------------------------------------------------- the turn journal */
+
+  /** One turn conversation per stay, created on the first committed turn. */
+  async #turnConversation(tx, index, ref) {
+    let conversationId = index.turns[ref];
+    if (!conversationId) {
+      const conversation = await tx.createConversation({ ownership: { kind: 'ownerless' } });
+      conversationId = conversation.id;
+      index.turns = { ...index.turns, [ref]: conversationId };
+    }
+    return conversationId;
+  }
+
+  async #appendTurn(tx, index, ref, entry) {
+    const conversationId = await this.#turnConversation(tx, index, ref);
+    const appended = await tx.appendEntry(TurnEntry, conversationId, { data: stamped(entry, entry.startedAtMs) });
+    return { appended, conversationId };
+  }
+
+  /** The turns of one stay, newest first, as the journal holds them. */
+  async #turnEntries(tx, index, ref) {
+    const conversationId = index.turns[ref];
+    if (!conversationId) return [];
+    const page = await tx.scanEntries({ conversationId }, MAX_TURNS);
+    return page.items.map((item) => ({ id: item.id, ...item.data }));
+  }
+
+  /**
+   * Close an open turn that will never be committed. It becomes history only if something was
+   * actually heard (a final transcript or a spoken clause); otherwise the record is dropped, so
+   * a resume that never reached an endpoint leaves no trace. The index slot is always freed.
+   */
+  async #closeOpenTurn(tx, index, ref, turnId, reason) {
+    const seed = { turnId, stayReference: ref, startedAtMs: Date.now(), startedAt: nowIso() };
+    const doc = await tx.doc(TurnDoc, turnId, seed);
+    if (index.openTurns[ref] === turnId) {
+      const open = { ...index.openTurns };
+      delete open[ref];
+      index.openTurns = open;
+    }
+    if (doc.state !== 'open') return null;
+    const heard = doc.transcript !== null || doc.spokenClauses > 0;
+    if (!heard) {
+      await tx.retireDoc(TurnDoc, turnId);
+      return { turnId, stayReference: ref, dropped: true };
+    }
+    const { appended } = await this.#appendTurn(tx, index, ref, {
+      type: 'turn.interrupted',
+      turnId,
+      requestId: turnId,
+      stayReference: ref,
+      reason,
+      transcript: doc.transcript,
+      startedAtMs: doc.startedAtMs,
+    });
+    doc.state = 'interrupted';
+    doc.interruptedReason = reason;
+    return { turnId, stayReference: ref, reason, entryId: appended.id };
   }
 
   /** One guest at a time, as the twin: an explicit new arrival retires the other stays' records. */
@@ -430,6 +610,217 @@ export class DurableStore {
         });
       }
 
+      /* ------------------------------------------------------------ turns
+         One exchange = one guest turn plus the robot's reply, committed once the 400 ms endpoint
+         confirms the phrase. The turn id is minted by the page when speech starts, carried here
+         as the request id, and kept across a resume: a resume is the same turn, not a second one.
+         A barge-in mints a new id. None of this touches bellbot.request, whose 200 ids belong to
+         proposals and scans; a turn is deduped by its own record and its own journal. */
+
+      /* voice.start: open the turn. Speech that returns inside the resume window comes back with
+         the same id, and this is then a counter on the open record, never a new journal line. */
+      case 'turn.start': {
+        const turnId = requireTurnId(args);
+        const ref = requireStayReference(args);
+        const startedAtMs = requireMs(args.startedAtMs, 'startedAtMs');
+        const transcript = args.transcript === undefined || args.transcript === null ? null : requireTranscript(args.transcript);
+        return this.#session.commit(async (tx) => {
+          const index = await tx.doc(IndexDoc);
+          const open = { ...(index.openTurns || {}) };
+          let superseded = null;
+          if (open[ref] && open[ref] !== turnId) {
+            // A new id while one turn is still open cannot be a resume: the older one is dead.
+            superseded = await this.#closeOpenTurn(tx, index, ref, open[ref], 'superseded');
+          }
+          const doc = await tx.doc(TurnDoc, turnId, { turnId, stayReference: ref, startedAtMs, startedAt: new Date(startedAtMs).toISOString() });
+          const resumed = doc.state !== 'open' || open[ref] === turnId;
+          if (doc.state === 'open') {
+            if (resumed) doc.resumes = doc.resumes + 1;
+            if (transcript !== null) doc.transcript = transcript; // a resume that already heard the phrase
+            index.openTurns = { ...(index.openTurns || {}), [ref]: turnId };
+          }
+          return { ...turnView(doc), resumed, superseded };
+        }, this.#ctx);
+      }
+
+      /* voice.endpoint: the phrase is confirmed. One immutable entry, one record flip; a replay
+         of the same turn id answers with the first result and writes nothing. */
+      case 'turn.commit': {
+        const turnId = requireTurnId(args);
+        const known = await this.#turn(turnId);
+        if (!known) throw new BridgeError('This turn was never started.');
+        if (known.state === 'interrupted') throw new BridgeError('This turn was closed when the service restarted. Start a new turn.');
+        const ref = String(known.stayReference);
+        return this.#session.commit(async (tx) => {
+          const index = await tx.doc(IndexDoc);
+          const entries = await this.#turnEntries(tx, index, ref);
+          const existing = entries.find((e) => e.type === 'turn.committed' && e.turnId === turnId);
+          if (existing) {
+            // The turn id is the identity, not the payload: a replay answers the first commit.
+            return { turnId, committed: true, replayed: true, transcript: existing.transcript, endedAtMs: existing.endedAtMs, offsets: existing.offsets, entryId: existing.id };
+          }
+          const transcript = requireTranscript(args.transcript);
+          const endedAtMs = requireMs(args.endedAtMs, 'endedAtMs');
+          const offsets = requireOffsets(args.offsets);
+          const doc = await tx.doc(TurnDoc, turnId, { turnId, stayReference: ref, startedAtMs: endedAtMs, startedAt: new Date(endedAtMs).toISOString() });
+          const startedAtMs = doc.startedAtMs;
+          const at = nowIso();
+          const timed = {
+            ...(offsets || {}),
+            endOfSpeechMs: Math.round(endedAtMs - startedAtMs),
+            commitMs: Math.round(Date.parse(at) - startedAtMs),
+          };
+          const { appended } = await this.#appendTurn(tx, index, ref, {
+            type: 'turn.committed',
+            turnId,
+            requestId: turnId,
+            stayReference: ref,
+            transcript,
+            startedAtMs,
+            startedAt: doc.startedAt,
+            endedAtMs,
+            endedAt: new Date(endedAtMs).toISOString(),
+            offsets: timed,
+          });
+          doc.state = 'committed';
+          doc.transcript = transcript;
+          doc.endedAtMs = endedAtMs;
+          doc.endedAt = new Date(endedAtMs).toISOString();
+          doc.offsets = timed;
+          const open = { ...(index.openTurns || {}) };
+          if (open[ref] === turnId) { delete open[ref]; index.openTurns = open; }
+          return { turnId, committed: true, replayed: false, transcript, endedAtMs, offsets: timed, entryId: appended.id };
+        }, this.#ctx);
+      }
+
+      /* voice.speak: the reply, whole and clause by clause, so a cut is exact. The full text is
+         kept even when playback is cut: the truncation says how much was heard. */
+      case 'reply.spoken': {
+        const turnId = requireTurnId(args);
+        const text = requireReplyText(args.text);
+        const clauses = requireClauses(args.clauses, text);
+        const known = await this.#turn(turnId);
+        if (!known) throw new BridgeError('This turn was never started.');
+        const ref = String(known.stayReference);
+        return this.#session.commit(async (tx) => {
+          const index = await tx.doc(IndexDoc);
+          const entries = await this.#turnEntries(tx, index, ref);
+          const existing = entries.find((e) => e.type === 'reply.spoken' && e.turnId === turnId);
+          if (existing) return { turnId, spoken: true, replayed: true, text: existing.text, clauses: existing.clauses, entryId: existing.id };
+          const doc = await tx.doc(TurnDoc, turnId, { turnId, stayReference: ref, startedAtMs: Date.now(), startedAt: nowIso() });
+          if (doc.state === 'open') doc.spokenClauses = doc.spokenClauses + 1;
+          const { appended } = await this.#appendTurn(tx, index, ref, {
+            type: 'reply.spoken',
+            turnId,
+            requestId: turnId,
+            stayReference: ref,
+            text,
+            clauses,
+            startedAtMs: doc.startedAtMs,
+          });
+          return { turnId, spoken: true, replayed: false, text, clauses, entryId: appended.id };
+        }, this.#ctx);
+      }
+
+      /* voice.stop mid-reply: the cut is exact because speech is already clause by clause.
+         Cancelling audio never cancels the committed write: this only appends. */
+      case 'turn.truncateReply': {
+        const turnId = requireTurnId(args);
+        const clauseIndex = requireClauseIndex(args.clauseIndex);
+        const playedMs = requireMs(args.playedMs, 'playedMs');
+        const known = await this.#turn(turnId);
+        if (!known) throw new BridgeError('This turn was never started.');
+        const ref = String(known.stayReference);
+        return this.#session.commit(async (tx) => {
+          const index = await tx.doc(IndexDoc);
+          const entries = await this.#turnEntries(tx, index, ref);
+          const committed = entries.find((e) => e.type === 'turn.committed' && e.turnId === turnId);
+          if (!committed) throw new BridgeError('This turn was not committed, so no reply of it was spoken.');
+          const spoken = entries.find((e) => e.type === 'reply.spoken' && e.turnId === turnId);
+          if (!spoken) throw new BridgeError('No reply was recorded for this turn.');
+          const existing = entries.find((e) => e.type === 'reply.truncated' && e.turnId === turnId);
+          if (existing) return { turnId, truncated: true, replayed: true, clauseIndex: existing.clauseIndex, playedMs: existing.playedMs, entryId: existing.id };
+          if (clauseIndex >= spoken.clauses.length) throw new BridgeError('clauseIndex is past the end of the reply.');
+          const startedAtMs = Number.isFinite(committed.startedAtMs) ? committed.startedAtMs : Date.now();
+          const { appended } = await this.#appendTurn(tx, index, ref, {
+            type: 'reply.truncated',
+            turnId,
+            requestId: turnId,
+            stayReference: ref,
+            clauseIndex,
+            playedMs,
+            clausesHeard: spoken.clauses.slice(0, clauseIndex + 1),
+            startedAtMs,
+          });
+          return { turnId, truncated: true, replayed: false, clauseIndex, playedMs, entryId: appended.id };
+        }, this.#ctx);
+      }
+
+      /* A turn that will never commit: an operator cancel, or the restart recovery below. */
+      case 'turn.interrupt': {
+        const turnId = requireTurnId(args);
+        const reason = args.reason === undefined ? 'interrupted' : String(args.reason).slice(0, 100);
+        const known = await this.#turn(turnId);
+        if (!known) throw new BridgeError('This turn was never started.');
+        const ref = String(known.stayReference);
+        return this.#session.commit(async (tx) => {
+          const index = await tx.doc(IndexDoc);
+          const doc = await tx.doc(TurnDoc, turnId, { turnId, stayReference: ref, startedAtMs: Date.now(), startedAt: nowIso() });
+          if (doc.state === 'committed') return { turnId, interrupted: false, committed: true, reason: null };
+          if (doc.state === 'interrupted') return { turnId, interrupted: true, replayed: true, reason: doc.interruptedReason };
+          const closed = await this.#closeOpenTurn(tx, index, ref, turnId, reason);
+          return { turnId, interrupted: true, replayed: false, reason, dropped: !!closed?.dropped, entryId: closed?.entryId ?? null };
+        }, this.#ctx);
+      }
+
+      /* A backchannel is not a turn: a counter on the open record at most, never an entry. */
+      case 'turn.backchannel': {
+        const turnId = requireTurnId(args);
+        const known = await this.#turn(turnId);
+        if (!known || known.state !== 'open') return { turnId, counted: false, backchannels: known ? known.backchannels : 0 };
+        return this.#session.commit(async (tx) => {
+          const doc = await tx.doc(TurnDoc, turnId, { turnId, stayReference: known.stayReference, startedAtMs: known.startedAtMs, startedAt: known.startedAt });
+          if (doc.state !== 'open') return { turnId, counted: false, backchannels: doc.backchannels };
+          doc.backchannels = doc.backchannels + 1;
+          return { turnId, counted: true, backchannels: doc.backchannels };
+        }, this.#ctx);
+      }
+
+      /* The crash-recovery reader's read: which turns are open right now. Never writes. */
+      case 'turn.status': {
+        const only = args.reference === undefined || args.reference === null ? null : requireStayReference(args);
+        const index = await this.#index();
+        const open = [];
+        for (const [ref, turnId] of Object.entries(index.openTurns || {})) {
+          if (only && ref !== only) continue;
+          const doc = await this.#turn(turnId);
+          if (doc && doc.state === 'open') open.push({ ...turnView(doc), hasTranscript: doc.transcript !== null });
+        }
+        return { loaded: true, open, turns: Object.keys(index.turns || {}).length };
+      }
+
+      /* Startup: every turn still open belongs to a process that is gone. One that heard something
+         is closed with turn.interrupted { reason: "restart" }; one that heard nothing is dropped. */
+      case 'turn.recover': {
+        return this.#session.commit(async (tx) => {
+          const index = await tx.doc(IndexDoc);
+          const closed = [];
+          const dropped = [];
+          for (const [ref, turnId] of Object.entries({ ...(index.openTurns || {}) })) {
+            const result = await this.#closeOpenTurn(tx, index, ref, turnId, 'restart');
+            if (!result) continue;
+            (result.dropped ? dropped : closed).push(result);
+          }
+          return { recovered: true, closed, dropped };
+        }, this.#ctx);
+      }
+
+      /* The folded history the crash-recovery reader and the demo's own playback read. */
+      case 'turn.history': {
+        const ref = requireReference(args);
+        return { reference: ref, turns: await this.turnHistory(ref) };
+      }
+
       default:
         throw new BridgeError(`Unknown method ${method}.`);
     }
@@ -459,6 +850,83 @@ export class DurableStore {
 }
 
 /* ------------------------------------------------------------------ pure helpers */
+
+/** The open-turn record on the wire: the declared fields, detached by call(). */
+function turnView(doc) {
+  return {
+    turnId: doc.turnId,
+    requestId: doc.requestId,
+    stayReference: doc.stayReference,
+    state: doc.state,
+    startedAtMs: doc.startedAtMs,
+    startedAt: doc.startedAt,
+    transcript: doc.transcript,
+    endedAtMs: doc.endedAtMs,
+    endedAt: doc.endedAt,
+    offsets: doc.offsets,
+    resumes: doc.resumes,
+    backchannels: doc.backchannels,
+    spokenClauses: doc.spokenClauses,
+    interruptedReason: doc.interruptedReason,
+  };
+}
+
+/**
+ * Fold a stay's turn journal into the conversation history. Only committed turns and turns that
+ * were closed while something had been heard are history; a resumed read that never reached an
+ * endpoint is not. The reply keeps its full text, and what the guest actually heard is the clause
+ * prefix up to the truncation, which is how the next request's context is built.
+ */
+function foldTurns(entries) {
+  const turns = [];
+  const byId = new Map();
+  for (const entry of entries) {
+    let turn = byId.get(entry.turnId);
+    if (!turn) {
+      turn = {
+        turnId: entry.turnId,
+        requestId: entry.turnId,
+        stayReference: entry.stayReference ?? null,
+        committed: false,
+        transcript: null,
+        startedAtMs: null,
+        startedAt: null,
+        endedAtMs: null,
+        endedAt: null,
+        offsets: null,
+        reply: null,
+        truncated: null,
+        interrupted: null,
+        journal: [],
+      };
+      byId.set(entry.turnId, turn);
+      turns.push(turn);
+    }
+    turn.journal.push(entry.type);
+    if (entry.type === 'turn.committed') {
+      turn.committed = true;
+      turn.transcript = entry.transcript;
+      turn.stayReference = entry.stayReference ?? turn.stayReference;
+      turn.startedAtMs = entry.startedAtMs;
+      turn.startedAt = entry.startedAt;
+      turn.endedAtMs = entry.endedAtMs;
+      turn.endedAt = entry.endedAt;
+      turn.offsets = entry.offsets ?? null;
+    } else if (entry.type === 'reply.spoken') {
+      turn.reply = { text: entry.text, clauses: entry.clauses, clausesHeard: entry.clauses, heard: entry.text };
+    } else if (entry.type === 'reply.truncated') {
+      turn.truncated = { clauseIndex: entry.clauseIndex, playedMs: entry.playedMs };
+      if (turn.reply) {
+        turn.reply.clausesHeard = entry.clausesHeard ?? turn.reply.clauses.slice(0, entry.clauseIndex + 1);
+        turn.reply.heard = turn.reply.clausesHeard.join(' ');
+      }
+    } else if (entry.type === 'turn.interrupted') {
+      turn.interrupted = { reason: entry.reason };
+      if (entry.transcript !== null && entry.transcript !== undefined) turn.transcript = entry.transcript;
+    }
+  }
+  return turns.filter((turn) => turn.committed || turn.interrupted);
+}
 
 function snapshotOf(record) {
   const { stay, car } = record;
