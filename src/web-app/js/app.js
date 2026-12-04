@@ -502,10 +502,26 @@
     const token = ++c.token;
     render();
     try {
+      // Apertus writes a free answer (streamed) while it also picks an action; open questions get the answer.
+      const answer = call('concierge.answer', { text, history }).catch((e) => ({ error: e }));
       const action = await call('concierge.route', { text, history, model: S.models && S.models.selected });
       if (token !== c.token) return;
-      respond(action);
-      if (readAloud) play(c.lines[c.lines.length - 1].text);
+      if (action.kind === 'clarify' && !(await Promise.race([answer, Promise.resolve(null)]))?.error) {
+        const ln = line(false, '');
+        c.lines.push(ln);
+        c.streamLine = ln;
+        if (readAloud) call('concierge.speakAnswer').catch(() => {});
+        render();
+        const res = await answer;
+        c.streamLine = null;
+        if (token !== c.token) return;
+        ln.text = res.error || !res.text ? (action.value || ln.text) : res.text;
+        if (res.error && readAloud) play(ln.text);
+      } else {
+        call('concierge.dropAnswer').catch(() => {});
+        respond(action);
+        if (readAloud) play(c.lines[c.lines.length - 1].text);
+      }
     } catch (e) {
       if (token !== c.token) return;
       c.notice = errorText(e);
@@ -993,6 +1009,7 @@
   N.on('arrival.state', (a) => { S.arrival = a; if (S.screen === 'gate') render(); });
   N.on('session.opened', (p) => openConcierge(p));
   N.on('voice.state', (v) => { if (S.chat) { Object.assign(S.chat.voice, v); render(); } });
+  N.on('concierge.delta', (p) => { if (S.chat && S.chat.streamLine) { S.chat.streamLine.text = String(p && p.text || ''); render(); } });
   N.on('voice.partial', (p) => { if (S.chat && S.chat.voice.state === 'recording') { S.chat.partial = String(p && p.text || ''); render(); } });
   N.on('voice.endpoint', () => { if (S.chat && S.chat.voice.state === 'recording' && !S.chat.audio) toggleRecording(); });
   N.on('models.state', (m) => { S.models = m; render(); });

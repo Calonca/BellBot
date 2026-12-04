@@ -588,6 +588,59 @@
 
   /* ------------------------------------------------------------ concierge */
   function cancelConcierge() { for (const c of aborts) c.abort(); aborts.clear(); }
+
+  /* ------------------------------------------------------------ free-form answers, streamed */
+  // Apertus's answer arrives in pieces; complete sentences are queued for the voice as soon as they end.
+  let answerRun = null;
+  async function conciergeAnswer({ text, history }) {
+    if (ctl.offline || localOnly) fail(OFFLINE);
+    await ready;
+    if (!server.llm) fail('Enter a valid Keera API key.');
+    const ctrl = new AbortController();
+    aborts.add(ctrl);
+    const run = { text: '', sentences: [], spoken: 0, speaker: null, done: false, ctrl };
+    answerRun = run;
+    try {
+      const r = await fetch('/api/dev/answer', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text, history: (history || []).slice(-6) }), signal: ctrl.signal });
+      if (!r.ok || !r.body) { const j = await r.json().catch(() => ({})); fail(j.error || 'Keera couldn’t answer right now.'); }
+      const reader = r.body.getReader();
+      const dec = new TextDecoder();
+      let pending = '';
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        const piece = dec.decode(value, { stream: true });
+        run.text += piece;
+        pending += piece;
+        if (answerRun === run) emit('concierge.delta', { text: run.text });
+        let m;
+        while ((m = pending.match(/^([\s\S]*?[.!?])\s+([\s\S]*)$/))) { if (m[1].trim()) run.sentences.push(m[1].trim()); pending = m[2]; }
+        feedAnswer(run);
+      }
+      if (pending.trim()) run.sentences.push(pending.trim());
+      run.done = true;
+      feedAnswer(run);
+      return { text: run.text.trim() };
+    } catch (e) {
+      run.done = true;
+      if (run.speaker) run.speaker.end();
+      if (e.name === 'AbortError') fail('Cancelled.');
+      throw e;
+    } finally { aborts.delete(ctrl); }
+  }
+  function feedAnswer(run) {
+    if (!run.speaker) return;
+    while (run.spoken < run.sentences.length) run.speaker.push(run.sentences[run.spoken++]);
+    if (run.done) run.speaker.end();
+  }
+  function speakAnswer() {
+    const run = answerRun;
+    if (!run) return;
+    run.speaker = streamSpeaker();
+    feedAnswer(run);
+    return run.speaker.finished;
+  }
+  function dropAnswer() { if (answerRun) { answerRun.ctrl.abort(); answerRun = null; } }
   async function keeraCall(path, body) {
     const c = new AbortController();
     aborts.add(c);
@@ -744,6 +797,52 @@
       input.addEventListener('keydown', (e) => { if (e.key === 'Enter') done(input.value); });
       setTimeout(() => input.focus(), 0);
     });
+  }
+  const renderTts = (sentence) => fetch('/api/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: sentence, lang: 'en' }) })
+    .then((r) => (r.ok ? r.blob() : null)).then((b) => (b ? URL.createObjectURL(b) : null)).catch(() => null);
+  // A voice that takes sentences as they arrive: each is rendered at once and played in order.
+  function streamSpeaker() {
+    voiceStop();
+    const current = voiceAttempt;
+    setVoice('preparingSpeech');
+    const kokoro = server.tts && !localOnly;
+    const queue = [], urls = [];
+    let ended = false, playing = false, audio = null, closed = false, resolveFinished;
+    const finished = new Promise((r) => { resolveFinished = r; });
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      urls.forEach((u) => URL.revokeObjectURL(u));
+      if (playback && playback.id === current) playback = null;
+      if (current === voiceAttempt) setVoice('idle');
+      resolveFinished();
+    };
+    playback = { id: current, stop: () => { ended = true; queue.length = 0; if (audio) audio.pause(); try { speechSynthesis.cancel(); } catch (e) { /* none */ } close(); } };
+    const started = () => { if (current === voiceAttempt && voice.state !== 'speaking') setVoice('speaking'); };
+    const next = async () => {
+      if (closed || current !== voiceAttempt) return;
+      if (!queue.length) { playing = false; if (ended) close(); return; }
+      playing = true;
+      const item = queue.shift();
+      if (!kokoro) {
+        const u = new SpeechSynthesisUtterance(item);
+        u.lang = 'en-US';
+        u.onstart = started; u.onend = next; u.onerror = next;
+        return speechSynthesis.speak(u);
+      }
+      const url = await item;
+      if (closed || current !== voiceAttempt) { if (url) URL.revokeObjectURL(url); return; }
+      if (!url) return next();
+      urls.push(url);
+      audio = new Audio(url);
+      audio.onended = next; audio.onerror = next;
+      audio.play().then(started).catch(next);
+    };
+    return {
+      finished,
+      push(sentence) { queue.push(kokoro ? renderTts(sentence) : sentence); if (!playing) next(); },
+      end() { ended = true; if (!playing) close(); },
+    };
   }
   async function voiceSpeak({ text }) {
     voiceStop();
@@ -1027,7 +1126,10 @@
       const res = await keeraCall('/api/dev/classify', { text, model: cloudModel(model) });
       return { action: res.action };
     },
-    'concierge.cancel': () => cancelConcierge(),
+    'concierge.cancel': () => { dropAnswer(); cancelConcierge(); },
+    'concierge.answer': (args) => conciergeAnswer(args),
+    'concierge.speakAnswer': () => speakAnswer(),
+    'concierge.dropAnswer': () => dropAnswer(),
     'voice.status': async () => { await ready; return voiceStatus(); },
     'voice.start': () => voiceStart(),
     'voice.finish': () => voiceFinish(),
