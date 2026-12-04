@@ -873,7 +873,7 @@
     r.busy = true;
     r.sent = r.capture.samples();
     try {
-      const res = await (await fetch('/api/stt?lang=auto', { method: 'POST', body: r.capture.wav(r.from) })).json();
+      const res = await (await fetch('/api/stt', { method: 'POST', body: r.capture.wav(r.from) })).json();
       const words = res.ok ? heardWords(res, r) : '';
       if (attempt === voiceAttempt && voice.state === 'recording' && words) emit('voice.partial', { text: words });
     } catch (e) { /* the final transcript still runs */ }
@@ -986,7 +986,7 @@
         if (current !== voiceAttempt) fail('Cancelled.');
       } else {
         let res;
-        try { res = await (await fetch('/api/stt?lang=auto', { method: 'POST', body: r.capture.wav(r.from) })).json(); } catch (e) { res = { ok: false }; }
+        try { res = await (await fetch('/api/stt', { method: 'POST', body: r.capture.wav(r.from) })).json(); } catch (e) { res = { ok: false }; }
         // The guest's language, as Whisper heard it: the answer and BellBot's voice follow it.
         if (res && res.ok && /^[a-z]{2}$/.test(res.language || '') && spokenText(res.text)) guestLang = res.language;
         if (current !== voiceAttempt) fail('Cancelled.');
