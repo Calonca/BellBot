@@ -18,8 +18,13 @@ enum LocalApertusModel: Hashable, Sendable {
 }
 
 extension LocalApertusModel {
-    /// What the engine can actually load: the bundled Mini stands in until the 8B file is on disk.
-    var runnable: Self { installed ? self : .mini }
+    /// What the engine can actually load for chat and routing: the bundled Mini stands in until the 8B file is on
+    /// disk, and on an 8 GB iPad, where the 8B's ~6 GB of wired Metal memory next to the web view makes iOS
+    /// thrash and kill the app mid-reply. The passport assessment asks for `.eightB` directly and is unaffected.
+    var runnable: Self { installed && (self == .mini || Self.eightBFitsChat) ? self : .mini }
+
+    static let eightBFitsChat = ProcessInfo.processInfo.physicalMemory >= 12 * 1_073_741_824
+        || UserDefaults.standard.bool(forKey: "BellBotEightBChat")
 }
 
 /// Safe to send to the progress UI or diagnostics. Contains no inputs or model output.
