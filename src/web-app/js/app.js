@@ -733,7 +733,10 @@
       ? `<button class="voice-btn round" data-act="voice" id="guestVoice" ${c.audio && st === 'idle' ? 'disabled' : ''}><span class="disc">${icon(symbol, symbol === 'square' ? 'fill' : '')}</span><span class="headline">${vtitle}</span></button>`
       : `<button class="voice-btn" data-act="voice" id="guestVoice" ${c.audio && st === 'idle' ? 'disabled' : ''}>${icon(symbol, symbol === 'square' ? 'fill' : '')}${vtitle}</button>`;
     const stateLine = `<div class="voice-state" id="guestState" aria-label="${esc(voiceStatus())}"><i class="${st === 'recording' ? 'rec' : ''}"></i>${esc(st === 'idle' && !c.working ? (c.voice.useHotelSpeech ? 'Hotel speech service' : 'On-device voice') : voiceStatus())}</div>`;
-    const live = (st === 'recording' || st === 'transcribing') && c.partial ? `<div class="live-caption" aria-live="polite">${esc(c.partial)}</div>` : '';
+    const guestTurn = last?.guest ? last : c.lines[c.lines.length - 2];
+    const capturing = st === 'recording' || st === 'recorded' || st === 'transcribing';
+    const caption = capturing ? c.partial : (guestTurn?.spoken ? guestTurn.text : '');
+    const live = caption ? `<div class="live-caption" aria-live="polite">${esc(caption)}</div>` : '';
     const voice = `<div class="voice">${live}${voiceBtn}${stateLine}</div>`;
     let zone;
     if (round) zone = `<div class="voice-zone portrait">${showSuggestions ? `<div style="width:100%;padding-bottom:18px">${suggestions}</div>` : ''}${voice}</div>`;
@@ -768,14 +771,14 @@
   let lineSeq = 0;
   const line = (guest, text, action) => ({ id: ++lineSeq, guest, text, action: action || null });
 
-  async function submit(text, readAloud, restoreDraft) {
+  async function submit(text, readAloud, restoreDraft, spoken = false) {
     const c = S.chat;
     if (!canSubmit()) return;
     c.notice = '';
     c.showingEditor = false;
     c.working = true;
     const history = c.lines.slice(-6).map((l) => ({ guest: l.guest, text: l.text }));
-    c.lines.push(line(true, text));
+    c.lines.push({ ...line(true, text), spoken });
     const token = ++c.token;
     render();
     try {
@@ -931,25 +934,33 @@
     else { c.showingEditor = true; render(); }
   }
 
-  async function toggleRecording() {
+  async function toggleRecording(finish = false) {
     const c = S.chat;
-    const finish = c.voice.state === 'recording' || c.voice.state === 'recorded';
+    if (!c || c.audio) return;
+    const token = c.token;
+    finish = finish || c.voice.state === 'recording' || c.voice.state === 'recorded';
     c.notice = '';
     c.audio = true;
     render();
     try {
       if (finish) {
-        const { text } = await call('voice.finish');
-        // Spoken turns go straight to BellBot: the words were already shown live while the guest spoke.
+        const result = await call('voice.finish');
+        if (S.chat !== c || c.token !== token) return;
+        // The recorder is idle when finish resolves, even if WebKit delivers the state event later.
+        c.voice.state = 'idle';
+        const text = (result?.text || '').trim();
+        if (!text) throw new Error('No speech was recognized. Try again or type your message.');
         c.partial = '';
         c.audio = false;
-        return submit(text, c.readVoiceReplies, true);
-      } else {
-        c.partial = '';
-        await call('voice.start');
+        return submit(text, c.readVoiceReplies, true, true);
       }
-    } catch (e) { c.notice = errorText(e); }
-    c.partial = '';
+      c.partial = '';
+      await call('voice.start');
+    } catch (e) {
+      if (S.chat !== c || c.token !== token) return;
+      c.notice = errorText(e);
+    }
+    if (S.chat !== c || c.token !== token) return;
     c.audio = false;
     render();
   }
@@ -1417,7 +1428,13 @@
   N.on('voice.state', (v) => { if (S.chat) { Object.assign(S.chat.voice, v); render(); } });
   N.on('concierge.delta', (p) => { if (S.chat && S.chat.streamLine) { S.chat.streamLine.text = String(p && p.text || ''); render(); } });
   N.on('voice.partial', (p) => { if (S.chat && S.chat.voice.state === 'recording') { S.chat.partial = String(p && p.text || ''); render(); } });
-  N.on('voice.endpoint', () => { if (S.chat && S.chat.voice.state === 'recording' && !S.chat.audio) toggleRecording(); });
+  N.on('voice.endpoint', (event) => {
+    const c = S.chat;
+    if (!c || c.audio) return;
+    if (c.voice.state === 'recording' || (event?.state === 'recorded' && c.voice.state === 'recorded')) {
+      toggleRecording(true);
+    }
+  });
   N.on('models.state', (m) => { S.models = m; render(); });
   N.on('models.downloads', (d) => { S.downloads = d || { models: [] }; syncDownloads(); });
   N.on('operator.import', (p) => {
@@ -1430,7 +1447,7 @@
   N.on('app.phase', ({ phase }) => {
     if (phase === 'background') {
       if (S.tabletOpen) endSession(true);
-    } else if (phase === 'inactive' && S.session && !(S.chat && S.chat.voice.state === 'requestingPermission')) {
+    } else if (phase === 'inactive' && S.session) {
       endSession();
     }
   });
@@ -1539,7 +1556,7 @@
       case 'closeMenu': S.menu = null; return render();
       case 'pickModel': S.menu = null; S.models.selected = el.dataset.id; if (c) cancelChat(); if (S.dash) { S.dash.result = ''; S.dash.token++; S.dash.thinking = false; } render(); return call('models.select', { id: el.dataset.id }).catch(() => {});
       case 'refreshModels': return call('models.refresh').then((m) => { if (m) S.models = m; render(); }).catch(() => {});
-      case 'showDashboard': S.menu = null; c.token++; c.working = false; call('concierge.cancel').catch(() => {}); c.showingChat = false; return render();
+      case 'showDashboard': S.menu = null; c.showingChat = false; return cancelChat();
       case 'showChat': S.dash.token++; S.dash.thinking = false; c.showingChat = true; return render();
       case 'exploreMap': S.menu = null; return openAction({ kind: 'map', value: '' });
       case 'prepare': {

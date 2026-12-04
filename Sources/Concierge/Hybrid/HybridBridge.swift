@@ -196,7 +196,11 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         case "concierge.classify": return try await classify(args)
         case "concierge.cancel": cancelInference(); return nil
         case "voice.status": return voiceStatus()
-        case "voice.start": try await currentVoice().startRecording(); return nil
+        case "voice.start":
+            try await currentVoice().startRecording { [weak self] in
+                self?.emit("voice.endpoint", ["state": "recorded"])
+            }
+            return nil
         case "voice.finish": return ["text": try await currentVoice().finishRecording()]
         case "voice.speak":
             let voice = currentVoice()
@@ -389,9 +393,10 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             reloadOnReturn = true
             endSession()
         case .inactive:
-            emit("app.phase", ["phase": "inactive"])
             scanner.pauseIfCapturing()
-            if store != nil && !WayfinderVoice.requestingMicrophonePermission { endSession() }
+            guard !WayfinderVoice.requestingMicrophonePermission else { return }
+            emit("app.phase", ["phase": "inactive"])
+            if store != nil { endSession() }
         case .active:
             if needsPageReload, let webView { loadLobby(in: webView) }
             emit("app.phase", ["phase": "active"])

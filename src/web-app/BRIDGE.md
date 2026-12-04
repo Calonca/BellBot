@@ -178,7 +178,7 @@ AttemptRecord = {
 | `voice.state` | `VoiceStatus` | Voice state changes |
 | `concierge.delta` | `{ text }` | While `concierge.answer` streams: the answer so far |
 | `voice.partial` | `{ text }` | While recording: the words heard so far (replaces the previous partial) |
-| `voice.endpoint` | `{}` | While recording: the guest stopped talking; the UI finishes the turn and sends it without a review step. Native: not sent yet (use the speech recognizer's partial results and end-of-speech). |
+| `voice.endpoint` | iPad: `{ state: "recorded" }`, browser: `{}` | Ends a spoken turn after a pause. On iPad the recorder has already stopped and its audio is ready for `voice.finish`. |
 | `voice.level` | `{ level: 0...1 }` | While recording, about 20 times a second: mic volume (the ears' colour follows it). Native: not sent yet (from the recorder's average power); without it the ears stay fully lit. |
 | `models.state` | `Models` | Catalog refreshed |
 | `models.downloads` | `Downloads` | A default model started, progressed, verified, failed or completed |
