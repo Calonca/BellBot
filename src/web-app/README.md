@@ -32,6 +32,19 @@ The iPad app's screens as a web page: develop in any browser, run on the iPad in
 - The native build selects SwiftUI on first launch. Both builds remember the operator's interface preference.
 - Xcode: `src/web-app` is a folder reference (blue folder) in Copy Bundle Resources, like `src/robot-sim`.
 
+## Durable backend (optional)
+
+The attempt records and the stay ledger can live in a small Node service instead of localStorage:
+[`src/web-durable/`](../web-durable/README.md), on `@earendil-works/pi-durable` 1.8.0 and one SQLite
+file. Start it with `cd src/web-durable && pnpm install && node server.mjs` (127.0.0.1:8792); the dev
+backend probes it at load, delegates `gate.load`, `gate.startNewArrival`, `arrival.lookup`,
+`arrival.confirm`, `face.begin`, `stay.snapshot`, `stay.propose`, `stay.confirm` and `session.end`
+when it answers, and keeps using localStorage when it does not. `app.info.durable.live` and the last
+line of the dev controls panel say which one is live (`durable: node` or `durable: local`), so a
+stale localStorage cannot stand in for a service that is down. Nothing to install if you do not want
+it: with the service absent the page behaves exactly as before. `?durable=<url>` points the page at a
+different service.
+
 ## Bridge API
 
 - Full method and event table: [BRIDGE.md](BRIDGE.md).
