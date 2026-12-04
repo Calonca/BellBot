@@ -67,7 +67,7 @@ enum SelfieSpecimen {
         label("Geburtsdatum · Date of birth", x: 383, baseline: 570, size: 18, color: muted, maxWidth: 290)
         label("Gültig bis · Date of expiry", x: 705, baseline: 570, size: 18, color: muted, maxWidth: 260)
         label("12.04.1994", x: 383, baseline: 611, size: 30, color: ink, maxWidth: 280, bold: true)
-        label("31.12.2099", x: 705, baseline: 611, size: 30, color: ink, maxWidth: 250, bold: true)
+        label("31-12-2099", x: 705, baseline: 611, size: 30, color: ink, maxWidth: 250, bold: true)
         label("NO REAL ID · SPECIMEN", x: 44, baseline: 611, size: 25, color: accent, maxWidth: 283, bold: true)
 
         let data = NSMutableData()
