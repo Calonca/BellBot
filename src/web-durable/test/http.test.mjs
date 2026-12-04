@@ -42,7 +42,8 @@ test('status and a call end to end', async (t) => {
   assert.equal(body.result.blocked, true);
 
   const replay = await post(running.url, { method: 'face.begin', args }).then((r) => r.json());
-  assert.deepEqual(replay, body, 'exactly-once over HTTP');
+  assert.equal(replay.result.replayed, true, 'exactly-once over HTTP');
+  assert.deepEqual(replay.result.record, body.result.record);
 
   const lookup = await post(running.url, { method: 'arrival.lookup', args: { reference: 'ML-2048' } }).then((r) => r.json());
   assert.equal(lookup.result.blocked, true);

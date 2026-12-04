@@ -12,7 +12,10 @@ test('the same outcome twice records one strike and returns the first result', a
   const first = await store.call('face.begin', { reference: REF, requestId: 'once-1', result: quality('Hold still.') });
   const again = await store.call('face.begin', { reference: REF, requestId: 'once-1', result: quality('Hold still.') });
   assert.equal(first.changed, true);
-  assert.deepEqual(again, first, 'the journal answers the replay with the first result');
+  assert.equal(again.replayed, true, 'the journal marks the replay');
+  assert.equal(again.changed, false, 'a replay mutates nothing');
+  assert.deepEqual(again.record, first.record, 'the journal answers the replay with the live record');
+  assert.deepEqual(again.history, first.history);
   const read = await store.call('arrival.lookup', { reference: REF });
   assert.equal(read.record.qualityFailures, 1, 'one strike, not two');
   assert.equal(read.history.length, 1);
@@ -28,7 +31,8 @@ test('exactly-once holds across a reopen', async (t) => {
   const second = await temp.open();
   t.after(() => second.close());
   const replay = await second.call('face.begin', { reference: REF, requestId: 'once-2', result: 'noMatch' });
-  assert.deepEqual(replay, original, 'the journal is durable, not in memory');
+  assert.equal(replay.replayed, true, 'the journal is durable, not in memory');
+  assert.deepEqual(replay.record, original.record);
   const read = await second.call('arrival.lookup', { reference: REF });
   assert.equal(read.history.length, 1);
   assert.equal(read.record.qualityFailures, 0);
@@ -40,8 +44,27 @@ test('concurrent calls with one requestId mutate once', async (t) => {
   await store.call('face.begin', { reference: REF, requestId: 'once-race' });
   const args = { reference: REF, requestId: 'once-race', result: quality('Too dark.') };
   const results = await Promise.all([store.call('face.begin', args), store.call('face.begin', args), store.call('face.begin', args)]);
-  for (const r of results) assert.deepEqual(r, results[0]);
+  for (const r of results) assert.deepEqual(r.record, results[0].record);
+  assert.equal(results.filter((r) => r.changed).length, 1, 'exactly one call mutates');
   assert.equal((await store.call('arrival.lookup', { reference: REF })).record.qualityFailures, 1);
+});
+
+test('a replay answers with the live record, never a stale snapshot', async (t) => {
+  // Found by driving the real service: replaying the outcome of the first scan after two more
+  // strikes answered "you have 2 more attempts, blocked: false" while the stay was at the desk.
+  const store = await tempStore(t).open();
+  t.after(() => store.close());
+
+  const scans = ['late-1', 'late-2', 'late-3'];
+  for (const id of scans) {
+    await store.call('face.begin', { reference: REF, requestId: id });
+    await store.call('face.begin', { reference: REF, requestId: id, result: quality('Hold still.') });
+  }
+  const stale = await store.call('face.begin', { reference: REF, requestId: 'late-1', result: quality('Hold still.') });
+  assert.equal(stale.replayed, true);
+  assert.equal(stale.blocked, true, 'the replay must not say the guest may try again');
+  assert.equal(stale.record.qualityFailures, 3);
+  assert.equal(stale.history.length, 3);
 });
 
 test('confirm is exactly-once, and the proposal is consumed once', async (t) => {

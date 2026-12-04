@@ -218,18 +218,27 @@ export class DurableStore {
 
   /**
    * Exactly-once: the mutation and its requestId are written in one pi-durable commit.
-   * A replay of the same requestId returns the recorded result instead of mutating.
+   * A replay of the same requestId does not mutate.
+   *
+   * A replay must never answer with the recorded snapshot when the state has moved on: a scan
+   * replayed after two further strikes used to come back saying "you have 2 more attempts" while
+   * the stay was already blocked, and the browser stores what it is told. Pass `current` to answer
+   * with the live record instead, marked `replayed`.
+   *
    * The journal is a document family, not a runtime primitive: pi-durable's own request-id
    * dedupe exists only for conversation submissions.
    */
-  async #once(journalKey, args, change) {
+  async #once(journalKey, args, change, current) {
     const requestId = requireRequestId(args);
     return this.#session.commit(async (tx) => {
       const index = await tx.doc(IndexDoc);
       let record = null;
       if (requestId) {
         record = await tx.doc(RequestDoc, requestId, { requestId });
-        if (record.method === journalKey) return plain(record.result); // replay: same result, no mutation
+        if (record.method === journalKey) {
+          if (!current) return plain(record.result); // replay: no mutation, recorded result
+          return { ...plain(await current(tx)), replayed: true };
+        }
       }
       const result = await change(tx, index);
       if (requestId) {
@@ -355,6 +364,10 @@ export class DurableStore {
           a.history.push({ result: plain(result), requestId, at: nowIso() });
           if (a.history.length > MAX_HISTORY) a.history = a.history.slice(-MAX_HISTORY);
           return { changed: true, ...attemptView(a) };
+        }, async (tx) => {
+          // A replay answers with the live record, not with the snapshot it produced then.
+          const live = await tx.doc(AttemptsDoc, ref, { reference: ref });
+          return { changed: false, ...attemptView(live) };
         });
       }
 
