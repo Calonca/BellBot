@@ -450,16 +450,17 @@ class DevHandler(twin.Handler):
         if err:
             return err
         msg, finish = r["message"], r["finish"]
-        try:
-            if msg.get("role") != "assistant" or msg.get("function_call"):
+
+        def decode_json_form():
+            """The prompt's JSON object form: what a server without native tool calls answers."""
+            if finish != "stop" or msg.get("tool_calls"):
                 raise ValueError(SELECTION_ERROR)
-            if not native:
-                if finish != "stop" or msg.get("tool_calls"):
-                    raise ValueError(SELECTION_ERROR)
-                obj = json.loads(msg.get("content") or "")
-                if not isinstance(obj, dict) or set(obj) != {"name", "arguments"} or not isinstance(obj["arguments"], dict):
-                    raise ValueError(SELECTION_ERROR)
-                return {"ok": True, "action": tool_action(obj["name"], obj["arguments"])}
+            obj = json.loads(msg.get("content") or "")
+            if not isinstance(obj, dict) or set(obj) != {"name", "arguments"} or not isinstance(obj["arguments"], dict):
+                raise ValueError(SELECTION_ERROR)
+            return tool_action(obj["name"], obj["arguments"])
+
+        def decode_native_tools():
             calls = msg.get("tool_calls") or []
             if finish != "tool_calls" or len(calls) != 1 or calls[0].get("type") != "function":
                 raise ValueError(SELECTION_ERROR)
@@ -467,7 +468,29 @@ class DevHandler(twin.Handler):
             fields = json.loads(fn.get("arguments") or "")
             if not isinstance(fields, dict):
                 raise ValueError(SELECTION_ERROR)
-            return {"ok": True, "action": tool_action(fn.get("name"), fields)}
+            return tool_action(fn.get("name"), fields)
+
+        try:
+            if msg.get("role") != "assistant" or msg.get("function_call"):
+                raise ValueError(SELECTION_ERROR)
+            if not native:
+                return {"ok": True, "action": decode_json_form()}
+            try:
+                return {"ok": True, "action": decode_native_tools()}
+            except (ValueError, TypeError):
+                # A local llama-server (or a gateway in front of one) can answer a tools request in
+                # the prompt's JSON form with finish="stop" instead of emitting native tool calls.
+                # Measured: the same tools with a short system prompt produce a real tool_calls
+                # reply, and with ROUTER_INSTRUCTION produce the JSON form - so the trigger is the
+                # prompt, and any local backend can land here. Accepting it is not a loosening: the
+                # same tool set and the same validation apply, only the envelope differs. The log
+                # says which shape arrived, so a backend that cannot do native tool calls is
+                # visible instead of silently accommodated. The iPad's own path is untouched.
+                action = decode_json_form()
+                sys.stderr.write(
+                    "route: %s answered in the JSON form, not native tool calls (finish=%r)\n"
+                    % (model, finish))
+                return {"ok": True, "action": action}
         except (ValueError, TypeError):
             # The guest sees SELECTION_ERROR, which says nothing about why the decode failed. The
             # reason goes to this server's log and to a `detail` field the dev panel may show: the
