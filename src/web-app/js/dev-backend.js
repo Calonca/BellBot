@@ -849,15 +849,30 @@
       try {
         const { version } = await (await fetch('/api/dev/version', { cache: 'no-store' })).json();
         if (seen === null) seen = version;
-        else if (version !== seen && voice.state === 'idle') location.reload();
+        else if (version !== seen && (voice.state === 'idle' || voice.state === 'standby')) location.reload();
       } catch (e) { /* server restarting */ }
     }, 1000);
   })();
 
   /* ------------------------------------------------------------ voice (WayfinderVoice) */
   const voice = { state: 'idle', useHotelSpeech: false };
-  const voiceStatus = () => ({ state: voice.state, useHotelSpeech: voice.useHotelSpeech, hotelSpeechAvailable: !localOnly && !!(server.tts && server.stt) });
-  function setVoice(state) { voice.state = state; emit('voice.state', voiceStatus()); }
+  const voiceStatus = () => ({ state: voice.state, useHotelSpeech: voice.useHotelSpeech, hotelSpeechAvailable: !localOnly && !!(server.tts && server.stt),
+    // Always listening needs a real microphone: the typed stand-in would pop its sheet after every turn.
+    autoListen: !localOnly && ctl.mic !== 'typed' && !!navigator.mediaDevices && !!window.MediaRecorder });
+  function setVoice(state) { if (state === 'recording' && voice.state !== 'recording') voice.since = performance.now(); voice.state = state; emit('voice.state', voiceStatus()); }
+  // Standby keeps the microphone open for as long as the guest stands there; what it heard while
+  // nobody spoke is dropped, so the turn that follows carries only the guest's words.
+  function freshRecorder(r) {
+    if (!r || !r.stream || !r.recorder) return;
+    const old = r.recorder;
+    old.ondataavailable = null;
+    try { if (old.state !== 'inactive') old.stop(); } catch (e) { /* stopped */ }
+    r.chunks = [];
+    r.sent = 0;
+    r.recorder = new MediaRecorder(r.stream);
+    r.recorder.ondataavailable = (e) => e.data.size && rec === r && r.chunks.push(e.data);
+    r.recorder.start(400);
+  }
   let rec = null, playback = null, voiceAttempt = 0;
   function voiceStop() {
     voiceAttempt++;
@@ -885,7 +900,7 @@
       let stream;
       try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); } catch (e) {
         rec = null;
-        fail('The browser did not give BellBot the microphone. Allow it in the address bar, then talk again, or type your message.');
+        fail('BellBot cannot hear you: the browser did not give it the microphone. Allow the microphone in the address bar and tap anywhere to try again, or tap “Type instead” to write your message.');
       }
       if (current !== voiceAttempt) { stream && stream.getTracks().forEach((t) => t.stop()); fail('Cancelled.'); }
       if (stream) {
@@ -896,7 +911,8 @@
         rec.meter = meterLevel(stream, current);
         // Partial transcripts need the transcriber; without one the recording is still taken.
         if (rec.transcribe) rec.partials = setInterval(() => partialTranscript(rec, current), 1300);
-        rec.timer = setTimeout(() => { if (rec && voice.state === 'recording') { rec.recorder.stop(); setVoice('recorded'); } }, 30000);
+        // A spoken turn is capped at 30 s of speech, counted from when the guest started, not from arming.
+        rec.timer = setInterval(() => { if (rec && voice.state === 'recording' && performance.now() - voice.since > 30000) emit('voice.endpoint', {}); }, 1000);
       } else rec.typed = true;
     }
     setVoice('recording');
@@ -904,7 +920,7 @@
   // Sends the mic volume (0–1) as voice.level about 20 times a second, like the iPad's recorder meter.
   // Streams words while the guest speaks: re-transcribes the audio so far, one request at a time.
   async function partialTranscript(r, attempt) {
-    if (!r || r.busy || attempt !== voiceAttempt || r.chunks.length === r.sent) return;
+    if (!r || r.busy || attempt !== voiceAttempt || voice.state !== 'recording' || r.chunks.length === r.sent) return;
     r.busy = true;
     r.sent = r.chunks.length;
     try {
@@ -916,6 +932,7 @@
   }
   function meterLevel(stream, attempt) {
     const ac = new AudioContext();
+    ac.resume().catch(() => {});
     const an = ac.createAnalyser();
     an.fftSize = 1024;
     ac.createMediaStreamSource(stream).connect(an);
@@ -949,8 +966,8 @@
       // speaks. Only a minute of standby abandons the turn; only a turn that did contain speech
       // hits the 30 s cap in voiceStart.
       if (!spoke && attempt === voiceAttempt && now - quietSince > 5000) {
-        if (voice.state === 'recording') { emit('voice.partial', { text: '' }); setVoice('standby'); }
-        else if (voice.state === 'standby' && now - quietSince > 60000) voiceStop();
+        if (voice.state === 'recording') { emit('voice.partial', { text: '' }); setVoice('standby'); freshRecorder(rec); }
+        else if (voice.state === 'standby' && now - quietSince > 60000) { quietSince = now - 5001; freshRecorder(rec); }
       }
     }, 50);
     let spoke = false, endedAt = 0, quietSince = performance.now(), seenState = voice.state;

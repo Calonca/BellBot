@@ -439,6 +439,7 @@
     syncRecognize();
     requestAnimationFrame(syncPreview);
     mirrorMood();
+    setTimeout(armMic, 0); // after every turn, reply and view the microphone opens again
   }
 
   function lobbyCard() {
@@ -975,7 +976,8 @@
       || (c.working ? 'Thinking' : 'Ready to help');
   }
   // Standby counts as free: the guest may type and send while the microphone waits for them.
-  const canSubmit = () => !S.chat.working && ['idle', 'standby'].includes(S.chat.voice.state) && !S.chat.audio;
+  // So does an always-open microphone that has heard nothing yet: suggestions and typing stay available.
+  const canSubmit = () => !S.chat.working && !S.chat.audio && (['idle', 'standby'].includes(S.chat.voice.state) || (S.chat.voice.state === 'recording' && !S.chat.partial));
   const isPlayback = () => ['preparingSpeech', 'speaking'].includes(S.chat.voice.state);
 
   function selectedModel() {
@@ -1034,18 +1036,12 @@
     const suggestions = showSuggestions ? `<div class="suggestions">${suggestion('Directions to Basel SBB', 'tram-front', 'guestStation', 'navigate', 'Basel SBB')}<span class="spacer"></span>${suggestion('Find a nearby café', 'coffee', 'guestCafe', 'nearby', 'café')}</div>` : '';
 
     const st = c.voice.state;
-    // Standby is a waiting posture, not a second idle: the microphone is open and the guest may take
-    // their time, so the button still invites speech instead of offering to stop a recording.
-    const symbol = (st === 'idle' || st === 'standby') && !c.working ? 'mic' : st === 'recorded' ? 'audio-waveform' : 'square';
-    const vtitle = { idle: c.working ? 'Cancel response' : 'Talk to BellBot', standby: 'Talk to BellBot', preparingSpeech: 'Stop playback', speaking: 'Stop playback', recording: 'Finish recording', recorded: 'Transcribe recording', transcribing: 'Cancel transcription' }[st];
     const round = portrait && !compact;
-    // Standby means the microphone is already open and waiting for the guest: the Talk button has
-    // nothing left to do, so it goes away and a Stop takes its place (a live mic must be visible).
-    const listening = st === 'standby';
-    const voiceBtn = listening ? '' : round
-      ? `<button class="voice-btn round" data-act="voice" id="guestVoice" ${c.audio && st === 'idle' ? 'disabled' : ''}><span class="disc">${icon(symbol, symbol === 'square' ? 'fill' : '')}</span><span class="headline">${vtitle}</span></button>`
-      : `<button class="voice-btn" data-act="voice" id="guestVoice" ${c.audio && st === 'idle' ? 'disabled' : ''}>${icon(symbol, symbol === 'square' ? 'fill' : '')}${vtitle}</button>`;
-    const stateLine = `<div class="voice-state" id="guestState" aria-label="${esc(voiceStatus())}"><i class="${st === 'recording' ? 'rec' : ''}"></i>${esc(st === 'idle' && !c.working ? (c.voice.useHotelSpeech ? 'Hotel speech service' : 'On-device voice') : voiceStatus())}</div>`;
+    // No Talk button: the microphone is the guest's channel and is always open (armMic). Idle is only
+    // the moment before it opens, or a microphone the guest stopped or the browser refused.
+    const idleText = c.micOff ? 'Microphone off — tap anywhere to listen again' : !S.micGesture ? 'Tap anywhere and BellBot will listen' : (c.voice.useHotelSpeech ? 'Hotel speech service' : 'On-device voice');
+    const typeLink = st === 'idle' && !c.working && c.micOff ? '<button class="guide-link" data-act="compose" id="guestTypeInstead">Type instead</button>' : '';
+    const stateLine = `<div class="voice-state" id="guestState" aria-label="${esc(voiceStatus())}"><i class="${st === 'recording' || st === 'standby' ? 'rec' : ''}"></i>${esc(st === 'idle' && !c.working ? idleText : voiceStatus())}${typeLink}</div>`;
     const guestTurn = last?.guest ? last : c.lines[c.lines.length - 2];
     const capturing = st === 'recording' || st === 'recorded' || st === 'transcribing';
     const caption = capturing ? c.partial : (guestTurn?.spoken ? guestTurn.text : '');
@@ -1055,7 +1051,7 @@
     const hint = st === 'standby'
       ? `<div class="voice-hint caption" id="guestStandby" style="color:var(--muted);text-align:center;display:flex;gap:10px;align-items:center;justify-content:center">Listening — speak whenever you are ready.<button class="guide-link" data-act="stopListening" id="guestListenStop" aria-label="Stop listening">Stop</button></div>`
       : '';
-    const voice = `<div class="voice">${live}${voiceBtn}${stateLine}${hint}</div>`;
+    const voice = `<div class="voice">${live}${stateLine}${hint}</div>`;
     let zone;
     if (round) zone = `<div class="voice-zone portrait">${showSuggestions ? `<div style="width:100%;padding-bottom:18px">${suggestions}</div>` : ''}${voice}</div>`;
     else if (!compact && !short) zone = `<div class="voice-zone">${suggestions}${voice}</div>`;
@@ -1096,7 +1092,7 @@
     // A turn sent out of standby ends it: the microphone must not stay open behind a typed line, and
     // the stop takes the nudge that would follow with it. A guest who speaks instead goes back to
     // recording first, which canSubmit then refuses, so their words still get a spoken turn.
-    if (c.voice.state === 'standby') {
+    if (c.voice.state === 'standby' || c.voice.state === 'recording') {
       c.voice.state = 'idle';
       c.partial = '';
       call('voice.stop').catch(() => {});
@@ -1117,6 +1113,7 @@
       const indoor = indoorTarget(action, text);
       if (indoor) {
         if (answer) call('concierge.dropAnswer').catch(() => {});
+        if (viewOpen()) closeViews();
         offerIndoor(indoor, readAloud && c.readVoiceReplies);
       } else if (answer && (action.kind === 'clarify' || action.kind === 'chat') && !(await Promise.race([answer, Promise.resolve(null)]))?.error) {
         const ln = line(false, '');
@@ -1132,6 +1129,8 @@
       } else {
         if (answer) call('concierge.dropAnswer').catch(() => {});
         respond(action);
+        // A view is a conversation state: a guest who keeps talking while one is open sees it follow.
+        if (viewOpen() && ['map', 'nearby', 'navigate', 'ride', 'stay'].includes(action.kind)) { closeViews(); openAction(action); }
         if (readAloud && c.readVoiceReplies) play(c.lines[c.lines.length - 1].text);
       }
     } catch (e) {
@@ -1263,6 +1262,28 @@
     else { c.showingEditor = true; render(); }
   }
 
+  const viewOpen = () => !!(S.sheet || S.chat.map || S.chat.indoor);
+  function closeViews() { S.sheet = null; S.chat.map = null; if (S.chat.indoor) { cancelAnimationFrame(simulated); S.chat.indoor = null; } }
+  // The microphone is always open: armed on the first gesture anywhere (a browser will not run the
+  // level meter's AudioContext before one), and again after every turn, reply and view.
+  let arming = false;
+  function armMic() {
+    const c = S.chat;
+    if (!c || arming || S.screen !== 'concierge' || !S.micGesture || c.micOff || c.audio || c.working) return;
+    if (c.voice.state !== 'idle' || c.voice.autoListen === false) return;
+    arming = true;
+    toggleRecording().finally(() => { arming = false; });
+  }
+  S.micGesture = !!(navigator.userActivation && navigator.userActivation.hasBeenActive);
+  const onGesture = (e) => {
+    S.micGesture = true;
+    if (e.target && e.target.closest && e.target.closest('[data-act="stopListening"]')) return;
+    if (S.chat && S.chat.micOff) { S.chat.micOff = false; render(); }
+    setTimeout(armMic, 0);
+  };
+  document.addEventListener('pointerdown', onGesture, true);
+  document.addEventListener('keydown', onGesture, true);
+
   async function toggleRecording(finish = false) {
     const c = S.chat;
     if (!c || c.audio) return;
@@ -1299,7 +1320,9 @@
       if (S.chat !== c || c.token !== token) return;
       // A finish the resume window abandoned rejects by design: still talking, not failing.
       if (c.resumed) c.resumed = false;
-      else c.notice = errorText(e);
+      // Noise that held no words is not a failure in an always-open microphone: it just listens on.
+      else if (finish && /No speech was recognized|Cancelled/.test(String(e && e.message || e))) { /* listen on */ }
+      else { c.notice = errorText(e); if (!finish) c.micOff = true; }
     }
     if (S.chat !== c || c.token !== token) return;
     c.audio = false;
@@ -1703,6 +1726,10 @@
     if (S.dialog) out += dialog(S.dialog.title, S.dialog.message, S.dialog.actions);
     if (S.screen === 'concierge') {
       const c = S.chat;
+      // A live microphone stays visible above every view.
+      if ((S.sheet || c.indoor || c.map || c.showingEditor || c.showingHistory) && ['recording', 'standby', 'recorded', 'transcribing'].includes(c.voice.state)) {
+        out += `<div class="mic-live" id="guestMicLive" style="position:absolute;top:10px;left:50%;transform:translateX(-50%);z-index:400;pointer-events:none;display:flex;gap:8px;align-items:center;padding:6px 14px;border-radius:999px;background:rgba(0,0,0,.72);color:#fff;font-size:14px"><i style="width:8px;height:8px;border-radius:50%;background:#ff453a;display:inline-block"></i>${esc(c.voice.state === 'transcribing' ? 'Transcribing' : c.voice.state === 'standby' ? 'Listening' : 'Hearing you')}${c.partial ? ' · ' + esc(c.partial) : ''}</div>`;
+      }
       if (S.sheet) out += reservationSheet();
       else if (c.indoor) out += indoorPanel();
       else if (c.map) out += mapSheet();
@@ -2107,6 +2134,7 @@
         if (c.working || isPlayback() || c.voice.state === 'transcribing') return cancelChat();
         return toggleRecording();
       case 'stopListening':
+        c.micOff = true;
         c.voice.state = 'idle';
         c.partial = '';
         call('voice.stop').catch(() => {});

@@ -16,12 +16,14 @@
 //     fixture would end the turn normally and the phase would rightly fail.
 //
 // Phases (--phase, default e2e)
-//   permission  the page starts in the "prompt" state and asks for nothing until Talk is pressed
-//   refusal     a refused microphone is reported, not silently replaced by typing
-//   capture     Talk records real input: the level meter follows the audio
+//   permission  the page starts in the "prompt" state and asks for nothing until the first gesture
+//   refusal     a refused microphone is reported in the guest's words, with the typed path offered
+//   capture     the first gesture anywhere (no Talk button) opens the mic: the level meter follows the audio
 //   resume      the guest only drew breath: a resume event must put the page back to listening
-//   silence     a turn that never contained speech stands by after 5 s: no transcript, no error, Talk again
-//   e2e         capture, then let 400 ms of silence end the turn, and print what the app did with the words
+//   silence     a turn that never contained speech stands by after 5 s: no transcript, no error, mic stays open
+//   e2e         capture, let 400 ms of silence end the turn, print the words, and see the mic re-arm by itself
+//   views       open the map while listening: the mic stays open and visible, and the guest is still heard
+// Every phase fails if a Talk button (#guestVoice / data-act="voice") is ever rendered.
 //
 // Exit code 0 when the chosen phase's expectations hold, 1 otherwise. --json prints the report only.
 import { existsSync } from 'node:fs';
@@ -38,8 +40,8 @@ if (!wav) {
   console.error('check-browser-voice: pass --wav <mono 16 kHz wav>; see the header for a fixture.');
   process.exit(2);
 }
-if (!['permission', 'refusal', 'capture', 'resume', 'silence', 'e2e'].includes(phase)) {
-  console.error('check-browser-voice: --phase must be permission, refusal, capture, resume, silence or e2e.');
+if (!['permission', 'refusal', 'capture', 'resume', 'silence', 'e2e', 'views'].includes(phase)) {
+  console.error('check-browser-voice: --phase must be permission, refusal, capture, resume, silence, e2e or views.');
   process.exit(2);
 }
 
@@ -85,16 +87,11 @@ page.on('pageerror', (e) => report.errors.push('pageerror: ' + e.message));
 page.on('crash', () => report.errors.push('page crashed'));
 
 const call = (method, params) => page.evaluate(([m, p]) => window.bellbotNative.call(m, p), [method, params || {}]);
-// Talk is a re-rendered control: find it by its action, and say whether it was there to press.
+// There is no Talk button: the first gesture anywhere (here a key press) arms the microphone.
 const pressTalk = async () => {
-  const pressed = await page.evaluate(() => {
-    const button = document.querySelector('#guestVoice') || document.querySelector('[data-act="voice"]');
-    if (!button) return false;
-    button.click();
-    return true;
-  });
+  await page.keyboard.press('Shift');
   await page.waitForTimeout(500);
-  return pressed;
+  return true;
 };
 const waitFor = async (test, seconds) => {
   for (let i = 0; i < seconds * 2; i++) {
@@ -111,6 +108,12 @@ await page.addInitScript(() => {
   window.__endpoints = [];
   window.__resumes = [];
   window.__gum = 0;
+  window.__talkSeen = 0;
+  window.__captions = [];
+  setInterval(() => {
+    if (document.querySelector('#guestVoice, [data-act="voice"]')) window.__talkSeen++;
+    for (const e of document.querySelectorAll('.live-caption')) if (!window.__captions.includes(e.innerText)) window.__captions.push(e.innerText);
+  }, 100);
   const hook = () => {
     if (!window.bellbotNative || window.__voiceHooked) return;
     window.__voiceHooked = true;
@@ -144,15 +147,17 @@ await page.evaluate(() => {
   if (sample) return sample.click();
   return window.bellbotNative.call('session.openSample', {}).catch(() => {});
 });
-await waitFor(() => page.evaluate(() => Boolean(document.querySelector('#guestVoice'))), 10);
-check(await page.evaluate(() => Boolean(document.querySelector('#guestVoice'))), 'the concierge never opened');
+await waitFor(() => page.evaluate(() => Boolean(document.querySelector('#guestState'))), 10);
+check(await page.evaluate(() => Boolean(document.querySelector('#guestState'))), 'the concierge never opened');
 const idle = (await call('voice.status')).state;
 
 if (phase === 'permission') {
   // Nothing is recorded until the guest presses Talk, so the browser's prompt belongs to that tap.
   report.getUserMedia = await page.evaluate(() => window.__gum);
-  check(report.getUserMedia === 0, 'the page asked for the microphone before Talk was pressed');
+  check(report.getUserMedia === 0, 'the page asked for the microphone before any gesture');
   check(idle === 'idle', 'voice did not start idle (' + idle + ')');
+  report.screen = (await page.evaluate(() => document.body.innerText)).slice(0, 600);
+  check(/Tap anywhere and BellBot will listen/.test(report.screen), 'the guest is not told how the microphone opens');
 } else if (phase === 'refusal') {
   await page.evaluate(() => {
     navigator.mediaDevices.getUserMedia = () => Promise.reject(Object.assign(new Error('denied'), { name: 'NotAllowedError' }));
@@ -160,9 +165,29 @@ if (phase === 'permission') {
   await pressTalk();
   await page.waitForTimeout(1500);
   const notice = await page.evaluate(() => document.body.innerText);
-  report.screen = notice.slice(-400);
+  report.screen = notice.slice(0, 900);
   check(/microphone/i.test(notice), 'a refused microphone was not reported to the guest');
+  check(/Type instead/.test(notice), 'a refused microphone did not offer the typed path');
   check(!/Transcribing|Listening/.test(notice), 'the app pretended to record after the refusal');
+} else if (phase === 'views') {
+  // Opening a view is a conversation state, not an exit from listening. The map suggestion is the
+  // guest's first tap here, so it both opens the map and arms the microphone.
+  await page.click('#guestStation');
+  await page.waitForTimeout(500);
+  check(await page.evaluate(() => Boolean(document.querySelector('[data-act="closeMap"]'))), 'the map did not open');
+  check(await waitFor(() => page.evaluate(() => Boolean(document.getElementById('guestMicLive'))), 10), 'the live microphone is not visible over the map');
+  report.getUserMedia = await page.evaluate(() => window.__gum);
+  const heard = await waitFor(async () => (await page.evaluate(() => (window.__endpoints || []).length)) > 0, 30);
+  check(heard, 'the guest was not heard while the map was open');
+  await waitFor(async () => (await page.evaluate(() => window.__states)).includes('speaking'), 60);
+  const rearmed = await waitFor(async () => ['recording', 'standby'].includes((await call('voice.status')).state), 60);
+  report.states = await page.evaluate(() => window.__states || []);
+  report.endpoints = await page.evaluate(() => (window.__endpoints || []).length);
+  report.guestLines = await page.evaluate(() => window.__captions || []);
+  report.screen = (await page.evaluate(() => document.body.innerText)).slice(0, 900);
+  check(rearmed, 'the microphone did not re-arm with the map open');
+  check(await page.evaluate(() => Boolean(document.querySelector('[data-act="closeMap"]'))), 'the map closed while the guest talked');
+  check(await waitFor(() => page.evaluate(() => Boolean(document.getElementById('guestMicLive'))), 10), 'the live microphone is not visible over the map after the turn');
 } else {
   check(await pressTalk(), 'the Talk control was not on screen');  // the browser asks for the microphone here
   await waitFor(async () => (await page.evaluate(() => window.__states || [])).includes('recording'), 8);
@@ -171,7 +196,7 @@ if (phase === 'permission') {
   report.states = await page.evaluate(() => window.__states || []);
   report.levelEvents = await page.evaluate(() => (window.__levels || []).length);
   report.peakLevel = await page.evaluate(() => Math.max(0, ...(window.__levels || [0])));
-  check(report.getUserMedia > 0, 'Talk never asked for the microphone');
+  check(report.getUserMedia > 0, 'the first gesture never asked for the microphone');
   check(report.states.includes('recording'), 'the app did not reach the recording state');
   // A silent turn legitimately never moves the meter; every other phase records a spoken line.
   if (phase !== 'silence') {
@@ -205,21 +230,13 @@ if (phase === 'permission') {
     check(report.endpoints === 0, 'a turn with no speech emitted an endpoint (' + report.endpoints + ')');
     check(!/^\s*You\b/m.test(report.screen), 'a turn with no speech was transcribed and shown as the guest’s line');
     check(!/No speech|couldn.t be completed|couldn’t be completed/i.test(report.screen), 'a turn with no speech left an error notice');
-    check(/Take your time — speak whenever you are ready\./.test(report.screen), 'standby did not show its hint');
-    // Talk in standby takes the same turn back: the microphone is not opened again and the page never
-    // passes through idle, so no new turn is created.
+    check(/speak whenever you are ready\./.test(report.screen), 'standby did not show its hint');
+    // A gesture in standby changes nothing: the microphone is already the guest's.
     report.getUserMediaBefore = await page.evaluate(() => window.__gum);
-    check(await pressTalk(), 'the Talk control was not on screen in standby');
-    const backToRecording = await waitFor(async () => (await call('voice.status')).state === 'recording', 5);
-    report.states = await page.evaluate(() => window.__states || []);
+    await pressTalk();
     report.getUserMediaAfter = await page.evaluate(() => window.__gum);
-    check(backToRecording, 'Talk in standby did not go back to recording (' + report.states.join(' → ') + ')');
-    check(!report.states.slice(report.states.lastIndexOf('standby')).includes('idle'), 'Talk in standby ended the turn instead of continuing it');
-    check(report.getUserMediaAfter === report.getUserMediaBefore, 'Talk in standby opened a new recording (the microphone was asked again)');
-    // A typed line out of standby ends it: the microphone is closed behind the submit, and the
-    // recording let go that way never ends a turn of its own (no endpoint from it).
-    const backToStandby = await waitFor(async () => (await call('voice.status')).state === 'standby', 10);
-    check(backToStandby, 'the resumed turn did not stand by again');
+    check((await call('voice.status')).state === 'standby', 'a gesture in standby moved the microphone out of standby');
+    check(report.getUserMediaAfter === report.getUserMediaBefore, 'a gesture in standby opened the microphone again');
     await page.evaluate(() => {
       const b = document.createElement('button');       // the app's own compose action; it has no button of its own
       b.dataset.act = 'compose';
@@ -242,6 +259,10 @@ if (phase === 'permission') {
     check(afterTyped.state !== 'standby', 'a typed submit left the voice in standby');
     check(!report.states.includes('recorded'), 'the abandoned standby microphone ended a turn');
     check(report.endpoints === 0, 'a typed submit from standby fired an endpoint (' + report.endpoints + ')');
+    // After the reply the microphone opens again by itself.
+    const rearmed = await waitFor(async () => ['recording', 'standby'].includes((await call('voice.status')).state), 60);
+    report.states = await page.evaluate(() => window.__states || []);
+    check(rearmed, 'the microphone did not re-arm after the typed turn (' + report.states.join(' → ') + ')');
   } else if (phase === 'e2e') {
     // The turn ends by itself, 400 ms after the guest's last word, so the audio must not be cut by a
     // second press: that would start a new recording of silence. Only finish explicitly if silence
@@ -262,12 +283,20 @@ if (phase === 'permission') {
     report.screen = (await page.evaluate(() => document.body.innerText)).slice(0, 1200);
     if (report.typedNote) {
       check(/transcrib|whisper/i.test(report.typedNote), 'the missing-transcriber note does not say why');
-    } else {
-      check(/Thinking|Transcribing/.test(report.screen) === false, 'the app never settled after the turn');
     }
+    // The fake microphone loops the fixture, so turns follow one another: judge the record, not a frame.
+    report.guestLines = await page.evaluate(() => window.__captions || []);
+    check(report.guestLines.some((t) => /hello there|fellow america/i.test(t)), 'the guest line never appeared: ' + report.guestLines.join(' | '));
+    check(!report.guestLines.some((t) => /(\b[^.!?]+[.!?])\s+\1/i.test(t)), 'the guest line repeats itself: ' + report.guestLines.join(' | '));
+    const rearmed = await waitFor(async () => ['recording', 'standby'].includes((await call('voice.status')).state), 60);
+    report.states = await page.evaluate(() => window.__states || []);
+    check(rearmed, 'the microphone did not re-arm after the turn (' + report.states.join(' → ') + ')');
+
   }
 }
 
+report.talkSeen = await page.evaluate(() => window.__talkSeen || 0);
+check(report.talkSeen === 0, 'a Talk button was rendered (' + report.talkSeen + ' samples)');
 report.failures = failures;
 report.result = failures.length ? 'FAIL' : 'PASS';
 await browser.close();
@@ -275,7 +304,8 @@ if (args.json) console.log(JSON.stringify(report, null, 1));
 else {
   console.log('check-browser-voice: ' + report.result + ' · ' + phase + ' · ' + origin + ' · ' + executablePath);
   console.log('  microphone before Talk: ' + report.permissionBefore + ' · getUserMedia on Talk: ' + report.getUserMedia);
-  if (phase === 'capture' || phase === 'silence' || phase === 'e2e') {
+  console.log('  Talk button samples seen: ' + report.talkSeen);
+  if (phase === 'capture' || phase === 'silence' || phase === 'e2e' || phase === 'views') {
     console.log('  states: ' + report.states.join(' → ') + ' · level events: ' + report.levelEvents +
       ' · peak: ' + report.peakLevel.toFixed(2) + ' · endpoints: ' + report.endpoints + ' · resumes: ' + report.resumes);
   }
@@ -283,6 +313,7 @@ else {
   if (phase === 'silence') console.log('  fixture: ' + report.fixture + ' (the turn only stands by if it carries no speech)');
   if (report.typedNote) console.log('  no transcriber: ' + report.typedNote.replace(/\s+/g, ' ').trim());
   // The top of the screen is where a listening agent reads the guest's line and BellBot's reply.
+  if (report.guestLines) console.log('  guest captions: ' + JSON.stringify(report.guestLines));
   if (report.screen) console.log('  screen:\n    ' + report.screen.split('\n').filter(Boolean).slice(0, 10).join('\n    '));
   for (const failure of failures) console.log('  FAIL: ' + failure);
   for (const error of report.errors) console.log('  page error: ' + error);
