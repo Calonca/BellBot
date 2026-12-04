@@ -26,6 +26,15 @@
 //   duplex      full duplex: ask a long question, then speak over BellBot's reply. The mic must never be
 //               reopened, the reply must stop (barge-in) and the interruption must become the next turn.
 //               Fixture: a question, ~7 s of quiet, an interjection, then quiet (see the script's history).
+//   latency     per-turn timings over --turns (default 6) spoken turns and --barges (default 5) barge-ins.
+//               The microphone is a Web Audio stream the harness plays Kokoro-rendered lines into, so the
+//               true end of the guest's speech is known to the millisecond (no --wav needed). Rows:
+//                 speech end → endpoint, endpoint → first audio (filler included), endpoint → STT final,
+//                 STT final → first LLM token, first token → first reply audio, speech end → reply audio,
+//                 barge-in: guest onset during BellBot playback → playback gain at zero.
+//               The page's own performance marks ("bb:*", window.bellbotLatency) are used when present;
+//               otherwise the harness infers them from fetch, events and media hooks, so the same phase
+//               measures an older build too. Echo is not simulated (no speaker → mic path).
 // Every phase fails if a Talk button (#guestVoice / data-act="voice") is ever rendered.
 //
 // Exit code 0 when the chosen phase's expectations hold, 1 otherwise. --json prints the report only.
@@ -39,12 +48,12 @@ const args = Object.fromEntries(process.argv.slice(2).reduce((acc, a, i, all) =>
 const port = String(args.port || '8791');
 const phase = String(args.phase || 'e2e');
 const wav = args.wav && existsSync(args.wav) ? String(args.wav) : null;
-if (!wav) {
+if (!wav && phase !== 'latency') {
   console.error('check-browser-voice: pass --wav <mono 16 kHz wav>; see the header for a fixture.');
   process.exit(2);
 }
-if (!['permission', 'refusal', 'capture', 'resume', 'silence', 'e2e', 'duplex'].includes(phase)) {
-  console.error('check-browser-voice: --phase must be permission, refusal, capture, resume, silence, e2e or duplex.');
+if (!['permission', 'refusal', 'capture', 'resume', 'silence', 'e2e', 'duplex', 'latency'].includes(phase)) {
+  console.error('check-browser-voice: --phase must be permission, refusal, capture, resume, silence, e2e, duplex or latency.');
   process.exit(2);
 }
 
@@ -63,6 +72,10 @@ const playwright = await import(process.env.PLAYWRIGHT_MODULE || 'playwright').t
   });
 
 const origin = 'http://127.0.0.1:' + port;
+if (phase === 'latency') {
+  const { runLatency } = await import('./voice-latency-phase.mjs');
+  process.exit(await runLatency({ playwright, executablePath, origin, args }));
+}
 const report = {
   port, phase, wav, browser: executablePath,
   permissionBefore: null, levelEvents: 0, peakLevel: 0, getUserMedia: 0, states: [], endpoints: 0, resumes: 0,
