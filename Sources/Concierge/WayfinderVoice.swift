@@ -268,6 +268,17 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
     /// guest can simply answer. Typing ends it, so the keyboard is never held shut. One line to stop.
     private static let standbyAfterReply = true
 
+    /// Opens the microphone without opening a turn: presence puts the plane into standby and the
+    /// guest's first word takes it from there, through the same path a barge-in uses. Idempotent, and
+    /// it leaves the screen's `turnHandler` alone: nothing here may start a recording.
+    func arm() throws {
+        guard state == .idle else { return }
+        configurePlane()
+        try plane.start()
+        plane.holdStandby()
+        state = .standby
+    }
+
     /// Ends the conversation's audio completely: no microphone, no echo cancellation, no engine.
     func shutdown() {
         stop()

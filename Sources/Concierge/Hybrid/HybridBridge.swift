@@ -46,17 +46,21 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     private var debugStatus = "paused"
     private var debugFaces = 0
     var debugFeed: ScanPreviewFeed { kioskWatcher.preview }
-    private lazy var kioskWatcher = KioskFaceWatcher(onFrameState: { [weak self] state, count in
-        self?.updateDebugState(state, faces: count)
-    }, onDecision: { [weak self] guest in
-        self?.handleVisitor(guest)
-    }, onDeparture: { [weak self] in
-        self?.handleDeparture()
-    }, onStatus: { [weak self] state in
-        self?.kioskStatus = state
-        self?.updateDebugState(state == "watching" ? "starting" : state, faces: 0)
-        self?.emit("kiosk.status", ["state": state])
-    })
+    private lazy var kioskWatcher: KioskFaceWatcher = {
+        let watcher = KioskFaceWatcher(onFrameState: { [weak self] state, count in
+            self?.updateDebugState(state, faces: count)
+        }, onDecision: { [weak self] guest in
+            self?.handleVisitor(guest)
+        }, onDeparture: { [weak self] in
+            self?.handleDeparture()
+        }, onStatus: { [weak self] state in
+            self?.kioskStatus = state
+            self?.updateDebugState(state == "watching" ? "starting" : state, faces: 0)
+            self?.emit("kiosk.status", ["state": state])
+        })
+        watcher.onPresence = { [weak self] present, faces in self?.handlePresence(present, faces: faces) }
+        return watcher
+    }()
 
     private var store: ReservationStore?
     private var sessionGuest: DemoGuestBinding?
@@ -170,9 +174,28 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         emit("kiosk.arrival", ["known": returning])
     }
 
+    /// Presence, not identity: a face at the kiosk arms the microphone into standby and its departure
+    /// lets the standby clock close it. Nothing here ends a stay.
+    private func handlePresence(_ present: Bool, faces: Int) {
+        guard mayWatch else { return }
+        emit("presence.state", ["present": present, "faces": faces])
+        guard let voice else { return }
+        if present {
+            // The stay owes the page a session before the microphone opens: no stay, no microphone.
+            guard store != nil else { return }
+            try? voice.arm()
+        } else if voice.state == .standby {
+            // Standby is by definition a guest who has not started a turn, so closing it here cannot cut
+            // a sentence. A recording or a reply is left alone and runs out its own clock.
+            voice.stop()
+        }
+    }
+
+    /// A lost presence no longer ends the stay: the page closes the session itself with `session.end`.
+    /// Without a stay open the check-in flow still resets exactly as before.
     private func handleDeparture() {
         guard mayWatch, UIApplication.shared.applicationState == .active else { return }
-        endSession()
+        if store == nil { endSession() }
         emit("gate.state", gateState())
         emitArrival()
         emit("kiosk.departure", [String: Any]())
@@ -558,6 +581,8 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         switch phase {
         case .background:
             emit("app.phase", ["phase": "background"])
+            // The microphone is foreground-only: nothing may keep listening behind the kiosk page.
+            voice?.shutdown()
             scanner.stop("Camera paused. Start a fresh scan.")
             reloadOnReturn = true
             endSession()
@@ -565,6 +590,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             stopArrivalPrompt()
             scanner.pauseIfCapturing()
             guard !WayfinderVoice.requestingMicrophonePermission else { return }
+            voice?.shutdown()
             emit("app.phase", ["phase": "inactive"])
             if store != nil { endSession() }
         case .active:

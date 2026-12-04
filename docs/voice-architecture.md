@@ -22,6 +22,12 @@ The 5 s cue is visual only — a dimmed listening posture, "Waiting for you", an
 
 An open microphone is bound to presence: a departure or a new session ends standby, the pre-roll is a 1 s ring in RAM, the WAV is deleted as soon as it has been read, a standby turn is capped at 60 s, and the screen shows a listening indicator for as long as the microphone is open. Resumption from standby is the barge-in path, not `onResumed`: `TurnGate` opens a capture with the pre-roll already held, so the first word is never lost. A guest who would rather type ends the standby by sending: the nudge is cancelled, the turn is abandoned and the microphone closes before the typed turn starts. A reply that finished uninterrupted leaves the same standby open, so answering needs no second press. `onResumed` stays what it was, a pause inside a turn that was actually spoken.
 
+### Presence
+
+On the kiosk page the microphone follows the room, not a button. A face in view fires `presence.state` (`{present, faces}`) and arms the plane into standby without opening a turn (`WayfinderVoice.arm()`, idempotent, no recording path); the guest's first word then takes the ordinary barge-in path with the pre-roll. A reply that finishes leaves the same standby open, so answering needs no press. Eight seconds of empty scene closes the microphone, and the 60 s cap still applies to a guest who stands there without saying anything. Presence never ends a stay: a departure emits `kiosk.departure` and leaves `session.end` to the page, because a guest who steps out of the frame has not left the hotel.
+
+The native SwiftUI screen has no camera today, so it keeps the Talk button. Lifting the watcher's presence half into a `PresenceMonitor` shared by both screen trees is the next step; it is not part of this change.
+
 ## What GPT-Live actually did (and what transfers)
 
 Source: [How we built a realtime system for responsive voice AI in six months](https://openai.com/index/continuous-voice-interaction-with-gpt-live/).
@@ -106,7 +112,8 @@ Published guidance converges on two seconds: silence becomes noticeable well bef
 3. **No echo cancellation today.** `.record` then `.playback` cannot support barge-in. VPIO works on the built-in speaker only.
 4. **TTS is whole-reply.** Kokoro is called once per reply, and field real-time factors for Kokoro-82M range from about 0.1 (CoreML, ANE) to above 1.3 (sherpa-onnx on older iPads). Until synthesis runs per clause, Tier 1's latency advantage is thrown away.
 5. **Turn detection is amplitude only.** 1.2 s of silence after speech is the wrong instrument for "did they finish the sentence". Semantic end-of-turn models exist and are small (Smart Turn v3, BSD-2, about 8 M parameters, a Whisper-Tiny encoder plus an MLP head, with CoreML builds in the wild), but we have not wired one.
-6. **Nothing is measured on the demo iPad.** VoiceBench exists with real-time factor, footprint and peak memory columns, and has no turn-latency numbers.
+6. **Whisper hears words in silence; gated, unmeasured on the iPad.** With the shipped `ggml-tiny.en-q5_1` and the app's decoder settings, every non-speech input we tried (digital silence, white noise from -70 to -25 dBFS, pink noise, a 1 kHz tone) decodes to "You" with `no_speech_prob` around 3e-05, so the 0.85 segment filter and `no_speech_thold` never fire. The primary defence is now whisper.cpp's built-in Silero VAD (v5.1.2 ggml, `Models/ggml-silero-v5.1.2.bin`, threshold 0.5), enabled inside `whisper_full` by `BBTranscribeAudioWithVAD`: no speech segment means no decode and an empty transcript. On the desktop build it empties all of those inputs and leaves `jfk.wav` word-identical (punctuation only shifts at the segment split). The RMS floor in `OfflineWhisper.m` is a cheap pre-filter for digital silence, not a gate. The no-speech abandon (standby at 5 s, microphone closed at 60 s) remains the second line, and a missing or unloadable VAD model falls back to the old ungated decode, so check the log for "transcribing without the speech gate". Still to measure on the device: false rejects on quiet, distant, accented and short (one-word, "yes") guest speech through voice processing; whether lobby noise, music and the robot's own residual TTS pass the gate; the added latency of the VAD pass per turn on the A-series CPU; and that `checkService()`'s synthetic test sentence still passes.
+7. **Nothing is measured on the demo iPad.** VoiceBench exists with real-time factor, footprint and peak memory columns, and has no turn-latency numbers.
 
 ## Build order
 

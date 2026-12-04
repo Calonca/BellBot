@@ -15,6 +15,8 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
     private let onDecision: (DemoGuestBinding?) -> Void
     private let onDeparture: () -> Void
     private let onStatus: (String) -> Void
+    /// A face at the kiosk is presence. Identity stays with `onDecision`.
+    var onPresence: ((_ present: Bool, _ faces: Int) -> Void)?
     private var runID: UUID?
     private var capture: ARSession?
     private var interrupted = false
@@ -28,6 +30,7 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
     private var blankSince: TimeInterval?
     private var noImage = false
 
+    private var lastPresence: Bool?
     private var departureArmed = false
     private var emptySince: TimeInterval?
     private var lastEmptyCheck: TimeInterval?
@@ -69,7 +72,17 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
         guard runID != nil else { return }
         runID = nil
         closeCamera()
+        // No camera, no presence: the microphone must not wait for a face nobody can see.
+        reportPresence(false, faces: 0)
         onStatus("paused")
+    }
+
+    /// Presence is edge-triggered: an unchanged frame says nothing new, and a watcher that is already
+    /// waiting for someone has nothing to add.
+    private func reportPresence(_ present: Bool, faces: Int) {
+        guard lastPresence != present else { return }
+        lastPresence = present
+        onPresence?(present, faces)
     }
 
     private func closeCamera() {
@@ -172,6 +185,7 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
             self.emptySince = start
             guard now - start >= 8 else { return }
             self.setDepartureArmed(false)
+            self.reportPresence(false, faces: 0)
             self.onDeparture()
         }
     }
@@ -233,7 +247,10 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
             let start = blankSince ?? now
             blankSince = start
             if now - start >= 1 { noImage = true }
-            if noImage { onFrameState("noImage", 0) }
+            if noImage {
+                onFrameState("noImage", 0)
+                reportPresence(false, faces: 0)
+            }
         } else {
             blankSince = nil
             noImage = false
@@ -252,6 +269,7 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
             resetImageEvidence()
             onFrameState("live", faces.count)
             setDepartureArmed(true)
+            reportPresence(true, faces: faces.count)
         }
         guard faces.count == 1, let face = faces.first else {
             resetFace()
