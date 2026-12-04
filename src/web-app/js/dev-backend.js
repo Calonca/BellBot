@@ -1030,7 +1030,8 @@
     voiceStop();
     const current = voiceAttempt;
     setVoice('preparingSpeech');
-    const kokoro = server.tts && !localOnly;
+    // "preparing" is a string, and must not read as ready: only true means the voice is there.
+    const kokoro = server.tts === true && !localOnly;
     const queue = [], urls = [];
     let ended = false, playing = false, audio = null, closed = false, resolveFinished;
     const finished = new Promise((r) => { resolveFinished = r; });

@@ -17,7 +17,9 @@ Settings come from environment variables, or from twin.local.json next to this f
 the .env named by LLM_ENV_FILE (default: the repo-root .env). It stays in this process: never sent to the browser,
 never logged, never written anywhere.
 
-Standard library only. Kokoro runs in its own Python environment (KOKORO_PYTHON).
+Standard library only. Kokoro runs in its own Python environment: KOKORO_PYTHON when set,
+otherwise the one src/web-app/dev_server.py provisions (voice_setup.ensure_kokoro) — so a fresh clone
+speaks with no configuration. The dev server reports "tts": "preparing" while it does that.
 """
 import argparse
 import datetime as dt
@@ -41,6 +43,7 @@ if HERE not in sys.path:  # so "import attempts" works however the server is sta
     sys.path.insert(0, HERE)
 
 from attempts import AttemptStore  # noqa: E402  (needs HERE on sys.path first)
+import voice_setup  # noqa: E402  (the dev server's provisioning: see default_kokoro() below)
 
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 STATIC = os.path.join(HERE, "static")
@@ -310,14 +313,38 @@ class Keera:
 # ---------------------------------------------------------------------------------------------- TTS
 
 class KokoroTTS:
+    """Kokoro speech as WAV.
+
+    KOKORO_PYTHON/KOKORO_MODEL/KOKORO_VOICES (environment or twin.local.json) win when set, exactly
+    as WHISPER_SERVER/WHISPER_MODEL do for STT. When none is set the paths are the provisioned ones
+    (voice_setup.default_kokoro: .build-voice/kokoro-venv and Models/), so the dev server speaks
+    with no configuration; until provisioning has finished use_provisioned() adopts what it resolved.
+    """
+
     def __init__(self, cfg):
         self.py = cfg.get("KOKORO_PYTHON")
         self.model = cfg.get("KOKORO_MODEL")
         self.voices = cfg.get("KOKORO_VOICES")
+        self.configured = bool(self.py or self.model or self.voices)
+        if not self.configured:
+            self.py, self.model, self.voices = voice_setup.default_kokoro()
         self.proc = None
         self.lock = threading.Lock()
-        self.available = bool(self.py and self.model and self.voices and os.path.exists(self.py)
-                              and os.path.exists(self.model) and os.path.exists(self.voices))
+        self.available = self._usable()
+
+    def _usable(self):
+        return bool(self.py and self.model and self.voices and os.path.exists(self.py)
+                    and os.path.exists(self.model) and os.path.exists(self.voices))
+
+    def use_provisioned(self, python, model, voices):
+        """Adopt the paths voice_setup.ensure_kokoro() resolved (the dev server calls this once done).
+
+        An explicit KOKORO_* still wins, as an explicit WHISPER_SERVER/WHISPER_MODEL does.
+        """
+        if not self.configured:
+            self.py, self.model, self.voices = python, model, voices
+            self.available = self._usable()
+        return self.available
 
     def _start(self):
         if self.proc and self.proc.poll() is None:
@@ -600,9 +627,12 @@ class Handler(SimpleHTTPRequestHandler):
         t = self.twin
         text = str(req.get("text") or "").strip()[:600]
         lang = req.get("lang") or "en"
-        if not t.tts.available or not text or lang not in KOKORO_VOICES:
-            return self._json({"ok": False, "error": "no Kokoro voice for this language" if t.tts.available
-                               else "Kokoro is not configured"}, 404)
+        if not t.tts.available:
+            # The dev server provisions the voice in the background; a sentence, never a traceback.
+            return self._json({"ok": False, "error": "The hotel voice is still being set up; "
+                               "BellBot answers in text until it is ready."}, 503)
+        if not text or lang not in KOKORO_VOICES:
+            return self._json({"ok": False, "error": "no Kokoro voice for this language"}, 404)
         t0 = time.perf_counter()
         wav, synth_s, voice = t.tts.synth(text, lang)
         self.send_response(200)
