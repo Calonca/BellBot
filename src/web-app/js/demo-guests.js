@@ -21,7 +21,7 @@
   const isDemo = (r) => !!r && !!find(r.reference);
 
   const NAME_PART = /^[\p{L}][\p{L}\p{M} '’-]{0,39}$/u;
-  const REF_RE = /^[\p{L}\p{N}][\p{L}\p{N}-]{0,15}$/u; // any code from 1 character: easy to type in a demo
+  const REF_RE = /^[A-Z0-9][A-Z0-9-]{0,15}$/; // any code from 1 character (letters A–Z, digits, hyphens), the same rule as the iPad
   /** Adds a demo guest. `taken(ref)` says whether another stay already uses a booking code. */
   function add({ name, givenName, surname, reference, nights, room, language }, taken) {
     const clean = (v) => String(v || '').normalize('NFC').replace(/\s+/g, ' ').trim();
@@ -32,7 +32,7 @@
     if (!NAME_PART.test(given) || (family && !NAME_PART.test(family))) fail('Enter a name using letters, spaces, hyphens or apostrophes.');
     let ref = clean(reference).toUpperCase();
     if (ref) {
-      if (!REF_RE.test(ref)) fail('Use up to 16 letters, digits or hyphens for the booking code.');
+      if (!REF_RE.test(ref)) fail('Use up to 16 letters A–Z, digits or hyphens for the booking code.');
       if (used(ref)) fail('That booking reference is already used.');
     } else {
       do { ref = 'ML-' + String(1000 + Math.floor(Math.random() * 9000)); } while (used(ref));
