@@ -508,3 +508,8 @@ body:has(.dev-bar .dev-pill) .camera-debug { bottom: max(52px, calc(env(safe-are
 }
 .privacy-mark { width: 7px; height: 7px; border-radius: 50%; background: var(--mint, #8ff5e6); box-shadow: 0 0 6px rgba(143, 245, 230, .6); }
 .privacy-sep { width: 1px; height: 11px; background: rgba(255, 255, 255, .22); }
+
+/* Quick "Add guest" form above the yellow dev buttons. */
+.dev-bar .quick-guest { position: absolute; right: 0; bottom: calc(100% + 8px); display: grid; gap: 8px; width: 260px; padding: 12px; }
+.dev-bar .quick-guest .text-input { width: 100%; }
+.quick-guest-msg { font: 400 13px/18px var(--sans); color: inherit; margin: 0; }

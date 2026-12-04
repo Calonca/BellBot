@@ -982,7 +982,17 @@
   }
 
   /* Browser only: yellow developer shortcuts in the bottom-right corner, not part of the guest UI. */
-  let devBar = null;
+  let devBar = null, quickGuest = null;
+  async function addQuickGuest() {
+    const name = devBar.querySelector('#quickGuestName')?.value || '', reference = devBar.querySelector('#quickGuestCode')?.value || '';
+    try {
+      const r = await call('operator.addDemoGuest', { name, reference, nights: 2 });
+      quickGuest = { msg: `Added ${r.guestName || name}: check in with code ${r.reference}.` };
+    } catch (e) { quickGuest = { msg: errorText(e), name, reference }; }
+    devBar.dataset.html = '';
+    devButtons();
+    if (quickGuest.name !== undefined) { devBar.querySelector('#quickGuestName').value = quickGuest.name; devBar.querySelector('#quickGuestCode').value = quickGuest.reference; }
+  }
   function devButtons() {
     if (N.backend !== 'dev') return;
     if (!devBar) {
@@ -992,12 +1002,19 @@
         const b = e.target.closest('button[data-dev]');
         if (!b) return;
         if (b.dataset.dev === 'setup') act('openSetup');
+        if (b.dataset.dev === 'guest') { quickGuest = quickGuest ? null : { msg: '' }; devButtons(); devBar.querySelector('#quickGuestName')?.focus(); }
+        if (b.dataset.dev === 'addGuest') addQuickGuest();
       });
+      devBar.addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.closest('.quick-guest')) addQuickGuest(); });
       document.body.appendChild(devBar);
     }
-    const html = S.session?.demoGuest
-      ? `<span class="dev-pill" id="demoGuestPill">Demo guest · ${esc(S.session.guest && S.session.guest.guestName || '')}</span>`
-      : '<button class="dev-badge" data-dev="setup" id="operatorSetup">Operator setup</button>';
+    // One quick way to register a guest for the demo: a name and any booking code.
+    const form = quickGuest ? `<div class="quick-guest dev-sheet" role="dialog" aria-label="Add a guest">
+        <input class="text-input" id="quickGuestName" placeholder="Name" maxlength="60" autocomplete="off" spellcheck="false">
+        <input class="text-input" id="quickGuestCode" placeholder="Booking code (any, e.g. 7)" maxlength="16" autocomplete="off" spellcheck="false">
+        <button class="dev-badge" data-dev="addGuest" id="quickGuestAdd">Add</button>${quickGuest.msg ? `<p class="quick-guest-msg">${esc(quickGuest.msg)}</p>` : ''}</div>` : '';
+    const html = form + '<button class="dev-badge" data-dev="guest" id="addGuestButton">Add guest</button>'
+      + (S.session ? '' : '<button class="dev-badge" data-dev="setup" id="operatorSetup">Operator setup</button>');
     if (devBar.dataset.html !== html) { devBar.innerHTML = html; devBar.dataset.html = html; }
   }
 
@@ -1918,9 +1935,7 @@
           ${g.demo ? `<button class="btn-plain" data-act="showDemoID" data-ref="${esc(g.reference)}" ${busy ? 'disabled' : ''}>Demo ID</button>` : ''}
           ${g.demo ? `<button class="btn-danger" data-act="removeDemoGuest" data-ref="${esc(g.reference)}" ${busy ? 'disabled' : ''}>Remove</button>` : ''}`)).join('');
       demo = group('Demo guests', list
-        + rowEl(field('givenName', 'First name', 'maxlength="40"') + field('surname', 'Last name', 'maxlength="40"'))
-        + rowEl(field('reference', 'Booking code (optional, e.g. BASEL-01)', 'maxlength="16" autocapitalize="characters"') + field('nights', 'Nights', 'inputmode="numeric" maxlength="2" style="max-width:90px"'))
-        + rowEl(field('room', 'Room (optional)', 'maxlength="40"') + `<select class="text-input" data-demo="language" id="demoGuest_language" ${busy ? 'disabled' : ''}>${[['en', 'English'], ['de', 'Deutsch'], ['fr', 'Français'], ['it', 'Italiano']].map(([v, l]) => `<option value="${v}" ${f.language === v ? 'selected' : ''}>${l}</option>`).join('')}</select>`)
+        + rowEl(field('name', 'Name', 'maxlength="60"') + field('reference', 'Booking code (any, e.g. 7)', 'maxlength="16"'))
         + rowEl(`<button class="btn-plain" data-act="addDemoGuest" id="addDemoGuest" ${busy ? 'disabled' : ''}>Add demo guest</button>`),
         dev ? 'Demo guests live in this browser only. Adding one issues their demo ID (Demo ID: a QR card to print or show on a phone). They check in with their code or by scanning that card, then enroll their face. Removing one voids the ID and forgets their face enrollment.'
           : 'Demo guests live on this iPad only. Adding one issues their demo ID (a QR card to print). They check in with their code; at the ID step the iPad uses the demo ID it issued (it does not read the card) and enrolls their face without an ID portrait. Removing one voids the ID and forgets their face enrollment.');
@@ -2211,7 +2226,7 @@
       case 'goHome': return endSession(false);
       case 'addDemoGuest': {
         const f = S.setup.demoForm;
-        return setupAction('operator.addDemoGuest', { givenName: f.givenName, surname: f.surname, reference: f.reference, nights: f.nights || 2, room: f.room, language: f.language },
+        return setupAction('operator.addDemoGuest', { name: f.name, reference: f.reference, nights: 2 },
           (r) => { S.setup.demoForm = { language: 'en' }; S.setup.message = `Added demo guest with booking code ${r.reference}.`; });
       }
       case 'removeDemoGuest': return setupAction('operator.removeDemoGuest', { reference: el.dataset.ref });
