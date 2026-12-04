@@ -314,15 +314,25 @@ class KokoroTTS:
         self.py = cfg.get("KOKORO_PYTHON")
         self.model = cfg.get("KOKORO_MODEL")
         self.voices = cfg.get("KOKORO_VOICES")
+        self.site = None  # set by use_provisioned(): sherpa-onnx with the iPad's Kokoro int8 files
         self.proc = None
         self.lock = threading.Lock()
         self.available = bool(self.py and self.model and self.voices and os.path.exists(self.py)
                               and os.path.exists(self.model) and os.path.exists(self.voices))
 
+    def use_provisioned(self, python, site, model_dir):
+        """Speak with what src/web-twin/voice_setup.ensure_kokoro() provisioned (no KOKORO_* settings)."""
+        with self.lock:
+            self.py, self.site, self.model = python, site, model_dir
+            self.available = all(os.path.exists(p) for p in (python, site, os.path.join(model_dir, "model.int8.onnx")))
+        return self.available
+
     def _start(self):
         if self.proc and self.proc.poll() is None:
             return
-        self.proc = subprocess.Popen([self.py, "-I", os.path.join(HERE, "kokoro_worker.py"), self.model, self.voices],
+        worker, args = ("kokoro_sherpa_worker.py", [self.site, self.model]) if self.site else \
+            ("kokoro_worker.py", [self.model, self.voices])
+        self.proc = subprocess.Popen([self.py, "-I", os.path.join(HERE, worker), *args],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                      text=True, bufsize=1)
         ready = self.proc.stdout.readline()

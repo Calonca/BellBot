@@ -23,12 +23,22 @@ Then open <http://localhost:8790/> (`--port` to change it).
 
 - The Keera key: `LLM_API_KEY` in the environment, or in the git-ignored `.env` at the repo root,
   or in the `.env` named by `LLM_ENV_FILE`. It stays in the server process: never sent to the browser, never logged.
-- Optional voice (Kokoro, CPU) and push-to-talk (whisper.cpp + ffmpeg). Kokoro still needs paths
-  (`twin.example.json` copied to the git-ignored `twin.local.json`); whisper does not, when this server
-  is reached through `src/web-app/dev_server.py` — see "Whisper" below. Without Kokoro: text only.
+- Optional voice (Kokoro, CPU) and push-to-talk (whisper.cpp + ffmpeg). Neither needs paths when this
+  server is reached through `src/web-app/dev_server.py` — see "Whisper" and "Kokoro" below. Run alone,
+  Kokoro still needs `twin.example.json` copied to the git-ignored `twin.local.json`. Without Kokoro: text only.
 - Chrome or Firefox; the lobby needs WebGL.
 - Tests: `python3 -m unittest discover src/web-twin` (standard library, no key needed).
 - Kokoro has no German voice: German lines are shown as text.
+
+## Kokoro
+
+The web app's dev server provisions the guest voice by itself, next to whisper and in the background
+(`voice_setup.ensure_kokoro`): it unpacks sherpa-onnx 1.13.8 (Apache-2.0; PyPI wheels pinned by URL and
+sha256, no pip) and fetches the iPad's own Kokoro v1.0 int8 files (Kokoro-82M by hexgrad, Apache-2.0;
+espeak-ng data, GPL-3.0; about 160 MB) from the Hugging Face commit pinned in
+`Sources/Concierge/VoiceBench/VoiceModelFiles.swift`, read from that file, into `.build-voice/`.
+`/api/dev/status` reports `"tts": "preparing"` with `ttsDetail`, and `POST /api/tts` answers 503 with a
+sentence, until it is done. `KOKORO_PYTHON`, `KOKORO_MODEL` and `KOKORO_VOICES` still override it.
 
 ## Whisper
 

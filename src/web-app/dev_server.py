@@ -31,6 +31,10 @@ whisper-server and fetches the app's pinned ggml-tiny.en-q5_1.bin into Models/ (
 in the background, cached in .build-voice/. /api/dev/status says "stt": "preparing" until it is done,
 and POST /api/stt answers 503 with a human sentence meanwhile. WHISPER_SERVER and WHISPER_MODEL still
 override that, exactly as before.
+
+Kokoro needs no configuration either: the same background start fetches sherpa-onnx 1.13.8 and the
+iPad's pinned Kokoro v1.0 int8 files (VoiceModelFiles.swift) into .build-voice/ (voice_setup.ensure_kokoro).
+"tts" is "preparing" until then and POST /api/tts answers 503 with a sentence; KOKORO_* still overrides it.
 """
 import argparse
 import importlib.util
@@ -180,9 +184,28 @@ class VoiceSetup:
         self.progress = voice_setup.Progress()
         self.progress.update(phase="start", percent=3, message="preparing speech recognition")
         self.state, self.detail = "preparing", "preparing speech recognition"
+        # The guest voice, the same way: Kokoro int8 + sherpa-onnx from voice_setup.ensure_kokoro().
+        self.tts_progress = voice_setup.Progress()
+        self.tts_progress.update(phase="start", percent=2, message="preparing the guest voice")
+        self.tts_state, self.tts_detail = ("ready", "") if twin.tts.available else ("preparing", "preparing the guest voice")
 
     def start(self):
         threading.Thread(target=self._run, name="whisper-setup", daemon=True).start()
+        if self.tts_state == "preparing":
+            threading.Thread(target=self._run_tts, name="kokoro-setup", daemon=True).start()
+
+    def _run_tts(self):
+        python, site, model_dir, error = voice_setup.ensure_kokoro(self.tts_progress, cfg=self.twin.cfg)
+        if not error and not site:  # KOKORO_* is set but does not point at real files
+            error = "KOKORO_PYTHON, KOKORO_MODEL and KOKORO_VOICES are set, but not all of them exist"
+        if not error and not self.twin.tts.use_provisioned(python, site, model_dir):
+            error = "the provisioned Kokoro files are incomplete"
+        if error:
+            self.tts_state, self.tts_detail = "failed", error
+            print("  Kokoro: not available — %s" % error, flush=True)
+            return
+        self.tts_state, self.tts_detail = "ready", ""
+        print("  Kokoro: ready (%s)" % os.path.relpath(model_dir, REPO), flush=True)
 
     def _run(self):
         server_bin, model, error = voice_setup.ensure_whisper(self.progress, cfg=self.twin.cfg)
@@ -205,11 +228,17 @@ class VoiceSetup:
 
     def status(self):
         """The /api/dev/status fields: "preparing" until the first run finishes, then true or false."""
+        if self.tts_state == "preparing":
+            tts = {"tts": "preparing", "ttsDetail": self.tts_progress.snapshot()["message"]}
+        elif self.tts_state == "ready" and self.twin.tts.available:
+            tts = {"tts": True, "ttsDetail": ""}
+        else:
+            tts = {"tts": False, "ttsDetail": self.tts_detail or "the guest voice is not available"}
         if self.state == "preparing":
-            return {"stt": "preparing", "sttDetail": self.progress.snapshot()["message"]}
+            return {"stt": "preparing", "sttDetail": self.progress.snapshot()["message"], **tts}
         if self.state == "ready" and self.twin.stt.available:
-            return {"stt": True, "sttDetail": ""}
-        return {"stt": False, "sttDetail": self.detail or "speech recognition is not available"}
+            return {"stt": True, "sttDetail": "", **tts}
+        return {"stt": False, "sttDetail": self.detail or "speech recognition is not available", **tts}
 
 
 class Budget:
@@ -255,7 +284,7 @@ class DevHandler(twin.Handler):
             if self.path == "/api/dev/status":
                 t = self.twin
                 voice = self.voice.status()
-                return self._json({"llm": t.secrets.available, "tts": t.tts.available,
+                return self._json({"llm": t.secrets.available, "tts": voice["tts"], "ttsDetail": voice["ttsDetail"],
                                    "stt": voice["stt"], "sttDetail": voice["sttDetail"],
                                    "models": MODELS, "defaultModel": "apertus-v1-5-70b"})
             if self.path == "/api/dev/version":
@@ -289,6 +318,11 @@ class DevHandler(twin.Handler):
                 return self._json(routes[self.path](json.loads(self._body(1 << 16))))
             except Exception as e:
                 return self._json({"ok": False, "error": self.twin.secrets.scrub(str(e))}, 500)
+        if self.path == "/api/tts":
+            try:
+                return self.tts_ready()
+            except Exception as e:  # never echo the key
+                return self._json({"ok": False, "error": self.twin.secrets.scrub(str(e))}, 500)
         if self.path.startswith("/api/stt"):
             try:
                 return self.stt()
@@ -311,6 +345,18 @@ class DevHandler(twin.Handler):
             return self._json({"ok": False, "error": status["sttDetail"]}, 404)
         lang = re.sub(r"[^a-z]", "", self.path.partition("lang=")[2])[:3]
         return twin.Handler.stt(self, self._body(), lang)
+
+    def tts_ready(self):
+        """The twin speaks once Kokoro is really there; until then a 503 with a sentence, as for STT."""
+        status = self.voice.status()
+        if status["tts"] == "preparing":
+            percent = self.voice.tts_progress.snapshot()["percent"]
+            return self._json({"ok": False, "error":
+                               "The guest voice is still being set up in the dev server (%d%%). "
+                               "BellBot answers in text until it is ready." % percent}, 503)
+        if status["tts"] is not True:
+            return self._json({"ok": False, "error": status["ttsDetail"]}, 404)
+        return twin.Handler.tts(self, json.loads(self._body()))
 
     # -- durable service
     def _durable(self, method, body):
@@ -582,8 +628,8 @@ def main():
         "localhost" if args.host in ("127.0.0.1", "0.0.0.0") else args.host, args.port))
     print("  Apertus: %s · Kokoro: %s · whisper: %s" % (
         "ready" if t.secrets.available else "no key (set LLM_API_KEY, or put it in the repo-root .env)",
-        "ready" if t.tts.available else "off", "ready" if t.stt.available else "preparing"), flush=True)
-    voice.start()  # first run downloads and builds whisper-server; never blocks the page
+        "ready" if t.tts.available else "preparing", "ready" if t.stt.available else "preparing"), flush=True)
+    voice.start()  # first run downloads whisper-server and the Kokoro voice; never blocks the page
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
