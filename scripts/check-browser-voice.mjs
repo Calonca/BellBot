@@ -81,9 +81,16 @@ page.on('pageerror', (e) => report.errors.push('pageerror: ' + e.message));
 page.on('crash', () => report.errors.push('page crashed'));
 
 const call = (method, params) => page.evaluate(([m, p]) => window.bellbotNative.call(m, p), [method, params || {}]);
+// Talk is a re-rendered control: find it by its action, and say whether it was there to press.
 const pressTalk = async () => {
-  await page.evaluate(() => document.querySelector('#guestVoice').click());
+  const pressed = await page.evaluate(() => {
+    const button = document.querySelector('#guestVoice') || document.querySelector('[data-act="voice"]');
+    if (!button) return false;
+    button.click();
+    return true;
+  });
   await page.waitForTimeout(500);
+  return pressed;
 };
 const waitFor = async (test, seconds) => {
   for (let i = 0; i < seconds * 2; i++) {
@@ -104,8 +111,9 @@ await page.addInitScript(() => {
     try {
       window.bellbotNative.on('voice.level', (p) => window.__levels.push(p.level));
       window.bellbotNative.on('voice.state', (v) => window.__states.push(v.state));
+      // Only audio counts: the arrival screen opens the camera through the same API.
       const real = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
-      navigator.mediaDevices.getUserMedia = (c) => { window.__gum++; return real(c); };
+      navigator.mediaDevices.getUserMedia = (c) => { if (c && c.audio) window.__gum++; return real(c); };
     } catch (e) { /* the lobby frame has no native bridge */ }
   };
   hook();
@@ -120,8 +128,15 @@ report.permissionBefore = await page.evaluate(async () => {
 check(report.permissionBefore === 'granted' || report.permissionBefore === 'prompt',
   'the page reports the microphone as ' + report.permissionBefore);
 
-await page.evaluate(() => document.querySelector('#chatAsAlexMorgan').click());
-await page.waitForTimeout(2000);
+// Open a guest session. The welcome screen's buttons move as the check-in flow changes, so use the
+// app's own entry point and fall back to the sample button when a build still shows it.
+await page.evaluate(() => {
+  const sample = document.querySelector('#chatAsAlexMorgan');
+  if (sample) return sample.click();
+  return window.bellbotNative.call('session.openSample', {}).catch(() => {});
+});
+await waitFor(() => page.evaluate(() => Boolean(document.querySelector('#guestVoice'))), 10);
+check(await page.evaluate(() => Boolean(document.querySelector('#guestVoice'))), 'the concierge never opened');
 const idle = (await call('voice.status')).state;
 
 if (phase === 'permission') {
@@ -140,7 +155,7 @@ if (phase === 'permission') {
   check(/microphone/i.test(notice), 'a refused microphone was not reported to the guest');
   check(!/Transcribing|Listening/.test(notice), 'the app pretended to record after the refusal');
 } else {
-  await pressTalk();                                     // the browser asks for the microphone here
+  check(await pressTalk(), 'the Talk control was not on screen');  // the browser asks for the microphone here
   await waitFor(async () => (await page.evaluate(() => window.__states || [])).includes('recording'), 8);
   await page.waitForTimeout(6000);                       // let the sample play through the meter
   report.getUserMedia = await page.evaluate(() => window.__gum);
@@ -151,7 +166,9 @@ if (phase === 'permission') {
   check(report.states.includes('recording'), 'the app did not reach the recording state');
   check(report.peakLevel > 0.05, 'the recorded audio never reached the level meter (peak ' + report.peakLevel.toFixed(3) + ')');
   if (phase === 'e2e') {
-    await pressTalk();                                   // finish the turn: transcribe, send, answer
+    // Finish the turn: transcribe, send, answer. Fall back to the backend when the control is not on
+    // screen, which happens when a re-render or a reply has already replaced the voice zone.
+    if (!(await pressTalk())) await call('voice.finish').catch(() => {});
     await waitFor(async () => {                          // the words reach the composer or the chat
       const note = await page.evaluate(() => {
         const sheet = document.querySelector('.dev-typed .dev-sheet');
