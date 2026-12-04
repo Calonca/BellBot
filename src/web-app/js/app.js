@@ -635,7 +635,7 @@
         : guideAction('Retry guest record', 'rotate-cw', 'gateRetry', 'gateRetry');
       return guidedScreen({ key: 'reception', title: g.resetting ? 'One moment.' : g.deskRequired ? 'Let’s get you some help.' : g.missingIssuer ? 'This iPad needs the hotel key.' : 'Your stay is unavailable.',
         speech: 'Please follow the instructions on screen.', body: `<p class="guide-caption" id="depthStatus" role="status">${esc(g.message)}</p>`,
-        actions: g.resetting ? '' : g.recordUnavailable ? retry : guideAction('Ask the front desk', 'messages-square', 'askDesk', 'help') });
+        actions: g.resetting ? '' : g.recordUnavailable ? retry : guideAction('Call the hotel', 'phone', 'askDesk', 'help') });
     }
     const title = g.enrolled ? 'Welcome back.' : 'Ready for a face check?';
     const caption = g.enrolled ? 'Look at the iPad so I can open your stay.' : 'With your permission, I’ll match your face to the photo on your signed ID.';
@@ -693,6 +693,8 @@
 
   /* ------------------------------------------------------------ arrival: PassportCheckInView */
 
+  // BellBot works when nobody is at the front desk, so help means a phone call, not "ask the front desk" (demo number).
+  const HOTEL_PHONE = '+41 61 000 00 00';
   function guideAction(label, glyph, id, act, disabled = false) {
     return `<button type="button" class="guide-primary" data-act="${act}" id="${id}" ${disabled || S.arrivalPending ? 'disabled' : ''}>
       ${icon(glyph)}<span>${esc(label)}</span>${icon('arrow-right', 'guide-arrow')}</button>`;
@@ -772,7 +774,7 @@
     if (check.state === 'failed') {
       return guidedScreen({ key: 'unavailable', step: 3, title: photoSideRead ? 'Photo read. Booking check incomplete.' : 'I couldn’t finish the check.',
         speech: photoSideRead ? 'I read your photo. Please ask the operator for help with the booking check.' : 'I couldn’t finish the check. Please follow the instructions on screen.',
-        caption: check.message, actions: guideAction('Try again', 'rotate-cw', 'passportRetry', 'rescan') + guideLink('Ask the front desk', 'help') });
+        caption: check.message, actions: guideAction('Try again', 'rotate-cw', 'passportRetry', 'rescan') + guideLink('Call the hotel', 'help') });
     }
     if (check.state === 'assessed' && !check.eligible) {
       return guidedScreen({ key: 'mismatch', step: 3, title: 'Let’s try that again.', headingId: 'passportVerdict',
@@ -801,8 +803,8 @@
         caption: 'Use the demo ID saved on this iPad for your booking.', body: opening, actions: scan + change });
     }
     if (demoGuest) {
-      return guidedScreen({ key: 'identify', step: 3, title: 'Scan your demo ID.', speech: 'Please scan the demo ID the front desk gave you.',
-        caption: `Booking ${room.reference} is a demo stay. Scan the demo ID the front desk gave you; BellBot then compares it with your face.`,
+      return guidedScreen({ key: 'identify', step: 3, title: 'Scan your demo ID.', speech: 'Please scan the demo ID the hotel gave you.',
+        caption: `Booking ${room.reference} is a demo stay. Scan the demo ID the hotel gave you; BellBot then compares it with your face.`,
         body: opening, actions: scan + change });
     }
     return guidedScreen({ key: 'identify', step: 3, title: 'Scan your ID.', speech: 'Show the photo side of your ID or the photo page of your passport.',
@@ -1846,7 +1848,7 @@
       out += dialog('Check-in options', '', choices);
     }
     if (S.screen === 'gate' && S.showingHelp) {
-      out += dialog('Front desk assistance', 'Please bring your booking reference and fictional specimen card to reception. A member of the hotel team can help you check in.',
+      out += dialog('Call the hotel', `BellBot looks after arrivals while nobody is at the front desk. Call the hotel team on ${HOTEL_PHONE} and have your booking reference ready; they can help you check in.`,
         '<button data-act="closeHelp">Return to check-in</button>');
     }
     if (S.screen === 'gate' && S.confirmingReset) {

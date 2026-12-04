@@ -93,7 +93,7 @@ TOOLS = [
 ANSWER_MODEL = "apertus-v1-5-70b"
 # Demo facts for free-form answers (the fictional hotel of the lobby scene). Apertus may only use these.
 HOTEL_FACTS = """Maison du Rhin, Marktplatz, Basel (demo hotel).
-- Reception is staffed 24 hours; at night BellBot handles arrivals and keys.
+- BellBot looks after arrivals, keys and questions while nobody is at the front desk; the hotel team can be reached by phone on +41 61 000 00 00.
 - Breakfast: breakfast room, door on the left of the reception desk, 06:30-10:30 (weekends until 11:00).
 - Lifts on the right of the lobby; rooms 210-215 and the gym are along the corridor past the lifts.
 - Gym: open 24 hours with the room key. Lounge with seating by the night window.
@@ -101,7 +101,7 @@ HOTEL_FACTS = """Maison du Rhin, Marktplatz, Basel (demo hotel).
 - Basel SBB station: about 20 minutes on foot, or tram 8 or 11 from Marktplatz (about 8 minutes)."""
 ANSWER_SYSTEM = ("You are BellBot, the night concierge robot at Maison du Rhin in Basel. Answer the guest in their "
                  "language in at most three short spoken sentences, plain text, no lists or markdown. Use only these "
-                 "hotel facts; if the answer isn't in them, say you'll ask reception. Never claim to have booked "
+                 "hotel facts; if the answer isn't in them, give the hotel's phone number. Never claim to have booked "
                  "anything.\n" + HOTEL_FACTS)
 SELECTION_ERROR = "Apertus couldn’t select a tool. Try a place name and what you’d like to do there."
 

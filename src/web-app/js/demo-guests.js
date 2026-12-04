@@ -72,10 +72,10 @@
   /** Checks a demo ID; `lookup(ref)` finds the stay it names. */
   async function readID(token, lookup) {
     const [tag, body, sig] = String(token || '').split('.');
-    if (tag !== 'BELLBOT-DEMOID' || !body || sig !== await sign(body)) fail('This demo ID is not signed by the hotel’s demo issuer. Ask the front desk.');
+    if (tag !== 'BELLBOT-DEMOID' || !body || sig !== await sign(body)) fail('This demo ID is not signed by the hotel’s demo issuer. Please call the hotel on +41 61 000 00 00.');
     let c;
     try { c = JSON.parse(unb64url(body)); } catch (e) { fail('This demo ID could not be read.'); }
-    if (!(c.x > Date.now())) fail('This demo ID has expired. Ask the front desk for a new one.');
+    if (!(c.x > Date.now())) fail('This demo ID has expired. Please call the hotel on +41 61 000 00 00 for a new one.');
     const stay = lookup(c.r);
     if (!stay) fail('This demo ID belongs to a stay this hotel no longer has.');
     return { stay, signedID: { reference: stay.reference, passport: { givenName: c.g, surname: c.s, documentEnding: c.e }, expiresAt: c.x } };
@@ -142,9 +142,9 @@
       const g = find(arrivalRef);
       if (!g) return nativeCall('arrival.scanID', args);
       const token = ids()[g.reference];
-      if (!token) fail('This demo guest has no demo ID yet. Ask the front desk.');
+      if (!token) fail('This demo guest has no demo ID yet. Please call the hotel on +41 61 000 00 00.');
       const { stay } = await readID(token, find);
-      if (stay.reference !== g.reference) fail('This demo ID belongs to another booking. Change the booking or ask the front desk.');
+      if (stay.reference !== g.reference) fail('This demo ID belongs to another booking. Change the booking or call the hotel on +41 61 000 00 00.');
       await nativeCall('arrival.acceptDemoID', { reference: stay.reference, guestName: stay.guestName });
       return { status: 'read' };
     },

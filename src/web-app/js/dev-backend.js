@@ -141,12 +141,12 @@
     const a = arrival, own = a.reservation && a.reservation.reference;
     // this booking's card first, so the mock camera "sees" the guest's own ID unless another is picked
     const issued = Object.entries(demoIDs()).filter(([ref]) => lookup(ref)).sort(([x], [y]) => (y === own) - (x === own));
-    const key = await chooser('Mock ID camera', 'Hold up the demo ID card the front desk gave you.',
+    const key = await chooser('Mock ID camera', 'Hold up the demo ID card the hotel gave you.',
       issued.map(([ref]) => ['demo:' + ref, `Demo ID · ${lookup(ref).guestName} · ${ref}`]).concat([['specimen', 'Another ID (specimen card)']]));
     if (!key || a !== arrival) return { status: 'cancelled' };
     if (key === 'specimen') return null;
     const { stay, signedID } = await readDemoID(demoIDs()[key.slice(5)]);
-    if (a.reservation && a.reservation.reference !== stay.reference) fail('This demo ID belongs to another booking. Change the booking or ask the front desk.');
+    if (a.reservation && a.reservation.reference !== stay.reference) fail('This demo ID belongs to another booking. Change the booking or call the hotel on +41 61 000 00 00.');
     if (!a.reservation) {
       if (await returning(stay)) return { status: 'returning' };
       a.reservation = stay;
@@ -180,7 +180,7 @@
     expired: { label: 'Alex Morgan · ML-2048 · expired', reference: 'ML-2048', valid: false },
     forged: { label: 'Alex Morgan · ML-2048 · other issuer', reference: 'ML-2048', valid: false },
   };
-  const ID_REJECTED = 'This ID could not be verified for this booking. Choose a current hotel-signed ID or ask reception.';
+  const ID_REJECTED = 'This ID could not be verified for this booking. Choose a current hotel-signed ID or call the hotel on +41 61 000 00 00.';
 
   /* ------------------------------------------------------------ Keychain stand-in: enrollments and attempts
      Only flags and counters (no face data exists in the browser). */
@@ -493,7 +493,7 @@
     }
     const passport = SPECIMENS[key].passport;
     const stay = a.reservation || uniqueMatch(passport);
-    if (!stay) fail('We couldn’t identify a single booking from this ID. Enter your booking reference or ask the front desk.');
+    if (!stay) fail('We couldn’t identify a single booking from this ID. Enter your booking reference or call the hotel on +41 61 000 00 00.');
     if (!a.reservation) {
       if (await returning(stay)) return { status: 'returning' };
       a.reservation = stay;
@@ -1347,7 +1347,7 @@
     const list = issuedKeys.get(ref) || [];
     const now = Date.now();
     if (list.filter((k) => now - k.issuedAt < KEY_WINDOW).length >= KEY_LIMIT) {
-      fail('I’ve already printed three keys for this stay in the last hour. Please see the front desk for another one.');
+      fail('I’ve already printed three keys for this stay in the last hour. Please call the hotel on +41 61 000 00 00 for another one.');
     }
     const previous = list.find((k) => k.valid) || null;
     for (const k of list) k.valid = false;
