@@ -13,7 +13,7 @@ Serves the twin page, the 3D lobby (src/robot-sim) and a small JSON API:
 
 Settings come from environment variables, or from twin.local.json next to this file
 (git-ignored; see twin.example.json). The API key is read at start from LLM_API_KEY or from
-the .env file named by LLM_ENV_FILE. It stays in this process: never sent to the browser,
+the .env named by LLM_ENV_FILE (default: the repo-root .env). It stays in this process: never sent to the browser,
 never logged, never written anywhere.
 
 Standard library only. Kokoro runs in its own Python environment (KOKORO_PYTHON).
@@ -127,7 +127,8 @@ class Secrets:
     """Holds the API key in memory only. repr() never shows it."""
 
     def __init__(self, cfg):
-        env = read_env_file(cfg["LLM_ENV_FILE"]) if cfg.get("LLM_ENV_FILE") else {}
+        # Default: the git-ignored .env at the repository root (LLM_API_KEY, LLM_BASE_URL).
+        env = read_env_file(cfg.get("LLM_ENV_FILE") or os.path.join(REPO, ".env"))
         self._key = os.environ.get("LLM_API_KEY") or env.get("LLM_API_KEY") or ""
         base = cfg.get("LLM_BASE_URL") or os.environ.get("LLM_BASE_URL") or env.get("LLM_BASE_URL") \
             or "https://gateway.keera.ch/api/v1"
@@ -631,7 +632,7 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     print("BellBot web twin on http://%s:%d/" % (args.host if args.host != "0.0.0.0" else "localhost", args.port))
     print("  Apertus: %s · Kokoro: %s · whisper: %s" % (
-        "ready" if twin.secrets.available else "no key (set LLM_API_KEY or LLM_ENV_FILE)",
+        "ready" if twin.secrets.available else "no key (set LLM_API_KEY, or put it in the repo-root .env)",
         "ready" if twin.tts.available else "off", "ready" if twin.stt.available else "off"), flush=True)
     try:
         srv.serve_forever()

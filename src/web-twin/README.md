@@ -11,14 +11,19 @@ A browser twin of the iPad app for testing the **night identity check conversati
 
 ## Run
 
+Needs only Python 3 (standard library). From the repository root:
+
 ```sh
-cp src/web-twin/twin.example.json src/web-twin/twin.local.json   # fill in paths; git-ignored
-python3 src/web-twin/server.py                                   # http://localhost:8790/
+LLM_API_KEY=... python3 src/web-twin/server.py
 ```
 
-- `LLM_API_KEY` comes from the environment or from the `.env` named by `LLM_ENV_FILE`.
-  It stays in the server process: never sent to the browser, never logged.
-- Kokoro (voice) and whisper.cpp (push-to-talk) are optional. Without them: text only, typing only.
+Then open <http://localhost:8790/> (`--port` to change it).
+
+- The Keera key: `LLM_API_KEY` in the environment, or in the git-ignored `.env` at the repo root,
+  or in the `.env` named by `LLM_ENV_FILE`. It stays in the server process: never sent to the browser, never logged.
+- Optional voice (Kokoro, CPU) and push-to-talk (whisper.cpp + ffmpeg): copy `twin.example.json`
+  to `twin.local.json` (git-ignored) and fill in the paths. Without them: text only, typing only.
+- Chrome or Firefox; the lobby needs WebGL.
 - Kokoro has no German voice: German lines are shown as text.
 
 ## Use
