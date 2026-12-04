@@ -23,8 +23,14 @@ Everything else (ID reading and assessment, TrueDepth, Keychain, reservations) i
 
 The Keera key is read here, exactly as the web twin does: LLM_API_KEY in the environment, or the
 git-ignored .env named by LLM_ENV_FILE (default: the repo-root .env). It never reaches the browser
-and is never logged. Kokoro and whisper paths come from the twin's settings (src/web-twin/twin.local.json,
+and is never logged. Kokoro paths come from the twin's settings (src/web-twin/twin.local.json,
 environment variables, or the JSON file given with --config).
+
+whisper needs no configuration: on first run this server downloads whisper.cpp v1.8.2, builds
+whisper-server and fetches the app's pinned ggml-tiny.en-q5_1.bin into Models/ (src/web-twin/voice_setup.py),
+in the background, cached in .build-voice/. /api/dev/status says "stt": "preparing" until it is done,
+and POST /api/stt answers 503 with a human sentence meanwhile. WHISPER_SERVER and WHISPER_MODEL still
+override that, exactly as before.
 """
 import argparse
 import importlib.util
@@ -40,6 +46,9 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 TWIN_FILE = os.path.join(REPO, "src", "web-twin", "server.py")
+if os.path.dirname(TWIN_FILE) not in sys.path:
+    sys.path.insert(0, os.path.dirname(TWIN_FILE))
+import voice_setup  # noqa: E402  (needs src/web-twin on sys.path first)
 # Only these folders are served; nothing else under src/ (local settings live there).
 STATIC_ROOTS = {
     "web-app": HERE,
@@ -157,6 +166,52 @@ def catalog_models(data):
 
 # ------------------------------------------------------------------------------------- HTTP
 
+class VoiceSetup:
+    """whisper.cpp for the dev server, provisioned by src/web-twin/voice_setup.py with no configuration.
+
+    Runs in the background so the server is usable at once: /api/dev/status reports "stt": "preparing"
+    until the first run resolves, then true (or false with the reason), and POST /api/stt says so in
+    a sentence instead of failing. When it is ready the twin's own WhisperSTT starts and transcribes
+    from cfg exactly as it always has; nothing about the STT path is forked here.
+    """
+
+    def __init__(self, twin):
+        self.twin = twin
+        self.progress = voice_setup.Progress()
+        self.progress.update(phase="start", percent=3, message="preparing speech recognition")
+        self.state, self.detail = "preparing", "preparing speech recognition"
+
+    def start(self):
+        threading.Thread(target=self._run, name="whisper-setup", daemon=True).start()
+
+    def _run(self):
+        server_bin, model, error = voice_setup.ensure_whisper(self.progress, cfg=self.twin.cfg)
+        if error:
+            self.state, self.detail = "failed", error
+            print("  whisper: not available — %s" % error, flush=True)
+            return
+        # The resolved paths go into the twin's own config: WhisperSTT starts whisper-server from
+        # there, so nothing about how it launches or transcribes changes.
+        self.twin.cfg["WHISPER_SERVER"], self.twin.cfg["WHISPER_MODEL"] = server_bin, model
+        stt = self.twin.stt
+        stt.bin, stt.model = server_bin, model
+        stt.available = bool(stt.ffmpeg and os.path.exists(server_bin) and os.path.exists(model))
+        if not stt.available:
+            self.state, self.detail = "failed", "the transcriber could not be started"
+            print("  whisper: not available — %s" % self.detail, flush=True)
+            return
+        self.state, self.detail = "ready", ""
+        print("  whisper: ready (%s)" % os.path.relpath(model, REPO), flush=True)
+
+    def status(self):
+        """The /api/dev/status fields: "preparing" until the first run finishes, then true or false."""
+        if self.state == "preparing":
+            return {"stt": "preparing", "sttDetail": self.progress.snapshot()["message"]}
+        if self.state == "ready" and self.twin.stt.available:
+            return {"stt": True, "sttDetail": ""}
+        return {"stt": False, "sttDetail": self.detail or "speech recognition is not available"}
+
+
 class Budget:
     """Optional cap on Keera calls for a test run (--max-llm-calls)."""
 
@@ -172,6 +227,7 @@ class Budget:
 
 class DevHandler(twin.Handler):
     budget = None
+    voice = None
     maps_browser_key = ""
 
     def translate_path(self, path):
@@ -198,7 +254,9 @@ class DevHandler(twin.Handler):
                 return self._json({"browserKey": self.maps_browser_key})
             if self.path == "/api/dev/status":
                 t = self.twin
-                return self._json({"llm": t.secrets.available, "tts": t.tts.available, "stt": t.stt.available,
+                voice = self.voice.status()
+                return self._json({"llm": t.secrets.available, "tts": t.tts.available,
+                                   "stt": voice["stt"], "sttDetail": voice["sttDetail"],
                                    "models": MODELS, "defaultModel": "apertus-v1-5-70b"})
             if self.path == "/api/dev/version":
                 # Live reload: the newest change time of the served web files; the page reloads when it moves.
@@ -231,9 +289,28 @@ class DevHandler(twin.Handler):
                 return self._json(routes[self.path](json.loads(self._body(1 << 16))))
             except Exception as e:
                 return self._json({"ok": False, "error": self.twin.secrets.scrub(str(e))}, 500)
+        if self.path.startswith("/api/stt"):
+            try:
+                return self.stt()
+            except Exception as e:  # never echo the key
+                return self._json({"ok": False, "error": self.twin.secrets.scrub(str(e))}, 500)
         if self.path in ("/api/dev/checkin", "/api/chat", "/api/assess", "/api/attempts"):
             return self.send_error(404)
         return super().do_POST()
+
+    def stt(self):
+        """The twin transcribes, but only once whisper is really there: the page must never wait blind."""
+        status = self.voice.status()
+        if status["stt"] == "preparing":
+            percent = self.voice.progress.snapshot()["percent"]
+            return self._json({"ok": False, "error":
+                               "Speech recognition is still being set up in the dev server (%d%%). "
+                               "Try again in a moment, or type what you said." % percent}, 503)
+        if status["stt"] is not True:
+            # Same answer as the twin's own "no transcriber", with the setup's real reason.
+            return self._json({"ok": False, "error": status["sttDetail"]}, 404)
+        lang = re.sub(r"[^a-z]", "", self.path.partition("lang=")[2])[:3]
+        return twin.Handler.stt(self, self._body(), lang)
 
     # -- durable service
     def _durable(self, method, body):
@@ -392,7 +469,14 @@ class DevHandler(twin.Handler):
                 raise ValueError(SELECTION_ERROR)
             return {"ok": True, "action": tool_action(fn.get("name"), fields)}
         except (ValueError, TypeError):
-            return {"ok": False, "error": SELECTION_ERROR}
+            # The guest sees SELECTION_ERROR, which says nothing about why the decode failed. The
+            # reason goes to this server's log and to a `detail` field the dev panel may show: the
+            # strictness mirrors WayfinderTools.swift, so a rejection here is either a real router
+            # failure or the model's reply drifting from the shape iOS requires.
+            detail = "model=%s native=%s finish=%r content=%r tool_calls=%r" % (
+                model, native, r.get("finish"), (msg.get("content") or "")[:300], msg.get("tool_calls"))
+            sys.stderr.write("route: rejected a reply (%s)\n" % self.twin.secrets.scrub(detail))
+            return {"ok": False, "error": SELECTION_ERROR, "detail": self.twin.secrets.scrub(detail)}
 
     def _content(self, r):
         msg = r["message"]
@@ -467,13 +551,16 @@ def main():
     DevHandler.maps_browser_key = (os.environ.get("GOOGLE_MAPS_BROWSER_KEY") or
                                    local_env.get("GOOGLE_MAPS_BROWSER_KEY", "")).strip()
     DevHandler.twin, DevHandler.quiet, DevHandler.budget = t, args.quiet, Budget(args.max_llm_calls)
+    voice = VoiceSetup(t)
+    DevHandler.voice = voice
     srv = twin.ThreadingHTTPServer((args.host, args.port), DevHandler)
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     print("BellBot web app (dev backend) on http://%s:%d/web-app/" % (
         "localhost" if args.host in ("127.0.0.1", "0.0.0.0") else args.host, args.port))
     print("  Apertus: %s · Kokoro: %s · whisper: %s" % (
         "ready" if t.secrets.available else "no key (set LLM_API_KEY, or put it in the repo-root .env)",
-        "ready" if t.tts.available else "off", "ready" if t.stt.available else "off"), flush=True)
+        "ready" if t.tts.available else "off", "ready" if t.stt.available else "preparing"), flush=True)
+    voice.start()  # first run downloads and builds whisper-server; never blocks the page
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
