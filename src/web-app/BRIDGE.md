@@ -129,9 +129,12 @@ AttemptRecord = {
 | `face.preview` | `{ rect: { x, y, width, height, radius } \| null }` | – | Positions the native camera preview (`ScanPreview`) over the page, in CSS px = points of the web view. `null` hides it. Dev: positions the mock camera. |
 | `arrival.startSelfie` | – | `{ status: "verified" \| "cancelled" }` | Presents the native selfie specimen, local ID assessment, and TrueDepth check. A verified Mira Rhein binding opens a fresh disposable local stay and emits `session.opened`. Images remain native. The browser offers an explicitly simulated specimen and face-check result. |
 | `arrival.lookup` | `{ reference }` | `{ returning: bool }` | `PassportCheckInView.lookup()`: `AppGuestDirectory.lookup`, then `DepthScanner.returning`. Not found → reject "We couldn’t find that reference. Check your confirmation and try again." |
-| `arrival.scanID` | – | `{ status: "read" \| "returning" \| "cancelled" }` | Presents `FrontDocumentCamera` natively; then `readScannedPassport` logic. Failure → reject with the scanner's or the lookup's message. |
+| `arrival.scanID` | `{ spokenGuidance?: bool }` | `{ status: "read" \| "returning" \| "cancelled" }` | Presents `FrontDocumentCamera` natively; then `readScannedPassport` logic. Failure → reject with the scanner's or the lookup's message. |
 | `arrival.chooseSignedID` | – | `{ status: "accepted" \| "cancelled" }` | Document picker + `importID` logic (`SignedHotelID.verify`); starts the assessment. Reject "This ID could not be verified for this booking. Choose a current hotel-signed ID or ask reception." |
 | `arrival.presentStagedID` | – | `{ status: "accepted" }` | `importID(DemoIDImport.staged("bellbot-demo-guest.bellbotid"))` |
+| `arrival.promptAvailable` | – | `bool` | Checks for an installed English system voice. |
+| `arrival.speakPrompt` | `{ text }` | – | Speaks a fixed check-in instruction using the local system voice. |
+| `arrival.stopPrompt` | – | – | Stops the current check-in instruction. |
 | `arrival.rescan` | – | – | `rescan()`: reset the assessment and the signed ID |
 | `arrival.startOver` | – | – | `startOver()`: also clears the reservation |
 | `arrival.confirm` | – | – | `session.confirm(passport)` → `DepthScanner.confirmCheckIn(binding, id: signedID, mode: .enrolledGuest)` |
@@ -192,7 +195,7 @@ AttemptRecord = {
 - Mirror the native texts (DepthScanner messages, PassportAssessmentSession failures, ReservationError, scanner errors).
 - `face.begin` runs a simulated scan (stages center → turn → returnToCenter → complete, 12 samples) with mock controls
   in a camera overlay placed at the `face.preview` rect; controls for "the guest" and "another person".
-- The check-in assessment (`CheckInAssessment.systemPrompt`, `prompt`, `grammar`) runs on Keera through the dev server.
+- The browser simulates both ID capture steps and compares the fictional specimen with the booking in memory. The iPad reads the document with Apple Vision and assesses it using local Apertus.
 - Local models (`local:*`) are not available in a browser: `available: false`.
 - **Durable variant (optional, `src/web-durable/`).** The dev backend may delegate the attempts
   record and the stay ledger to a Node service that speaks this method table over HTTP

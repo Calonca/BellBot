@@ -1,6 +1,6 @@
 /* BellBot dev backend: runs the web UI in a desktop browser, without the iPad.
-   Real through dev_server.py: Apertus on Keera (arrival check, concierge, classify), Kokoro voice, whisper.
-   Faked here: ID reading, signed IDs, TrueDepth enrollment/verification, Keychain records, reservations.
+   Real through dev_server.py: Apertus on Keera (concierge, classify), Kokoro voice, whisper.
+   Faked here: local ID reading and assessment, signed IDs, TrueDepth enrollment/verification, Keychain records, reservations.
    Dev controls: press ` (backquote) or the "Dev controls" button to force sensor outcomes.
    Contract: BRIDGE.md. The Keera key stays in the dev server; this file never sees it. */
 (() => {
@@ -296,7 +296,7 @@
     const a = arrival, c = a.check;
     return c.state === 'assessed' && c.verdict === 'consistent' && !c.issues.length && a.reservation && matches(a.reservation, a.passport) ? a.reservation : null;
   }
-  function deterministicCheck(p, r) { // used only when the dev server has no Keera key
+  function deterministicCheck(p, r) {
     const issues = [];
     if (passportName(p).toLowerCase() !== r.guestName.toLowerCase()) issues.push('nameMismatch');
     if (p.documentEnding !== r.documentEnding) issues.push('docNumberMismatch');
@@ -312,26 +312,16 @@
     step('Preparing the on-device model…');
     await sleep(400);
     step('Reading booking details…');
-    let result;
-    try {
-      if (ctl.check === 'missing') await sleep(300), fail('Ask the operator to import the offline Apertus 8B model in Operator setup, then retry.');
-      if (ctl.check === 'fail') await sleep(300), fail('The on-device check could not finish. Retry or ask the operator for help.');
-      await ready;
-      setTimeout(() => step('Comparing the specimen…'), 600);
-      // The iPad runs this on device, so the dev controls' "offline" does not apply.
-      const res = await api('/api/dev/checkin', { passport, booking: { guestName: r.guestName, documentEnding: r.documentEnding } }, { cloud: false, signal: task.signal });
-      if (res.ok) result = { verdict: res.verdict, issues: res.issues };
-      else if (res.code === 'noKey') { console.info('[dev] no Keera key: deterministic arrival check'); result = deterministicCheck(passport, r); }
-      else fail('The on-device check could not finish. Retry or ask the operator for help.');
-    } catch (e) {
-      if (arrival.task !== task || e.name === 'AbortError') return;
-      arrival.task = null;
-      arrival.check = { state: 'failed', message: e.message };
-      return pushArrival();
-    }
+    await sleep(300);
     if (arrival.task !== task) return;
     arrival.task = null;
-    arrival.check = { state: 'assessed', ...result };
+    if (ctl.check === 'missing') {
+      arrival.check = { state: 'failed', message: 'Ask the operator to import the offline Apertus 8B model in Operator setup, then retry.' };
+    } else if (ctl.check === 'fail') {
+      arrival.check = { state: 'failed', message: 'The on-device check could not finish. Retry or ask the operator for help.' };
+    } else {
+      arrival.check = { state: 'assessed', ...deterministicCheck(passport, r) };
+    }
     pushArrival();
   }
 
@@ -366,12 +356,64 @@
     return { status: 'verified' };
   }
 
+  function captureSpecimen(side, initialKey, forced) {
+    const front = side === 'front';
+    const samples = Object.entries(SPECIMENS).map(([key, specimen]) => [key, specimen.label]).concat([
+      ['unreadable', 'Blurry photo'], ['notSpecimen', 'Missing specimen marking'], ['expired', 'Expired specimen'],
+    ]);
+    let selected = initialKey;
+    function show() {
+      const person = SPECIMENS[selected]?.passport || SPECIMENS.alex.passport;
+      const options = samples.map(([key, label]) =>
+        `<button type="button" data-act="dev:fixture" data-key="${key}" aria-pressed="${key === selected}">${esc(label)}</button>`).join('');
+      emit('dev.sheet', `<div class="scan-camera" role="dialog" aria-modal="true" aria-label="Capture ${side} of ID">
+        <div class="scan-layout">
+          <header class="scan-bar"><button type="button" class="scan-cancel" data-act="dev:pick" data-key=""><span aria-hidden="true">‹</span> Cancel</button>
+            <span class="scan-simulation">Simulated camera</span></header>
+          <div class="scan-prompt"><span>BellBot</span><h2>${front ? 'Fit the front of your ID inside the frame.' : 'Flip your ID and line up the back.'}</h2></div>
+          <div class="scan-field"><div class="scan-guide"><i></i><i></i><i></i><i></i>
+            <div class="scan-card ${front ? '' : 'scan-reverse'}" aria-hidden="true">
+              <div class="scan-waves"></div><small>Maison du Rhin</small>
+              ${front ? `<div class="scan-portrait"></div><strong>${esc(passportName(person))}</strong>` : '<div class="scan-stripe"></div><div class="scan-bars"></div>'}
+              <span>SPECIMEN</span>
+            </div>
+          </div></div>
+          <footer class="scan-actions">
+            <button type="button" class="scan-shutter" data-act="dev:pick" data-key="${esc(selected)}"><i aria-hidden="true"></i>Capture ${side}</button>
+            ${front ? `<details class="scan-samples"><summary>Demo samples</summary><div>${forced ? `<p>${esc(SCAN_ERRORS[forced])}</p>` : ''}${options}</div></details>` : ''}
+          </footer>
+        </div></div>`);
+    }
+    return new Promise((resolve) => {
+      function selectFixture(e) {
+        const { name, el } = e.detail || {};
+        if (front && name === 'fixture' && samples.some(([key]) => key === el?.dataset.key)) {
+          selected = el.dataset.key;
+          show();
+          document.querySelector('.scan-samples summary')?.focus();
+        }
+      }
+      window.addEventListener('bellbot-dev', selectFixture);
+      pendingChooser = (key) => {
+        window.removeEventListener('bellbot-dev', selectFixture);
+        pendingChooser = null;
+        emit('dev.sheet', null);
+        resolve(key || null);
+      };
+      show();
+      document.querySelector('.scan-shutter')?.focus();
+    });
+  }
+
   async function scanID() {
     const a = arrival;
     const forced = ctl.id !== 'normal' ? ctl.id : null;
-    const key = await chooser('Mock ID camera', forced ? `Dev controls force: ${SCAN_ERRORS[forced]}` : 'Which card does the guest hold up?',
-      Object.entries(SPECIMENS).map(([k, v]) => [k, v.label]).concat([['unreadable', 'Blurry photo (unreadable)'], ['notSpecimen', 'Real-looking ID without SPECIMEN'], ['expired', 'Expired specimen']]));
-    if (!key) return { status: 'cancelled' };
+    if (pendingChooser) fail('Finish the current capture first.');
+    const defaultKey = a.reservation?.reference === 'ML-3176' ? 'noa' : 'alex';
+    const key = await captureSpecimen('front', defaultKey, forced);
+    if (!key || a !== arrival) return { status: 'cancelled' };
+    const back = await captureSpecimen('back', key, forced);
+    if (!back || a !== arrival) return { status: 'cancelled' };
     const error = forced || (SCAN_ERRORS[key] ? key : null);
     if (error) {
       const stay = a.reservation;
@@ -1003,7 +1045,7 @@
       <div id="devControlsBody" hidden style="margin-top:6px;width:250px;max-height:70vh;overflow:auto;background:#fffdf5;border-radius:12px;padding:12px;box-shadow:0 0 0 2px #ffd166,0 12px 40px rgba(0,0,0,.3)">
         <b>Face scan result</b>${opt('face', 'pass', 'Pass (the guest)')}${opt('face', 'unsure', 'Unsure (quality)')}${opt('face', 'fail', 'Fail (another person)')}${opt('face', 'liveness', 'Liveness fail (no depth)')}
         <b>ID camera</b>${opt('id', 'normal', 'Choose a card')}${opt('id', 'unreadable', 'Unreadable')}${opt('id', 'notSpecimen', 'No SPECIMEN marking')}${opt('id', 'expired', 'Expired')}
-        <b>Arrival check (on-device model)</b>${opt('check', 'normal', 'Apertus via dev server')}${opt('check', 'fail', 'Check fails')}${opt('check', 'missing', '8B not installed')}
+        <b>Arrival check (on-device model)</b>${opt('check', 'normal', 'Simulated on-device assessment')}${opt('check', 'fail', 'Check fails')}${opt('check', 'missing', '8B not installed')}
         <b>Microphone</b>${opt('mic', 'auto', 'Mic + whisper, else typed')}${opt('mic', 'typed', 'Always typed')}
         <label style="display:block;margin-top:6px"><input type="checkbox" id="dcOffline" ${ctl.offline ? 'checked' : ''}> Offline (no Keera)</label>
         <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">

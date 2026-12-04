@@ -1,0 +1,127 @@
+/* The guest tablet. Artwork and the current BellBot prompt share one stage. */
+.guest-tablet-preview:not(.show-preview-tools) :is(.view-toggle, .dev-badge, #devControls) { display: none; }
+.session { container: guest-checkin / size; background: #fbf9f4; }
+.guide {
+  --ink: #173c30;
+  --accent: #245744;
+  --line: #dfdfd3;
+  --gutter: clamp(20px, 3.4cqw, 60px);
+  color: var(--ink);
+  background: #fbf9f4;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+.guide-page { max-width: 1520px; min-height: 100%; margin: auto; display: flex; flex-direction: column; }
+.guide button { touch-action: manipulation; }
+.guide-header {
+  display: flex; align-items: center; gap: 18px; margin: 0 var(--gutter); min-height: clamp(65px, 10cqh, 91px);
+  border-bottom: 1px solid var(--line);
+}
+.guide-brand { display: inline-flex; align-items: center; gap: 11px; white-space: nowrap; font: 520 clamp(21px, 2.3cqw, 31px)/1.1 var(--serif); letter-spacing: -.055em; }
+.guide-monogram { display: grid; place-items: center; width: 38px; height: 38px; border-radius: 50%; background: var(--ink); color: #f6eac9; }
+.guide-monogram svg { width: 62%; height: 62%; stroke-width: 1.7; }
+.guide-context, .guide-help, .guide-sound { font: 500 13px/1.2 var(--sans); }
+.guide-context { color: #626d61; }
+.guide-header-divider { width: 1px; height: 20px; background: var(--line); }
+.guide-utilities { display: flex; align-items: center; gap: 10px; margin-left: auto; }
+.guide-help, .guide-more, .guide-sound { display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-height: 56px; min-width: 56px; color: var(--ink); }
+.guide-help { padding-inline: 15px; border-radius: 99px; border: 1px solid #d4d8cc; }
+.guide-help svg { font-size: 15px; }
+.guide-sound { padding-inline: 10px; color: #4e5e53; }
+.guide-sound[aria-pressed=true] { color: var(--accent); background: #e9eee3; border-radius: 99px; }
+.guide-more { border-radius: 50%; }
+.guide-main {
+  flex: 1; display: grid; grid-template-columns: minmax(0, 1.06fr) minmax(0, 1fr);
+  align-items: stretch; gap: clamp(30px, 6.3cqw, 100px);
+  padding: clamp(18px, 3.5cqh, 36px) var(--gutter) clamp(20px, 4.4cqh, 48px);
+}
+.guide-scene {
+  position: relative; margin: 0; min-height: min(72cqh, 715px); overflow: hidden; isolation: isolate;
+  border-radius: clamp(17px, 2.3cqw, 32px); background: #c19b72;
+}
+.guide-scene::after { content: ''; position: absolute; inset: 65% 0 0; background: linear-gradient(transparent, #2718076b); pointer-events: none; }
+.guide-scene img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: 46% 42%; }
+.guide-scene figcaption {
+  position: absolute; z-index: 1; bottom: 20px; left: 20px; display: flex; align-items: center; gap: 8px; color: #fff;
+  border: 1px solid #ffffff50; border-radius: 24px; padding: 8px 13px;
+  background: #23372be6; font: 600 13px/1.3 var(--sans);
+}
+.guide-role { border-left: 1px solid #ffffff57; padding-left: 8px; font-weight: 400; color: #f4f4ea; }
+.guide-dot { width: 7px; height: 7px; border-radius: 50%; background: #b9eab4; }
+.guide-panel { width: min(100%, 465px); align-self: center; padding: 18px clamp(0px, 1cqw, 16px) 18px 0; }
+.guide-progress { display: flex; align-items: center; gap: 12px; margin-bottom: clamp(21px, 4cqh, 39px); color: #526653; font: 600 12px/1.45 var(--sans); }
+.guide-progress b { margin: 0 2px; font-weight: 500; }
+.guide-tracks { display: inline-flex; gap: 4px; }
+.guide-tracks i { width: 15px; height: 4px; border-radius: 4px; background: #d9decf; }
+.guide-tracks i.on { background: #567d51; }
+.guide-panel h1 { margin: 0; font: 475 clamp(38px, 5.7cqw, 83px)/1.01 var(--serif); letter-spacing: -.055em; text-wrap: balance; }
+.guide-caption { margin-top: 17px; font: 400 clamp(16px, 1.64cqw, 22px)/1.5 var(--sans); color: #47594e; text-wrap: pretty; }
+.guide-actions { display: grid; justify-items: stretch; gap: 10px; margin-top: clamp(23px, 4.5cqh, 40px); }
+.guide-primary {
+  display: flex; align-items: center; gap: 12px; min-height: 64px; width: 100%; border-radius: 14px; padding: 12px 19px;
+  background: var(--accent); color: #fff; font: 600 16px/1.3 var(--sans); text-align: left;
+}
+.guide-primary:not(:disabled):hover { background: #194835; }
+.guide-primary:not(:disabled):active { transform: translateY(1px); }
+.guide-primary svg { width: 21px; height: 21px; }
+.guide-primary .guide-arrow { margin-left: auto; width: 18px; }
+.guide-link { min-height: 56px; color: #395847; font: 550 14px/1.4 var(--sans); text-decoration: underline; text-decoration-color: #a3b1a0; text-underline-offset: 4px; }
+.guide-foot { display: flex; gap: 7px; align-items: center; margin-top: clamp(16px, 3cqh, 32px); color: #617061; font: 450 12px/1.5 var(--sans); }
+.guide-foot svg { width: 14px; height: 14px; }
+.guide-working, .guide-notice, .guide-status { display: flex; gap: 9px; align-items: center; margin-top: 18px; font: 500 14px/1.5 var(--sans); }
+.guide-notice { padding: 10px 13px; background: #f6e8d8; border-radius: 10px; color: #774622; align-items: flex-start; }
+.guide-field { display: block; margin: 22px 0 7px; font: 600 14px/1.4 var(--sans); }
+.guide .text-input { min-height: 56px; border-color: #a5b3a4; }
+.guide .text-input:focus { outline: 2px solid #42785b; outline-offset: 2px; }
+.guide-stay { margin-top: 21px; padding: clamp(15px, 2cqw, 25px); border-radius: 16px; border: 1px solid #d5dccd; background: #fffefa; }
+.guide-stay-name { display: flex; gap: 10px; align-items: center; }
+.guide-stay-name svg { width: 26px; height: 26px; stroke-width: 1.65; color: #4b6b50; }
+.guide-stay-name strong { font: 550 clamp(22px, 2.3cqw, 32px)/1.15 var(--serif); letter-spacing: -.035em; }
+.guide-stay p { margin-top: 9px; font: 450 15px/1.5 var(--sans); color: #3c5042; }
+.guide-stay .guide-reference { border-top: 1px solid var(--line); padding-top: 11px; margin-top: 14px; font: 400 12px/1.4 var(--mono); color: #596858; }
+.guide-privacy { color: #4c5a50; font: 450 13px/1.55 var(--sans); }
+.guide-privacy summary { cursor: pointer; min-height: 56px; padding: 18px 0; }
+.guide-privacy p { margin-bottom: 9px; }
+@container guest-checkin (max-height: 580px) and (min-width: 701px) {
+  .guide-header { min-height: 64px; }
+  .guide-scene { min-height: 63cqh; }
+  .guide-panel { padding-block: 4px; }
+  .guide-panel h1 { font-size: clamp(32px, 5.2cqw, 55px); }
+  .guide-progress { margin-bottom: 12px; }
+  .guide-caption, .guide-foot { margin-top: 12px; }
+  .guide-actions { margin-top: 16px; }
+}
+@container guest-checkin (max-aspect-ratio: 1/1) {
+  .guide-main { grid-template-columns: 1fr; grid-template-rows: auto 1fr; gap: clamp(18px, 3cqh, 34px); }
+  .guide-scene { min-height: 0; height: clamp(130px, 34cqh, 420px); }
+  .guide-scene img { object-position: 46% 39%; }
+  .guide-panel { justify-self: center; padding: 2px 0 14px; width: min(100%, 560px); }
+  .guide-progress { margin-bottom: 14px; }
+  .guide-panel h1 { font-size: clamp(34px, 6.2cqw, 56px); }
+  .guide-caption { margin-top: 10px; }
+  .guide-actions { margin-top: 19px; }
+  .guide-foot { margin-top: 9px; }
+}
+@container guest-checkin (max-width: 580px) {
+  .guide-header { gap: 8px; min-height: 60px; }
+  .guide-utilities { gap: 8px; }
+  .guide-context, .guide-header-divider, .guide-sound span { display: none; }
+  .guide-brand { gap: 7px; font-size: 21px; }
+  .guide-monogram { width: 32px; height: 32px; }
+  .guide-scene figcaption { bottom: 12px; left: 12px; }
+  .guide-header .guide-help { padding-inline: 10px; }
+}
+@container guest-checkin (max-width: 440px) {
+  .guide-header { flex-wrap: wrap; padding-block: 6px; }
+}
+.session ~ .layers :is(.dialog, .dev-sheet) { max-height: calc(100% - 24px); overflow-y: auto; }
+.session ~ .layers .dialog-actions { gap: 10px; padding: 12px; }
+.session ~ .layers .dialog-actions button { min-height: 56px; padding: 8px 14px; border: 1px solid #d5dccd; border-radius: 12px; }
+.session ~ .layers .dialog-actions button:only-child { min-height: 64px; }
+.session ~ .layers .dev-sheet button { min-height: 56px; flex-shrink: 0; }
+.session .scan-feedback button { min-height: 56px; min-width: 56px; }
+
+/* Leave room for the robot/observer switch on the installed kiosk. */
+.native-check-in .guide { padding-bottom: calc(80px + env(safe-area-inset-bottom)); }
+.native-check-in .view-toggle { bottom: max(8px, env(safe-area-inset-bottom)); }
+.device-check-in .view-toggle .segmented { gap: 8px; }
+.device-check-in .view-toggle button { min-width: 56px; min-height: 56px; }

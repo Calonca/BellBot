@@ -102,6 +102,7 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
     let onRead: (PassportMRZ, Data) -> Void
     let onCancel: () -> Void
     let onFailure: (_ message: String, _ countsAsAttempt: Bool) -> Void
+    var onPrompt: ((String) -> Void)? = nil
 
     func makeUIViewController(context: Context) -> CaptureController {
         let controller = CaptureController()
@@ -124,7 +125,11 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
         private lazy var preview = AVCaptureVideoPreviewLayer(session: session)
         private var rotation: AVCaptureDevice.RotationCoordinator?
         private var previewRotation: NSKeyValueObservation?
+        private let cameraArea = UIView()
+        private let guide = CAShapeLayer()
+        private let step = UILabel()
         private let prompt = UILabel()
+        private let detail = UILabel()
         private let shutter = UIButton(type: .system)
         private var first: DocumentPageReader.Side?
         private var started = false
@@ -133,35 +138,73 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
             super.viewDidLoad()
             view.backgroundColor = .black
             preview.videoGravity = .resizeAspect
-            view.layer.addSublayer(preview)
-            prompt.text = "Center the front of your specimen ID or passport photo page. Keep all four edges visible and the text upright."
-            prompt.numberOfLines = 0
-            prompt.textAlignment = .center
-            prompt.font = .preferredFont(forTextStyle: .headline)
+            cameraArea.layer.addSublayer(preview)
+            guide.fillColor = UIColor.clear.cgColor
+            guide.strokeColor = UIColor.white.cgColor
+            guide.lineWidth = 4
+            guide.lineCap = .round
+            guide.lineJoin = .round
+            guide.shadowColor = UIColor.black.cgColor
+            guide.shadowOpacity = 0.8
+            guide.shadowRadius = 2
+            guide.shadowOffset = .zero
+            cameraArea.layer.addSublayer(guide)
+
+            step.font = .preferredFont(forTextStyle: .subheadline)
+            step.textColor = .lightGray
+            prompt.font = .preferredFont(forTextStyle: .title1)
             prompt.textColor = .white
-            prompt.backgroundColor = .black.withAlphaComponent(0.8)
-            shutter.configuration = .filled()
-            shutter.setTitle("Capture front", for: .normal)
+            prompt.accessibilityTraits.insert(.header)
+            detail.font = .preferredFont(forTextStyle: .body)
+            detail.textColor = .white
+            for label in [step, prompt, detail] {
+                label.adjustsFontForContentSizeCategory = true
+                label.numberOfLines = 0
+                label.textAlignment = .center
+            }
+            let instructions = UIStackView(arrangedSubviews: [step, prompt, detail])
+            instructions.axis = .vertical
+            instructions.spacing = 4
+
+            var captureStyle = UIButton.Configuration.filled()
+            captureStyle.baseBackgroundColor = .white
+            captureStyle.baseForegroundColor = .black
+            captureStyle.cornerStyle = .capsule
+            captureStyle.image = UIImage(systemName: "camera.fill")
+            captureStyle.imagePadding = 10
+            captureStyle.contentInsets = .init(top: 14, leading: 24, bottom: 14, trailing: 24)
+            shutter.configuration = captureStyle
             shutter.isEnabled = false
             shutter.addTarget(self, action: #selector(capture), for: .touchUpInside)
             let cancel = UIButton(type: .system)
-            cancel.configuration = .gray()
+            cancel.configuration = .plain()
+            cancel.tintColor = .white
             cancel.setTitle("Cancel", for: .normal)
             cancel.addTarget(self, action: #selector(cancelled), for: .touchUpInside)
             let buttons = UIStackView(arrangedSubviews: [cancel, shutter])
-            buttons.spacing = 16
-            for subview in [prompt, buttons] {
+            buttons.alignment = .center
+            buttons.spacing = 20
+            for subview in [instructions, cameraArea, buttons] {
                 subview.translatesAutoresizingMaskIntoConstraints = false
                 view.addSubview(subview)
             }
             let safe = view.safeAreaLayoutGuide
             NSLayoutConstraint.activate([
-                prompt.topAnchor.constraint(equalTo: safe.topAnchor, constant: 16),
-                prompt.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 24),
-                prompt.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -24),
-                buttons.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -16),
+                shutter.heightAnchor.constraint(greaterThanOrEqualToConstant: 64),
+                shutter.widthAnchor.constraint(greaterThanOrEqualToConstant: 64),
+                cancel.heightAnchor.constraint(greaterThanOrEqualToConstant: 56),
+                cancel.widthAnchor.constraint(greaterThanOrEqualToConstant: 56),
+                instructions.topAnchor.constraint(equalTo: safe.topAnchor, constant: 12),
+                instructions.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 20),
+                instructions.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -20),
+                cameraArea.topAnchor.constraint(equalTo: instructions.bottomAnchor, constant: 12),
+                cameraArea.leadingAnchor.constraint(equalTo: safe.leadingAnchor),
+                cameraArea.trailingAnchor.constraint(equalTo: safe.trailingAnchor),
+                cameraArea.bottomAnchor.constraint(equalTo: buttons.topAnchor, constant: -12),
+                buttons.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -12),
                 buttons.centerXAnchor.constraint(equalTo: safe.centerXAnchor)
             ])
+            showCaptureInstructions()
             NotificationCenter.default.addObserver(self, selector: #selector(cancelled),
                                                    name: UIApplication.didEnterBackgroundNotification, object: nil)
             NotificationCenter.default.addObserver(self, selector: #selector(interrupted),
@@ -225,12 +268,50 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
 
         override func viewDidLayoutSubviews() {
             super.viewDidLayoutSubviews()
-            preview.frame = view.bounds
+            preview.frame = cameraArea.bounds
+            drawGuide()
+        }
+
+        private func drawGuide() {
+            let bounds = cameraArea.bounds
+            guard !bounds.isEmpty else { return }
+            // Fit the brackets inside both the preview and its letterboxed video.
+            let video = preview.layerRectConverted(fromMetadataOutputRect: CGRect(x: 0, y: 0, width: 1, height: 1))
+            let visible = video.isEmpty ? bounds : bounds.intersection(video)
+            guard !visible.isEmpty else { return }
+            let width = min(visible.width * 0.78, visible.height * 0.78 * 1.5)
+            let height = width / 1.5
+            let rect = CGRect(x: visible.midX - width / 2, y: visible.midY - height / 2, width: width, height: height)
+            let arm = min(32, height / 5)
+            let path = UIBezierPath()
+            for xSign: CGFloat in [-1, 1] {
+                for ySign: CGFloat in [-1, 1] {
+                    let x = rect.midX + xSign * width / 2
+                    let y = rect.midY + ySign * height / 2
+                    path.move(to: CGPoint(x: x - xSign * arm, y: y))
+                    path.addLine(to: CGPoint(x: x, y: y))
+                    path.addLine(to: CGPoint(x: x, y: y - ySign * arm))
+                }
+            }
+            guide.frame = bounds
+            guide.path = path.cgPath
+        }
+
+        private func showCaptureInstructions() {
+            let front = first == nil
+            step.text = front ? "Photo 1 of 2" : "Photo 2 of 2"
+            prompt.text = front ? "Hold the photo side up to the camera." : "Turn your ID over."
+            detail.text = front
+                ? "For a passport, show the photo page. Keep all four corners inside the guides."
+                : "For a passport, show the facing page. Keep all four corners inside the guides."
+            shutter.configuration?.title = front ? "Capture photo side" : "Capture other side"
+            if let text = prompt.text, !UIAccessibility.isVoiceOverRunning { callbacks?.onPrompt?(text) }
         }
 
         private func updatePreviewRotation(_ angle: CGFloat) {
             guard !closed else { return }
             orient(preview.connection, angle: angle)
+            drawGuide()
         }
 
         private func orient(_ connection: AVCaptureConnection?, angle: CGFloat) {
@@ -247,7 +328,8 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
         @objc private func capture() {
             guard !closed, shutter.isEnabled, let rotation else { return }
             shutter.isEnabled = false
-            prompt.text = "Reading the specimen…"
+            prompt.text = "Reading this side…"
+            detail.text = nil
             orient(output.connection(with: .video), angle: rotation.videoRotationAngleForHorizonLevelCapture)
             output.capturePhoto(with: AVCapturePhotoSettings(), delegate: self)
         }
@@ -299,8 +381,8 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
                     return
                 }
                 first = side
-                prompt.text = "Turn the same ID over, or show the adjacent passport page. Center all four edges, then capture."
-                shutter.setTitle("Capture other side", for: .normal)
+                showCaptureInstructions()
+                UIAccessibility.post(notification: .screenChanged, argument: prompt)
             }
             shutter.isEnabled = true
         }
