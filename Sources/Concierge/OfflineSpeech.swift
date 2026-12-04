@@ -21,6 +21,9 @@ enum VoiceError: LocalizedError {
 
 enum OfflineSpeech {
     static let bundledModel = Bundle.main.url(forResource: "ggml-tiny.en-q5_1", withExtension: "bin")
+    /// Silero v5.1.2 (ggml), bundled next to the Whisper model. It is the speech/non-speech gate:
+    /// without it tiny.en turns silence, noise and tones into "You". Missing means ungated, not broken.
+    static let bundledVADModel = Bundle.main.url(forResource: "ggml-silero-v5.1.2", withExtension: "bin")
     static let testSentence = "Welcome to the hotel. Your room is ready."
 
     static func utterance(for text: String, locale: String = "en-US") throws -> AVSpeechUtterance {
@@ -39,7 +42,7 @@ enum OfflineSpeech {
         return utterance
     }
 
-    static func transcribe(_ url: URL, model: URL? = bundledModel) async throws -> String {
+    static func transcribe(_ url: URL, model: URL? = bundledModel, vadModel: URL? = bundledVADModel) async throws -> String {
         guard let model else {
             throw VoiceError.missingModel
         }
@@ -64,7 +67,11 @@ enum OfflineSpeech {
         }
         guard status != .error, let channel = output.floatChannelData?[0] else { throw VoiceError.invalidAudio }
         let data = Data(bytes: channel, count: Int(output.frameLength) * MemoryLayout<Float>.size)
-        let text = await Task.detached(priority: .userInitiated) { BBTranscribeAudio(model.path, data) }.value
+        // The energy floor inside BBTranscribeAudioWithVAD is only a cheap pre-filter; Silero VAD is the gate.
+        // A nil VAD path decodes exactly as before.
+        let vadPath = vadModel?.path
+        if vadPath == nil { NSLog("BellBot: bundled VAD model missing; transcribing without the speech gate.") }
+        let text = await Task.detached(priority: .userInitiated) { BBTranscribeAudioWithVAD(model.path, vadPath, data) }.value
         try Task.checkCancellation()
         guard let text, !text.isEmpty else { throw VoiceError.empty }
         return text
@@ -146,11 +153,11 @@ extension OfflineSpeech {
         }
     }
 
-    @MainActor static func check(model: URL? = bundledModel) async throws -> String {
+    @MainActor static func check(model: URL? = bundledModel, vadModel: URL? = bundledVADModel) async throws -> String {
         let utterance = try utterance(for: testSentence)
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".caf")
         defer { try? FileManager.default.removeItem(at: url) }
         try await render(utterance, to: url)
-        return try await transcribe(url, model: model)
+        return try await transcribe(url, model: model, vadModel: vadModel)
     }
 }

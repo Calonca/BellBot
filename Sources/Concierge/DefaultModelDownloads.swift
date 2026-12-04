@@ -1,18 +1,41 @@
 import SwiftUI
 
 /// A model the app fetches by itself, so nobody has to carry a 5 GB file to the iPad first.
-/// The defaults live in `DefaultModels`; no other file names a model URL.
+/// The defaults live in `DefaultModels`; the files come from the pinned lists (this file for the
+/// 8B, `VoiceModelFiles` for the voice), never from a URL written anywhere else.
 struct DefaultModel: Identifiable, Hashable {
+    /// Where the files land: one file at a fixed path, or a folder that keeps each file's `local` path.
+    enum Placement: Hashable {
+        case file(URL)
+        case folder(URL)
+    }
+
     let id: String
     let title: String
     /// The name the model control has room for, e.g. "8B".
     let short: String
     let detail: String
-    /// Pinned Hugging Face file: the bytes under this URL never change.
-    let file: RemoteFile
-    let destination: URL
+    /// Pinned Hugging Face files: the bytes under these URLs never change.
+    let files: [RemoteFile]
+    let placement: Placement
 
-    var totalBytes: Int64 { file.size }
+    /// The file whose repository the rows name: the largest one, i.e. the weights.
+    var file: RemoteFile { files.max { $0.size < $1.size }! }
+    var totalBytes: Int64 { files.reduce(0) { $0 + $1.size } }
+
+    var directory: URL {
+        switch placement {
+        case .file(let url): return url.deletingLastPathComponent()
+        case .folder(let url): return url
+        }
+    }
+
+    func destination(of file: RemoteFile) -> URL {
+        switch placement {
+        case .file(let url): return url
+        case .folder(let url): return url.appendingPathComponent(file.local)
+        }
+    }
 }
 
 enum DefaultModels {
@@ -23,15 +46,32 @@ enum DefaultModels {
         title: "Apertus v1.5 8B",
         short: "8B",
         detail: "Reads the ID at check-in on this iPad.",
-        file: RemoteFile(repo: "Colby/apertus-v1.5-8b-text-Q4_K_M-GGUF",
-                         revision: "248ec68a63e219e3f061e4c946fc8a20d63b9975",
-                         path: "apertus-v1.5-8b-text-q4_k_m.gguf",
-                         size: 5_059_027_136,
-                         sha256: "a037df8d87ff6caacee794ee85f55342f2152e0d359b7389033300c3bee5f299"),
-        destination: LocalApertusModel.eightBModelURL)
+        files: [RemoteFile(repo: "Colby/apertus-v1.5-8b-text-Q4_K_M-GGUF",
+                           revision: "248ec68a63e219e3f061e4c946fc8a20d63b9975",
+                           path: "apertus-v1.5-8b-text-q4_k_m.gguf",
+                           size: 5_059_027_136,
+                           sha256: "a037df8d87ff6caacee794ee85f55342f2152e0d359b7389033300c3bee5f299")],
+        placement: .file(LocalApertusModel.eightBModelURL))
 
-    /// Every model the app fetches on its own. Add a row to download another default.
-    static let all: [DefaultModel] = [eightB]
+    /// The guest voice: the Kokoro v1.0 int8 files `VoiceBenchWorker.synthesizeGuestReply` speaks with
+    /// (model.int8.onnx, voices.bin, tokens.txt and espeak-ng-data, 160 MB), pinned in
+    /// `VoiceModelFiles.kokoroInt8` and stored where the voice bench keeps them, so either one
+    /// finds what the other downloaded. Without it a reply falls back to the iPad's system voice.
+    static let guestVoice = DefaultModel(
+        id: VoiceModelID.kokoroInt8.rawValue,
+        title: "Kokoro guest voice",
+        short: "Voice",
+        detail: "Speaks BellBot's replies on this iPad.",
+        files: VoiceModelFiles.kokoroInt8,
+        placement: .folder(VoiceBenchStorage.directory(for: .kokoroInt8)))
+
+    /// Every model the app fetches on its own. Add a row to download another default. The voice is
+    /// only fetched by a build that can run it (sherpa-onnx linked, scripts/prepare-voice-bench.sh).
+    static let all: [DefaultModel] = [eightB] + (VoiceModelCatalog.kokoroInt8.isAvailable ? [guestVoice] : [])
+
+    /// Speech recognition is not downloaded: whisper tiny.en ships inside the app
+    /// (scripts/prepare-speech.sh, Models/ggml-tiny.en-q5_1.bin). Nil when this build lacks it.
+    static var bundledSpeechModel: URL? { OfflineSpeech.bundledModel }
 
     /// The model the app runs and shows as selected, until the operator chooses another one.
     /// This is the only place that decides it: the picker, the concierge, the bridge and the web
@@ -84,8 +124,10 @@ final class DefaultModelDownloads: ObservableObject {
 
     /// The model that is still arriving, with its progress, for the one line the guest sees.
     /// A failure is the operator's business and stays in Operator setup.
-    var pending: (model: DefaultModel, state: State)? {
-        for model in DefaultModels.all where !isInstalled(model) {
+    var pending: (model: DefaultModel, state: State)? { pending(among: DefaultModels.all) }
+
+    func pending(among models: [DefaultModel]) -> (model: DefaultModel, state: State)? {
+        for model in models where !isInstalled(model) {
             switch state(of: model) {
             case .waiting, .downloading, .verifying: return (model, state(of: model))
             case .ready, .failed: continue
@@ -117,21 +159,32 @@ final class DefaultModelDownloads: ObservableObject {
     }
 
     func isInstalled(_ model: DefaultModel) -> Bool {
-        let size = (try? model.destination.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? nil
-        return size.map { Int64($0) } == model.totalBytes
+        // A guest voice the voice bench already installed (int8 or fp32) is the voice the guest hears.
+        if model.id == DefaultModels.guestVoice.id, VoiceBenchWorker.hasInstalledGuestVoice { return true }
+        return model.files.allSatisfy { isComplete($0, of: model) }
     }
 
     func partialBytes(_ model: DefaultModel) -> Int64 {
-        let part = model.destination.appendingPathExtension("part")
-        let size = (try? part.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? nil
-        return min(Int64(size ?? 0), model.totalBytes)
+        model.files.reduce(0) { sum, file in
+            if isComplete(file, of: model) { return sum + file.size }
+            let part = model.destination(of: file).appendingPathExtension("part")
+            let size = (try? part.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? nil
+            return sum + min(Int64(size ?? 0), file.size)
+        }
+    }
+
+    /// Complete means the pinned size, as `VoiceBenchStorage.isComplete`: the SHA-256 was checked
+    /// before the `.part` file was renamed into place.
+    private func isComplete(_ file: RemoteFile, of model: DefaultModel) -> Bool {
+        let size = (try? model.destination(of: file).resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? nil
+        return size.map { Int64($0) } == file.size
     }
 
     private func run(_ model: DefaultModel) async {
         defer { tasks[model.id] = nil }
         do {
             // The weights are large and reproducible: keep them out of iCloud and off a backup.
-            var directory = model.destination.deletingLastPathComponent()
+            var directory = model.directory
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             var properties = URLResourceValues()
             properties.isExcludedFromBackup = true
@@ -140,17 +193,25 @@ final class DefaultModelDownloads: ObservableObject {
             if let free = Self.freeSpace(), free < need {
                 throw DownloadError("Not enough free space for \(model.title): \(Self.format(need)) is needed, \(Self.format(free)) is free.")
             }
-            try await FileFetcher.fetch(model.file, to: model.destination) { [weak self] written in
-                Task { @MainActor in
-                    guard let self, self.tasks[model.id] != nil else { return }
-                    // Never overwrite a cancelled or finished state with a late update.
-                    guard self.state(of: model).isBusy else { return }
-                    self.states[model.id] = .downloading(done: written, total: model.totalBytes)
-                }
-            } verifying: { [weak self] in
-                Task { @MainActor in
-                    guard let self, self.tasks[model.id] != nil, self.state(of: model).isBusy else { return }
-                    self.states[model.id] = .verifying
+            // One file at a time, each resumed from its own `.part` and checked against its pin.
+            for file in model.files where !isComplete(file, of: model) {
+                try Task.checkCancellation()
+                let base = partialBytes(model) - partialBytes(of: file, in: model)
+                states[model.id] = .downloading(done: base + partialBytes(of: file, in: model), total: model.totalBytes)
+                try await FileFetcher.fetch(file, to: model.destination(of: file)) { [weak self] written in
+                    Task { @MainActor in
+                        guard let self, self.tasks[model.id] != nil else { return }
+                        // Never overwrite a cancelled or finished state with a late update.
+                        guard self.state(of: model).isBusy else { return }
+                        self.states[model.id] = .downloading(done: base + written, total: model.totalBytes)
+                    }
+                } verifying: { [weak self] in
+                    // Only a hashed file takes long enough to say so; a size check is instant.
+                    guard file.sha256 != nil else { return }
+                    Task { @MainActor in
+                        guard let self, self.tasks[model.id] != nil, self.state(of: model).isBusy else { return }
+                        self.states[model.id] = .verifying
+                    }
                 }
             }
             states[model.id] = isInstalled(model) ? .ready : .failed("The download did not produce \(model.title). Try again.")
@@ -159,6 +220,12 @@ final class DefaultModelDownloads: ObservableObject {
         } catch {
             states[model.id] = .failed(error.localizedDescription)
         }
+    }
+
+    private func partialBytes(of file: RemoteFile, in model: DefaultModel) -> Int64 {
+        let part = model.destination(of: file).appendingPathExtension("part")
+        let size = (try? part.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? nil
+        return min(Int64(size ?? 0), file.size)
     }
 
     private static func freeSpace() -> Int64? {
@@ -206,13 +273,42 @@ struct DefaultModelRow: View {
     }
 }
 
+/// Operator setup's view of the guest's speech: recognition ships in the app, the voice is downloaded.
+/// Says what is missing in a sentence, so a gap shows here and not at the guest's first word.
+struct SpeechModelsSection: View {
+    var body: some View {
+        Section {
+            if let model = DefaultModels.bundledSpeechModel {
+                Label("Speech recognition · bundled with the app · \(model.lastPathComponent)", systemImage: "checkmark.circle")
+            } else {
+                Label("Speech recognition is missing from this build: run scripts/prepare-speech.sh and rebuild. Guests can type until then.",
+                      systemImage: "exclamationmark.triangle")
+                    .font(.callout)
+            }
+            if DefaultModels.all.contains(DefaultModels.guestVoice) {
+                DefaultModelRow(model: DefaultModels.guestVoice)
+            } else {
+                Label("This build cannot run the guest voice (no sherpa-onnx): replies use the iPad's system voice. Run scripts/prepare-voice-bench.sh and link it.",
+                      systemImage: "exclamationmark.triangle")
+                    .font(.callout)
+            }
+        } header: {
+            Text("Guest speech")
+        } footer: {
+            Text("Whisper tiny.en ships inside BellBot. The Kokoro voice (hexgrad Kokoro-82M, Apache-2.0; espeak-ng data, GPL-3.0) downloads on its own, 160 MB, pinned like the 8B.")
+        }
+        .accessibilityIdentifier("speechModels")
+    }
+}
+
 /// What the concierge pill shows while a default model is still arriving: only how far it got, next
 /// to the model the pill already names. Renders nothing once every default is in place.
 struct DefaultModelInlineProgress: View {
     @ObservedObject private var downloads = DefaultModelDownloads.shared
 
     var body: some View {
-        if let pending = downloads.pending {
+        // The pill names the language model, so only its download belongs next to it.
+        if let pending = downloads.pending(among: [DefaultModels.eightB]) {
             switch pending.state {
             case .downloading(let done, let total):
                 let percent = Int(done * 100 / max(total, 1))

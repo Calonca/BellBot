@@ -3,9 +3,14 @@
 #import <math.h>
 
 NSString *BBTranscribeAudio(NSString *modelPath, NSData *pcm) {
+    return BBTranscribeAudioWithVAD(modelPath, nil, pcm);
+}
+
+NSString *BBTranscribeAudioWithVAD(NSString *modelPath, NSString *vadModelPath, NSData *pcm) {
     const float *samples = pcm.bytes;
     const size_t count = pcm.length / sizeof(float);
     if (count < 1600 || count > 16000 * 35) return nil;
+    // Cheap pre-filter: digital silence and non-finite input never reach the models.
     double energy = 0;
     for (size_t i = 0; i < count; ++i) energy += samples[i] * samples[i];
     if (!isfinite(energy) || energy / count < 1e-8) return nil;
@@ -23,8 +28,25 @@ NSString *BBTranscribeAudio(NSString *modelPath, NSData *pcm) {
     options.print_realtime = false;
     options.print_timestamps = false;
     options.suppress_nst = true;
+    // Primary speech/non-speech gate. tiny.en decodes every non-speech input to "You" with
+    // no_speech_prob ~3e-05, so the segment filter below cannot catch it; Silero can.
+    // whisper_full returns 0 with no segments when VAD finds no speech.
+    const BOOL gated = vadModelPath != nil && [NSFileManager.defaultManager isReadableFileAtPath:vadModelPath];
+    if (gated) {
+        options.vad = true;
+        options.vad_model_path = vadModelPath.fileSystemRepresentation;
+        options.vad_params = whisper_vad_default_params();
+    }
+    int status = whisper_full(context, options, samples, (int)count);
+    if (status != 0 && gated) {
+        // A VAD model that fails to load is no worse than today's ungated path.
+        NSLog(@"BellBot: Silero VAD unavailable (whisper_full %d); transcribing without the speech gate.", status);
+        options.vad = false;
+        options.vad_model_path = NULL;
+        status = whisper_full(context, options, samples, (int)count);
+    }
     NSMutableString *result = [NSMutableString string];
-    if (whisper_full(context, options, samples, (int)count) == 0) {
+    if (status == 0) {
         for (int i = 0; i < whisper_full_n_segments(context); ++i) {
             if (whisper_full_get_segment_no_speech_prob(context, i) > 0.85f) continue;
             const char *segment = whisper_full_get_segment_text(context, i);

@@ -81,7 +81,7 @@ Downloads = {
 }                              // the default models the app fetches by itself; the guest sees one line,
                                // "Preparing Apertus v1.5 8B · 42%", while any of them is not ready
 Action = { kind: "map" | "navigate" | "nearby" | "ride" | "stay" | "clarify" | "reply", value: string }   // value "" for stay
-VoiceStatus = { state: "idle" | "recording" | "recorded" | "transcribing" | "preparingSpeech" | "speaking",
+VoiceStatus = { state: "idle" | "recording" | "standby" | "recorded" | "transcribing" | "preparingSpeech" | "speaking",
                 useHotelSpeech: bool, hotelSpeechAvailable: bool }
 ```
 
@@ -195,7 +195,7 @@ AttemptRecord = {
 | `gate.state` | `GateState` | Any change of the scanner state (coalesce to one per run loop) |
 | `arrival.state` | `ArrivalState` | Any change of reservation, assessment or signed ID |
 | `session.opened` | `{ snapshot: Snapshot, guest: { guestName, bookingReference }, localOnly, sampleChat, demoGuest? }`, or for a visitor `{ snapshot: null, guest: null, visitor: true, localOnly, sampleChat: false }` | A verified stay, selfie stay or Alex Morgan sample chat opened. Browser: sample chat shows a "Chatting as Alex Morgan" dev pill, a demo guest (`demoGuest: true`) a "Demo guest · name" pill; and returns to the lobby when locked. |
-| `voice.state` | `VoiceStatus` | Voice state changes |
+| `voice.state` | `VoiceStatus` | Voice state changes. `standby`: the microphone is open and nothing is being recorded; a turn is abandoned only after a minute. |
 | `concierge.delta` | `{ text }` | While `concierge.answer` streams: the answer so far |
 | `voice.partial` | `{ text }` | While recording: the words heard so far (replaces the previous partial) |
 | `voice.endpoint` | iPad: `{ state: "recorded" }`, browser: `{}` | Ends a spoken turn after 400 ms of silence. On iPad the audio so far is ready for `voice.finish`; capture goes on for the resume window, so a guest who only drew breath can take the turn back. The hotel speech service path still ends a turn on its own 1.2 s of silence and has no resume window. |

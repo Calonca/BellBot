@@ -386,6 +386,16 @@ def kokoro_python(venv=None):
     return os.path.join(venv or KOKORO_VENV, "bin", "python")
 
 
+def default_whisper():
+    """(server, model) where provisioning puts them, whether or not they exist yet.
+
+    The twin falls back to this when WHISPER_SERVER and WHISPER_MODEL are unset, exactly as it falls
+    back to default_kokoro(): the Python server that used to hand it these paths is gone (#99).
+    """
+    return (os.path.join(CACHE, "src", "build", "bin", "whisper-server"),
+            os.path.join(MODELS, "ggml-tiny.en-q5_1.bin"))
+
+
 def default_kokoro():
     """(python, model, voices) where provisioning puts them, whether or not they exist yet."""
     return (kokoro_python(), os.path.join(MODELS, KOKORO_MODEL_NAME),
