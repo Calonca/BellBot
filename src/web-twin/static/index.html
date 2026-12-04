@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BellBot Web Twin</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header id="bar">
+  <div class="brand"><i></i>BellBot web twin</div>
+  <label>Scenario
+    <select id="scenario">
+      <option value="">Manual</option>
+      <option value="happy">Happy path</option>
+      <option value="unsure">Unsure → Apertus question → pass</option>
+      <option value="fail">Fail → ID card fallback</option>
+      <option value="strikes">Three strikes</option>
+    </select>
+  </label>
+  <button id="run">Run</button>
+  <button id="reset">Reset</button>
+  <label>Model <select id="model"></select></label>
+  <label class="check"><input type="checkbox" id="mute"> Mute voice</label>
+  <span id="services"></span>
+  <button id="toggleDebug" class="ghost">Debug ▸</button>
+</header>
+
+<main>
+  <section id="left">
+    <div id="ipad" class="full" aria-label="iPad screen">
+      <div id="faceBox"><canvas id="face"></canvas></div>
+      <div id="panel"></div>
+    </div>
+    <div id="caption" aria-live="polite"></div>
+
+    <div class="row" id="inputRow">
+      <button id="approach">Guest walks up</button>
+      <button id="mic" title="Click to talk, click again to stop">Talk</button>
+      <input id="text" placeholder="Type what the guest says, then Enter" autocomplete="off">
+      <button id="send">Send</button>
+    </div>
+    <div class="row" id="sensorRow">
+      <span class="tag">Mock sensors</span>
+      <button data-sensor="match" class="ok">Face match: pass</button>
+      <span class="combo">
+        <button data-sensor="inconclusive" class="warn">Face match: unsure</button>
+        <select id="cause" title="Cause the quality check names">
+          <option value="moreLight">low light</option>
+          <option value="holdStill">motion blur</option>
+          <option value="glasses">glasses</option>
+          <option value="closer">too far</option>
+        </select>
+      </span>
+      <button data-sensor="noMatch" class="bad">Face match: fail</button>
+      <button data-sensor="livenessFailed" class="bad">Liveness: fail</button>
+      <button id="idcard">Show ID card</button>
+      <button id="idbad" class="ghost">ID card: no match</button>
+      <label class="check" title="Mock C1a: the MRZ document-number check digit fails"><input type="checkbox" id="cdfail"> Check digit fails</label>
+    </div>
+  </section>
+
+  <section id="lobby">
+    <iframe id="sim" src="/robot-sim/index.html?embed=1" title="BellBot in the hotel lobby"></iframe>
+    <div id="simLabel">Lobby (src/robot-sim)</div>
+  </section>
+
+  <aside id="debug" hidden>
+    <h2>Flow</h2>
+    <div id="dbgState"></div>
+    <h2>Steps</h2>
+    <ol id="dbgSteps"></ol>
+    <h2>Apertus calls</h2>
+    <div id="dbgCalls"></div>
+  </aside>
+</main>
+
+<script src="face.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
