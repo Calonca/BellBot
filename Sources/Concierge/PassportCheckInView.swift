@@ -141,23 +141,21 @@ struct PassportCheckInView: View {
                 }
             } else {
                 title("Welcome to Basel.")
-                Text("Enter your booking reference or scan your ID to find your stay.")
+                Text("Enter your booking reference or continue with the sample booking.")
                 VStack(alignment: .leading, spacing: 7) {
                     Text("Booking reference").font(.headline)
                     TextField("e.g. ML-2048", text: $reference)
                         .textInputAutocapitalization(.characters).autocorrectionDisabled()
                         .font(.body.monospaced()).focused($typing)
-                        .submitLabel(.go).onSubmit(lookup)
+                        .submitLabel(.go).onSubmit { lookup(reference) }
                         .padding(14).background(.white, in: RoundedRectangle(cornerRadius: 10))
                         .overlay(RoundedRectangle(cornerRadius: 10).stroke(arrivalInk.opacity(0.35)))
                         .accessibilityLabel("Booking reference").accessibilityIdentifier("bookingReference")
                 }
-                primary("Find my booking", icon: "arrow.right", id: "bookingLookup", action: lookup)
+                primary("Find my booking", icon: "arrow.right", id: "bookingLookup") { lookup(reference) }
                     .disabled(reference.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                Button("Skip booking number and scan ID") {
-                    typing = false
-                    rescan()
-                    capture = Capture()
+                Button("Skip typing and use \(DemoGuestBinding.sample.bookingReference)") {
+                    lookup(DemoGuestBinding.sample.bookingReference)
                 }
                 .frame(minHeight: 44)
                 .accessibilityIdentifier("skipBookingNumber")
@@ -321,10 +319,11 @@ struct PassportCheckInView: View {
         #endif
     }
 
-    private func lookup() {
+    private func lookup(_ bookingReference: String) {
         typing = false
+        reference = bookingReference
         do {
-            guard let found = try AppGuestDirectory.load().lookup(reference: reference) else {
+            guard let found = try AppGuestDirectory.load().lookup(reference: bookingReference) else {
                 announce("We couldn’t find that reference. Check your confirmation and try again.")
                 return
             }

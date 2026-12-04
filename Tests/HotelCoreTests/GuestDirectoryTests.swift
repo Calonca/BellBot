@@ -13,6 +13,7 @@ import Testing
     @Test func selectedReservationOwnsTheDocumentAndLedger() throws {
         let (_, directory) = try fixture()
         let alex = try #require(directory.lookup(reference: " ml-2048 "))
+        #expect(directory.lookup(reference: DemoGuestBinding.sample.bookingReference)?.binding == .sample)
         let noa = try #require(directory.lookup(reference: "ML-3176"))
         #expect(directory.lookup(reference: "ML-9999") == nil)
         #expect(alex.matches(.sampleGuest))
