@@ -598,6 +598,7 @@ const GUEST_HEAD_Y = 1.66;
 const NODES = {
   dock: [-.6, -3.1, 0],
   reception: [1.7, -2.7, null],
+  keyDesk: [2.35, -2.75, -Math.PI / 2],   // beside the key-card encoder; the guest stands at KEY_GUEST
   entrance: [-3.3, 2.7, null],
   hall: [0, 1.4, null],
   lounge: [-2.6, -.5, null],
@@ -612,7 +613,7 @@ const NODES = {
   gym: [17.1, 2.5, null],
 };
 const EDGES = [
-  ['dock', 'reception'], ['dock', 'hall'], ['dock', 'bk_mid'], ['reception', 'hall'], ['reception', 'lifts'],
+  ['dock', 'reception'], ['dock', 'hall'], ['dock', 'bk_mid'], ['reception', 'hall'], ['reception', 'lifts'], ['reception', 'keyDesk'],
   ['hall', 'entrance'], ['hall', 'lounge'], ['hall', 'bk_mid'], ['hall', 'lifts'], ['hall', 'corridor'],
   ['lounge', 'entrance'], ['lounge', 'bk_mid'], ['bk_mid', 'breakfast'], ['lifts', 'corridor'],
   ['corridor', 'c210'], ['c210', 'c212'], ['c212', 'room214'], ['room214', 'c215'], ['c215', 'gym'],
@@ -620,7 +621,7 @@ const EDGES = [
 const ALIASES = {
   desk: 'reception', 'front desk': 'reception', lobby: 'hall', door: 'entrance', exit: 'entrance', outside: 'entrance',
   restaurant: 'breakfast', 'breakfast room': 'breakfast', fitness: 'gym', elevator: 'lifts', elevators: 'lifts', lift: 'lifts',
-  seating: 'lounge', home: 'dock', '214': 'room214', 'room 214': 'room214',
+  seating: 'lounge', home: 'dock', keydesk: 'keyDesk', '214': 'room214', 'room 214': 'room214',
 };
 const nodePos = (id) => new V3(NODES[id][0], 0, NODES[id][1]);
 const ADJ = {};
@@ -1140,7 +1141,7 @@ function updateGuest(dt) {
   G.phase += G.v * dt * 5.5;
   const swing = Math.sin(G.phase) * Math.min(1, G.v * 1.2) * .5;
   guest.userData.legs[0].rotation.x = swing; guest.userData.legs[1].rotation.x = -swing;
-  guest.userData.arms[0].rotation.x = -swing * .8; guest.userData.arms[1].rotation.x = swing * .8;
+  guest.userData.arms[0].rotation.x = -swing * .8; guest.userData.arms[1].rotation.x = swing * .8 - (G.reach || 0) * 1.25;
   guest.position.set(G.pos.x, Math.abs(Math.cos(G.phase)) * .025 * Math.min(1, G.v), G.pos.z);
   guest.rotation.y = G.yaw;
   // the robot waits when the escorted guest falls behind
@@ -1450,6 +1451,41 @@ async function escortTo(place) {
   G.follow = false; G.lookRobot = true;
   if (ok) { lookAtGuest(); shotTalk(1.2, .35, 4.0); }
   return ok;
+}
+/* Key walk: BellBot leads the guest to the encoder; the guest stands at the tray, BellBot beside them.
+   The camera follows both, frames guest + encoder at the desk, and the guest reaches for the card. */
+const KEY_GUEST = new V3(1.55, 0, -2.82);
+async function keyEscort() {
+  const token = ++keyWalkToken;
+  leaveTablet();
+  if (!guest.visible || G.pos.distanceTo(R.pos) > 2.5) setGuest(R.pos.x + Math.sin(R.yaw) * .9, R.pos.z + Math.cos(R.yaw) * .9, R.yaw + Math.PI);
+  G.path = []; G.follow = true; G.lookRobot = false; R.lookGuest = false; cam.hold = null; cam.userUntil = 0;
+  shot(.35, .5, 4.2);   // a chase shot from the lobby side: the lobby camera keeps BellBot and the guest in frame
+  const ok = await robotGoTo('keyDesk');
+  if (token !== keyWalkToken) return false;
+  // the guest steps up to the tray, facing the desk
+  cam.hold = new V3(1.8, 1.0, -3.1); shot(-.45, .55, 2.5);   // over the guest's shoulder: guest, tray and BellBot
+  await guestWalk([KEY_GUEST]);
+  if (token !== keyWalkToken) return false;
+  G.lookRobot = false; G.yaw = Math.PI; lookAtGuest();
+  while (encoder.job && !encoder.job.done && token === keyWalkToken) await new Promise((r) => setTimeout(r, 100));
+  if (token !== keyWalkToken) return false;
+  // reach for the card, take it, turn back to BellBot
+  await animate(REDUCED ? 1 : 700, (k) => { G.reach = k; });
+  collectKey();
+  await animate(REDUCED ? 1 : 600, (k) => { G.reach = 1 - k; });
+  G.reach = 0; G.lookRobot = true;
+  shotTalk(1.1, .35, 3.4); cam.hold = null;
+  emit('keyCollected', {});
+  return ok;
+}
+let keyWalkToken = 0;
+function animate(ms, fn) {
+  const t0 = performance.now();
+  return new Promise((res) => {
+    const step = () => { const k = Math.min(1, (performance.now() - t0) / ms); fn(k); if (k < 1) setTimeout(step, 30); else res(); };
+    step();
+  });
 }
 const screenCorner = new V3(), toCamera = new V3();
 function screenCorners() {
@@ -1927,6 +1963,9 @@ window.bellbot = {
   screenCorners: () => screenCorners(),
   /** Lead the guest to a place (escort). Resolves true on arrival. Emits `pose` while moving, then `arrived`. */
   escort: (place) => escortTo(place),
+  /** Key walk: lead the guest to the key-card encoder (guest at the tray, BellBot beside them); once the card is in
+      the tray the guest takes it. Emits `arrived` { place: 'keyDesk' } for BellBot, then `keyCollected`. */
+  keyEscort: () => keyEscort(),
   /** The path BellBot would drive to `place` now (around the guest), as [[x, z], ...] from its position. */
   plan: (place) => { const id = resolvePlace(place); return id ? [R.pos, ...planPath(id)].map((p) => [p.x, p.z]) : null; },
   /** Distance (m) from a floor point to the nearest furniture or wall footprint, capped at 1.2 (for checks). */

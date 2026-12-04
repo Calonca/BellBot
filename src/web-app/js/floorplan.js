@@ -4,12 +4,12 @@
 (() => {
   'use strict';
   const NODES = {
-    dock: [-.6, -3.1], reception: [1.7, -2.7], entrance: [-3.3, 2.7], hall: [0, 1.4], lounge: [-2.6, -.5],
+    dock: [-.6, -3.1], reception: [1.7, -2.7], keyDesk: [2.35, -2.75], entrance: [-3.3, 2.7], hall: [0, 1.4], lounge: [-2.6, -.5],
     bk_mid: [-1.9, -2.9], breakfast: [-4, -4.1], lifts: [4.7, -2.3], corridor: [5.3, 2.5], c210: [8, 2.5],
     c212: [10.5, 2.5], room214: [13, 2.45], c215: [14.6, 2.5], gym: [17.1, 2.5],
   };
   const EDGES = [
-    ['dock', 'reception'], ['dock', 'hall'], ['dock', 'bk_mid'], ['reception', 'hall'], ['reception', 'lifts'],
+    ['dock', 'reception'], ['dock', 'hall'], ['dock', 'bk_mid'], ['reception', 'hall'], ['reception', 'lifts'], ['reception', 'keyDesk'],
     ['hall', 'entrance'], ['hall', 'lounge'], ['hall', 'bk_mid'], ['hall', 'lifts'], ['hall', 'corridor'],
     ['lounge', 'entrance'], ['lounge', 'bk_mid'], ['bk_mid', 'breakfast'], ['lifts', 'corridor'],
     ['corridor', 'c210'], ['c210', 'c212'], ['c212', 'room214'], ['room214', 'c215'], ['c215', 'gym'],
@@ -31,7 +31,7 @@
     [/\blobby\b|\bhall\b/, 'hall'],
   ];
   const NAMES = {
-    breakfast: 'the breakfast room', gym: 'the gym', lifts: 'the lifts', reception: 'reception', lounge: 'the lounge',
+    breakfast: 'the breakfast room', gym: 'the gym', lifts: 'the lifts', reception: 'reception', keyDesk: 'reception', lounge: 'the lounge',
     entrance: 'the entrance', room214: 'room 214', corridor: 'the corridor', hall: 'the lobby', dock: 'BellBot’s dock',
   };
   const LABELS = [

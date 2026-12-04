@@ -1262,18 +1262,22 @@
     const k = c.key = { room, state: 'printing', at: Date.now() };
     sceneCall('printKey', { room });
     setTimeout(() => { if (S.chat === c && c.key === k) keyReady(); }, KEY_PRINT_MS);
-    // BellBot leads the guest to the encoder while it prints (the usual escort), unless they are already there.
-    const robot = currentPose(), [rx, rz] = FP.NODES.reception;
+    // BellBot leads the guest to the encoder while it prints (the usual escort); already there, the guest only
+    // steps up to the tray (keyEscort places both: the guest at the tray, BellBot beside them).
+    const robot = currentPose(), [rx, rz] = FP.NODES.keyDesk;
     if (Math.hypot(robot.x - rx, robot.z - rz) > 0.8) {
       const follow = 'Follow me to reception, your key is printing there.';
       c.lines.push(line(false, text), line(false, follow));
-      offerIndoor('reception', false, true);
+      offerIndoor('keyDesk', false, true);
       c.indoor.key = room;
+      c.indoor.card = k; // the status chip may clear itself before they arrive
       indoorGo();
       if (readAloud) play(text + ' ' + follow);
       return;
     }
     c.lines.push(line(false, text));
+    sceneCall('resume');
+    sceneCall('keyEscort');
     render();
     if (readAloud) play(text);
     keyHandover(c, k, readAloud);
@@ -1281,13 +1285,12 @@
   // At the encoder: once the card is in the tray, BellBot hands it over and the guest takes it.
   function keyHandover(c, k, readAloud = true) {
     const give = () => {
-      if (S.chat !== c || c.key !== k) return;
+      if (S.chat !== c) return;
       const text = `Here’s your key for room ${k.room}.`;
       c.lines.push(line(false, text));
       sceneCall('face', 'happy');
       render();
-      if (readAloud) play(text);
-      setTimeout(() => { if (S.chat === c && c.key === k) sceneCall('collectKey'); }, 1500);
+      if (readAloud) play(text); // the lobby scene's guest takes the card from the tray (keyEscort)
     };
     const left = KEY_PRINT_MS - (Date.now() - k.at);
     setTimeout(give, Math.max(0, left));
@@ -1369,7 +1372,7 @@
     if (!ind || ind.state !== 'walking' || place !== ind.place) return;
     cancelAnimationFrame(simulated);
     ind.state = 'arrived';
-    if (ind.key && c.key) { render(); return keyHandover(c, c.key, N.backend !== 'native' || c.readVoiceReplies); }
+    if (ind.key) { render(); return keyHandover(c, ind.card, N.backend !== 'native' || c.readVoiceReplies); }
     const text = `Here is ${FP.NAMES[place]}.`;
     c.lines.push(line(false, capital(text)));
     sceneCall('face', 'happy');
@@ -1381,7 +1384,7 @@
     ind.state = 'walking';
     ind.posed = false;
     sceneCall('resume');
-    sceneCall('escort', ind.place);
+    sceneCall(ind.key ? 'keyEscort' : 'escort', ind.place);
     render();
     // Without the lobby scene (or its events) the map still shows the walk, at BellBot's pace.
     setTimeout(() => { if (ind.state === 'walking' && !ind.posed && S.chat && S.chat.indoor === ind) simulateWalk(ind); }, 1500);
