@@ -363,6 +363,7 @@ const corrLight = new THREE.PointLight(0xffc890, 5, 9, 1.4); corrLight.position.
 /* ------------------------------------------------------------------ robot (from the pitch) */
 const robot = new THREE.Group(); scene.add(robot);
 const hinge = new THREE.Group();
+let tabletScreen;
 const face = { mode: 'idle', ear: 0, mouth: 0, talking: false, look: { x: 0, y: 0 }, tLook: { x: 0, y: 0 }, blink: 0, nextBlink: 2, nextLook: 0, dim: 1 };
 {
   const skirt = cyl(.24, .24, .05, M.dark); skirt.position.y = .035; robot.add(skirt);
@@ -407,6 +408,7 @@ const face = { mode: 'idle', ear: 0, mouth: 0, talking: false, look: { x: 0, y: 
   const faceTex = new THREE.CanvasTexture(fc); faceTex.colorSpace = THREE.SRGBColorSpace; faceTex.anisotropy = 4;
   const screen = new THREE.Mesh(new THREE.PlaneGeometry(FW - .05, (FW - .05) * 342 / 512), new THREE.MeshBasicMaterial({ map: faceTex, toneMapped: false }));
   screen.position.set(0, fz, FD / 2 + .0015); hinge.add(screen);
+  tabletScreen = screen;
   face.canvas = fc; face.ctx = fc.getContext('2d'); face.tex = faceTex;
   const sg = glowSprite(0x2080ff, .55); sg.position.set(0, fz, FD / 2 + .02); sg.material.opacity = .12; hinge.add(sg);
 
@@ -808,12 +810,95 @@ function shotTalk(offset, el, dist) {
   const a = Math.atan2(G.pos.x - R.pos.x, G.pos.z - R.pos.z);
   shot(Math.cos(a + offset) >= Math.cos(a - offset) ? a + offset : a - offset, el, dist);
 }
+const tabletLauncher = document.getElementById('open-tablet');
+const nativeCheckIn = EMBED && window.bellbotCheckInHost === true;
+const tabletEnabled = !EMBED || nativeCheckIn;
+let tabletView = null;
+const tablet = createGuestTablet(leaveTablet);
+function leaveTablet() {
+  if (!tabletView) return;
+  cam.want = tabletView.returnShot;
+  guest.visible = tabletView.guestVisible;
+  R.tiltOverride = null;
+  tabletView = null;
+  document.body.classList.remove('tablet-open');
+  tabletLauncher.focus({ preventScroll: true });
+}
+function openTablet() {
+  if (!tabletEnabled || tabletView) return;
+  if (nativeCheckIn) { emit('openCheckIn'); return; }
+  focusTablet();
+}
+function focusTablet() {
+  if (!tabletEnabled || tabletView) return;
+  const returnShot = { az: cam.az, el: cam.el, dist: cam.dist };
+  tabletView = { returnShot, guestVisible: guest.visible, ready: nativeCheckIn };
+  stopDemo();
+  R.faceYaw = null; R.v = R.w = 0; R.tiltOverride = 8;
+  guest.visible = false; setFace('idle');
+  document.querySelectorAll('#ui button.on').forEach(b => b.classList.remove('on'));
+  currentDemoLabel = '';
+  setCaption('Drag to orbit · pinch / wheel to zoom · pick a demo');
+  document.body.classList.add('tablet-open');
+}
+tabletLauncher.hidden = !tabletEnabled;
+tabletLauncher.addEventListener('click', openTablet);
+const tabletCenter = new V3(), tabletNormal = new V3();
+function updateTabletCamera(dt) {
+  tabletScreen.getWorldPosition(tabletCenter);
+  tabletScreen.getWorldDirection(tabletNormal);
+  const width = Math.min(stage.clientWidth * .9, stage.clientHeight * 1.35, 770);
+  const distance = .33 * stage.clientHeight / (2 * width * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)));
+  const az = Math.atan2(tabletNormal.x, tabletNormal.z);
+  const el = Math.asin(tabletNormal.y);
+  const ease = tabletView.ready || REDUCED ? 1 : damp(7, dt);
+  cam.focus.lerp(tabletCenter, ease);
+  cam.az += wrapAngle(az - cam.az) * ease;
+  cam.el += (el - cam.el) * ease;
+  cam.dist += (distance - cam.dist) * ease;
+  if (!tabletView.ready && Math.abs(cam.dist - distance) < .003 && cam.focus.distanceTo(tabletCenter) < .005 && Math.abs(wrapAngle(az - cam.az)) < .015) {
+    tabletView.ready = true;
+    tablet.open();
+  }
+}
+const projectedTablet = new V3();
+function placeTabletLauncher() {
+  if (!tabletEnabled || tabletView) return;
+  tabletScreen.getWorldPosition(projectedTablet).project(camera);
+  const w = stage.clientWidth, h = stage.clientHeight;
+  tabletLauncher.style.left = clamp((projectedTablet.x + 1) * w / 2, 65, w - 65) + 'px';
+  tabletLauncher.style.top = clamp((1 - projectedTablet.y) * h / 2 + 22, 8, h - 52) + 'px';
+}
+const tabletRay = new THREE.Raycaster(), pointer = new THREE.Vector2();
+function hitsTablet(x, y) {
+  if (!tabletEnabled || tabletView) return false;
+  const rect = renderer.domElement.getBoundingClientRect();
+  pointer.set((x - rect.left) / rect.width * 2 - 1, 1 - (y - rect.top) / rect.height * 2);
+  tabletRay.setFromCamera(pointer, camera);
+  return tabletRay.intersectObjects(hinge.children.filter(child => child.isMesh && child !== robot.userData.beam), false).length > 0;
+}
 {
   const el = renderer.domElement, pts = new Map();
-  let pinch0 = 0, dist0 = 0;
-  el.addEventListener('pointerdown', (e) => { el.setPointerCapture(e.pointerId); pts.set(e.pointerId, { x: e.clientX, y: e.clientY }); if (pts.size === 2) { const [a, b] = [...pts.values()]; pinch0 = Math.hypot(a.x - b.x, a.y - b.y); dist0 = cam.dist; } });
+  let pinch0 = 0, dist0 = 0, tap = null;
+  el.addEventListener('pointerdown', e => {
+    if (tabletView || e.button !== 0) return;
+    el.setPointerCapture(e.pointerId);
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    tap = pts.size === 1 ? { id: e.pointerId, x: e.clientX, y: e.clientY } : null;
+    if (pts.size === 2) {
+      const [a, b] = [...pts.values()];
+      pinch0 = Math.hypot(a.x - b.x, a.y - b.y);
+      dist0 = cam.dist;
+    }
+  });
   el.addEventListener('pointermove', (e) => {
-    const p = pts.get(e.pointerId); if (!p) return;
+    if (tabletView) return;
+    const p = pts.get(e.pointerId);
+    if (!p) {
+      if (e.pointerType === 'mouse') el.style.cursor = hitsTablet(e.clientX, e.clientY) ? 'pointer' : '';
+      return;
+    }
+    if (tap && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) > 6) tap = null;
     if (pts.size === 1) {
       cam.az -= (e.clientX - p.x) * .006; cam.el = clamp(cam.el + (e.clientY - p.y) * .004, .08, 1.35);
       cam.want.az = cam.az; cam.want.el = cam.el;
@@ -825,11 +910,23 @@ function shotTalk(offset, el, dist) {
     }
     cam.userUntil = simTime + 6;
   });
-  const up = (e) => { pts.delete(e.pointerId); };
+  const up = e => {
+    const selected = tap && e.type === 'pointerup' && tap.id === e.pointerId &&
+      Math.hypot(e.clientX - tap.x, e.clientY - tap.y) <= 6 && hitsTablet(e.clientX, e.clientY);
+    pts.delete(e.pointerId); tap = null;
+    if (selected) openTablet();
+  };
   el.addEventListener('pointerup', up); el.addEventListener('pointercancel', up);
-  el.addEventListener('wheel', (e) => { e.preventDefault(); cam.dist = cam.want.dist = clamp(cam.dist * Math.exp(e.deltaY * .001), 1.4, 12); cam.userUntil = simTime + 6; }, { passive: false });
+  el.addEventListener('wheel', (e) => { e.preventDefault(); if (tabletView) return; cam.dist = cam.want.dist = clamp(cam.dist * Math.exp(e.deltaY * .001), 1.4, 12); cam.userUntil = simTime + 6; }, { passive: false });
 }
 function updateCamera(dt) {
+  if (tabletView) updateTabletCamera(dt);
+  else updateLobbyCamera(dt);
+  const ce = Math.cos(cam.el);
+  camera.position.set(cam.focus.x + Math.sin(cam.az) * ce * cam.dist, cam.focus.y + Math.sin(cam.el) * cam.dist, cam.focus.z + Math.cos(cam.az) * ce * cam.dist);
+  camera.lookAt(cam.focus);
+}
+function updateLobbyCamera(dt) {
   // focus: the robot, pulled toward the guest when they are together
   const f = new V3(R.pos.x, .8, R.pos.z);
   if (cam.hold) f.copy(cam.hold);
@@ -840,9 +937,7 @@ function updateCamera(dt) {
     cam.el += (cam.want.el - cam.el) * damp(1.6, dt);
     cam.dist += (cam.want.dist - cam.dist) * damp(1.6, dt);
   }
-  const ce = Math.cos(cam.el);
-  camera.position.set(cam.focus.x + Math.sin(cam.az) * ce * cam.dist, cam.focus.y + Math.sin(cam.el) * cam.dist, cam.focus.z + Math.cos(cam.az) * ce * cam.dist);
-  camera.lookAt(cam.focus);
+
 }
 
 /* ------------------------------------------------------------------ state from the host */
@@ -1119,6 +1214,7 @@ function frame() {
   updateWalls(camera.position, cam.focus);
   renderer.render(scene, camera);
   placeBubbles();
+  placeTabletLauncher();
   rafId = requestAnimationFrame(frame);
 }
 function setRunning(on) {
@@ -1163,6 +1259,8 @@ window.bellbot = {
   /** Pause or resume rendering (the page also pauses itself when hidden). */
   pause: () => setRunning(false),
   resume: () => setRunning(true),
+  focusTablet: () => { if (nativeCheckIn) focusTablet(); },
+  leaveTablet: () => { if (nativeCheckIn) leaveTablet(); },
   places: () => Object.keys(NODES).filter((k) => resolvePlace(k) === k),
   state: () => ({ place: R.place, moving: R.path.length > 0, x: R.pos.x, z: R.pos.z, face: face.mode, listening: S.listening, drawCalls: renderer.info.render.calls }),
 };

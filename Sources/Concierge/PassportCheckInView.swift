@@ -1,161 +1,240 @@
 import SwiftUI
 
+private let arrivalInk = Color(red: 0.10, green: 0.18, blue: 0.16)
+private let arrivalPine = Color(red: 0.09, green: 0.29, blue: 0.23)
+private let arrivalPaper = Color(red: 0.98, green: 0.97, blue: 0.94)
+
 struct PassportCheckInView: View {
     let engine: ApertusEngine
     let onConfirm: (DemoGuestBinding) -> Void
+    var testFixturesAllowed = false
 
-    @State private var useSampleGuest = true
+    private struct Capture: Identifiable { let id = UUID() }
+    @State private var reference = ""
+    @State private var reservation: GuestReservation?
+    @State private var capture: Capture?
+    @State private var note = ""
+    @State private var showingHelp = false
+    @State private var diagnostics = false
+    #if BELLBOT_TEST_GUEST
+    @State private var matchingSpecimen = true
+    @State private var fixtureRequest: UUID?
+    #endif
     @StateObject private var session = PassportAssessmentSession()
-    @State private var showingDiagnostics = false
-    @Environment(\.scenePhase) private var scenePhase
-    private enum FocusTarget: Hashable {
-        case instructions, result
+    @Environment(\.scenePhase) private var phase
+    @FocusState private var typing: Bool
+    @AccessibilityFocusState private var headingFocused: Bool
+
+    private var step: Int {
+        if reservation == nil { return 1 }
+        if case .assessed = session.state { return 3 }
+        return 2
     }
-
-    @AccessibilityFocusState private var focusedTarget: FocusTarget?
-    @Environment(\.dynamicTypeSize) private var typeSize
-
-    private var passport: DemoPassport {
-        useSampleGuest ? .sampleGuest : .unmatchedGuest
-    }
-
-    private let green = Color(red: 0.13, green: 0.37, blue: 0.31)
 
     var body: some View {
-        GeometryReader { geometry in
+        GeometryReader { geo in
             ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
-                    Text("Guest check-in")
-                        .font(.system(.largeTitle, design: .serif))
-                        .accessibilityAddTraits(.isHeader)
-                    if geometry.size.width >= 780 && !typeSize.isAccessibilitySize {
-                        HStack(alignment: .center, spacing: 36) {
-                            passportCard
-                            controls
-                        }
-                    } else {
-                        VStack(alignment: .leading, spacing: 28) {
-                            passportCard
-                            controls
-                        }
-                    }
-                }
-                .padding(24)
-                .frame(maxWidth: 880)
-                .frame(maxWidth: .infinity, minHeight: geometry.size.height)
+                form.padding(24)
+                    .frame(maxWidth: 650, alignment: .leading)
+                    .frame(maxWidth: .infinity, minHeight: geo.size.height)
+            }.scrollDismissesKeyboard(.interactively)
+        }
+        .background(arrivalPaper)
+        .preferredColorScheme(.light)
+        .foregroundStyle(arrivalInk)
+        .tint(arrivalPine)
+        .sheet(item: $capture) { attempt in
+            PassportDocumentScanner(onRead: { result in
+                guard capture?.id == attempt.id else { return }
+                capture = nil
+                guard phase == .active, let reservation else { return }
+                session.read(DemoPassport(mrz: result), reservation: reservation, engine: engine)
+            }, onCancel: {
+                guard capture?.id == attempt.id else { return }
+                capture = nil
+            }, onFailure: { message in
+                guard capture?.id == attempt.id else { return }
+                capture = nil
+                announce(message)
+            })
+            .interactiveDismissDisabled()
+        }
+        .alert("Front desk assistance", isPresented: $showingHelp) {
+            Button("Return to check-in", role: .cancel) { }
+        } message: {
+            Text("Please bring your booking reference and fictional specimen card to reception. A member of the hotel team can help you check in.")
+        }
+        .onChange(of: phase) { _, next in
+            if next == .background { startOver() }
+        }
+        #if BELLBOT_TEST_GUEST
+        .task(id: fixtureRequest) {
+            guard testFixturesAllowed, let id = fixtureRequest, let stay = reservation else { return }
+            let matching = matchingSpecimen
+            do {
+                let image = try testImage(for: stay.reference, matching: matching)
+                let record = try await Task.detached(priority: .userInitiated) {
+                    try SpecimenPassportOCR.read(image)
+                }.value
+                guard !Task.isCancelled, fixtureRequest == id, phase == .active else { return }
+                fixtureRequest = nil
+                session.read(DemoPassport(mrz: record), reservation: stay, engine: engine)
+            } catch {
+                guard !Task.isCancelled, fixtureRequest == id else { return }
+                fixtureRequest = nil
+                announce("Vision could not read this test specimen. Scan a printed specimen or try again.")
             }
         }
-        .tint(green)
-        .onChange(of: useSampleGuest) { _, _ in reset() }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .background {
-                showingDiagnostics = false
-                reset()
-            }
-        }
-        .onDisappear { session.reset() }
-
+        #endif
+        .onDisappear { rescan() }
     }
 
-    private var passportCard: some View {
+    private var form: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Image(systemName: "rectangle.on.rectangle")
-                .font(.largeTitle)
-                .accessibilityHidden(true)
-            Text("Demo passport · Not valid for travel")
-                .font(.headline)
-            Divider().overlay(.white.opacity(0.5))
-            Text("\(passport.givenName) \(passport.surname)")
-                .font(.system(.title2, design: .serif))
-            Text(passport.documentID)
-                .font(.system(.body, design: .monospaced))
-                .accessibilityLabel("Document number \(passport.documentID)")
+            HStack(spacing: 6) {
+                ForEach(1...3, id: \.self) { index in
+                    Capsule().fill(index <= step ? arrivalPine : arrivalInk.opacity(0.14)).frame(height: 3)
+                }
+            }.accessibilityHidden(true)
+            Text("Guest arrival  ·  Step \(step) of 3").font(.subheadline.weight(.semibold))
+                .foregroundStyle(arrivalPine)
+            if let reservation {
+                switch session.state {
+                case .idle: scanStep(reservation)
+                case .reading:
+                    title("Checking your details")
+                    Text("Keep this screen open while Apertus compares the specimen with your booking on this iPad.")
+                    ProgressView(progressText).accessibilityIdentifier("passportProgress")
+                    Button("Cancel check", action: rescan).accessibilityIdentifier("passportCancel")
+                    technicalDetails
+                case let .failed(message):
+                    title("Check unavailable", result: true)
+                    Text(message)
+                    primary("Scan again", icon: "arrow.clockwise", id: "passportRetry", action: rescan)
+                    restart
+                    technicalDetails
+                case let .assessed(passport, assessment):
+                    review(passport, assessment, reservation)
+                }
+            } else {
+                title("Welcome to Basel.")
+                Text("Enter the booking reference from your confirmation to begin your stay.")
+                VStack(alignment: .leading, spacing: 7) {
+                    Text("Booking reference").font(.headline)
+                    TextField("e.g. ML-2048", text: $reference)
+                        .textInputAutocapitalization(.characters).autocorrectionDisabled()
+                        .font(.body.monospaced()).focused($typing)
+                        .submitLabel(.go).onSubmit(lookup)
+                        .padding(14).background(.white, in: RoundedRectangle(cornerRadius: 10))
+                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(arrivalInk.opacity(0.35)))
+                        .accessibilityLabel("Booking reference").accessibilityIdentifier("bookingReference")
+                }
+                primary("Find my booking", icon: "arrow.right", id: "bookingLookup", action: lookup)
+                    .disabled(reference.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            if !note.isEmpty {
+                Label(note, systemImage: "exclamationmark.circle")
+                    .font(.callout).accessibilityIdentifier("checkInNotice")
+            }
+            Divider().padding(.top, 4)
+            Button { showingHelp = true } label: {
+                Label("Front desk assistance", systemImage: "bell")
+                    .frame(minHeight: 44)
+            }
+            .font(.callout.weight(.semibold)).accessibilityIdentifier("checkInHelp")
         }
-        .padding(24)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .foregroundStyle(.white)
-        .background(green, in: RoundedRectangle(cornerRadius: 18))
-        .accessibilityElement(children: .combine)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
-    private var controls: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            switch session.state {
-            case .idle:
-                Text("Present a demo passport")
-                    .font(.title2.bold())
-                    .accessibilityAddTraits(.isHeader)
-                    .accessibilityFocused($focusedTarget, equals: .instructions)
-                Text("Choose a fictional passport to check against the booking on this iPad.")
-                Picker("Demo passport", selection: $useSampleGuest) {
-                    Text("Guest with a booking").tag(true)
-                    Text("Guest without a booking").tag(false)
-                }
-                .pickerStyle(.menu)
-                .accessibilityIdentifier("passportPicker")
-                Button("Read demo passport", action: read)
-                    .buttonStyle(.borderedProminent)
-                    .accessibilityIdentifier("passportRead")
-            case .reading:
-                ProgressView(progressText)
-                    .accessibilityIdentifier("passportProgress")
-                Button("Cancel check", action: reset)
-                    .buttonStyle(.bordered)
-                    .accessibilityIdentifier("passportCancel")
-                diagnosticsButton
-            case let .failed(message):
-                verdictTitle("Passport check unavailable")
-                Text(message)
-                retryButton
-                chooseAnotherButton
-                diagnosticsButton
-            case let .assessed(_, assessment):
-                let binding = session.confirmableBinding(for: passport)
-                if let binding {
-                    verdictTitle("Stay found")
-                    Text("Stay for \(binding.guestName) · Booking \(binding.bookingReference)")
-                } else {
-                    verdictTitle(DemoPassportCheckIn.match(passport) == nil ? "No matching stay" : "Check-in needs review")
-                    Text("Ask the front desk to check the reservation.")
-                }
-                Text(modelSummary(assessment))
-                    .accessibilityValue(assessment.verdict.rawValue)
-                    .accessibilityIdentifier("passportModelVerdict")
-                Text(assessment.question)
-                if binding != nil {
-                    Button("Confirm and continue") {
-                        guard scenePhase == .active, UIApplication.shared.applicationState == .active,
-                              let confirmed = session.confirm(passport) else { return }
-                        onConfirm(confirmed)
+    private func scanStep(_ stay: GuestReservation) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            title("Scan your specimen")
+            Text("Use the fictional hotel card for booking \(stay.reference). Place it on a flat surface with the SPECIMEN label and both printed lines visible.")
+            primary("Open camera", icon: "viewfinder", id: "passportScan") {
+                rescan()
+                capture = Capture()
+            }
+            #if BELLBOT_TEST_GUEST
+            if testFixturesAllowed {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Device test fixtures").font(.caption.weight(.semibold))
+                    Picker("Specimen", selection: $matchingSpecimen) {
+                        Text("Guest with a booking").tag(true)
+                        Text("Guest without a booking").tag(false)
+                    }.pickerStyle(.menu).accessibilityIdentifier("passportPicker")
+                    .disabled(fixtureRequest != nil)
+                    if fixtureRequest != nil {
+                        ProgressView("Reading test specimen with Vision…")
+                        Button("Cancel reading", action: rescan).accessibilityIdentifier("passportCancel")
+                    } else {
+                        Button("Read test specimen") {
+                            guard phase == .active else { return }
+                            note = ""
+                            fixtureRequest = UUID()
+                        }.accessibilityIdentifier("passportRead")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .accessibilityIdentifier("passportConfirm")
-                } else {
-                    retryButton
                 }
-                chooseAnotherButton
-                diagnosticsButton
+            }
+            #endif
+            restart
+        }
+    }
+
+    @ViewBuilder private func review(_ passport: DemoPassport, _ assessment: CheckInAssessment, _ stay: GuestReservation) -> some View {
+        let binding = session.confirmableBinding(for: passport)
+        title(binding == nil ? "No matching stay" : "Stay found", result: true)
+        if let binding {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(binding.guestName).font(.title2.weight(.medium))
+                Text("Booking \(stay.reference)").font(.body.monospaced())
+                Text("\(stay.room)  ·  \(stay.nights) \(stay.nights == 1 ? "night" : "nights")")
+            }
+            .padding(18).frame(maxWidth: .infinity, alignment: .leading)
+            .background(.white, in: RoundedRectangle(cornerRadius: 12))
+        } else {
+            Text("Check that your specimen belongs to this booking, or ask the front desk for help.")
+        }
+        Text(modelSummary(assessment)).font(.callout)
+            .accessibilityValue(assessment.verdict.rawValue).accessibilityIdentifier("passportModelVerdict")
+        if binding != nil {
+            primary("Confirm and continue", icon: "checkmark", id: "passportConfirm") {
+                guard phase == .active, UIApplication.shared.applicationState == .active,
+                      let confirmed = session.confirm(passport) else { return }
+                onConfirm(confirmed)
             }
         }
-        .controlSize(.large)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        Button("Scan another specimen", action: rescan).accessibilityIdentifier("passportChooseAnother")
+        restart
+        technicalDetails
     }
 
-    private func verdictTitle(_ title: String) -> some View {
-        Text(title)
-            .font(.title2.bold())
-            .accessibilityAddTraits(.isHeader)
-            .accessibilityFocused($focusedTarget, equals: .result)
-            .accessibilityIdentifier("passportVerdict")
-            .onAppear { focusedTarget = .result }
+    private func title(_ text: String, result: Bool = false) -> some View {
+        Text(text).font(.system(.largeTitle, design: .serif).weight(.medium))
+            .accessibilityAddTraits(.isHeader).accessibilityFocused($headingFocused)
+            .accessibilityIdentifier(result ? "passportVerdict" : "checkInHeading")
+            .onAppear { headingFocused = true }
+    }
+
+    private func primary(_ label: String, icon: String, id: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack {
+                Text(label).font(.headline)
+                Spacer()
+                Image(systemName: icon).accessibilityHidden(true)
+            }.padding(.vertical, 8)
+        }.buttonStyle(.borderedProminent).controlSize(.large).accessibilityIdentifier(id)
+    }
+
+    private var restart: some View {
+        Button("Change booking", action: startOver).accessibilityIdentifier("changeBooking")
     }
 
     private var progressText: String {
         guard let metrics = session.metrics else { return "Preparing the on-device model…" }
         switch metrics.stage {
         case .loading: return "Preparing the on-device model…"
-        case .prefill: return "Reading the records · \(metrics.prefilledTokens) of \(metrics.promptTokens) tokens"
-        case .generating: return "Checking the records · \(metrics.outputTokens) tokens generated"
+        case .prefill: return "Reading booking details…"
+        case .generating: return "Comparing the specimen…"
         case .completed: return "Finishing the check…"
         }
     }
@@ -166,53 +245,95 @@ struct PassportCheckInView: View {
             return "Apertus found the name and document ending consistent."
         case .needsReview, .inconsistent:
             let fields = assessment.issues.map { $0 == .nameMismatch ? "guest name" : "document ending" }
-            let issue = fields.joined(separator: " and ")
-            return assessment.verdict == .needsReview
-                ? "Apertus flagged the \(issue) for review."
-                : "Apertus found a mismatch in the \(issue)."
+            let issues = fields.joined(separator: " and ")
+            return assessment.verdict == .needsReview ? "Apertus flagged the \(issues) for review." : "Apertus found a mismatch in the \(issues)."
         }
     }
 
-    private var retryButton: some View {
-        Button("Retry check", action: read)
-            .buttonStyle(.borderedProminent)
-            .accessibilityIdentifier("passportRetry")
+    @ViewBuilder private var technicalDetails: some View {
+        #if BELLBOT_TEST_GUEST
+        Button(diagnostics ? "Hide diagnostics" : "Assessment diagnostics") { diagnostics.toggle() }
+            .accessibilityIdentifier(diagnostics ? "passportDiagnosticsDone" : "passportDiagnostics")
+        if diagnostics {
+            Text(session.diagnostics).font(.footnote.monospacedDigit()).accessibilityIdentifier("passportMetrics")
+        }
+        #endif
     }
 
-    private var chooseAnotherButton: some View {
-        Button("Choose another passport", action: reset)
-            .buttonStyle(.bordered)
-            .accessibilityIdentifier("passportChooseAnother")
-    }
-
-    private var diagnosticsButton: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Button {
-                showingDiagnostics.toggle()
-            } label: {
-                Label(showingDiagnostics ? "Hide diagnostics" : "Assessment diagnostics",
-                      systemImage: showingDiagnostics ? "chevron.up" : "chevron.down")
+    private func lookup() {
+        typing = false
+        do {
+            guard let found = try AppGuestDirectory.load().lookup(reference: reference) else {
+                announce("We couldn’t find that reference. Check your confirmation and try again.")
+                return
             }
-            .buttonStyle(.bordered)
-            .controlSize(.regular)
-            .accessibilityIdentifier(showingDiagnostics ? "passportDiagnosticsDone" : "passportDiagnostics")
-            if showingDiagnostics {
-                Text(session.diagnostics)
-                    .font(.footnote.monospacedDigit())
-                    .accessibilityIdentifier("passportMetrics")
-                    .fixedSize(horizontal: false, vertical: true)
+            note = ""
+            reservation = found
+        } catch { announce("The booking list is unavailable. Please ask reception for help.") }
+    }
+
+    private func announce(_ message: String) {
+        note = message
+        AccessibilityNotification.Announcement(message).post()
+    }
+
+    #if BELLBOT_TEST_GUEST
+    // Render independent specimen pixels so device tests cross the same Vision and MRZ boundary as the camera.
+    private func testImage(for reference: String, matching: Bool) throws -> CGImage {
+        let name: String
+        let header: String
+        let data: String
+        switch (matching, reference) {
+        case (true, "ML-2048"):
+            name = "Alex Morgan"
+            header = "P<UTOMORGAN<<ALEX"
+            data = "TST0020488CHE9003152<3204197<<<<<<<<<<<<<<04"
+        case (true, "ML-3176"):
+            name = "Noa Keller"
+            header = "P<UTOKELLER<<NOA"
+            data = "TST0073163CHE9003152<3204197<<<<<<<<<<<<<<04"
+        case (false, _):
+            name = "Sam River"
+            header = "P<UTORIVER<<SAM"
+            data = "TST0020488CHE9003152<3204197<<<<<<<<<<<<<<04"
+        default: throw PassportMRZ.ReadError.unreadable
+        }
+        let rows = ["SPECIMEN", "BellBot Hotel", name,
+                    header.padding(toLength: 44, withPad: "<", startingAt: 0), data]
+        let format = UIGraphicsImageRendererFormat()
+        format.opaque = true
+        format.scale = 1
+        let size = CGSize(width: 2100, height: 1050)
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        let font = UIFont(name: "Menlo", size: 68) ?? UIFont.monospacedSystemFont(ofSize: 68, weight: .regular)
+        let image = renderer.image { context in
+            UIColor.white.setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+            for (index, row) in rows.enumerated() {
+                (row as NSString).draw(at: CGPoint(x: 60, y: 60 + index * 170),
+                                       withAttributes: [.font: font, .foregroundColor: UIColor.black])
             }
         }
+        guard let result = image.cgImage else { throw PassportMRZ.ReadError.unreadable }
+        return result
     }
+    #endif
 
-    private func read() {
-        guard scenePhase == .active else { return }
-        session.read(passport, engine: engine)
-    }
-
-    private func reset() {
-        showingDiagnostics = false
+    private func rescan() {
+        #if BELLBOT_TEST_GUEST
+        fixtureRequest = nil
+        #endif
+        capture = nil
+        diagnostics = false
+        note = ""
         session.reset()
-        focusedTarget = .instructions
+    }
+
+    private func startOver() {
+        rescan()
+        reference = ""
+        reservation = nil
+        showingHelp = false
+        typing = false
     }
 }

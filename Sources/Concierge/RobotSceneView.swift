@@ -6,8 +6,8 @@ import WebKit
 /// Calls made before the page has loaded are queued and sent once it reports `ready`.
 @MainActor
 final class RobotSceneController: NSObject, ObservableObject, WKScriptMessageHandler {
+    @Published fileprivate(set) var ready = false
     fileprivate weak var webView: WKWebView?
-    private var ready = false
     private var pending: [String] = []
 
     /// Events from the scene, e.g. `["type": "arrived", "place": "gym"]`.
@@ -25,6 +25,10 @@ final class RobotSceneController: NSObject, ObservableObject, WKScriptMessageHan
     /// nightKey, wayfinding ("gym" or "breakfast"), fallback.
     func runDemo(_ name: String, _ argument: String? = nil) { call("runDemo", name, argument ?? NSNull()) }
     func stopDemo() { call("stopDemo") }
+    func focusTablet() { call("focusTablet") }
+    func leaveTablet() { call("leaveTablet") }
+    func pause() { call("pause") }
+    func resume() { call("resume") }
 
     /// Same states as the existing avatar.
     func show(_ mood: BellBotAvatar.Mood) {
@@ -44,7 +48,7 @@ final class RobotSceneController: NSObject, ObservableObject, WKScriptMessageHan
     }
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard let body = message.body as? [String: Any] else { return }
+        guard message.frameInfo.isMainFrame, message.webView === webView, let body = message.body as? [String: Any] else { return }
         if body["type"] as? String == "ready" {
             ready = true
             let queued = pending
@@ -58,12 +62,14 @@ final class RobotSceneController: NSObject, ObservableObject, WKScriptMessageHan
 /// The robot in the hotel lobby: the bundled `robot-sim` web folder in a web view.
 struct RobotSceneView: UIViewRepresentable {
     @ObservedObject var controller: RobotSceneController
+    var checkInHost = false
 
     func makeUIView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
         let content = configuration.userContentController
         content.add(controller, name: "bellbot")
-        content.addUserScript(WKUserScript(source: "window.bellbotEmbed = true;",
+        content.addUserScript(WKUserScript(source: "window.bellbotEmbed = true; window.bellbotCheckInHost = " + (checkInHost ? "true;" : "false;"),
                                            injectionTime: .atDocumentStart, forMainFrameOnly: true))
         let view = WKWebView(frame: .zero, configuration: configuration)
         view.isOpaque = false
@@ -72,10 +78,9 @@ struct RobotSceneView: UIViewRepresentable {
         view.scrollView.contentInsetAdjustmentBehavior = .never
         view.accessibilityLabel = "BellBot in the hotel lobby"
         controller.webView = view
+        controller.ready = false
         if let index = Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "robot-sim") {
-            var components = URLComponents(url: index, resolvingAgainstBaseURL: false)
-            components?.query = "embed=1"
-            view.loadFileURL(components?.url ?? index, allowingReadAccessTo: index.deletingLastPathComponent())
+            view.loadFileURL(index, allowingReadAccessTo: index.deletingLastPathComponent())
         }
         return view
     }

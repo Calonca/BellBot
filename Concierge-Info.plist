@@ -11,7 +11,7 @@
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
     <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
-    <key>NSCameraUsageDescription</key><string>Use the front TrueDepth camera to enroll and verify the demo guest on this iPad.</string>
+    <key>NSCameraUsageDescription</key><string>Scan the fictional passport with the rear camera and use the front TrueDepth camera for guest enrollment and return visits. Both checks run on this iPad.</string>
     <key>NSMicrophoneUsageDescription</key><string>Record a short guest request when you tap the microphone. BellBot transcribes it on this iPad unless you choose the hotel speech service.</string>
     <key>NSFaceIDUsageDescription</key><string>The device owner can use Face ID to manage the Keera API key or delete the demo guest’s enrollment.</string>
     <key>UILaunchScreen</key><dict/>

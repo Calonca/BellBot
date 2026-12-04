@@ -1,0 +1,18 @@
+[
+  {
+    "reference": "ML-2048",
+    "guestName": "Alex Morgan",
+    "documentEnding": "2048",
+    "room": "River View King",
+    "nights": 3,
+    "nightlyRateCHF": 260
+  },
+  {
+    "reference": "ML-3176",
+    "guestName": "Noa Keller",
+    "documentEnding": "7316",
+    "room": "Garden Twin",
+    "nights": 2,
+    "nightlyRateCHF": 210
+  }
+]

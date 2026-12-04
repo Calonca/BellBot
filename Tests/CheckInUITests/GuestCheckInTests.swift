@@ -8,6 +8,16 @@ final class GuestCheckInTests: XCTestCase {
         app.launchEnvironment["BELLBOT_FORCE_OFFLINE"] = "1"
         app.launch()
 
+        let lobby = app.staticTexts["checkInLobby"]
+        XCTAssertTrue(lobby.waitForExistence(timeout: 20))
+        let sceneReady = NSPredicate(format: "value == %@", "Live lobby")
+        let ready = XCTNSPredicateExpectation(predicate: sceneReady, object: lobby)
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 30), .completed)
+        capture(app, name: "Interactive 3D lobby")
+        let tablet = app.buttons["openGuestTablet"]
+        tablet.tap()
+        app.buttons["returnToLobby"].tap()
+        tablet.tap()
         let read = app.buttons["passportRead"]
         let skip = app.buttons["skipFaceVerification"]
         let start = app.buttons["startTestCheckIn"]
@@ -16,6 +26,12 @@ final class GuestCheckInTests: XCTestCase {
         let hadExistingEnrollment = app.staticTexts["Verify your stay"].exists
         start.tap()
         #endif
+        let reference = app.textFields["bookingReference"]
+        XCTAssertTrue(reference.waitForExistence(timeout: 20))
+        capture(app, name: "Arrival lobby")
+        reference.tap()
+        reference.typeText("ML-2048\n")
+        XCTAssertTrue(app.buttons["passportScan"].waitForExistence(timeout: 10))
         XCTAssertTrue(read.waitForExistence(timeout: 20), "Expected the guest check-in screen on the test iPad.")
         XCTAssertFalse(skip.exists)
         let picker = app.buttons["passportPicker"]
@@ -40,6 +56,7 @@ final class GuestCheckInTests: XCTestCase {
         XCTAssertEqual(verdict.label, "Stay found")
         XCTAssertEqual(app.staticTexts["passportModelVerdict"].value as? String, "consistent")
         try attachDiagnostics(app, name: "Matching passport")
+        capture(app, name: "Stay review")
         let confirm = app.buttons["passportConfirm"]
         XCTAssertTrue(confirm.isEnabled)
         XCTAssertFalse(skip.exists)
@@ -62,6 +79,14 @@ final class GuestCheckInTests: XCTestCase {
         XCTAssertEqual(enroll.label, "Agree and enroll")
         XCTAssertFalse(skip.exists)
         #endif
+    }
+
+    @MainActor
+    private func capture(_ app: XCUIApplication, name: String) {
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = name
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
     }
 
     @MainActor

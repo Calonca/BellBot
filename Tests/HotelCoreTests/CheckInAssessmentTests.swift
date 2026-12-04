@@ -7,8 +7,8 @@ import Testing
             let prompt = CheckInAssessment.prompt(passport: passport, booking: .sample)
             #expect(prompt.contains("Passport guest name: \(passport.givenName) \(passport.surname)"))
             #expect(prompt.contains("Booking guest name: Alex Morgan"))
-            #expect(prompt.contains("Booking document ending: ****king"))
-            #expect(prompt.contains("Passport document ending: ****king"))
+            #expect(prompt.contains("Booking document ending: ****2048"))
+            #expect(prompt.contains("Passport document ending: ****2048"))
             #expect(!prompt.contains(passport.documentID))
         }
         let shortID = DemoPassport(givenName: "Ada", surname: "Vale", documentID: "1234")

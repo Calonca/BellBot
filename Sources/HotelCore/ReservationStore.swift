@@ -69,20 +69,26 @@ public final class ReservationStore {
     private let now: () -> Date
     public private(set) var snapshot: ReservationSnapshot
 
-    public init(fileURL: URL, now: @escaping () -> Date = Date.init) throws {
+    public convenience init(fileURL: URL, now: @escaping () -> Date = Date.init) throws {
+        try self.init(fileURL: fileURL, reservation: .sample, now: now)
+    }
+
+    public init(fileURL: URL, reservation: GuestReservation, now: @escaping () -> Date = Date.init) throws {
         self.fileURL = fileURL
         self.now = now
         let day = Self.calendar.startOfDay(for: now())
-        let guest = DemoGuestBinding.sample
-        let stay = HotelStay(guestName: guest.guestName, hotelName: BaselWalkingGuide.hotelName,
-                             roomName: "River View King", confirmationCode: guest.bookingReference,
-                             checkIn: day, checkOut: Self.day(3, after: day), nightlyRateCHF: 260)
+        let stay = HotelStay(guestName: reservation.guestName, hotelName: BaselWalkingGuide.hotelName,
+                             roomName: reservation.room, confirmationCode: reservation.reference,
+                             checkIn: day, checkOut: Self.day(reservation.nights, after: day), nightlyRateCHF: reservation.nightlyRateCHF)
         let seed = ReservationSnapshot(stay: stay, car: nil, revision: UUID())
         try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(),
                                                 withIntermediateDirectories: true)
         snapshot = try Self.locked(fileURL) {
             if FileManager.default.fileExists(atPath: fileURL.path) {
-                return try Self.read(fileURL)
+                let existing = try Self.read(fileURL)
+                guard existing.stay.confirmationCode == reservation.reference,
+                      existing.stay.guestName == reservation.guestName else { throw ReservationError.unavailable }
+                return existing
             }
             try Self.write(seed, to: fileURL)
             return seed

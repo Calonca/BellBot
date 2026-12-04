@@ -10,7 +10,7 @@ struct HotelConciergeApp: App {
 
     var body: some Scene {
         WindowGroup {
-            GuestSessionView(bootstrapError: bootstrapError, engine: engine)
+            LobbyGuestExperience { GuestSessionView(bootstrapError: bootstrapError, engine: engine) }
                 .task { if Self.testID == nil { _ = await OfflineDemoCheck.runIfRequested(engine: engine) } }
                 .sheet(isPresented: $showingModelTest) {
                     LocalModelTestView(selection: .local(.eightB), engine: engine, receiptID: Self.testID)
@@ -76,6 +76,7 @@ private struct GuestSessionView: View {
             }
         }
         #endif
+        .onDisappear { endSession() }
         .onAppear { if let bootstrapError { error = bootstrapError } }
         .tint(colorScheme == .dark ? .accentColor : Color(red: 0.13, green: 0.37, blue: 0.31))
         .onChange(of: scenePhase) { _, phase in
@@ -106,14 +107,14 @@ private struct GuestSessionView: View {
                   UIApplication.shared.applicationState == .active else { return }
             do {
                 let directory = try reservationDirectory(for: mode)
-                let reservation = try ReservationStore(fileURL: directory.appendingPathComponent("basel-stay.json"))
-                let stay = reservation.snapshot.stay
-                guard guest == .sample, guest.bookingReference == stay.confirmationCode,
-                      guest.guestName == stay.guestName else {
+                guard let booking = try AppGuestDirectory.load().lookup(reference: guest.bookingReference),
+                      booking.binding == guest else {
                     error = "The checked-in guest does not match this reservation."
                     return
                 }
-                store = reservation
+                // Preserve the original demo guest's saved ledger across upgrades.
+                let filename = guest == .sample ? "basel-stay.json" : booking.reference + ".json"
+                store = try ReservationStore(fileURL: directory.appendingPathComponent(filename), reservation: booking)
                 if UIAccessibility.isVoiceOverRunning {
                     AccessibilityNotification.Announcement("The hotel concierge is open.").post()
                 }

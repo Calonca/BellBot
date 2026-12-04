@@ -15,12 +15,14 @@ final class PassportAssessmentSession: ObservableObject {
     @Published private(set) var metrics: CheckInInferenceMetrics?
     private var task: Task<Void, Never>?
     private var attempt: UUID?
+    private var reservation: GuestReservation?
     private let log = Logger(subsystem: Bundle.main.bundleIdentifier ?? "BellBot", category: "PassportAssessment")
 
-    func read(_ passport: DemoPassport, engine: ApertusEngine) {
+    func read(_ passport: DemoPassport, reservation: GuestReservation, engine: ApertusEngine) {
         reset()
         let id = UUID()
         attempt = id
+        self.reservation = reservation
         state = .reading
         let trace = id.uuidString
         let osVersion = ProcessInfo.processInfo.operatingSystemVersionString
@@ -36,7 +38,8 @@ final class PassportAssessmentSession: ObservableObject {
             }
             let result: Result<CheckInAssessment, Error>
             do {
-                let assessment = try await engine.assessCheckIn(passport: passport) { update in
+                let booking = DemoCheckInBooking(guestName: reservation.guestName, documentEnding: reservation.documentEnding)
+                let assessment = try await engine.assessCheckIn(passport: passport, booking: booking) { update in
                     continuation.yield(update)
                 }
                 result = .success(assessment)
@@ -75,8 +78,8 @@ final class PassportAssessmentSession: ObservableObject {
     func confirmableBinding(for passport: DemoPassport) -> DemoGuestBinding? {
         guard case let .assessed(readPassport, assessment) = state,
               readPassport == passport, assessment.verdict == .consistent,
-              assessment.issues.isEmpty else { return nil }
-        return DemoPassportCheckIn.match(passport)
+              assessment.issues.isEmpty, let reservation, reservation.matches(passport) else { return nil }
+        return reservation.binding
     }
 
     func confirm(_ passport: DemoPassport) -> DemoGuestBinding? {
@@ -91,6 +94,7 @@ final class PassportAssessmentSession: ObservableObject {
             log.notice("attempt=\(attempt.uuidString, privacy: .public) event=cancelled")
         }
         attempt = nil
+        reservation = nil
         task?.cancel()
         task = nil
         metrics = nil

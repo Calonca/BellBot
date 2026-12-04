@@ -8,6 +8,14 @@ enum GuestGateMode: Hashable {
     #if BELLBOT_TEST_GUEST
     case testGuest
     #endif
+
+    var allowsTestFixtures: Bool {
+        #if BELLBOT_TEST_GUEST
+        self == .testGuest
+        #else
+        false
+        #endif
+    }
 }
 
 @MainActor
@@ -19,6 +27,7 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
     @Published private(set) var recordUnavailable = false
     @Published private(set) var checkedInGuest: DemoGuestBinding?
     @Published private(set) var loaded = false
+    private var selectedAccount = DemoGuestBinding.sample
     private var ownerContext: LAContext?
     @Published private(set) var progress = 0
     @Published private(set) var stage = HeadTurnGuide.Stage.center
@@ -39,6 +48,7 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
 
     func load(_ mode: GuestGateMode = .enrolledGuest) {
         defer { loaded = true }
+        selectedAccount = .sample
         #if BELLBOT_TEST_GUEST
         if mode == .testGuest {
             checkedInGuest = nil
@@ -65,12 +75,30 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
         }
     }
 
-    func confirmCheckIn(_ guest: DemoGuestBinding) {
+    func startNewArrival() {
+        guard loaded, !busy, !resetting else { return }
+        checkedInGuest = nil
+        reference = nil
+        enrolled = false
+        recordUnavailable = false
+    }
+
+    func confirmCheckIn(_ guest: DemoGuestBinding, mode: GuestGateMode) {
         guard loaded, !busy, !resetting, !recordUnavailable, checkedInGuest == nil,
-              guest == .sample else { return }
-        checkedInGuest = guest
-        message = enrolled ? "Verify the previously enrolled face to finish check-in."
-                           : "Your stay is ready for face enrollment."
+              (try? AppGuestDirectory.load().lookup(reference: guest.bookingReference)?.binding) == guest else { return }
+        selectedAccount = guest
+        do {
+            let usesKeychain = mode == .enrolledGuest
+            let record = usesKeychain ? try GuestTemplateStore.read(for: guest) : nil
+            reference = record?.template
+            enrolled = reference != nil
+            checkedInGuest = guest
+            message = enrolled ? "Verify your enrolled face to open your stay."
+                               : "Your stay is ready for face enrollment."
+        } catch {
+            recordUnavailable = true
+            message = "Your enrollment could not be opened. Ask the front desk for help."
+        }
     }
 
     func begin(onAuthenticated: @escaping (DemoGuestBinding) -> Void) {
@@ -81,7 +109,7 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
             return
         }
         do {
-            let current = try GuestTemplateStore.read()
+            let current = try GuestTemplateStore.read(for: guest)
             guard current?.template.coordinates == reference?.coordinates,
                   current?.guest == nil || current?.guest == guest else { load(); return }
         } catch {
@@ -191,7 +219,7 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
             self.stop("Enrollment reset cancelled. Access stays locked.")
             guard authorized else { return }
             do {
-                try GuestTemplateStore.erase()
+                try GuestTemplateStore.erase(for: self.selectedAccount)
                 self.load()
             } catch {
                 self.message = "Could not clear the guest record. Unlock the device and try again."
@@ -312,7 +340,7 @@ struct DepthGateView: View {
             } else if scanner.busy {
                 scanningView
             } else if !scanner.recordUnavailable && scanner.checkedInGuest == nil {
-                PassportCheckInView(engine: engine, onConfirm: scanner.confirmCheckIn)
+                PassportCheckInView(engine: engine, onConfirm: { scanner.confirmCheckIn($0, mode: mode) }, testFixturesAllowed: mode.allowsTestFixtures)
             } else {
                 welcomeView
             }
@@ -410,6 +438,9 @@ struct DepthGateView: View {
         Text("Demo matching can accept another person or reject the guest. It opens a sample stay on this device.")
             .font(.footnote)
             .foregroundStyle(.primary)
+        Button("Check in another guest") { scanner.startNewArrival() }
+            .buttonStyle(.bordered)
+            .disabled(scanner.busy || scanner.resetting)
         if scanner.enrolled || scanner.recordUnavailable {
             Button(role: .destructive) { confirmingReset = true } label: {
                 Text("Clear demo enrollment").frame(minHeight: 44)
