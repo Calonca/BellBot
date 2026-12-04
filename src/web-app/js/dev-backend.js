@@ -25,6 +25,9 @@
 
   /* ------------------------------------------------------------ server */
   let server = { llm: false, tts: false, stt: false, defaultModel: 'apertus-v1-5-70b' };
+  // Whole-string greetings and pleasantries only: "how is it going, can I get a taxi" is a request.
+  const SMALL_TALK = /^(?:hi|hey|hello(?: there)?|good (?:morning|afternoon|evening)|how (?:is it going|are you|are things|do you do)|how'?s it going|what'?s up|thanks|thank you|nice to meet you|who are you|what can you do|good to see you)[^\p{L}\p{N}]*$/iu;
+  const smallTalk = (text) => SMALL_TALK.test(String(text || '').trim());
   const ready = fetch('/api/dev/status').then((r) => r.json()).then((s) => { server = s; }).catch(() => {});
   // /api/dev/status again. The dev server prepares whisper in the background, so the copy fetched at
   // load can still say "preparing" when the guest finally speaks.
@@ -1691,6 +1694,10 @@
       return state;
     },
     'concierge.route': async ({ text, history, model, requestId }) => {
+      // A greeting is not a request. The router is forced to pick one tool, so asked “how is it
+      // going” it answers "stay" and the guest is told to open a reservation. Small talk never
+      // reaches it: it becomes a chat turn, which the concierge answers in its own words.
+      if (smallTalk(text)) return { kind: 'chat', value: '' };
       // The server turns this into one durable Harness turn; the same requestId is the same turn if
       // the page retries it. The server mints one when the call carries none (X-Bellbot-Request-Id).
       const res = await keeraCall('/api/dev/route', { text, history: (history || []).slice(-6), model: cloudModel(model), requestId: requestId || requestIdFor('concierge.route:' + String(text || '')) });
