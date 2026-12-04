@@ -6,7 +6,7 @@ struct VoiceBenchView: View {
     @StateObject private var downloader = ModelDownloader()
     @StateObject private var player = VoiceBenchPlayer()
     @State private var worker = VoiceBenchWorker()
-    @State private var selectedID = VoiceModelCatalog.all[0].id
+    @State private var selectedID = VoiceModelID.system
     @State private var compute = VoiceCompute.cpu
     @State private var language = VoiceLanguage.en
     @State private var voiceKey = ""
@@ -24,29 +24,33 @@ struct VoiceBenchView: View {
     private var spec: VoiceModelSpec { VoiceModelCatalog.spec(selectedID) }
     private var voices: [VoiceOption] { spec.voices.filter { $0.languages.contains(language) } }
     private var voice: VoiceOption? { voices.first { $0.key == voiceKey } ?? voices.first }
-    private var isLoaded: Bool { loadedID == selectedID }
+    private var isLoaded: Bool { selectedID == .system || loadedID == selectedID }
 
     var body: some View {
         Form {
             modelSection
+            if let error {
+                Section { Text(error).foregroundStyle(.red).accessibilityIdentifier("voiceBenchError") }
+            }
             if spec.isAvailable {
-                filesSection
-                engineSection
+                if selectedID != .system {
+                    filesSection
+                    engineSection
+                }
                 textSection
             }
             if let run = runs.first { resultSection(run) }
             if !runs.isEmpty { historySection }
-            if let error { Section { Text(error).foregroundStyle(.red) } }
         }
         .navigationTitle("Voice models")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
-            VoiceModelCatalog.all.forEach(downloader.refresh)
+            VoiceModelCatalog.all.filter { !$0.files.isEmpty }.forEach(downloader.refresh)
             footprintNow = MemoryProbe.footprint()
         }
         .onChange(of: selectedID) { _, _ in
             error = nil
-            downloader.refresh(spec)
+            if !spec.files.isEmpty { downloader.refresh(spec) }
         }
         .onDisappear {
             job?.cancel()
@@ -111,7 +115,7 @@ struct VoiceBenchView: View {
     private var engineSection: some View {
         Section {
             Picker("Run on", selection: $compute) {
-                ForEach(VoiceCompute.allCases) { Text($0.rawValue).tag($0) }
+                ForEach([VoiceCompute.cpu, .coreML]) { Text($0.rawValue).tag($0) }
             }
             .pickerStyle(.segmented)
             .disabled(busy != nil)
@@ -155,6 +159,8 @@ struct VoiceBenchView: View {
             }
             if voices.isEmpty {
                 Text("\(spec.name) has no \(language.label) voice.").foregroundStyle(.secondary)
+            } else if selectedID == .system {
+                LabeledContent("Voice", value: "iPad default")
             } else {
                 Picker("Voice", selection: Binding(get: { voice?.key ?? "" }, set: { voiceKey = $0 })) {
                     ForEach(voices) { Text($0.name).tag($0.key) }
@@ -168,6 +174,7 @@ struct VoiceBenchView: View {
             TextEditor(text: $text)
                 .frame(minHeight: 88)
                 .autocorrectionDisabled()
+            if selectedID == .system, let busy { ProgressView(busy) }
             HStack {
                 Button {
                     synthesize()
@@ -175,6 +182,7 @@ struct VoiceBenchView: View {
                     Label("Play", systemImage: "play.fill").frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("voiceBenchPlay")
                 .disabled(busy != nil || !isLoaded || voice == nil
                           || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 Button {
@@ -213,6 +221,7 @@ struct VoiceBenchView: View {
             if let note = run.output.note { Text(note).font(.footnote).foregroundStyle(.secondary) }
         } header: {
             Text("Last run · \(run.model) · \(run.compute.rawValue)")
+                .accessibilityIdentifier("voiceBenchLastRun")
         } footer: {
             Text("Real-time factor = synthesis time ÷ audio length; below 1 is faster than real time. RAM is the app's physical footprint, as in Xcode.")
         }
@@ -222,7 +231,12 @@ struct VoiceBenchView: View {
         Section {
             ForEach(runs) { run in
                 Button {
-                    try? player.play(run.output.samples, sampleRate: run.output.sampleRate)
+                    do {
+                        try player.play(run.output.samples, sampleRate: run.output.sampleRate)
+                        error = nil
+                    } catch {
+                        self.error = error.localizedDescription
+                    }
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("\(run.model) · \(run.compute.rawValue) · \(run.language.label) · \(run.voice)")
@@ -286,20 +300,20 @@ struct VoiceBenchView: View {
     }
 
     private func synthesize() {
-        guard let voice, let loadedCompute else { return }
+        guard let voice, let runCompute = selectedID == .system ? VoiceCompute.system : loadedCompute else { return }
         let spec = spec
         let language = language
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let loadReport = loadReport
+        let loadReport = selectedID == .system ? nil : self.loadReport
         error = nil
         player.stop()
         busy = "Synthesizing…"
         job = Task {
             defer { busy = nil; footprintNow = MemoryProbe.footprint() }
             do {
-                let result = try await worker.synthesize(text: text, language: language, voice: voice)
+                let result = try await worker.synthesize(model: spec.id, text: text, language: language, voice: voice)
                 try Task.checkCancellation()
-                let run = VoiceBenchRun(model: spec.name, compute: loadedCompute, language: language, voice: voice.name,
+                let run = VoiceBenchRun(model: spec.name, compute: runCompute, language: language, voice: voice.name,
                                         text: text, loadSeconds: loadReport?.seconds, synthesisSeconds: result.seconds,
                                         output: result.output, footprintBeforeLoad: loadReport?.footprintBefore,
                                         footprintAfterLoad: loadReport?.footprintAfter,

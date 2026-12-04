@@ -1,6 +1,7 @@
 import Foundation
 
 enum VoiceModelID: String, CaseIterable, Sendable {
+    case system = "ipad-system"
     case kokoroInt8 = "kokoro-v1.0-int8"
     case kokoroFP32 = "kokoro-v1.0-fp32"
     case chatterboxQ4 = "chatterbox-mtl-q4"
@@ -18,12 +19,17 @@ struct VoiceModelSpec: Identifiable {
     let makeEngine: (() throws -> VoiceEngine)?
     let unavailableReason: String?
 
-    var isAvailable: Bool { makeEngine != nil }
+    var isAvailable: Bool { id == .system || makeEngine != nil }
     var totalBytes: Int64 { files.reduce(0) { $0 + $1.size } }
 }
 
 enum VoiceModelCatalog {
-    static let all: [VoiceModelSpec] = [kokoroInt8, kokoroFP32, chatterboxQ4, chatterboxCommunity, qwen3]
+    static let system = VoiceModelSpec(
+        id: .system, name: "iPad system voice", summary: "Play a sample using the voice installed on this iPad.",
+        computeNote: "", voices: [VoiceOption(key: "default", name: "iPad default", languages: Set(VoiceLanguage.allCases))],
+        files: [], makeEngine: nil, unavailableReason: nil)
+
+    static let all: [VoiceModelSpec] = [system, kokoroInt8, kokoroFP32, chatterboxQ4, chatterboxCommunity, qwen3]
 
     static func spec(_ id: VoiceModelID) -> VoiceModelSpec {
         all.first { $0.id == id }!
