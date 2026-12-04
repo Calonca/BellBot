@@ -12,7 +12,12 @@ struct PassportCheckInView: View {
     var testFixturesAllowed = false
     var onStartSelfie: () -> Void = {}
 
-    private struct Capture: Identifiable { let id = UUID() }
+    private struct Capture: Identifiable {
+        let id = UUID()
+        #if BELLBOT_TEST_GUEST
+        var saveDiagnosticPage = false
+        #endif
+    }
     @State private var reference = ""
     @State private var reservation: GuestReservation?
     @State private var capture: Capture?
@@ -26,6 +31,7 @@ struct PassportCheckInView: View {
     #if BELLBOT_TEST_GUEST
     @State private var matchingSpecimen = true
     @State private var fixtureRequest: UUID?
+    @State private var diagnosticCaptureNotice = ""
     #endif
     @StateObject private var session = PassportAssessmentSession()
     @Environment(\.scenePhase) private var phase
@@ -87,6 +93,14 @@ struct PassportCheckInView: View {
                     #endif
                     announce(message)
                 })
+                #if BELLBOT_TEST_GUEST
+                .diagnosticCapture(enabled: attempt.saveDiagnosticPage) { saved in
+                    guard capture?.id == attempt.id else { return }
+                    diagnosticCaptureNotice = saved
+                        ? "The fictional card image was saved locally on this iPad for the operator."
+                        : "The iPad could not save the diagnostic image."
+                }
+                #endif
                 .interactiveDismissDisabled()
             }
         }
@@ -174,7 +188,13 @@ struct PassportCheckInView: View {
                 }
                 .frame(minHeight: 44)
                 .accessibilityIdentifier("skipBookingNumber")
+                #if BELLBOT_TEST_GUEST
+                if testFixturesAllowed { diagnosticCamera }
+                #endif
             }
+            #if BELLBOT_TEST_GUEST
+            if !diagnosticCaptureNotice.isEmpty { Text(diagnosticCaptureNotice).font(.callout) }
+            #endif
             if !note.isEmpty {
                 Label(note, systemImage: "exclamationmark.circle")
                     .font(.callout).accessibilityIdentifier("checkInNotice")
@@ -211,6 +231,7 @@ struct PassportCheckInView: View {
             }
             #if BELLBOT_TEST_GUEST
             if testFixturesAllowed {
+                diagnosticCamera
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Device test fixtures").font(.caption.weight(.semibold))
                     Picker("Specimen", selection: $matchingSpecimen) {
@@ -234,6 +255,20 @@ struct PassportCheckInView: View {
             restart
         }
     }
+
+    #if BELLBOT_TEST_GUEST
+    private var diagnosticCamera: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button("Save next fictional card for debugging") {
+                typing = false
+                rescan()
+                capture = Capture(saveDiagnosticPage: true)
+            }.accessibilityIdentifier("passportSaveDiagnosticCard")
+            Text("Opens the camera once and stores one fictional card image locally on this iPad for the operator.")
+                .font(.caption)
+        }
+    }
+    #endif
 
     @ViewBuilder private func review(_ passport: DemoPassport, _ assessment: CheckInAssessment, _ stay: GuestReservation) -> some View {
         let binding = session.confirmableBinding(for: passport)
@@ -500,6 +535,7 @@ struct PassportCheckInView: View {
     private func rescan() {
         #if BELLBOT_TEST_GUEST
         fixtureRequest = nil
+        diagnosticCaptureNotice = ""
         #endif
         capture = nil
         signedID = nil

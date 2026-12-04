@@ -99,6 +99,15 @@ struct PassportDocumentScanner: UIViewControllerRepresentable {
     let onRead: (PassportMRZ) -> Void
     let onCancel: () -> Void
     let onFailure: (String) -> Void
+    #if BELLBOT_TEST_GUEST
+    var onDiagnosticCapture: ((Bool) -> Void)? = nil
+
+    func diagnosticCapture(enabled: Bool, completion: @escaping (Bool) -> Void) -> Self {
+        var scanner = self
+        scanner.onDiagnosticCapture = enabled ? completion : nil
+        return scanner
+    }
+    #endif
 
     func makeUIViewController(context: Context) -> CaptureController {
         let controller = CaptureController()
@@ -171,10 +180,19 @@ struct PassportDocumentScanner: UIViewControllerRepresentable {
                 spinner.accessibilityLabel = "Reading specimen"
                 self.view.addSubview(spinner)
                 spinner.startAnimating()
+                #if BELLBOT_TEST_GUEST
+                let shouldSave = self.callbacks?.onDiagnosticCapture != nil
+                #endif
                 DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    #if BELLBOT_TEST_GUEST
+                    let saved = shouldSave && saveDiagnosticSpecimen(image, orientation: orientation)
+                    #endif
                     let result = Result { try SpecimenPassportOCR.read(image, orientation: orientation) }
                     DispatchQueue.main.async {
                         guard let callbacks = self?.callbacks else { return }
+                        #if BELLBOT_TEST_GUEST
+                        callbacks.onDiagnosticCapture?(saved)
+                        #endif
                         switch result {
                         case .success(let record): callbacks.onRead(record)
                         case .failure(PassportMRZ.ReadError.specimenRequired):
@@ -190,6 +208,32 @@ struct PassportDocumentScanner: UIViewControllerRepresentable {
         }
     }
 }
+
+#if BELLBOT_TEST_GUEST
+private func saveDiagnosticSpecimen(_ image: CGImage, orientation: CGImagePropertyOrientation) -> Bool {
+    let bytes = NSMutableData()
+    guard let jpeg = CGImageDestinationCreateWithData(bytes, "public.jpeg" as CFString, 1, nil) else { return false }
+    CGImageDestinationAddImage(jpeg, image, [kCGImagePropertyOrientation: orientation.rawValue,
+                                             kCGImageDestinationLossyCompressionQuality: 0.96] as CFDictionary)
+    guard CGImageDestinationFinalize(jpeg) else { return false }
+
+    let files = FileManager.default
+    var temporary = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? files.removeItem(at: temporary) }
+    do {
+        let documents = try files.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+        let destination = documents.appendingPathComponent("bellbot-diagnostic-specimen.jpg")
+        try (bytes as Data).write(to: temporary, options: .completeFileProtection)
+        var attributes = URLResourceValues()
+        attributes.isExcludedFromBackup = true
+        try temporary.setResourceValues(attributes)
+        // Rename the protected, backup-excluded inode into Documents atomically.
+        return rename(temporary.path, destination.path) == 0
+    } catch {
+        return false
+    }
+}
+#endif
 
 private extension CGImagePropertyOrientation {
     init(_ orientation: UIImage.Orientation) {
