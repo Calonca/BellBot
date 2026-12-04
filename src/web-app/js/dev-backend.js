@@ -602,6 +602,19 @@
     } finally { aborts.delete(c); }
   }
 
+  /* ------------------------------------------------------------ live reload (browser only) */
+  // Reloads the page when a web file changes on disk, unless the guest is mid-sentence or BellBot is talking.
+  (() => {
+    let seen = null;
+    setInterval(async () => {
+      try {
+        const { version } = await (await fetch('/api/dev/version', { cache: 'no-store' })).json();
+        if (seen === null) seen = version;
+        else if (version !== seen && voice.state === 'idle') location.reload();
+      } catch (e) { /* server restarting */ }
+    }, 1000);
+  })();
+
   /* ------------------------------------------------------------ voice (WayfinderVoice) */
   const voice = { state: 'idle', useHotelSpeech: false };
   const voiceStatus = () => ({ state: voice.state, useHotelSpeech: voice.useHotelSpeech, hotelSpeechAvailable: !localOnly && !!(server.tts && server.stt) });

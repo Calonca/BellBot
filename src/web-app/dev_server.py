@@ -9,6 +9,7 @@ Serves the web UI, the 3D lobby (src/robot-sim) and the lobby image, plus a smal
 js/dev-backend.js uses where the iPad would run something on the device or in the cloud:
 
   GET  /api/dev/status    which services are available (Apertus on Keera, Kokoro, whisper)
+  GET  /api/dev/version   newest change time of the web files (the page reloads itself when it changes)
   POST /api/dev/checkin   the arrival check (CheckInAssessment prompt and grammar) on Apertus via Keera
   POST /api/dev/route     the concierge tool choice (WayfinderRouter's Keera request)
   POST /api/dev/classify  the dashboard request label (KeeraClient.classify)
@@ -234,6 +235,15 @@ class DevHandler(twin.Handler):
                 t = self.twin
                 return self._json({"llm": t.secrets.available, "tts": t.tts.available, "stt": t.stt.available,
                                    "models": MODELS, "defaultModel": "apertus-v1-5-70b", "checkinModel": CHECKIN_MODEL})
+            if self.path == "/api/dev/version":
+                # Live reload: the newest change time of the served web files; the page reloads when it moves.
+                newest = 0.0
+                for root in STATIC_ROOTS.values():
+                    for d, _, files in os.walk(root):
+                        for f in files:
+                            if not f.endswith(".py"):
+                                newest = max(newest, os.path.getmtime(os.path.join(d, f)))
+                return self._json({"version": newest})
             if self.path == "/api/dev/models":
                 return self._json(self.models())
         except Exception as e:  # never echo the key
