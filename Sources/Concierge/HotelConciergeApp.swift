@@ -3,6 +3,7 @@ import UIKit
 
 @main
 struct HotelConciergeApp: App {
+    @Environment(\.scenePhase) private var phase
     private let bootstrapError = [KeeraKeyStore.bootstrapError, HotelSpeechService.bootstrapError].compactMap { $0 }.first
     private let engine = ApertusEngine()
     private static let testID = ProcessInfo.processInfo.environment["BELLBOT_LOCAL_8B_TEST_ID"].flatMap(UUID.init(uuidString:))
@@ -25,6 +26,9 @@ struct HotelConciergeApp: App {
                     LocalModelTestView(selection: .local(.eightB), engine: engine, receiptID: Self.testID)
                 }
                 .hybridWebUI(engine: engine)
+                .onChange(of: phase, initial: true) { _, phase in
+                    if phase == .active { KeeraKeyTransfer.startIfRequested() }
+                }
         }
     }
 }
