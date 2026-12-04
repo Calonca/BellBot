@@ -68,9 +68,9 @@ To configure the API key, tap **Operator setup** on the welcome screen. The iPad
 
 Open **Assessment diagnostics** on the passport result screen for the device’s GPU layer count, prompt and output token counts, load time, generation speed and total assessment time. For a live trace, select the paired iPad in macOS Console and filter by category `PassportAssessment`. Each attempt has its own identifier. Logs contain stage transitions, timings and outcomes. Guest names, document fields, prompts and generated questions stay out of the trace.
 
-Run `scripts/test-ipad-checkin.sh` with a paired iPad and the local 8B weights installed in BellBot. It installs a build with the `BELLBOT_TEST_GUEST` compilation flag. On its welcome screen, tap **Start test guest check-in**, read the matching demo passport, confirm the booking, then tap **Skip face verification** to enter a disposable guest stay. **End test session** returns to the welcome screen. Ordinary builds keep the TrueDepth step.
+For a hands-on check, run `scripts/test-ipad-checkin.sh --manual` with a paired iPad and the local 8B weights installed in BellBot. The script builds BellBot with the `BELLBOT_TEST_GUEST` compilation flag, installs it and opens it for you. On its welcome screen, tap **Start test guest check-in**, read the matching demo passport, confirm the booking, then tap **Skip face verification** to enter a disposable guest stay. **End test session** returns to the welcome screen. Ordinary builds keep the TrueDepth step.
 
-The physical UI test exercises both demo passports, the model diagnostics, the confirmation gate and the test guest session. Each run saves an Xcode result bundle with the two inference reports under `.build-ipad/check-in/`.
+For the automated check on the same iPad, run `scripts/test-ipad-checkin.sh`. The physical UI test exercises both demo passports, the model diagnostics, the confirmation gate and the test guest session. Each run saves an Xcode result bundle with the two inference reports under `.build-ipad/check-in/`.
 
 ## Run local checks
 

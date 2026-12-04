@@ -1,6 +1,11 @@
 #!/bin/bash
 # Exercise BellBot's real passport UI in an isolated test guest session on a paired iPad.
 set -euo pipefail
+if (( $# > 1 )) || { (( $# == 1 )) && [[ $1 != --manual ]]; }; then
+  echo "Usage: $0 [--manual]" >&2
+  exit 2
+fi
+mode=${1:-}
 cd "$(dirname "$0")/.."
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 team=${DEVELOPMENT_TEAM:-}
@@ -23,13 +28,22 @@ if len(devices) != 1:
     sys.exit("Connect one physical iPad or set IPAD_UDID.")
 print(devices[0])')
 fi
+build_args=(
+  -project Concierge.xcodeproj -scheme Concierge -configuration Release
+  -destination "id=$device" -derivedDataPath .build-ipad
+  -allowProvisioningUpdates -allowProvisioningDeviceRegistration
+  DEVELOPMENT_TEAM="$team" BELLBOT_APP_IDENTIFIER="$bundle_id"
+  'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) BELLBOT_TEST_GUEST'
+)
+if [[ $mode == --manual ]]; then
+  xcodebuild build "${build_args[@]}"
+  xcrun devicectl device install app --device "$device" .build-ipad/Build/Products/Release-iphoneos/Concierge.app
+  exec xcrun devicectl device process launch --device "$device" --terminate-existing "$bundle_id"
+fi
+
 reports="$PWD/.build-ipad/check-in"
 mkdir -p "$reports"
 result="$reports/$(uuidgen).xcresult"
 echo "Check-in UI test results: $result"
-xcodebuild test -project Concierge.xcodeproj -scheme Concierge -configuration Release \
-  -destination "id=$device" -derivedDataPath .build-ipad -resultBundlePath "$result" \
-  -parallel-testing-enabled NO -enableCodeCoverage NO -only-testing:CheckInUITests \
-  -allowProvisioningUpdates -allowProvisioningDeviceRegistration \
-  DEVELOPMENT_TEAM="$team" BELLBOT_APP_IDENTIFIER="$bundle_id" \
-  'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) BELLBOT_TEST_GUEST'
+xcodebuild test "${build_args[@]}" -resultBundlePath "$result" \
+  -parallel-testing-enabled NO -enableCodeCoverage NO -only-testing:CheckInUITests
