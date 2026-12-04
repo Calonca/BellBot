@@ -59,7 +59,8 @@ struct WayfinderChatView: View {
 
     var body: some View {
         GeometryReader { geo in
-            let sideBySide = geo.size.width > 810 && geo.size.width > geo.size.height && !textSize.isAccessibilitySize
+            // Keyboard presentation changes the available height. Keep the focused editor in the same hierarchy.
+            let sideBySide = geo.size.width >= 1050 && !textSize.isAccessibilitySize
             let compact = geo.size.height < 560 || textSize.isAccessibilitySize
             Group {
                 if sideBySide {

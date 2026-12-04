@@ -17,7 +17,6 @@ struct ConciergeView: View {
     private var cloudModel: KeeraModel? { KeeraModel(rawValue: modelID) }
     @State private var inference: Task<Void, Never>?
     @State private var destination: HotelScreen?
-    @State private var rideDestination: String?
     @State private var showingChat = true
     @State private var checkStatus: String?
     @State private var checking = false
@@ -39,8 +38,7 @@ struct ConciergeView: View {
                 }
                 if showingChat {
                     WayfinderChatView(model: cloudModel, engine: engine, onRide: { place in
-                        rideDestination = place.isEmpty ? nil : place
-                        destination = .carEditor
+                        destination = .carEditor(place.isEmpty ? nil : place)
                     }, onStay: { destination = .stay })
                 } else {
                     dashboard
@@ -66,8 +64,8 @@ struct ConciergeView: View {
                     Button { cancelRequest(); onLock() } label: { Label("End session", systemImage: "lock") }
                 }
             }
-            .sheet(item: $destination, onDismiss: { snapshot = store.snapshot; rideDestination = nil }) { screen in
-                ReservationSheet(store: store, initial: snapshot, screen: screen, suggestedDropoff: rideDestination) {
+            .sheet(item: $destination, onDismiss: { snapshot = store.snapshot }) { screen in
+                ReservationSheet(store: store, initial: snapshot, screen: screen) {
                     snapshot = store.snapshot
                 }
             }
@@ -172,7 +170,7 @@ struct ConciergeView: View {
             Text(snapshot.car.map { hotelDate($0.pickup, time: true) } ?? "Pickup from the hotel lobby")
             Button(snapshot.car == nil ? "Arrange a car" : "View car reservation") {
                 cancelRequest()
-                destination = snapshot.car == nil ? .carEditor : .car
+                destination = snapshot.car == nil ? .carEditor(nil) : .car
             }.buttonStyle(.bordered)
         }.hotelCard()
     }
@@ -208,7 +206,7 @@ struct ConciergeView: View {
                 switch action {
                 case .list: destination = .stay
                 case .changeCheckout: destination = .checkout
-                case .bookCar: destination = .carEditor
+                case .bookCar: destination = .carEditor(nil)
                 case .showCar, .cancelCar: destination = action == .showCar ? .car : .cancelCar
                 }
                 message = ""
@@ -222,9 +220,9 @@ struct ConciergeView: View {
     }
 }
 
-private enum HotelScreen: String, Identifiable {
-    case stay, checkout, car, carEditor, cancelCar
-    var id: String { rawValue }
+private enum HotelScreen: Hashable, Identifiable {
+    case stay, checkout, car, carEditor(String?), cancelCar
+    var id: Self { self }
 }
 
 private struct ReservationSheet: View {
@@ -240,14 +238,18 @@ private struct ReservationSheet: View {
     @State private var error: String?
     @State private var receipt: String?
 
-    init(store: ReservationStore, initial: ReservationSnapshot, screen: HotelScreen, suggestedDropoff: String? = nil, onChange: @escaping () -> Void) {
+    init(store: ReservationStore, initial: ReservationSnapshot, screen: HotelScreen, onChange: @escaping () -> Void) {
         self.store = store
         self.onChange = onChange
         _snapshot = State(initialValue: initial)
         _screen = State(initialValue: screen)
         _checkout = State(initialValue: ReservationStore.calendar.date(byAdding: .day, value: 1, to: initial.stay.checkOut) ?? initial.stay.checkOut)
         _pickup = State(initialValue: initial.car?.pickup ?? Date.now.addingTimeInterval(3600))
-        _dropoff = State(initialValue: suggestedDropoff ?? initial.car?.destination ?? "")
+        if case .carEditor(let suggested?) = screen {
+            _dropoff = State(initialValue: suggested)
+        } else {
+            _dropoff = State(initialValue: initial.car?.destination ?? "")
+        }
     }
 
     var body: some View {
@@ -297,13 +299,13 @@ private struct ReservationSheet: View {
                                 LabeledContent("Destination", value: car.destination)
                                 LabeledContent("Pickup", value: hotelDate(car.pickup, time: true))
                                 LabeledContent("Fare", value: "CHF \(car.fareCHF)")
-                                if screen == .car { Button("Edit pickup") { screen = .carEditor } }
+                                if screen == .car { Button("Edit pickup") { screen = .carEditor(nil) } }
                                 Button("Review cancellation", role: .destructive) {
                                     prepare { try store.proposeCarCancellation() }
                                 }
                             } else {
                                 Text("You have no car booked.")
-                                Button("Arrange a car") { screen = .carEditor }
+                                Button("Arrange a car") { screen = .carEditor(nil) }
                             }
                         }
                     case .carEditor:
