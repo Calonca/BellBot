@@ -658,8 +658,8 @@ function findPath(fromPos, goal) {
 
 /* ------------------------------------------------------------------ navigation
    The floor as a grid of 10 cm cells, built from the scene itself: every mesh between the floor and
-   head height leaves its footprint, an oriented box in x/z. Furniture may move: the footprints are
-   checked every second and the grid is rebuilt when one changes. Each cell keeps its clearance (the
+   head height leaves its footprint, an oriented box in x/z. Furniture may move: before a plan the
+   footprints are checked (at most once a second) and the grid is rebuilt when one changes. Each cell keeps its clearance (the
    distance to the nearest footprint), so one grid serves BellBot and the guest, each with its own
    radius. Both plan with A* (8-connected, octile heuristic) and string pulling. The other one is a
    moving disc of extra cost, evaluated at each cell centre from its exact position, so the space it
@@ -849,6 +849,7 @@ function navLine(a, b, spec) {
 /** A* from `from` to `to` for an agent `spec` = { r, lane, discs }. Returns the smoothed points after
     `from` (the last one is `to` when it is reachable: `reached`), or null when there is no way. */
 function navPlan(from, to, spec) {
+  navRefresh();   // furniture is checked only when someone plans (at most once a second), not every frame
   if (!NAV.clr) return null;
   let s = navCell(from.x, from.z), t = navCell(to.x, to.z);
   if (s < 0 || t < 0) return null;
@@ -1776,7 +1777,6 @@ function frame() {
   const dt = Math.min(clock.getDelta(), .2);
   simTime += dt; const t = simTime;
 
-  navRefresh();
   updateRobot(dt);
   updateGuest(dt);
   navDebugDraw();
