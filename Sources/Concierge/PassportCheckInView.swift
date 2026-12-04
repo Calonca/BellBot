@@ -66,7 +66,7 @@ struct PassportCheckInView: View {
                 guard capture?.id == attempt.id else { return }
                 capture = nil
                 #if BELLBOT_TEST_GUEST
-                recordCameraAttempt(attempt.id, bookingMatch: nil)
+                recordCameraAttempt(attempt.id, bookingMatch: nil, failureReason: CameraFailureReason(message))
                 #endif
                 announce(message)
             })
@@ -334,15 +334,41 @@ struct PassportCheckInView: View {
     }
 
     #if BELLBOT_TEST_GUEST
-    private func recordCameraAttempt(_ attempt: UUID, bookingMatch: Bool?) {
+    private enum CameraFailureReason: String, Encodable {
+        case permissionDenied = "permission_denied"
+        case unsupported
+        case multiplePages = "multiple_pages"
+        case invalidDates = "invalid_dates"
+        case specimenWatermark = "specimen_watermark"
+        case ocr
+        case cameraError = "camera_error"
+        case unknown
+
+        init(_ message: String) {
+            switch message {
+            case "Allow camera access in Settings to scan the specimen.": self = .permissionDenied
+            case "Document scanning is unavailable on this device.": self = .unsupported
+            case "Scan exactly one specimen card and try again.": self = .multiplePages
+            case "The specimen dates are invalid or expired.": self = .invalidDates
+            case "Scan a fictional hotel card with the SPECIMEN label visible.": self = .specimenWatermark
+            case "The image was unreadable. Please scan the specimen again.",
+                 "The printed details could not be verified. Include the entire card and try again.": self = .ocr
+            case "The camera could not complete the scan. Please try again.": self = .cameraError
+            default: self = .unknown
+            }
+        }
+    }
+
+    private func recordCameraAttempt(_ attempt: UUID, bookingMatch: Bool?, failureReason: CameraFailureReason? = nil) {
         struct Receipt: Encodable {
             let source = "rear_camera"
             let status: String
             let date: Date
             let bookingMatch: Bool?
+            let failureReason: CameraFailureReason?
         }
         let receipt = Receipt(status: bookingMatch == nil ? "scan_failed" : "read",
-                              date: Date(), bookingMatch: bookingMatch)
+                              date: Date(), bookingMatch: bookingMatch, failureReason: failureReason)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         do {
