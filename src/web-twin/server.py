@@ -415,7 +415,10 @@ class WhisperSTT:
             text = ""
         names = {"english": "en", "german": "de", "french": "fr", "italian": "it"}
         detected = data.get("language", "")
-        return text, names.get(detected, detected[:2])
+        # Whisper's own read of each segment, so a caller can drop text it invented for noise.
+        segments = [{"noSpeechProb": g.get("no_speech_prob"), "avgLogprob": g.get("avg_logprob")}
+                    for g in data.get("segments") or [] if isinstance(g, dict)]
+        return text, names.get(detected, detected[:2]), segments
 
     def close(self):
         if self.proc:
@@ -615,8 +618,8 @@ class Handler(SimpleHTTPRequestHandler):
         if not t.stt.available:
             return self._json({"ok": False, "error": "whisper is not configured"}, 404)
         t0 = time.perf_counter()
-        text, detected = t.stt.transcribe(audio, lang)
-        return self._json({"ok": True, "text": text, "language": detected,
+        text, detected, segments = t.stt.transcribe(audio, lang)
+        return self._json({"ok": True, "text": text, "language": detected, "segments": segments,
                            "latencyMs": round((time.perf_counter() - t0) * 1000)})
 
 
