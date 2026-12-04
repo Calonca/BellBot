@@ -23,8 +23,12 @@ node --test             # the suite; no browser, no service, no network
 Flags: `--port` / `BELLBOT_DURABLE_PORT` (default 8792), `--host` / `BELLBOT_DURABLE_HOST`
 (default `127.0.0.1`), `--store` / `BELLBOT_DURABLE_STORE` (default `src/web-durable/bellbot-durable.sqlite`).
 
-The browser finds it through `GET /durable/status`; `?durable=http://host:port` or the
-`bellbot-dev.durableUrl` localStorage key point it elsewhere. With the service down the dev backend
+The browser reaches it **on its own origin**: `src/web-app/dev_server.py` proxies `/durable/*`
+here, because the page's Content Security Policy allows `connect-src 'self'` and not an arbitrary
+loopback port. Opening the page from the dev server therefore needs no configuration at all.
+`?durable=http://host:port` or the `bellbot-dev.durableUrl` localStorage key still point the page at
+a service directly — that origin then has to be in the CSP, and the service's CORS allows loopback
+origins only. With the service down the dev backend
 keeps working exactly as before, in localStorage, and the dev panel says `durable: local`.
 **A tester can always see which one is live**: `app.info.durable` and the line at the bottom of the
 ``` ``` dev controls panel.

@@ -47,6 +47,9 @@ STATIC_ROOTS = {
 }
 ALIASES = {"/render_lobby.png": os.path.join(REPO, "src", "robot-model", "render_lobby.png")}
 NO_STATIC = {"dev_server.py"}
+# The optional durable service (src/web-durable). The page's CSP allows connect-src 'self', not an
+# arbitrary loopback port, so /durable/* is proxied here and the page talks to its own origin.
+DURABLE_URL = os.environ.get("BELLBOT_DURABLE_URL", "http://127.0.0.1:8792").rstrip("/")
 
 TWIN_SETTINGS = ("LLM_ENV_FILE", "LLM_BASE_URL", "KOKORO_PYTHON", "KOKORO_MODEL", "KOKORO_VOICES",
                  "WHISPER_SERVER", "WHISPER_MODEL")
@@ -210,11 +213,15 @@ class DevHandler(twin.Handler):
                 return self._json(self.models())
         except Exception as e:  # never echo the key
             return self._json({"ok": False, "error": self.twin.secrets.scrub(str(e))}, 500)
+        if self.path.startswith("/durable/"):
+            return self._durable("GET", None)
         if self.path.startswith("/api/"):
             return self.send_error(404)
         return twin.SimpleHTTPRequestHandler.do_GET(self)
 
     def do_POST(self):
+        if self.path.startswith("/durable/"):
+            return self._durable("POST", self._body(1 << 20))
         if self.path == "/api/dev/answer":
             return self.answer()
         routes = {"/api/dev/route": self.route,
@@ -227,6 +234,28 @@ class DevHandler(twin.Handler):
         if self.path in ("/api/dev/checkin", "/api/chat", "/api/assess", "/api/attempts"):
             return self.send_error(404)
         return super().do_POST()
+
+    # -- durable service
+    def _durable(self, method, body):
+        """Pass /durable/* through to the Node service, so the page stays on one origin (CSP 'self')."""
+        data = body if method == "POST" and body else None
+        headers = {"Content-Type": "application/json"} if data else {}
+        request = urllib.request.Request(DURABLE_URL + self.path, data=data, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                payload, status = response.read(), response.status
+                ctype = response.headers.get("Content-Type", "application/json")
+        except urllib.error.HTTPError as e:  # the service answered with an error status: pass it through
+            payload, status = e.read(), e.code
+            ctype = e.headers.get("Content-Type", "application/json")
+        except Exception as e:
+            return self._json({"available": False,
+                               "error": "the durable service is not reachable at %s (%s)" % (DURABLE_URL, e)}, 503)
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
 
     # -- Keera
     def _keera(self, body, timeout):

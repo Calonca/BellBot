@@ -61,8 +61,9 @@ backend probes it at load, delegates `gate.load`, `gate.startNewArrival`, `arriv
 when it answers, and keeps using localStorage when it does not. `app.info.durable.live` and the last
 line of the dev controls panel say which one is live (`durable: node` or `durable: local`), so a
 stale localStorage cannot stand in for a service that is down. Nothing to install if you do not want
-it: with the service absent the page behaves exactly as before. `?durable=<url>` points the page at a
-different service.
+it: with the service absent the page behaves exactly as before. This server proxies `/durable/*` to
+it, so the page stays on one origin and the CSP's `connect-src 'self'` is enough; `?durable=<url>` points
+the page at a different service directly, which needs that origin in the CSP.
 
 ## Bridge API
 
