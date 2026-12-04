@@ -6,6 +6,10 @@ The check passes each model decision to the same enrollment gate as the kiosk. A
 
 On December 4, 2026, the signed-portrait check on macOS measured a cosine similarity of 0.9114 for subject A's second view and 0.0031 for subject B. With the model's 0.65 cutoff, A enrolled and B was refused. A's persisted enrollment passed the return check. Different return geometry, an expired credential and a rotated issuer key each kept the stay locked.
 
+## Demo thresholds
+
+The front-camera demo keeps the existing 0.65 acceptance threshold and uses 0.30 as its lower cutoff. These operating points belong to the bundled demo embedder. A score between them or an image that fails quality checks prompts another attempt. A good-quality score at or below the lower cutoff refers the stay to reception immediately. The two synthetic identities exercise the decision paths; population error rates require separate measurement.
+
 ## Fixture provenance
 
 The three 440 × 440 JPEGs were created for this repository using OpenAI's built-in image generation on December 4, 2026. Both people are fictional. No guest photographs or identity documents were used.

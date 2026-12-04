@@ -56,18 +56,72 @@ enum SignedStayStore {
         return key
     }
 
+    // One Keychain item commits the proof and retry state together.
+    private struct StayRecord: Codable {
+        let guest: DemoGuestBinding
+        var enrollment: SignedStayEnrollment?
+        var attempts = IdentityAttempts()
+    }
+
+    private static func load(_ guest: DemoGuestBinding) throws -> (StayRecord, Bool) {
+        guard guest.hasValidKey else { throw Failure.changed }
+        guard let bytes = try data("stay." + guest.guestKey) else {
+            return (StayRecord(guest: guest), false)
+        }
+        let decoder = JSONDecoder()
+        let record: StayRecord
+        if let saved = try? decoder.decode(StayRecord.self, from: bytes) {
+            record = saved
+        } else {
+            // Existing devices have a bare enrollment in this same account.
+            let legacy = try decoder.decode(SignedStayEnrollment.self, from: bytes)
+            record = StayRecord(guest: legacy.guest, enrollment: legacy)
+        }
+        guard record.guest == guest else { throw Failure.changed }
+        if let enrollment = record.enrollment {
+            guard enrollment.guest == guest, enrollment.template.isValid else { throw Failure.unavailable }
+        }
+        return (record, true)
+    }
+
+    private static func save(_ record: StayRecord, replacing: Bool) throws {
+        try write(JSONEncoder().encode(record), account: "stay." + record.guest.guestKey, replacing: replacing)
+    }
+
     static func current(for guest: DemoGuestBinding) throws -> SignedStayEnrollment? {
-        guard let bytes = try data("stay." + guest.guestKey) else { return nil }
-        let stay = try JSONDecoder().decode(SignedStayEnrollment.self, from: bytes)
-        guard stay.guest == guest, stay.template.isValid else { throw Failure.unavailable }
+        guard let stay = try load(guest).0.enrollment else { return nil }
         return try stay.isCurrent(for: guest, trustedKey: issuer(), now: Date()) ? stay : nil
     }
 
-    static func enroll(_ stay: SignedStayEnrollment) throws {
-        guard try stay.isCurrent(for: stay.guest, trustedKey: issuer(), now: Date()),
-              try current(for: stay.guest) == nil else { throw Failure.changed }
-        let account = "stay." + stay.guest.guestKey
-        try write(JSONEncoder().encode(stay), account: account, replacing: data(account) != nil)
+    static func attempts(for guest: DemoGuestBinding) throws -> IdentityAttempts {
+        try load(guest).0.attempts
+    }
+
+    @discardableResult
+    static func beginAttempt(for guest: DemoGuestBinding, attempt: UUID) throws -> IdentityAttempts {
+        var (record, exists) = try load(guest)
+        try record.attempts.begin(attempt)
+        try save(record, replacing: exists)
+        return record.attempts
+    }
+
+    @discardableResult
+    static func record(for guest: DemoGuestBinding, attempt: UUID, outcome: IdentityAttemptOutcome,
+                       enrolling stay: SignedStayEnrollment? = nil) throws -> IdentityAttempts {
+        var (record, exists) = try load(guest)
+        let changed = try record.attempts.record(outcome, attempt: attempt)
+        if outcome == .matched {
+            let key = try issuer()
+            let now = Date()
+            let current = record.enrollment.flatMap { $0.isCurrent(for: guest, trustedKey: key, now: now) ? $0 : nil }
+            if let stay {
+                guard stay.isCurrent(for: guest, trustedKey: key, now: now),
+                      changed ? current == nil : current?.identifier == stay.identifier else { throw Failure.changed }
+                record.enrollment = stay
+            } else if current == nil { throw Failure.changed }
+        } else if stay != nil { throw Failure.changed }
+        if changed { try save(record, replacing: exists) }
+        return record.attempts
     }
 
     static func erase(for guest: DemoGuestBinding) throws {

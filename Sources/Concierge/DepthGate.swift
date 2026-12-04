@@ -26,6 +26,7 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
     @Published private(set) var busy = false
     @Published private(set) var resetting = false
     @Published private(set) var recordUnavailable = false
+    @Published private(set) var deskRequired = false
     @Published private(set) var checkedInGuest: DemoGuestBinding?
     @Published private(set) var loaded = false
     private var selectedAccount = DemoGuestBinding.sample
@@ -40,6 +41,7 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
     private var latestDepthFrame: TimeInterval?
     private var record: SignedStayEnrollment?
     private var signedID: VerifiedHotelID?
+    private var documentPortrait: Data?
     private var comparingPortrait = false
     private var session: ARSession?
     private var attempt = UUID()
@@ -57,8 +59,10 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
     private func startArrival() {
         checkedInGuest = nil
         signedID = nil
+        documentPortrait = nil
         record = nil
         enrolled = false
+        deskRequired = false
         recordUnavailable = false
         message = "Find your booking to begin."
     }
@@ -70,6 +74,14 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
 
     func returning(_ guest: DemoGuestBinding) throws -> Bool {
         guard loaded, !busy, !resetting, checkedInGuest == nil else { return false }
+        let attempts = try SignedStayStore.attempts(for: guest)
+        if attempts.blocked {
+            selectedAccount = guest
+            checkedInGuest = guest
+            deskRequired = true
+            message = attempts.guestText
+            return true
+        }
         guard let active = try SignedStayStore.current(for: guest) else { return false }
         selectedAccount = guest
         checkedInGuest = guest
@@ -79,13 +91,14 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
         return true
     }
 
-    func confirmCheckIn(_ guest: DemoGuestBinding, id: VerifiedHotelID?, mode: GuestGateMode) {
+    func confirmCheckIn(_ guest: DemoGuestBinding, id: VerifiedHotelID?, portrait: Data?, mode: GuestGateMode) {
         guard loaded, !busy, !resetting, !recordUnavailable, checkedInGuest == nil,
               (try? AppGuestDirectory.load().lookup(reference: guest.bookingReference)?.binding) == guest else { return }
         if mode == .enrolledGuest {
             guard let id, id.binding == guest, id.expiresAt > Date(),
                   id.issuerPublicKey == (try? SignedStayStore.issuer()) else { startArrival(); return }
             signedID = id
+            documentPortrait = portrait
         }
         selectedAccount = guest
         checkedInGuest = guest
@@ -93,13 +106,20 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
     }
 
     func begin(onAuthenticated: @escaping (DemoGuestBinding) -> Void) {
-        guard !busy, !resetting, !recordUnavailable, let guest = checkedInGuest else { return }
+        guard !busy, !resetting, !recordUnavailable, !deskRequired, let guest = checkedInGuest else { return }
         guard ARFaceTrackingConfiguration.isSupported,
               AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front) != nil else {
             message = "This experience requires an iPhone or iPad with a front TrueDepth camera."
             return
         }
+        let token = UUID()
         do {
+            let attempts = try SignedStayStore.attempts(for: guest)
+            if attempts.blocked {
+                deskRequired = true
+                message = attempts.guestText
+                return
+            }
             let key = try SignedStayStore.issuer()
             guard try SignedStayStore.current(for: guest)?.identifier == record?.identifier,
                   record != nil || (signedID?.issuerPublicKey == key && signedID?.binding == guest &&
@@ -107,13 +127,13 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
                 startArrival()
                 return
             }
+            try SignedStayStore.beginAttempt(for: guest, attempt: token)
         } catch {
             recordUnavailable = true
             message = "Guest record unavailable. Unlock the device or clear the demo enrollment."
             return
         }
         busy = true
-        let token = UUID()
         attempt = token
         authenticate = onAuthenticated
         message = "Waiting for camera permission."
@@ -153,7 +173,7 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
             try? await Task.sleep(nanoseconds: 35_000_000_000)
             guard !Task.isCancelled, let self, self.attempt == token else { return }
             let lastInstruction = self.message
-            self.stop("Scan timed out. Last step: " + lastInstruction)
+            self.finishFailedAttempt(.quality(lastInstruction))
         }
     }
 
@@ -173,6 +193,18 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
         resetTracking()
         busy = false
         message = outcome
+    }
+
+    private func finishFailedAttempt(_ outcome: IdentityAttemptOutcome) {
+        guard busy, let guest = checkedInGuest else { return }
+        do {
+            let result = try SignedStayStore.record(for: guest, attempt: attempt, outcome: outcome)
+            deskRequired = result.blocked
+            stop(result.guestText)
+        } catch {
+            recordUnavailable = true
+            stop("The iPad could not save this scan. Unlock it or ask reception for help.")
+        }
     }
 
     func pauseIfCapturing() {
@@ -282,13 +314,14 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
                     throw SignedStayStore.Failure.changed
                 }
                 try current.verifyReturn(samples: samples, guest: guest, trustedKey: SignedStayStore.issuer())
+                try SignedStayStore.record(for: guest, attempt: attempt, outcome: .matched)
                 let completion = authenticate
                 stop("Guest verified.")
                 completion?(guest)
             } catch SignedArrivalError.depthMismatch {
-                stop("The scan did not match the enrolled guest. Access stays locked.")
+                finishFailedAttempt(.noMatch)
             } catch SignedArrivalError.inconsistentDepth {
-                stop("The samples were inconsistent. Start a fresh scan and hold still after the turn.")
+                finishFailedAttempt(.quality("Hold still after the head turn so the depth samples agree."))
             } catch {
                 stop("The stay could not be verified. Start a fresh check-in.")
             }
@@ -301,31 +334,41 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
         }
         let token = attempt
         comparingPortrait = true
+        deadline?.cancel()
         session?.delegate = nil
         session?.pause()
         message = "Comparing the live face with the signed portrait on this iPad…"
         let image = frame.capturedImage
         let captured = samples
+        let scannedPortrait = documentPortrait
         Task { [weak self] in
             do {
                 let result = try await Task.detached(priority: .userInitiated) {
                     try PortraitFaceMatcher().compare(portraitData: id.portraitJPEG, livePixelBuffer: image,
-                                                      orientation: projection.orientation, expectedRawFaceCenter: projection.center)
+                                                      orientation: projection.orientation, expectedRawFaceCenter: projection.center,
+                                                      documentPortrait: scannedPortrait)
                 }.value
                 guard let self, self.attempt == token, self.busy else { return }
+                guard result.isMatch else {
+                    self.finishFailedAttempt(result.isMismatch ? .noMatch : .quality("The photos were too close to call. Face the camera in even light."))
+                    return
+                }
                 let stay = try SignedArrivalProof.enroll(id: id, guest: guest, samples: captured,
                                                         portraitMatch: result.isMatch, trustedKey: SignedStayStore.issuer())
-                try SignedStayStore.enroll(stay)
+                try SignedStayStore.record(for: guest, attempt: token, outcome: .matched, enrolling: stay)
                 let completion = self.authenticate
                 self.stop("Signed portrait matched. Guest checked in.")
                 self.signedID = nil
+                self.documentPortrait = nil
                 self.enrolled = true
                 self.record = stay
                 completion?(guest)
             } catch {
                 guard let self, self.attempt == token, self.busy else { return }
-                if error as? SignedArrivalError == .portraitMismatch {
-                    self.stop("Your live face did not match the ID photo. Access stays locked.")
+                if let issue = error as? PortraitFaceMatcher.Failure, issue.isQualityFailure {
+                    self.finishFailedAttempt(.quality(issue.localizedDescription))
+                } else if error as? SignedArrivalError == .inconsistentDepth {
+                    self.finishFailedAttempt(.quality("Hold still after the head turn so the depth samples agree."))
                 } else {
                     self.stop("Face verification could not finish. Try a fresh scan or ask reception for help.")
                 }
@@ -360,7 +403,7 @@ struct DepthGateView: View {
             } else if scanner.busy {
                 scanningView
             } else if !scanner.recordUnavailable && scanner.checkedInGuest == nil {
-                PassportCheckInView(engine: engine, onConfirm: { scanner.confirmCheckIn($0, id: $1, mode: mode) },
+                PassportCheckInView(engine: engine, onConfirm: { scanner.confirmCheckIn($0, id: $1, portrait: $2, mode: mode) },
                                     onReturn: scanner.returning, testFixturesAllowed: mode.allowsTestFixtures)
             } else {
                 welcomeView
@@ -400,7 +443,7 @@ struct DepthGateView: View {
                     .font(.system(size: 56, weight: .light))
                     .foregroundStyle(Color.accentColor)
                     .accessibilityHidden(true)
-                Text(scanner.recordUnavailable ? "Guest record unavailable" : (scanner.enrolled ? "Verify your stay" : "Guest enrollment"))
+                Text(scanner.deskRequired ? "Please visit reception" : scanner.recordUnavailable ? "Guest record unavailable" : (scanner.enrolled ? "Verify your stay" : "Guest enrollment"))
                     .font(.system(.largeTitle, design: .serif))
                     .accessibilityAddTraits(.isHeader)
                 switch mode {
@@ -427,7 +470,7 @@ struct DepthGateView: View {
 
     @ViewBuilder
     private var enrollmentControls: some View {
-        if !scanner.recordUnavailable, let guest = scanner.checkedInGuest {
+        if !scanner.recordUnavailable, !scanner.deskRequired, let guest = scanner.checkedInGuest {
             Text(scanner.enrolled
              ? "Verify your face to open the hotel concierge."
              : "Enroll your face for \(guest.guestName)’s demo stay, booking \(guest.bookingReference).")
@@ -441,7 +484,7 @@ struct DepthGateView: View {
             ProgressView("Verifying device owner")
         } else if scanner.recordUnavailable {
             Button("Retry guest record") { scanner.load() }
-        } else {
+        } else if !scanner.deskRequired {
             Button {
                 scanner.begin(onAuthenticated: onAuthenticated)
             } label: {
@@ -462,7 +505,7 @@ struct DepthGateView: View {
         Button("Check in another guest") { scanner.startNewArrival() }
             .buttonStyle(.bordered)
             .disabled(scanner.busy || scanner.resetting)
-        if scanner.enrolled || scanner.recordUnavailable {
+        if scanner.enrolled || scanner.recordUnavailable || scanner.deskRequired {
             Button(role: .destructive) { confirmingReset = true } label: {
                 Text("Clear demo enrollment").frame(minHeight: 44)
             }

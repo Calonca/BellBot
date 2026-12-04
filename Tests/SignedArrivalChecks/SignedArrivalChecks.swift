@@ -36,12 +36,31 @@ struct SignedArrivalChecks {
             let frame = try pixelBuffer(at: fixtures.appendingPathComponent(presenter + ".jpg"))
             let match = try matcher.compare(portraitData: id.portraitJPEG, livePixelBuffer: frame, orientation: .up,
                                             expectedRawFaceCenter: CGPoint(x: 0.5, y: 0.5))
+            if presenter == "subject-b-presenter", !match.isMismatch {
+                throw CheckFailure("The different presenter did not reach the good-quality rejection band.")
+            }
             print("\(presenter): cosine \(String(format: "%.4f", match.cosineSimilarity)), match \(match.isMatch)")
             return try SignedArrivalProof.enroll(id: id, guest: guest, samples: depthSamples(),
                                                  portraitMatch: match.isMatch, trustedKey: trustedKey)
         }
 
         let firstVisit = try enroll(presenter: "subject-a-presenter")
+        let id = try SignedHotelID.verify(credential, issuerPublicKey: trustedKey, directory: directory)
+        let live = try pixelBuffer(at: fixtures.appendingPathComponent("subject-a-presenter.jpg"))
+        let wrongDocument = try Data(contentsOf: fixtures.appendingPathComponent("subject-b-presenter.jpg"))
+        let comparison = try matcher.compare(portraitData: id.portraitJPEG, livePixelBuffer: live,
+                                             orientation: .up, documentPortrait: wrongDocument)
+        guard comparison.isMismatch else { throw CheckFailure("The signed portrait masked a different document portrait.") }
+        print("PASS — a conflicting captured portrait requires reception.")
+        do {
+            _ = try matcher.compare(portraitData: id.portraitJPEG, livePixelBuffer: live,
+                                    orientation: .up, documentPortrait: Data([0, 1]))
+            throw CheckFailure("An unreadable document portrait produced an identity score.")
+        } catch let issue as PortraitFaceMatcher.Failure where issue.isQualityFailure {
+            print("PASS — an unreadable portrait produced a quality retry before scoring.")
+        }
+        let grayBand = PortraitFaceMatcher.Result(cosineSimilarity: 0.5)
+        guard !grayBand.isMatch, !grayBand.isMismatch else { throw CheckFailure("Ambiguous score produced a decision.") }
         let enrollment = try JSONDecoder().decode(SignedStayEnrollment.self, from: JSONEncoder().encode(firstVisit))
         let returningSamples = try depthSamples(scale: 1.05)
         try enrollment.verifyReturn(samples: returningSamples, guest: guest, trustedKey: trustedKey)
