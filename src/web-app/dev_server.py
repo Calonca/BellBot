@@ -12,6 +12,7 @@ js/dev-backend.js uses where the iPad would run something on the device or in th
   GET  /api/dev/version   newest change time of the web files (the page reloads itself when it changes)
   POST /api/dev/checkin   the arrival check (CheckInAssessment prompt and grammar) on Apertus via Keera
   POST /api/dev/route     the concierge tool choice (WayfinderRouter's Keera request)
+  POST /api/dev/answer    a free-form concierge answer, streamed as plain text while Apertus writes it
   POST /api/dev/classify  the dashboard request label (KeeraClient.classify)
   POST /api/dev/test      the operator's "Test selected model" prompt
   GET  /api/dev/models    the Keera model catalog, filtered to chat models
@@ -132,6 +133,19 @@ TOOLS = [
     ("stay", "Show the guest's hotel stay or reservation."),
     ("clarify", "Ask a short question when the request is unclear, unsupported or lacks a destination."),
 ]
+ANSWER_MODEL = "apertus-v1-5-70b"
+# Demo facts for free-form answers (the fictional hotel of the lobby scene). Apertus may only use these.
+HOTEL_FACTS = """Maison du Rhin, Marktplatz, Basel (demo hotel).
+- Reception is staffed 24 hours; at night BellBot handles arrivals and keys.
+- Breakfast: breakfast room, door on the left of the reception desk, 06:30-10:30 (weekends until 11:00).
+- Lifts on the right of the lobby; rooms 210-215 and the gym are along the corridor past the lifts.
+- Gym: open 24 hours with the room key. Lounge with seating by the night window.
+- Check-in from 15:00, check-out until 11:00. Wi-Fi: network "MaisonDuRhin-Guest", no password, sign-in page.
+- Basel SBB station: about 20 minutes on foot, or tram 8 or 11 from Marktplatz (about 8 minutes)."""
+ANSWER_SYSTEM = ("You are BellBot, the night concierge robot at Maison du Rhin in Basel. Answer the guest in their "
+                 "language in at most three short spoken sentences, plain text, no lists or markdown. Use only these "
+                 "hotel facts; if the answer isn't in them, say you'll ask reception. Never claim to have booked "
+                 "anything.\n" + HOTEL_FACTS)
 SELECTION_ERROR = "Apertus couldn’t select a tool. Try a place name and what you’d like to do there."
 
 
@@ -253,6 +267,8 @@ class DevHandler(twin.Handler):
         return twin.SimpleHTTPRequestHandler.do_GET(self)
 
     def do_POST(self):
+        if self.path == "/api/dev/answer":
+            return self.answer()
         routes = {"/api/dev/checkin": self.checkin, "/api/dev/route": self.route,
                   "/api/dev/classify": self.classify, "/api/dev/test": self.test}
         if self.path in routes:
@@ -325,6 +341,57 @@ class DevHandler(twin.Handler):
             return {"ok": True, **parse_checkin(content)}
         except ValueError:
             return {"ok": False, "code": "invalid", "error": "The local model returned an incomplete or invalid assessment."}
+
+    def answer(self):
+        """Streams Apertus's free-form answer as plain text chunks (the guest's turn plus a short history)."""
+        t = self.twin
+        try:
+            req = json.loads(self._body(1 << 16))
+        except ValueError:
+            return self._json({"ok": False, "error": "invalid request"}, 400)
+        text = str(req.get("text") or "").strip()[:1200]
+        if not text:
+            return self._json({"ok": False, "error": "Enter a request."}, 400)
+        if not t.secrets.available:
+            return self._json({"ok": False, "error": "Enter a valid Keera API key."}, 503)
+        msgs = [{"role": "system", "content": ANSWER_SYSTEM}]
+        for h in (req.get("history") or [])[-6:]:
+            if isinstance(h, dict) and isinstance(h.get("text"), str) and h["text"].strip():
+                msgs.append({"role": "user" if h.get("guest") else "assistant", "content": h["text"][:600]})
+        msgs.append({"role": "user", "content": text})
+        body = {"model": ANSWER_MODEL, "stream": True, "temperature": 0.3, "max_tokens": 160, "messages": msgs}
+        try:
+            self.budget.take()
+            r = urllib.request.urlopen(urllib.request.Request(
+                t.secrets.base_url + "/chat/completions", data=json.dumps(body).encode(),
+                headers={**t.secrets.auth_header(), "Content-Type": "application/json"}), timeout=60)
+        except Exception as e:
+            sys.stderr.write("keera stream: %s\n" % t.secrets.scrub(str(e))[:200])
+            return self._json({"ok": False, "error": "Keera couldn’t answer right now."}, 502)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        try:
+            with r:
+                for line in r:
+                    line = line.decode("utf-8", "replace").strip()
+                    if not line.startswith("data:") or line.endswith("[DONE]"):
+                        continue
+                    try:
+                        delta = (json.loads(line[5:]).get("choices") or [{}])[0].get("delta") or {}
+                    except ValueError:
+                        continue
+                    piece = delta.get("content")
+                    if isinstance(piece, str) and piece:
+                        self.wfile.write(piece.encode("utf-8"))
+                        self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # the page cancelled
+        except Exception as e:
+            sys.stderr.write("keera stream: %s\n" % t.secrets.scrub(str(e))[:200])
 
     def route(self, req):
         text = str(req.get("text") or "").strip()

@@ -130,6 +130,9 @@ AttemptRecord = {
 | `models.select` | `{ id }` | – | Remembered for the session |
 | `models.refresh` | – | `Models` | `BellBotCatalog.shared.refresh()` |
 | `concierge.route` | `{ text, history: [{ guest, text }], model }` | `Action` | `WayfinderRouter().route(text, model:, engine:, history:, localModel:)` |
+| `concierge.answer` | `{ text, history }` | `{ text }` | Free-form answer from Apertus, streamed as `concierge.delta` events; used when `concierge.route` returns `clarify`. Native: not yet (the UI then falls back to the clarify text). |
+| `concierge.speakAnswer` | – | resolves when spoken | Speaks the streaming answer sentence by sentence as it arrives |
+| `concierge.dropAnswer` | – | – | Stops the streaming answer (the route chose an action) |
 | `concierge.classify` | `{ text, model }` | `{ action: "list" \| "changeCheckout" \| "bookCar" \| "showCar" \| "cancelCar" \| null }` | `KeeraClient().classify` or `ApertusEngine.classify` |
 | `concierge.cancel` | – | – | Cancel the running route/classify task; that call rejects with `Cancelled.` |
 | `voice.status` | – | `VoiceStatus` | `WayfinderVoice` |
@@ -157,6 +160,7 @@ AttemptRecord = {
 | `arrival.state` | `ArrivalState` | Any change of reservation, assessment or signed ID |
 | `session.opened` | `{ snapshot: Snapshot, guest: { guestName, bookingReference }, localOnly, sampleChat }` | A verified stay, selfie stay or Alex Morgan sample chat opened. Sample chat displays the demo guest banner and returns to the lobby when locked. |
 | `voice.state` | `VoiceStatus` | Voice state changes |
+| `concierge.delta` | `{ text }` | While `concierge.answer` streams: the answer so far |
 | `voice.partial` | `{ text }` | While recording: the words heard so far (replaces the previous partial) |
 | `voice.endpoint` | `{}` | While recording: the guest stopped talking; the UI finishes the turn and sends it without a review step. Native: not sent yet (use the speech recognizer's partial results and end-of-speech). |
 | `voice.level` | `{ level: 0...1 }` | While recording, about 20 times a second: mic volume (the ears' colour follows it). Native: not sent yet (from the recorder's average power); without it the ears stay fully lit. |
