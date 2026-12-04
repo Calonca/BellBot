@@ -53,12 +53,8 @@ struct PassportCheckInView: View {
             PassportDocumentScanner(onRead: { result in
                 guard capture?.id == attempt.id else { return }
                 capture = nil
-                guard phase == .active, let reservation else { return }
-                let passport = DemoPassport(mrz: result)
-                #if BELLBOT_TEST_GUEST
-                recordCameraAttempt(attempt.id, bookingMatch: reservation.matches(passport))
-                #endif
-                session.read(passport, reservation: reservation, engine: engine)
+                guard phase == .active else { return }
+                readScannedPassport(DemoPassport(mrz: result), attempt: attempt.id)
             }, onCancel: {
                 guard capture?.id == attempt.id else { return }
                 capture = nil
@@ -131,7 +127,7 @@ struct PassportCheckInView: View {
                 }
             } else {
                 title("Welcome to Basel.")
-                Text("Enter the booking reference from your confirmation to begin your stay.")
+                Text("Enter your booking reference or scan your ID to find your stay.")
                 VStack(alignment: .leading, spacing: 7) {
                     Text("Booking reference").font(.headline)
                     TextField("e.g. ML-2048", text: $reference)
@@ -144,6 +140,13 @@ struct PassportCheckInView: View {
                 }
                 primary("Find my booking", icon: "arrow.right", id: "bookingLookup", action: lookup)
                     .disabled(reference.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Button("Skip booking number and scan ID") {
+                    typing = false
+                    rescan()
+                    capture = Capture()
+                }
+                .frame(minHeight: 44)
+                .accessibilityIdentifier("skipBookingNumber")
             }
             if !note.isEmpty {
                 Label(note, systemImage: "exclamationmark.circle")
@@ -294,6 +297,26 @@ struct PassportCheckInView: View {
             if !testFixturesAllowed, try onReturn(found.binding) { return }
             reservation = found
         } catch { announce("Your booking or enrollment could not be opened. Please ask reception for help.") }
+    }
+
+    private func readScannedPassport(_ passport: DemoPassport, attempt: UUID) {
+        do {
+            let stay = try reservation ?? AppGuestDirectory.load().uniqueReservation(matching: passport)
+            #if BELLBOT_TEST_GUEST
+            recordCameraAttempt(attempt, bookingMatch: stay?.matches(passport) ?? false)
+            #endif
+            guard let stay else {
+                announce("We couldn’t identify a single booking from this ID. Enter your booking reference or ask the front desk.")
+                return
+            }
+            if reservation == nil {
+                if !testFixturesAllowed, try onReturn(stay.binding) { return }
+                reservation = stay
+            }
+            session.read(passport, reservation: stay, engine: engine)
+        } catch {
+            announce("Your booking or enrollment could not be opened. Please ask reception for help.")
+        }
     }
 
     private func chooseID(_ stay: GuestReservation) {

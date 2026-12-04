@@ -37,4 +37,19 @@ import Testing
         let duplicate = try JSONSerialization.data(withJSONObject: rows + [rows[0]])
         #expect(throws: GuestDirectory.InvalidDirectory.self) { try GuestDirectory(data: duplicate) }
     }
+
+    @Test func scanningWithoutAReferenceRequiresOneMatchingStay() throws {
+        let (data, directory) = try fixture()
+        #expect(directory.uniqueReservation(matching: .sampleGuest)?.reference == "ML-2048")
+        let noa = DemoPassport(givenName: "Noa", surname: "Keller", documentID: "****7316")
+        #expect(directory.uniqueReservation(matching: noa)?.reference == "ML-3176")
+        #expect(directory.uniqueReservation(matching: .unmatchedGuest) == nil)
+
+        var rows = try #require(JSONSerialization.jsonObject(with: data) as? [[String: Any]])
+        var secondStay = rows[0]
+        secondStay["reference"] = "ML-8765"
+        rows.append(secondStay)
+        let twoStays = try GuestDirectory(data: JSONSerialization.data(withJSONObject: rows))
+        #expect(twoStays.uniqueReservation(matching: .sampleGuest) == nil)
+    }
 }

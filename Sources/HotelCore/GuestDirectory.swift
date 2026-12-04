@@ -47,4 +47,9 @@ public struct GuestDirectory: Sendable {
     public func lookup(reference: String) -> GuestReservation? {
         reservations[reference.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()]
     }
+
+    public func uniqueReservation(matching passport: DemoPassport) -> GuestReservation? {
+        let matches = reservations.values.filter { $0.matches(passport) }
+        return matches.count == 1 ? matches.first : nil
+    }
 }
