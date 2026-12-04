@@ -741,8 +741,13 @@ function drawFace(t) {
       g.lineWidth = 12; g.beginPath(); g.arc(x, y - 4, 40, Math.PI * .15, Math.PI * .85); g.stroke();
     } else {
       const open = 1 - face.blink;
-      const ry = 74 * Math.max(.08, open) * (mode === 'listen' ? 1.06 : 1);
-      g.beginPath(); g.ellipse(x, y, 52, ry, 0, 0, Math.PI * 2); g.fill();
+      const sz = mode === 'sorry' ? .86 : 1;
+      const ry = 74 * sz * Math.max(.08, open) * (mode === 'listen' ? 1.06 : 1);
+      g.beginPath(); g.ellipse(x, y + (mode === 'sorry' ? 10 : 0), 52 * sz, ry, 0, 0, Math.PI * 2); g.fill();
+      if (mode === 'sorry') {   // worried brows: inner ends raised
+        const s = ex < W / 2 ? 1 : -1;
+        g.lineWidth = 12; g.beginPath(); g.moveTo(x - s * 50, y - 78); g.quadraticCurveTo(x - s * 6, y - 84, x + s * 34, y - 112); g.stroke();
+      }
       g.restore(); g.save();
       if (open > .4) { g.fillStyle = '#fff'; g.beginPath(); g.arc(x + 16, y - 26 * open, 14, 0, Math.PI * 2); g.fill(); }
     }
@@ -762,8 +767,20 @@ function drawFace(t) {
     g.strokeStyle = cyan; g.lineWidth = 14; g.lineCap = 'round';
     g.beginPath(); g.moveTo(mx - 36, my + 70); g.quadraticCurveTo(mx, my + 62, mx + 36, my + 74); g.stroke();
   } else if (mode === 'sleep') {
-    g.strokeStyle = cyan; g.lineWidth = 10; g.lineCap = 'round';
-    g.beginPath(); g.arc(mx, my + 64, 14, 0, Math.PI * 2); g.stroke();
+    g.strokeStyle = cyan; g.lineWidth = 9; g.lineCap = 'round';
+    g.beginPath(); g.arc(mx, my + 40, 22, Math.PI * .2, Math.PI * .8); g.stroke();
+  } else if (mode === 'listen') {
+    g.strokeStyle = cyan; g.lineWidth = 13; g.lineCap = 'round';
+    g.beginPath(); g.moveTo(mx - 30, my + 68); g.lineTo(mx + 30, my + 68); g.stroke();
+  } else if (mode === 'sorry') {
+    g.strokeStyle = cyan; g.lineWidth = 11; g.lineCap = 'round'; g.lineJoin = 'round';
+    g.beginPath();
+    for (let i = 0; i <= 24; i++) { const u = i / 24, px = mx - 48 + u * 96, py = my + 74 + Math.sin(u * Math.PI * 3) * 7; i ? g.lineTo(px, py) : g.moveTo(px, py); }
+    g.stroke();
+  } else if (mode === 'happy') {
+    g.fillStyle = cyan;
+    g.beginPath(); g.moveTo(mx - 108, my + 22); g.quadraticCurveTo(mx, my + 34, mx + 108, my + 22);
+    g.bezierCurveTo(mx + 100, my + 150, mx - 100, my + 150, mx - 108, my + 22); g.fill();
   } else {
     const R = mode === 'happy' ? 104 : 92;
     g.strokeStyle = cyan; g.lineWidth = 22; g.lineCap = 'round';
@@ -773,9 +790,12 @@ function drawFace(t) {
 
   // thinking dots
   if (mode === 'think') {
+    const a0 = Math.PI * 1.2 + ((t * .8) % 1) * Math.PI * .6;   // a short arc sweeping over the eyes
+    g.save(); g.strokeStyle = cyan; g.lineWidth = 8; g.lineCap = 'round'; g.shadowColor = 'rgba(90,240,255,.7)'; g.shadowBlur = 16;
+    g.beginPath(); g.arc(W / 2 + lx, H * .40 + ly + 40, 170, a0, a0 + .45); g.stroke(); g.restore();
     for (let i = 0; i < 3; i++) {
       const a = .3 + .7 * Math.max(0, Math.sin(t * 5 - i * .8));
-      g.fillStyle = `rgba(90,240,255,${a})`; g.beginPath(); g.arc(W * .74 + i * 34, H * .14, 11, 0, Math.PI * 2); g.fill();
+      g.fillStyle = `rgba(90,240,255,${a})`; g.beginPath(); g.arc(W / 2 - 34 + i * 34 + lx, H * .40 + ly - 98, 10, 0, Math.PI * 2); g.fill();
     }
   }
   // sleeping z's
@@ -880,8 +900,8 @@ function behaviour(t) {
     mode = i === 0 ? 'listen' : 'speak';
     coL.classList.toggle('on', i === 0); coS.classList.toggle('on', i === 1);
   } else if (mode === 'seq9') {
-    const i = Math.floor(st / 3) % 2;
-    mode = i === 0 ? 'think' : 'happy';
+    const i = Math.floor(st / 3) % 3;
+    mode = ['think', 'sorry', 'happy'][i];
     card = 'id';
   } else if (cur === 1) {
     mode = (st % 7) > 4.6 && (st % 7) < 6.2 ? 'speak' : 'idle';
