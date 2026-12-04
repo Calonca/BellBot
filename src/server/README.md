@@ -130,3 +130,13 @@ Nothing here is invented. Each piece ports a reference that is already proven:
   services behind URLs this process does not manage.
 - **Idle sockets are closed on shutdown.** `close()` drops idle keep-alive connections; a request in
   flight is untouched.
+
+## The concierge harness
+
+`src/agent/orchestrator.ts` is one `Harness` over the store's storage: a router extension
+(`ROUTER_INSTRUCTION` verbatim, six proposal-only tools that return `{ kind, value }` for the page to
+confirm), plus stateless classify and answer conversations reset per turn. One conversation per
+booking reference is remembered in a `bellbot.concierge.directory` document, so a restart resumes it.
+`route` accepts a native tool call or the prompt's JSON form through the same validation and rejects
+anything else with `SelectionError`, whose message is the guest string and whose `detail` is the log
+line. `pnpm typecheck` and `node --test` cover it on pi-ai's `fauxProvider`: no model server needed.
