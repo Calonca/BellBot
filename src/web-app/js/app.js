@@ -1238,12 +1238,38 @@
     const text = reason === 'checkIn'
       ? `Your room key is ready at reception: I’ve just printed it for room ${room}.`
       : `No problem, I’m printing a new key for room ${room} at reception. Your old key no longer works.`;
-    c.lines.push(line(false, text));
     const k = c.key = { room, state: 'printing', at: Date.now() };
     sceneCall('printKey', { room });
     setTimeout(() => { if (S.chat === c && c.key === k) keyReady(); }, KEY_PRINT_MS);
+    // BellBot leads the guest to the encoder while it prints (the usual escort), unless they are already there.
+    const robot = currentPose(), [rx, rz] = FP.NODES.reception;
+    if (Math.hypot(robot.x - rx, robot.z - rz) > 0.8) {
+      const follow = 'Follow me to reception, your key is printing there.';
+      c.lines.push(line(false, text), line(false, follow));
+      offerIndoor('reception', false, true);
+      c.indoor.key = room;
+      indoorGo();
+      if (readAloud) play(text + ' ' + follow);
+      return;
+    }
+    c.lines.push(line(false, text));
     render();
     if (readAloud) play(text);
+    keyHandover(c, k, readAloud);
+  }
+  // At the encoder: once the card is in the tray, BellBot hands it over and the guest takes it.
+  function keyHandover(c, k, readAloud = true) {
+    const give = () => {
+      if (S.chat !== c || c.key !== k) return;
+      const text = `Here’s your key for room ${k.room}.`;
+      c.lines.push(line(false, text));
+      sceneCall('face', 'happy');
+      render();
+      if (readAloud) play(text);
+      setTimeout(() => { if (S.chat === c && c.key === k) sceneCall('collectKey'); }, 1500);
+    };
+    const left = KEY_PRINT_MS - (Date.now() - k.at);
+    setTimeout(give, Math.max(0, left));
   }
   function lostKey(reason, readAloud) {
     const c = S.chat, session = S.session;
@@ -1290,10 +1316,11 @@
       actions = `<button class="btn-prominent indoor-go center" data-act="indoorGo" id="indoorGo">${icon('footprints')}<span>Take me there</span></button>
         <button class="btn btn-plain" data-act="indoorClose">Not now</button>`;
     } else if (ind.state === 'walking') {
-      head = `<h1 class="large-title">Walking to ${esc(name)}</h1><p class="body">Follow BellBot. The arrow shows where it is.</p>`;
+      head = `<h1 class="large-title">Walking to ${esc(name)}</h1><p class="body">${ind.key ? `Follow BellBot. Your key for room ${esc(ind.key)} is printing there.` : 'Follow BellBot. The arrow shows where it is.'}</p>`;
       actions = `<p class="callout secondary indoor-status"><span class="spinner small"></span>On the way…</p>`;
     } else {
-      head = `<h1 class="large-title">Here is ${esc(name)}.</h1><p class="body">BellBot goes back to the lobby when you are ready.</p>`;
+      head = ind.key ? `<h1 class="large-title">Here’s your key for room ${esc(ind.key)}.</h1><p class="body">Take it from the tray. BellBot waits here or goes back to the lobby.</p>`
+        : `<h1 class="large-title">Here is ${esc(name)}.</h1><p class="body">BellBot goes back to the lobby when you are ready.</p>`;
       actions = `<button class="btn-prominent indoor-go center" data-act="indoorBack" id="indoorBack">${icon('undo-2')}<span>Back to the lobby</span></button>
         <button class="btn btn-plain" data-act="indoorClose">Stay here</button>`;
     }
@@ -1321,6 +1348,7 @@
     if (!ind || ind.state !== 'walking' || place !== ind.place) return;
     cancelAnimationFrame(simulated);
     ind.state = 'arrived';
+    if (ind.key && c.key) { render(); return keyHandover(c, c.key, N.backend !== 'native' || c.readVoiceReplies); }
     const text = `Here is ${FP.NAMES[place]}.`;
     c.lines.push(line(false, capital(text)));
     sceneCall('face', 'happy');
