@@ -1,7 +1,4 @@
-# Technical report — `project name`, `team name`
-
-A deeper write-up than the README: what you built, how it works, and what the
-numbers say.
+# BellBot technical report
 
 - **Challenge partner:** Helbling
 - **Challenge:** Apertus Identity Check - Can A Robot Verify Its Guest?
@@ -19,19 +16,13 @@ Helbling judges originality and the contribution of Apertus to verification. The
 
 ### Automated check-in and verified guest access
 
-**What the iPad does today.** Reading Alex Morgan's built-in demo passport finds
-booking ML-2048. Alex confirms the booking and consents to a TrueDepth scan.
-The iPad saves the face template and booking link in its device-only Keychain.
-A separate scan opens the local concierge, where Alex can review the stay,
-change checkout, or book, change or cancel a car. Each change requires confirmation.
-Ending the session or leaving the active app locks the concierge. Anyone can
-select the matching demo passport at first enrollment. The later scan establishes
-that the person matches whoever enrolled.
+The guest enters through an interactive Three.js lobby. Tapping the robot’s tablet or **Open guest tablet** opens the full native SwiftUI app in a tablet panel. The guest enters a booking reference from their confirmation. The iPad looks it up in an independent local reservation directory. VisionKit captures a printed specimen page and Vision recognizes its text. BellBot requires a SPECIMEN label and two TD3 machine-readable lines with the fictional issuer UTO. It checks the format, individual and composite check digits, birth date and expiry. The parser retains the guest name and last four document characters for comparison.
+
+A successful document assessment lets the guest review and confirm the stay, then consent to TrueDepth enrollment. The iPad saves the face template and booking link in its device-only Keychain. A separate scan opens the concierge. Guests can review the stay, change checkout or manage a car reservation. Each change requires confirmation. Ending the session or leaving the active app locks the concierge.
 
 **Proposed workflow.** The hotel property management system (PMS) owns the stay
 status and room assignment. The following steps describe the target behaviour.
-For a hackathon demonstration, use synthetic IDs, a simulated PMS and simulated
-room keys. The table uses staff-assisted proof at arrival. The unattended alternative
+This proposed extension would use synthetic IDs, a simulated PMS and simulated room keys. The table uses staff-assisted proof at arrival. The unattended alternative
 verifies a signed reference portrait and compares it with a fresh capture before
 enrollment. [Self-service check-in research and guest journeys](docs/self-service-check-in.md)
 
@@ -44,7 +35,7 @@ enrollment. [Self-service check-in research and guest journeys](docs/self-servic
 | 5. Manage the stay | Review a checkout change or car request, see its terms, and confirm. | Recheck the stay and proposed change at confirmation. If the booking changed during review, show the new terms and ask again. |
 | 6. Manage a room key | Request a first key, report a lost card, or ask to reactivate the card in hand. | Bind a fresh successful verification to this key request. Check the current room assignment and checkout time, then authorize one simulated key operation. For a replacement, revoke the lost card. For reactivation, check that the presented card belongs to the current assignment and is eligible. Show success only after confirmation. |
 
-**End of access.** Sign-out or kiosk inactivity closes the session. A room move
+**Proposed end of access.** Sign-out or kiosk inactivity closes the session. A room move
 revokes access to the old room. A confirmed checkout change updates the key's
 expiry. Checkout or cancellation ends the guest's sessions, revokes the stay's
 keys and removes its face enrollment and authenticator secret. If the PMS or key system is unavailable,
@@ -53,54 +44,25 @@ so a timeout cannot create a second active replacement.
 
 ### Proposed hardware, data flow and cost
 
-Reuse the TrueDepth iPad at reception, a guest's existing phone as an offline
-authenticator with cloud sync disabled, and a suitable existing Mac on the hotel's local network for
-Apertus v1.5 8B. Use a local test ledger to simulate the hotel and key system.
-This design adds CHF 0 in hardware purchases **if those devices are already
-available and the Mac can run the model**. Measure Mac inference time, staff
-minutes per enrollment and the share of returns that require staff. Running
-cost and Mac performance for this design have yet to be measured.
-
-Keep camera frames in memory and the stay-bound template on the iPad. Only
-the limited text fields needed for reconciliation go to the hotel Mac. Keep
-the authenticator secret and codes out of prompts and logs. The demo uses
-fictitious, clearly marked specimen documents. Stage the model locally before
-the demo. The event also offers Keera for development. Helbling asks teams to
-show an on-premises data flow in the technical report. [Basel resources](https://hackapertus.notion.site/basel-resources-tools) · [Helbling deliverables](https://github.com/HackApertus/basel-helbling/blob/main/challenge_description.md#4-outputs--evaluation)
+The current check-in runs on one TrueDepth iPad with staged local weights. The proposed phone-code and key-management workflow adds a guest phone and a local test ledger. A hotel-owned Mac could host inference for future kiosks. Such a deployment would send selected text fields across the hotel network and would need its own privacy and latency evaluation. Reusing existing devices could avoid new hardware purchases. Staff time, operating cost and Mac inference latency remain unmeasured. [Helbling deliverables](https://github.com/HackApertus/basel-helbling/blob/main/challenge_description.md#4-outputs--evaluation)
 
 ## 3. Use of Apertus
 
-Today the iPad uses a model for concierge requests **after** authentication.
-The proposed core AI task is identity-evidence reconciliation **before**
-enrollment. On the hotel Mac, Apertus v1.5 8B receives only the specimen ID
-fields and the claimed booking's corresponding fields. It classifies the pair
-as consistent, conflicting or insufficient and cites the input fields behind
-its answer. For example, a reversed name order can still be consistent, while
-a different document identifier blocks enrollment. Code validates the output,
-enforces exact required identifiers and sends ambiguous or unavailable results
-to reception. The model has no key-system tools. An arrival date or fluent
-answer supplies context and cannot satisfy the identity check.
+During guest check-in, Apertus v1.5 8B Q4_K_M runs locally on the iPad and compares a fictional passport with an independent demo booking. Its role during check-in is limited to assessing the document evidence. Its inputs are the guest names and masked document endings from the scan and booking. Deterministic code performs the TD3 checks and face matching. A constrained response gives a verdict, issue codes and a short question. BellBot validates that response. Only a consistent assessment, an exact local match and the guest’s explicit confirmation lead to the face-enrollment screen. Guests with an unresolved assessment can retry or seek assistance. This demo checks the agreement of two records. Confirming the identity of the person presenting the passport remains a separate step.
 
-The iPad demo currently consumes face anchors from ARKit. The Basel rules
+The iPad uses Apple Vision OCR and consumes face anchors from ARKit. The Basel rules
 exclude closed runtime models. Before presenting this path as eligible, establish
-how the organizers classify that dependency. A candidate alternative is to read
+how the organizers classify these dependencies. A candidate alternative is to read
 raw depth and use a documented local matcher with deterministic processing or
 open weights. That alternative needs implementation and evaluation. [Basel runtime rules](https://hackapertus.notion.site/basel-challenges-model-requirements) · [Apple TrueDepth capture](https://developer.apple.com/documentation/avfoundation/streaming-depth-data-from-the-truedepth-camera)
 
 ## 4. Data
 
-What you used, where it came from, and its licence. Flag anything personal or
-non-redistributable, and keep it out of the repository (see `.gitignore`).
-If data comes from human subjects or contains personal information, describe
-how consent was obtained.
+An operator seeds two fictional hotel reservations in Neon and exports the app’s directory before the build. Both the iPad and browser use this snapshot locally. No guest data is sent to Neon. The cards and booking records can be inspected independently. Consenting participants provide the live enrollment and verification scans on the iPad. [Specimen cards](docs/specimen-passports.html) · [Directory snapshot](src/robot-sim/GuestDirectory.json) · [Operator instructions](tools/guest-directory/README.md)
 
 ## 5. Limitations
 
-The current sample allows anyone to select the matching passport and enroll.
-Its fixed head-turn guide and geometry thresholds have no measured physical
-false-accept or false-reject rates. Supervised enrollment, phone codes, randomized
-prompts, on-premises identity reconciliation and stay-based key authorization
-are proposed. The supervised first encounter is an explicit dependency.
+The scanned specimen and reservation can agree even when another person presents the card. TD3 check digits detect transcription errors. Establishing document authenticity and binding a presenter to a trusted portrait require further evidence. The face matcher compares a return scan with whoever enrolled. Its fixed head-turn guide and geometry thresholds have no measured physical false-accept or false-reject rates. Staff-assisted identity proof, phone codes, randomized prompts and stay-based key authorization are proposed extensions.
 
 **Evaluation for the demo.** Set thresholds before testing with consenting
 participants held out from calibration. Test a genuine return, a different
@@ -117,9 +79,16 @@ and synthetic fixtures. These are planned tests, with no measured results yet.
 
 ## 6. Reproducibility
 
-What a judge needs to get your numbers back: hardware, runtime, seeds, and the
-exact commit.
+For a browser rehearsal, run the following from the repository root.
 
+```sh
+cd src/robot-sim
+python3 -m http.server 8765 --bind 127.0.0.1
+```
+
+Open [the local lobby](http://127.0.0.1:8765/), open the robot’s tablet and enter `ML-2048` (Alex Morgan) or `ML-3176` (Noa Keller). Choose a matching or mismatched specimen. The browser uses fixture comparisons and ends at stay confirmation.
+
+For the native flow, pair a TrueDepth iPad, run `scripts/install-ipad.sh` from the repository root and install the pinned 8B weights via **Operator setup**. Print the specimen cards, open the guest tablet and scan the card for the entered reference. Confirm the stay, enroll with consent, then perform a separate verification scan. Run `swift test` for host-side directory, MRZ and assessment checks. The device UI test uses injected specimens. Physical OCR performance and biometric error rates require separate trials. [Full setup and test commands](README.md#run-on-an-ipad) · [Printable specimens](docs/specimen-passports.html)
 
 ## License
 

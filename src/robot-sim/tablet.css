@@ -1,0 +1,42 @@
+#open-tablet {
+  position: fixed; z-index: 3; transform: translate(-50%, 0); cursor: pointer;
+  border-radius: 20px; border: 1px solid #b6f8f5; background: #113943; color: white;
+  padding: 8px 13px; font: 600 13px var(--f); white-space: nowrap;
+  box-shadow: 0 3px 12px #00151955;
+}
+#open-tablet span { color: #7cf0e7; }
+.tablet-open #ui, .tablet-open #caption, .tablet-open #open-tablet, .tablet-open .bubble { visibility: hidden; }
+#tablet {
+  position: fixed; inset: 0; margin: auto; padding: 0; border: 0; border-radius: 4px;
+  box-sizing: border-box; width: min(90vw, 135vh, 770px); aspect-ratio: 512 / 342;
+  max-width: none; max-height: none; overflow: auto; overscroll-behavior: contain;
+  color-scheme: light; color: #123630; background: #f7f4e9; font: 16px var(--f);
+  user-select: text; -webkit-user-select: text;
+}
+#tablet::backdrop { background: transparent; }
+#tablet header {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  background: #f7f4e9; border-bottom: 1px solid #ced6c9; padding: 4px 5%;
+  font-size: 11px; font-weight: 700; letter-spacing: .12em;
+}
+.tablet-dot { color: #5e8c7c; padding: 0 5px; }
+#tablet button { font: inherit; cursor: pointer; }
+#tablet header button, #tablet button.secondary {
+  padding: 9px 4px; border: 0; background: transparent; color: #215b4e; font-weight: 600;
+}
+#tablet main { padding: clamp(12px, 3vh, 28px) 7%; }
+#tablet h1 { font: 500 clamp(22px, 3.7vw, 42px)/1.05 Georgia, serif; margin: 5px 0 12px; }
+#tablet p { margin: 8px 0 14px; line-height: 1.4; }
+#tablet label { display: block; font-weight: 650; margin-bottom: 5px; }
+#tablet input, #tablet select { box-sizing: border-box; width: 100%; padding: 9px; border: 1px solid #82988c; background: #fff; color: #123630; border-radius: 5px; font: inherit; }
+#tablet .primary { margin-top: 10px; border-radius: 5px; border: 0; color: white; background: #154e43; padding: 10px 16px; font-weight: 600; }
+#tablet .note, #tablet .details { color: #496258; font-size: 14px; }
+#tablet .error { color: #903b30; }
+#tablet .error:empty { display: none; }
+#tablet .details { border-left: 3px solid #78a393; padding-left: 12px; white-space: pre-line; }
+#tablet h1:focus { outline: none; }
+@media (max-width: 550px), (max-height: 540px) {
+  #tablet main { padding: 10px 5%; }
+  #tablet header { padding-block: 0; }
+  #tablet p { margin: 4px 0 8px; }
+}

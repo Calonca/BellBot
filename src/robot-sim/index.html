@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<link rel="icon" href="data:,">
 <title>BellBot Lobby Sim</title>
 <style>
 /* One full-screen WebGL lobby. Standalone: demo buttons + captions on top.
@@ -65,6 +66,7 @@ body {
 #caption b { color: var(--cyan); font-weight: 600; }
 .embed #ui, .embed #caption { display: none; }
 </style>
+<link rel="stylesheet" href="tablet.css">
 </head>
 <body>
 <div id="stage" aria-label="BellBot in a hotel lobby"></div>
@@ -77,8 +79,14 @@ body {
   <button data-demo="wayfinding" data-arg="breakfast">Wayfinding: breakfast</button>
   <button data-demo="fallback">Fallback</button>
 </div>
+<button id="open-tablet" hidden aria-haspopup="dialog">Open tablet <span aria-hidden="true">↗</span></button>
+<dialog id="tablet" aria-labelledby="tablet-heading">
+  <header><span>BELLBOT <span class="tablet-dot">/</span> GUEST SERVICES</span><button type="button" id="leave-tablet" aria-label="Return to lobby">Lobby ↗</button></header>
+  <main id="tablet-content"></main>
+</dialog>
 <div id="caption"><b>Drag</b> to orbit · <b>pinch / wheel</b> to zoom · pick a demo</div>
 <script src="vendor/three.min.js"></script>
+<script src="tablet.js"></script>
 <script src="robot-sim.js"></script>
 </body>
 </html>

@@ -10,8 +10,14 @@ struct HotelConciergeApp: App {
 
     var body: some Scene {
         WindowGroup {
-            GuestSessionView(bootstrapError: bootstrapError, engine: engine)
-                .task { if Self.testID == nil { _ = await OfflineDemoCheck.runIfRequested(engine: engine) } }
+            LobbyGuestExperience { GuestSessionView(bootstrapError: bootstrapError, engine: engine) }
+                .task {
+                    guard Self.testID == nil else { return }
+                    #if BELLBOT_TEST_GUEST
+                    if await SpecimenReplay.runIfRequested(engine: engine) { return }
+                    #endif
+                    _ = await OfflineDemoCheck.runIfRequested(engine: engine)
+                }
                 .sheet(isPresented: $showingModelTest) {
                     LocalModelTestView(selection: .local(.eightB), engine: engine, receiptID: Self.testID)
                 }
@@ -27,28 +33,58 @@ private struct GuestSessionView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var store: ReservationStore?
     @State private var error: String?
+    @State private var gateMode = GuestGateMode.enrolledGuest
+    @State private var demoDirectory: URL?
 
     var body: some View {
         Group {
             if let store {
-                ConciergeView(store: store, engine: engine, onLock: { self.store = nil })
+                ConciergeView(store: store, engine: engine, onLock: endSession)
                     .privacySensitive()
             } else if showingSetup {
                 ModelSelectionSetup(engine: engine) { showingSetup = false }
             } else {
                 VStack {
                     gate
-                    Button { showingSetup = true } label: {
-                        Text("Operator setup").frame(minHeight: 44)
+                    if gateMode == .enrolledGuest {
+                        #if BELLBOT_TEST_GUEST
+                        Button("Start test guest check-in") { gateMode = .testGuest }
+                            .buttonStyle(.bordered)
+                            .accessibilityIdentifier("startTestCheckIn")
+                        #endif
+                        Button { showingSetup = true } label: {
+                            Text("Operator setup").frame(minHeight: 44)
+                        }
+                        .accessibilityIdentifier("operatorSetup")
+                        .padding(.bottom)
                     }
-                    .padding(.bottom)
                 }
             }
         }
+        .environment(\.localGuestServicesOnly, gateMode != .enrolledGuest)
+        #if BELLBOT_TEST_GUEST
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if gateMode == .testGuest {
+                HStack {
+                    Text("Test guest mode").font(.headline)
+                        .accessibilityIdentifier("testGuestMode")
+                    Spacer()
+                    Button("End test session", action: endSession)
+                        .frame(minHeight: 44)
+                        .accessibilityIdentifier("endTestSession")
+                }
+                .padding(.horizontal)
+                .background(.bar)
+                .onAppear { UIApplication.shared.isIdleTimerDisabled = true }
+                .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
+            }
+        }
+        #endif
+        .onDisappear { endSession() }
         .onAppear { if let bootstrapError { error = bootstrapError } }
         .tint(colorScheme == .dark ? .accentColor : Color(red: 0.13, green: 0.37, blue: 0.31))
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background || (phase == .inactive && !WayfinderVoice.requestingMicrophonePermission) { store = nil }
+            if phase == .background || (phase == .inactive && store != nil && !WayfinderVoice.requestingMicrophonePermission) { endSession() }
             if phase == .background { showingSetup = false }
         }
         .alert("BellBot", isPresented: Binding(get: { error != nil },
@@ -57,33 +93,171 @@ private struct GuestSessionView: View {
         } message: { Text(error ?? "") }
     }
 
+    private func endSession() {
+        store = nil
+        gateMode = .enrolledGuest
+        if let demoDirectory {
+            try? FileManager.default.removeItem(at: demoDirectory)
+            self.demoDirectory = nil
+        }
+    }
+
     private var gate: some View {
-        DepthGateView { guest in
-            guard !showingSetup, scenePhase == .active, UIApplication.shared.applicationState == .active else { return }
+        let mode = gateMode
+        return DepthGateView(engine: engine, mode: mode, onStartSelfie: { gateMode = .selfieDemo },
+                             onCancelSelfie: endSession) { guest in
+            guard mode == gateMode, !showingSetup, scenePhase == .active,
+                  UIApplication.shared.applicationState == .active else { return }
             do {
-                let support = try FileManager.default.url(for: .applicationSupportDirectory,
-                    in: .userDomainMask, appropriateFor: nil, create: true)
-                let directory = support.appendingPathComponent("LocalGuestDemo", isDirectory: true)
-                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-                    attributes: [.protectionKey: FileProtectionType.complete])
-                var localDirectory = directory
-                var properties = URLResourceValues()
-                properties.isExcludedFromBackup = true
-                try localDirectory.setResourceValues(properties)
-                let reservation = try ReservationStore(fileURL: directory.appendingPathComponent("basel-stay.json"))
-                let stay = reservation.snapshot.stay
-                guard guest == .sample, guest.bookingReference == stay.confirmationCode,
-                      guest.guestName == stay.guestName else {
+                let booking = mode == .selfieDemo ? SelfieDemoStay.reservation
+                    : try AppGuestDirectory.load().lookup(reference: guest.bookingReference)
+                guard let booking, booking.binding == guest else {
                     error = "The checked-in guest does not match this reservation."
                     return
                 }
-                store = reservation
+                let directory = try reservationDirectory(for: mode)
+                // Preserve the original demo guest's saved ledger across upgrades.
+                let filename = guest == .sample ? "basel-stay.json" : booking.reference + ".json"
+                store = try ReservationStore(fileURL: directory.appendingPathComponent(filename), reservation: booking)
                 if UIAccessibility.isVoiceOverRunning {
-                    AccessibilityNotification.Announcement("Guest verified. The hotel concierge is open.").post()
+                    AccessibilityNotification.Announcement("The hotel concierge is open.").post()
                 }
             } catch {
                 self.error = "The local reservation could not be opened. Unlock the iPad and try again."
             }
         }
+        .id(mode)
+    }
+
+    private func reservationDirectory(for mode: GuestGateMode) throws -> URL {
+        if mode != .enrolledGuest {
+            let directory = demoDirectory ?? FileManager.default.temporaryDirectory
+                .appendingPathComponent("BellBot-demo-" + UUID().uuidString, isDirectory: true)
+            demoDirectory = directory
+            return directory
+        }
+        let support = try FileManager.default.url(for: .applicationSupportDirectory,
+            in: .userDomainMask, appropriateFor: nil, create: true)
+        var directory = support.appendingPathComponent("LocalGuestDemo", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+            attributes: [.protectionKey: FileProtectionType.complete])
+        var properties = URLResourceValues()
+        properties.isExcludedFromBackup = true
+        try directory.setResourceValues(properties)
+        return directory
     }
 }
+
+#if BELLBOT_TEST_GUEST
+import ImageIO
+
+@MainActor
+private enum SpecimenReplay {
+    private struct Request: Decodable {
+        let id: UUID
+        let reference: String
+        let alternateReference: String?
+    }
+
+    private struct ResultRow: Encodable {
+        let role: String
+        var status = "booking_not_found"
+        var nameMatches: Bool?
+        var endingMatches: Bool?
+        var reservationMatches: Bool?
+        var eligible: Bool?
+        var verdict: String?
+        var issues: [String]?
+        var gpuLayers: Int?
+        var elapsedSeconds: Double?
+        var prefilledTokens: Int?
+        var outputTokens: Int?
+    }
+
+    private struct Receipt: Encodable {
+        let id: UUID
+        let source = "staged_png"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        var status = "reading_image"
+        var assessments = [ResultRow]()
+    }
+
+    private static var running = false
+
+    static func runIfRequested(engine: ApertusEngine) async -> Bool {
+        guard !running else { return true }
+        let directory = URL.documentsDirectory
+        let input = directory.appendingPathComponent("bellbot-specimen-test.json")
+        guard let data = try? Data(contentsOf: input),
+              let request = try? JSONDecoder().decode(Request.self, from: data) else { return false }
+        let base = "bellbot-specimen-" + request.id.uuidString
+        let claim = directory.appendingPathComponent(base + ".running")
+        let output = directory.appendingPathComponent(base + ".json")
+        let files = FileManager.default
+        guard (try? files.moveItem(at: input, to: claim)) != nil else { return false }
+        running = true
+        defer {
+            running = false
+            try? files.removeItem(at: claim)
+        }
+        var receipt = Receipt(id: request.id)
+        func save() throws {
+            try JSONEncoder().encode(receipt).write(to: output, options: [.atomic, .completeFileProtection])
+        }
+        do {
+            try save()
+            let imageURL = directory.appendingPathComponent("bellbot-specimen-test.png")
+            let record = try await Task.detached(priority: .userInitiated) {
+                guard let source = CGImageSourceCreateWithURL(imageURL as CFURL, nil),
+                      let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                return try SpecimenPassportOCR.read(image)
+            }.value
+            let passport = DemoPassport(mrz: record)
+            receipt.status = "loading_directory"
+            let bookings = try AppGuestDirectory.load()
+            var references = [("requested", request.reference)]
+            if let alternate = request.alternateReference { references.append(("alternate", alternate)) }
+            receipt.status = "assessing"
+            try save()
+            for (role, reference) in references {
+                receipt.assessments.append(try await assess(role: role, passport: passport,
+                    booking: bookings.lookup(reference: reference), engine: engine))
+                try save()
+            }
+            receipt.status = "completed"
+        } catch {
+            receipt.status = Task.isCancelled ? "cancelled" : receipt.status + "_failed"
+        }
+        try? save()
+        return true
+    }
+
+    private static func assess(role: String, passport: DemoPassport, booking: GuestReservation?,
+                               engine: ApertusEngine) async throws -> ResultRow {
+        var row = ResultRow(role: role)
+        guard let booking else { return row }
+        row.nameMatches = booking.guestName.caseInsensitiveCompare(passport.guestName) == .orderedSame
+        row.endingMatches = booking.documentEnding == passport.documentEnding
+        row.reservationMatches = booking.matches(passport)
+        let session = PassportAssessmentSession()
+        defer { session.reset() }
+        session.read(passport, reservation: booking, engine: engine)
+        while case .reading = session.state { try await Task.sleep(for: .milliseconds(200)) }
+        row.eligible = session.confirmableBinding(for: passport) != nil
+        if case let .assessed(_, assessment) = session.state {
+            row.status = "assessed"
+            row.verdict = assessment.verdict.rawValue
+            row.issues = assessment.issues.map(\.rawValue)
+        } else {
+            row.status = "assessment_failed"
+        }
+        row.gpuLayers = session.metrics?.gpuLayers
+        row.elapsedSeconds = session.metrics?.elapsedSeconds
+        row.prefilledTokens = session.metrics?.prefilledTokens
+        row.outputTokens = session.metrics?.outputTokens
+        return row
+    }
+}
+#endif

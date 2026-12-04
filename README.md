@@ -1,6 +1,17 @@
 # BellBot iPad concierge
 
-A native hotel demo for a physical TrueDepth iPad. On first check-in the guest presents a fictional passport, confirms the matched stay and enrolls their face. A separate TrueDepth scan unlocks the concierge. BellBot runs local Apertus v1.5 8B when its tested weights are installed, or bundled Apertus Mini v1.1 1.5B otherwise. After verification, the guest can select CSCS-hosted Apertus v1.5 via Keera. The app confirms and saves sample booking changes and car reservations in local storage.
+BellBot opens in a 3D hotel lobby. Tap the robot’s tablet to check in. The iPad verifies a hotel-signed demo ID, compares the live guest with its portrait, and uses TrueDepth to open the same stay on return visits. Guests can then request directions, change checkout or book a car.
+
+## Rehearse arrival in a browser
+
+From the repository root, start a local server.
+
+```sh
+cd src/robot-sim
+python3 -m http.server 8765 --bind 127.0.0.1
+```
+
+Open [the local lobby](http://127.0.0.1:8765/), tap the robot’s tablet or **Open tablet**, then enter `ML-2048` for Alex Morgan or `ML-3176` for Noa Keller. Choose the matching specimen to review and confirm the stay. Choose Sam River to see how a mismatch is handled. This fixture-only rehearsal uses a local directory and a scripted comparison. Camera capture, OCR, model inference and depth scans run in the iPad app.
 
 ## Try the local concierge on a Mac
 
@@ -23,7 +34,7 @@ For interactive chat, run `scripts/demo-local.sh`. Try “Directions to Basel SB
 
 ## Challenge context
 
-The [BellBot challenge brief](https://github.com/Calonca/BellBot/blob/main/challenge_description.md) calls for a standalone guest identity prototype, measured false accepts and rejects, and a contribution from Apertus v1.5 8B or 70B to identity verification. This iPad experiment uses its selected language model after authentication. A challenge submission still needs v1.5 in the identity workflow and a measured, consent-based evaluation of the matcher. Physical temi integration is outside the challenge scope.
+The [BellBot challenge brief](https://github.com/Calonca/BellBot/blob/main/challenge_description.md) calls for a standalone guest identity prototype, measured false accepts and rejects, and a contribution from Apertus v1.5 8B or 70B to identity verification. BellBot uses v1.5 8B during passport check-in on the iPad. The face matcher still needs a measured, consent-based evaluation. Physical temi integration is outside the challenge scope.
 
 ## Run on an iPad
 
@@ -37,28 +48,32 @@ scripts/install-ipad.sh
 
 The Mac downloads checksum-pinned llama.cpp, Apertus Mini, whisper.cpp and English Whisper weights when needed. The installer embeds them, signs the app and launches a hardware check with cloud connections disabled. The iPad needs no model downloads or API keys for the demo. Set `IPAD_UDID` or `DEVELOPMENT_TEAM` to select a different device or team. Open BellBot from the Home Screen for a regular launch.
 
-1. On **Guest check-in**, select **Guest with a booking** and tap **Read demo passport**. The mock reader finds Alex Morgan’s booking, ML-2048. Tap **Confirm and continue**. Choose **Guest without a booking** to test a mismatch and retry. Both documents are built-in fictional examples. This step works offline.
-2. Tap **Agree and enroll** and allow camera access. Center your face in the live preview, turn slightly to either side, then face the camera again. The outline follows your face and the counter fills as TrueDepth captures 12 samples. The device-only Keychain holds the face template and a link to the sample stay.
-3. Tap **Verify guest** and complete a separate scan. Later visits go straight to verification. If you enrolled with an earlier build, the app asks you to present the demo passport once and match the previously enrolled face before it links the stay.
-4. After verification, BellBot opens the chat. Tap **Talk to BellBot**, say “Directions to Basel SBB,” and tap **Finish recording**. Review the transcript, tap **Send**, then **View directions**. The 3D concierge reacts while listening and speaking. Tap **Type** for a written request, **Read aloud** to hear a reply, or **Conversation history** to revisit earlier messages. The offline guide includes a schematic of central Basel, nearby places and estimated walks from the hotel. For a spoken chat reply, try “How do you say thank you in German?”
+For the selfie demo, tap **Take a selfie** at guest arrival. Review your picture and tap **Use selfie**. BellBot generates a **NO REAL ID · SPECIMEN** card for Mira Rhein on the iPad. Tap **Use this demo ID** to have local Apertus assess its generated fields, then **Continue to face check** and follow the TrueDepth head turn. A match opens a disposable Basel stay. Ending the session discards the demo reservation. The selfie and card stay in memory. The card follows the [event generator’s specimen format](https://github.com/Calonca/BellBot/blob/feat/guest-arrival/Tests/HelblingScanner/alex-morgan.png).
+
+For a booking-backed check-in, use the booking reference field. Before the first check-in, install local Apertus v1.5 8B through **Operator setup**, provision the hotel’s public key and issue a signed portrait for a consenting guest. [Issuer setup and two-person iPad test](tools/hotel-id/README.md)
+
+1. Enter `ML-2048` or `ML-3176`. For a signed mock ID, present the file for that booking. For a printed photo specimen, tap **Open camera** and hold each side up to the front camera. For a passport, capture the photo page and facing page. BellBot reads the fields and crops the printed portrait on the iPad. Local Apertus compares the name and document ending with the booking. A staged signed credential supplies the hotel’s reference portrait automatically, or the app prompts for it. Review the stay and tap **Confirm and continue**.
+2. Tap **Agree and enroll**. Center your face, turn slightly, then face the camera again. BellBot compares the signed portrait with the live face in the frame that supplied the twelfth depth sample. A match saves a stay-specific template in the device-only Keychain and opens the concierge.
+3. On return, enter the same booking and tap **Verify guest**. BellBot checks the current signed enrollment and a fresh TrueDepth scan. Older enrollments created from unsigned specimen cards require a new signed check-in.
+4. After verification, tap **Talk to BellBot**, say “Directions to Basel SBB” and tap **Finish recording**. Edit the transcript if needed, tap **Send**, then **View directions**. You can also tap either suggestion bubble for station directions or nearby cafés. **Type a message** opens the keyboard and **History** shows the conversation. Tap the speaker on a reply to hear it again.
 5. Say or type “Book a car to EuroAirport Basel.” Tap **Review ride**, choose a pickup time, review the fare and tap **Confirm change**. Under **Guest services**, you can check the saved ride or change checkout. Ride confirmations are stored on this iPad.
-6. **End session** or backgrounding the app locks the concierge. To return to first-time check-in, use **Clear demo enrollment** at the locked gate and authenticate as the iPad owner.
+6. **End session** or backgrounding the app locks the concierge. Use **Check in another guest** at the gate to start a different arrival. **Clear demo enrollment** requires device-owner authentication and removes the selected guest’s template.
 
 During an installer launch, BellBot also synthesizes and transcribes a sample locally, runs the bundled chat model, checks the Basel guide and confirms a checkout and car in a disposable reservation. That hardware receipt is independent of guest identity. A separate receipt becomes available to the installer when the enrolled guest verifies and the checks pass.
 
-![BellBot’s 3D robot concierge and voice controls on the Basel iPad demo](docs/bellbot-ipad.jpg)
+![BellBot’s guest screen with the microphone and Basel suggestions on an iPad](docs/bellbot-ipad.jpg)
 
-The stage currently uses the demo robot. To supply the team’s artwork, add `BellBotCharacter.scn` or `BellBotCharacter.usdz` to `Sources/Concierge/`. The stage centers and scales the asset. Use Y up and face +Z. Optional clip names are `ready`, `listening`, `thinking` and `speaking`. Reduce Motion keeps the pose still.
+The SwiftUI guest screen adapts the team’s live face. Its ears light up during recording, its eyes shift while processing a request, and its mouth moves during playback. Reduce Motion keeps each expression still. [Live face reference](src/pitch/index.html) · [Expression artwork](src/robot-model/faces)
 
-The sample stay, prices and rides are fictional. The mock passport reader compares three fixture fields. Anyone holding the iPad at first enrollment can select the matching card and enroll their own face. Later verification compares the live guest with that enrollment. Establishing the passport holder’s identity at check-in would require an independent check of the document and its holder.
+The hotel, bookings and cards are fictional. The Mac issuer signs a portrait and reservation details for 24 hours. An iPad owner approves the public key. On-device signature, booking, portrait and depth checks govern access to the demo stay.
 
-The event also supplies a browser-based specimen ID generator. Scan the event QR code on a phone to open a generator session. BellBot currently uses its bundled sample cards. [HackApertus mock ID generator](https://mock-id-generator.azurewebsites.net/app/)
+Neon is an operator tool for seeding the two fictional bookings and exporting the snapshot before building the app. Guest check-in reads the bundled JSON offline. No guest scans, booking lookups, assessments or biometric data are sent to Neon. [Directory snapshot](src/robot-sim/GuestDirectory.json) · [Operator seed and export instructions](tools/guest-directory/README.md)
 
 The matcher uses ARKit face geometry, depth frames and a guided head turn. Its thresholds need calibration and its acceptance and rejection rates have not been established. Use consenting participants and demo reservations. Bookings and rides are recorded only in the local demo store. The sample guest’s reservation file survives enrollment reset.
 
 ## Choose an inference model
 
-The model switch starts on local **Apertus v1.5 8B** when its verified weights are installed and on bundled **Apertus Mini 1.5B** otherwise. Keera choices include Apertus v1.5 8B and 70B, each in standard and Thinking versions. **Send to Keera** shares the current message with the gateway. Voice starts locally and has its own settings under **Voice options**. [Optional speech service](src/speech/README.md) · [BellBot decision map](https://github.com/Calonca/BellBot/issues/1)
+The model switch starts on local **Apertus v1.5 8B** when its verified weights are installed and on bundled **Apertus Mini 1.5B** otherwise. Keera choices include Apertus v1.5 8B and 70B, each in standard and Thinking versions. **Send to Keera** shares the current message with the gateway. Voice starts locally. Open the **Guest services** menu (•••) for speech settings. [Optional speech service](src/speech/README.md) · [BellBot decision map](https://github.com/Calonca/BellBot/issues/1)
 
 Open **Operator setup → Choose a model to test** before guest verification, or **Test selected model** from the guest’s model menu. Choose a model and run the fixed Basel question to see its reply and elapsed time. **Refresh Keera models** loads the catalog for the saved API key. **Send test prompt to Keera** runs a hosted test. To install local 8B, import the 5.06 GB Q4_K_M GGUF through Operator setup. BellBot checks the SHA-256 before making the model available. [Pinned 8B weights](https://huggingface.co/Colby/apertus-v1.5-8b-text-Q4_K_M-GGUF/tree/248ec68a63e219e3f061e4c946fc8a20d63b9975)
 
@@ -67,6 +82,14 @@ To compare on-device text-to-speech models, open the guest’s model menu and ch
 If the 8B test app already has the model on a paired development iPad, install both apps under the same development team. With `tidevice==0.12.11` in a Python environment, run `python scripts/copy-ipad-8b.py "$IPAD_UDID" "$DEVELOPMENT_TEAM"`. The helper streams the existing weights over USB and verifies BellBot’s copy before publishing it.
 
 To configure the API key, tap **Operator setup** on the welcome screen. The iPad owner authorizes key changes. The key is kept in the device-only Keychain. For USB setup, run `scripts/install-ipad.sh --configure-keera` and enter the key at the private prompt after signing and installation. The installer’s automatic check always exercises local Mini.
+
+## Monitor passport check-in
+
+In a test build, open **Assessment diagnostics** on the passport result screen for the device’s GPU layer count, prompt and output token counts, load time, generation speed and total assessment time. For a live trace, select the paired iPad in macOS Console and filter by category `PassportAssessment`. Each attempt has its own identifier. Logs contain stage transitions, timings and outcomes. Guest names, document fields, prompts and generated questions stay out of the trace.
+
+For a hands-on check, run `scripts/test-ipad-checkin.sh --manual` with a paired iPad and the local 8B weights installed in BellBot. The script builds BellBot with the `BELLBOT_TEST_GUEST` compilation flag, installs it and opens it for you. Open the guest tablet, tap **Start test guest check-in**, enter `ML-2048`, then use **Read test specimen** with the matching fixture. Confirm the booking and tap **Skip face verification** to enter a disposable guest stay. **End test session** returns to the welcome screen. Ordinary builds keep the TrueDepth step.
+
+For the automated check on the same iPad, run `scripts/test-ipad-checkin.sh`. The UI test is configured to exercise lobby entry, matching and mismatched test specimens, model diagnostics, the confirmation gate and the disposable guest session. It uses injected specimens and skips the physical camera and face scans. Each run saves an Xcode result bundle with the two inference reports under `.build-ipad/check-in/`.
 
 ## Run local checks
 
@@ -79,7 +102,7 @@ scripts/test-keera.sh
 scripts/test-wayfinder.sh --local
 scripts/prepare-speech.sh
 scripts/test-offline-speech.sh
-swiftc Sources/Concierge/DepthTemplate.swift Sources/Concierge/GuestEnrollmentStore.swift Sources/HotelCore/DemoPassportCheckIn.swift Tests/DepthChecks/GuestEnrollmentChecks.swift -o .build/guest-enrollment-checks
+swiftc Sources/HotelCore/PassportMRZ.swift Sources/Concierge/DepthTemplate.swift Sources/Concierge/GuestEnrollmentStore.swift Sources/HotelCore/DemoPassportCheckIn.swift Tests/DepthChecks/GuestEnrollmentChecks.swift -o .build/guest-enrollment-checks
 .build/guest-enrollment-checks
 ```
 

@@ -1,5 +1,6 @@
 import ARKit
 import CoreImage
+import ImageIO
 import SwiftUI
 import UIKit
 
@@ -13,6 +14,23 @@ final class ScanPreviewFeed {
 
     func clear() {
         view?.clear()
+    }
+
+    // Map the same AR anchor back to the unrotated RGB buffer used by Vision.
+    func projection(frame: ARFrame, face: ARFaceAnchor) -> (orientation: CGImagePropertyOrientation, center: CGPoint)? {
+        guard let view, let interface = view.window?.windowScene?.interfaceOrientation,
+              interface != .unknown, view.bounds.width > 0, view.bounds.height > 0 else { return nil }
+        let size = view.bounds.size
+        let display = frame.displayTransform(for: interface, viewportSize: size)
+        let point = face.transform.columns.3
+        let screen = frame.camera.projectPoint(SIMD3(point.x, point.y, point.z), orientation: interface, viewportSize: size)
+        let center = CGPoint(x: screen.x / size.width, y: screen.y / size.height).applying(display.inverted())
+        let mirrored = display.a * display.d - display.b * display.c < 0
+        let x = mirrored ? -display.a : display.a
+        let orientation: CGImagePropertyOrientation
+        if abs(x) > abs(display.b) { orientation = x > 0 ? .up : .down }
+        else { orientation = display.b > 0 ? .right : .left }
+        return (orientation, center)
     }
 }
 

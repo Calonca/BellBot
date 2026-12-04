@@ -59,6 +59,7 @@ import Foundation
             print("\(followUp) -> \(french)")
             for (input, target) in [
                 ("Show me Kunstmuseum Basel on the map", WayfinderAction.map("Kunstmuseum Basel")), ("Find nearby cafés", .nearby("cafés")),
+                ("Find a nearby café", .nearby("café")), ("Directions to Basel SBB", .navigate("Basel SBB")),
                 ("Walking directions to Basel SBB", .navigate("Basel SBB")), ("Book a taxi to EuroAirport Basel", .ride("EuroAirport Basel")),
                 ("Could you show me a map of Basel SBB?", .map("Basel SBB")),
                 ("Show my hotel reservation", .stay)

@@ -1,0 +1,10 @@
+#!/bin/bash
+# Read the original event-generator image with the same Vision code as BellBot.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+build=".build-passport-ocr/helbling"
+mkdir -p "$build"
+xcrun --sdk macosx swiftc -module-cache-path "$build/modules" \
+  Sources/HotelCore/{CheckInAssessment,DemoPassportCheckIn,GuestDirectory,HelblingSpecimen,PassportMRZ}.swift \
+  Sources/Concierge/PassportDocumentScanner.swift Tests/HelblingScanner/main.swift -o "$build/check"
+"$build/check" Tests/HelblingScanner/alex-morgan.png

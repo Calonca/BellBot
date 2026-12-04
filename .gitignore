@@ -35,3 +35,8 @@ Models/*.part
 Vendor/
 xcuserdata/
 *.xcuserstate
+
+# Local demo credentials and issuer keys
+*.bellbotid
+*.bellbotkey
+issuer.private
