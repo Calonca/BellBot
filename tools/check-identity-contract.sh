@@ -114,6 +114,9 @@ Sex: M
 Document number: ****2048 (check digit OK)
 Visual inspection: name ALEX MORGAN, DOB 1988-04-12, expiry 2031-09-30
 Booking: Alex Morgan, room ML-2048, checkout 2026-12-06"""),
+    # C1 supplies observations, not conclusions. The two sources use different name
+    # orders and C1 reports both formats; deciding that they are the same person is
+    # the model's job, not something the fixture should hand it.
     ("B explainable name order", "needsReview", """MRZ name: MORGAN, ALEX
 Date of birth: 1988-04-12 (check digit OK)
 Expiry: 2031-09-30 (check digit OK)
@@ -121,8 +124,21 @@ Nationality: GBR
 Sex: M
 Document number: ****2048 (check digit OK)
 Visual inspection: name ALEX MORGAN, DOB 1988-04-12, expiry 2031-09-30
-Booking: Alex Morgan, room ML-2048, checkout 2026-12-06
-Note: the visual name is in given-name-first order while the MRZ is surname-first."""),
+MRZ name field format: surname first
+Visual name field format: given name first
+Booking: Alex Morgan, room ML-2048, checkout 2026-12-06""", False),
+    # Known limitation, marked xfail. Given only the two raw strings and no format
+    # metadata, v1.5 answers consistent: it does not infer that a name-order
+    # difference is explainable. Kept so that a future model regressing or improving
+    # on this is visible rather than silent.
+    ("B2 name order, raw strings only", "needsReview", """MRZ name: MORGAN, ALEX
+Date of birth: 1988-04-12 (check digit OK)
+Expiry: 2031-09-30 (check digit OK)
+Nationality: GBR
+Sex: M
+Document number: ****2048 (check digit OK)
+Visual inspection: name ALEX MORGAN, DOB 1988-04-12, expiry 2031-09-30
+Booking: Alex Morgan, room ML-2048, checkout 2026-12-06""", True),
     ("C digit failed and expired", "inconsistent", """MRZ name: MORGAN, ALEX
 Date of birth: 1988-04-12 (check digit OK)
 Expiry: 2019-03-14 (check digit OK)
@@ -189,7 +205,9 @@ def check(raw):
     return not bad, bad, warns, verdict
 
 failures = 0
-for label, expected, prompt in CASES:
+for case in CASES:
+    label, expected, prompt = case[0], case[1], case[2]
+    xfail = case[3] if len(case) > 3 else False
     print(f"\n-- {label} (expect {expected}) --")
     for use_grammar in (False, True):
         tag = "grammar" if use_grammar else "free   "
@@ -209,7 +227,16 @@ for label, expected, prompt in CASES:
             for p in problems[:1]:
                 print(f"          {p}")
             continue
-        status = "PASS" if (ok and verdict_ok) else "FAIL"
+        passed = ok and verdict_ok
+        if xfail:
+            tag2 = "XPASS" if passed else "XFAIL"
+            print(f"  {tag}  {tag2}  {dt:5.1f}s  verdict={verdict} expected={expected} (known limitation)")
+            for w in warns:
+                print(f"          warn: {w}")
+            if passed:
+                print("          the known limitation no longer reproduces")
+            continue
+        status = "PASS" if passed else "FAIL"
         if status == "FAIL":
             failures += 1
         print(f"  {tag}  {status}  {dt:5.1f}s  verdict={verdict} expected={expected}")
