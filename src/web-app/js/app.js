@@ -864,11 +864,15 @@
           if (current !== seenRef) { seenRef = current; seenAt = Date.now(); }
           if (current && guests.some((g) => g.reference === current)) seenAt = Date.now();
           const currentGone = () => !current || (Date.now() - seenAt > 8000 && !chatBusy());
-          for (const g of guests) {
-            if (S.screen === 'gate' || S.recognize.invite) break;
-            if (g.reference === current || recent.filter((l) => l.refs.has(g.reference)).length < HITS) continue;
-            if (current && !currentGone()) continue;
-            if (await onRecognized(g)) { looks.length = 0; break; }
+          // Known guests seen steadily (2 of the last 5 looks) who are not the current guest.
+          const ready = S.screen === 'gate' || S.recognize.invite ? [] : guests.filter((g) => g.reference !== current &&
+            recent.filter((l) => l.refs.has(g.reference)).length >= HITS);
+          if (current && !currentGone()) {
+            // Someone joins the guest who is talking: greet them in the same chat, once per session.
+            for (const g of ready) if (!S.recognize.greeted[g.reference]) onJoined(g);
+          } else if (ready.length) {
+            // Two or more at once: one session (the first guest's), greeted together.
+            if (await onRecognized(ready[0], ready.slice(1))) looks.length = 0;
           }
           if (S.screen !== 'gate' && unknown && recent.filter((l) => l.unknown > 0).length >= HITS && !guests.length) {
             if (!current && Date.now() > S.recognize.quietUntil) {
@@ -901,13 +905,27 @@
       else syncRecognize();
     }
   }
-  async function onRecognized(r) {
+  const firstName = (g) => String(g.guestName || '').split(' ')[0] || 'there';
+  function onJoined(g) {
+    S.recognize.greeted[g.reference] = Date.now();
+    const c = S.chat;
+    if (!c) return;
+    const text = g.checkedIn
+      ? `Oh, ${firstName(g)}! I see you’ve also joined. How was your stay?`
+      : `Oh, ${firstName(g)}! I see you’ve also joined. Welcome!`;
+    c.lines.push(line(false, text));
+    render();
+    if (c.voice.state === 'idle' && !c.working && !c.audio) play(text); // never talks over the guest or a reply
+  }
+  async function onRecognized(r, others = []) {
     const last = S.recognize.greeted[r.reference] || 0;
     if (Date.now() - last < 10000) return false;
-    S.recognize.greeted[r.reference] = Date.now();
-    const first = String(r.guestName || '').split(' ')[0] || 'there';
-    const greeting = r.checkedIn
-      ? { text: `Hi ${first}!` }
+    S.recognize.greeted[r.reference] = Date.now(); // a failed open is retried after 10 s, not every look
+    const first = firstName(r);
+    const names = [first, ...others.map(firstName)];
+    const together = names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}` : first;
+    const greeting = r.checkedIn || others.length
+      ? { text: `Hi ${together}!` }
       : { text: `Welcome, ${r.guestName}, shall we check you in?`, action: { kind: 'checkin', value: r.reference } };
     try {
       if (S.session) {
@@ -916,6 +934,8 @@
       }
       S.recognize.greeting = greeting;
       await call('face.openRecognized', { reference: r.reference });
+      // after clearGuestUI: everyone greeted here is not greeted again as "also joined"
+      for (const g of [r, ...others]) S.recognize.greeted[g.reference] = Date.now();
       return true;
     } catch (e) { S.recognize.greeting = null; return false; }
   }
