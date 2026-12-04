@@ -80,7 +80,7 @@ page at another process, which needs that origin in the CSP.
 - `bellbotNative.call(method, args)` → Promise; `bellbotNative.on(event, fn)`.
 - Guest verification attempts (three strikes, sticky `noMatch`, exactly-once) are declared in
   [BRIDGE.md](BRIDGE.md#guest-verification-attempts); `js/attempts.js` holds the rules, the dev backend only stores them.
-  Tests: `node --test src/web-app/js/attempts.test.mjs`.
+  The rules are exercised live by `tools/e2e.sh` at the repository root; there are no unit tests.
 
 ## Native vs web
 

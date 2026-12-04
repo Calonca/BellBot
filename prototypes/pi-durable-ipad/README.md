@@ -16,22 +16,15 @@ something compiles.
 | `.../ConciergeTools.swift` | The six proposal tools (`map`/`navigate`/`nearby`/`ride`/`stay`/`clarify`), `replay: .safe`, structured `{kind, value}`, `terminate` so a routing turn is one model request. Plus `ConciergePrompt.router`, verbatim from `dev_server.py`. |
 | `.../ConciergeDecode.swift` | The strict decode: native tool call first, the prompt's JSON form second, one shared `tool_action` validation, `SELECTION_ERROR` verbatim. |
 | `.../LocalModelServer.swift` | The OpenAI-compatible loopback server from the probe, adapted: it hands the responder the user text, the system prompt, and the request's tools. |
-| `Tests/ConciergeHarnessTests/` | Four tests with pi-durable's faux provider. |
 | `vendor/PiDurableKit/` | PiDurableKit at `4e1120bb` with the pi-durable **1.8.0** bundle and the two Swift changes the port forces. Versions and hashes in `vendor/PiDurableKit/VERSIONS`; the change list in `SWIFT-PORT.md`. |
 | `vendor/patches/pi-durable-kit-1.8.0.patch` | The whole diff against pristine 4e1120bb, including the JS port and the verification script. |
 
 ## Run it on a Mac
 
-```sh
-cd prototypes/pi-durable-ipad
-swift test                     # ConciergeHarnessTests: 4 tests, faux provider, SQLite in a temp dir
-```
-
-On the iPad, which is the run that matters (JavaScriptCore without JIT):
-
-1. Open `prototypes/pi-durable-ipad/Package.swift` in Xcode.
-2. Pick the `ConciergeHarnessTests` scheme and the paired iPad as destination.
-3. Run the tests.
+There are no Swift tests any more: the four `ConciergeHarnessTests` were deleted at hackathon pace,
+and the live check is `tools/e2e.sh` at the repository root (it exercises the same six tools, the
+same strict decode and the same SQLite exactly-once through the TypeScript server). Only a Mac can
+compile this package; there is no `swift test` target left to run.
 
 For the app itself, the next step is not in this branch: create the harness at launch with
 `ConciergeHarness.open(databaseURL:localModelURL:)`, start `LocalModelServer` on the port passed there, and answer
@@ -48,7 +41,7 @@ pnpm install                 # pnpm 12: .npmrc's dangerously-allow-all-builds is
                              # allowBuilds (core-js, esbuild, protobufjs) is what approves the three build scripts
 pnpm exec tsc --noEmit -p .  # clean
 node build.mjs               # writes ../Sources/PiDurableKit/Resources/pi-durable.js (3.40 MB) + docs/notices
-node --test test/*.test.ts port/*.test.ts   # 5/5
+# the two port tests and the two upstream tests are deleted; tools/e2e.sh is the live check
 node verify/route-surface.mjs               # 4/4, against the genuine 1.8.0 in Node
 ```
 
@@ -63,7 +56,7 @@ Run in a clean extraction of 4e1120bb with the patch applied, then in this copy:
 patch -p1 ...................... clean (25 files)
 tsc --noEmit -p . .............. clean
 node build.mjs ................. 3.40 MB bundle, pi-durable 1.8.0, 25 notices
-node --test test port/*.test.ts  5/5 pass (3 upstream + 2 commit-bridge)
+(the vendored JS tests were deleted with this change; `pnpm test` at the repository root is the check)
 node verify/route-surface.mjs ... 4/4 pass
   native tool call ............. {"kind":"map","value":"Basel SBB"}
   json form fallback ........... {"kind":"navigate","value":"Marktplatz"} (1 conversation)
@@ -79,8 +72,8 @@ file to prove the conversation is reused.
 
 **Nothing Swift here has been compiled.** This machine has no `xcodebuild`, `swift` or `swiftc`. The Swift is written
 against PiDurableKit 4e1120bb's public API as read from source and the 1.8.0 type declarations; a binding-level mistake
-(generic inference, actor isolation, an overload) would only show up in `swift test`. Treat the first Mac build as the
-real compile, not a formality.
+(generic inference, actor isolation, an overload) would only show up in a Mac build. With the test target deleted,
+`swift build` is all that is left to catch it. Treat the first Mac build as the real compile, not a formality.
 
 Also Mac/device-only: JavaScriptCore without JIT running the 3.40 MB 1.8 bundle on iOS 17; a real turn through
 `CustomProvider` → `LocalModelServer` → the in-process llama.cpp engine; and a kill-mid-turn on the iPad, where

@@ -93,6 +93,6 @@ already handles a directory in `flushFile`.
 | The patch applies to pristine 4e1120bb | yes (`patch -p1`, clean) | — |
 | typecheck, 3.40 MB bundle, 5/5 tests | yes | — |
 | the route surface: native call, JSON fallback, SELECTION_ERROR, one conversation per reference across reopen | yes, Node + genuine 1.8.0 (`JS/verify/route-surface.mjs`, 4/4) | — |
-| `ConciergeHarness`, `ConciergeTools`, `ConciergeDecode`, tests compile | no (no Swift toolchain) | `swift test` |
+| `ConciergeHarness`, `ConciergeTools`, `ConciergeDecode` compile | no (no Swift toolchain) | `swift build` (the test target is deleted) |
 | JavaScriptCore (no JIT) runs the 1.8 bundle on iOS 17 | no | iPad run |
 | `CustomProvider` → `LocalModelServer` → `Harness` turn on device | no | iPad run |

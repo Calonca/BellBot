@@ -15,7 +15,7 @@ the Swift changed too (see `../../SWIFT-PORT.md`), so the commit bridge carries 
   `dangerously-allow-all-builds=true`, but pnpm 12.18 ignores that key — `pnpm approve-builds --all` wrote the
   workspace setting that actually works. `pnpm install` now exits 0 on a clean clone.
 - `pnpm-lock.yaml` is the pinned one; `package-lock.json` is stale and removed from this copy.
-- typecheck: clean. `node build.mjs`: 3.40 MB bundle + worker + notices. `node --test test/*.test.ts port/*.test.ts`: 5/5.
+- typecheck: clean. `node build.mjs`: 3.40 MB bundle + worker + notices. (The port tests this line used to report were deleted at hackathon pace; `tools/e2e.sh` at the repository root is the live check.)
 - `port/commit-shim.test.ts`: 2/2, drives a real 1.8.0 Session through the batch-at-once commit bridge.
 - `verify/route-surface.mjs`: 4/4, the concierge route surface (tools, decode, reopen) against a real 1.8.0 Harness.
 

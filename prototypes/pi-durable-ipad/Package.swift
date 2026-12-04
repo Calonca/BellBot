@@ -13,7 +13,8 @@ let package = Package(
         .package(path: "vendor/PiDurableKit"),
     ],
     targets: [
+        // No test target: the four ConciergeHarnessTests were deleted at hackathon pace. The live
+        // check is tools/e2e.sh at the repository root.
         .target(name: "ConciergeHarness", dependencies: [.product(name: "PiDurableKit", package: "PiDurableKit")]),
-        .testTarget(name: "ConciergeHarnessTests", dependencies: ["ConciergeHarness"]),
     ]
 )

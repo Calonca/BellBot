@@ -27,7 +27,6 @@ Then open <http://localhost:8790/> (`--port` to change it).
   (`twin.example.json` copied to the git-ignored `twin.local.json`); whisper does not, when this server
   is reached through the demo server (`src/server`) — see "Whisper" below. Without Kokoro: text only.
 - Chrome or Firefox; the lobby needs WebGL.
-- Tests: `python3 -m unittest discover src/web-twin` (standard library, no key needed).
 - Kokoro has no German voice: German lines are shown as text.
 
 ## Whisper

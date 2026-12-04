@@ -9,8 +9,9 @@ cd src/server && pnpm install && node src/index.ts     # http://127.0.0.1:8791
 ```
 
 ```bash
-node --test test/          # 50 tests, no network, no browser
+pnpm test                  # tools/e2e.sh: the live end-to-end check, no network, no key
 pnpm typecheck             # tsc --noEmit
+pnpm lint                  # tools/no-tests.sh: the rule that keeps unit tests out
 ```
 
 Node 26 runs `.ts` directly (type stripping), so there is no build step: the files are the program.
@@ -34,7 +35,23 @@ not a backend of this page.
 | `src/model/gateway.ts` | the OpenAI-compatible endpoint, as a pi-ai provider (`/api/dev/models`, `/api/dev/test`) |
 | `src/model/routes.ts` | the route table; `route`/`classify`/`answer` translate the wire into Harness turns |
 | `src/agent/orchestrator.ts` | the concierge **Harness**: `route`, `classify`, `answer`, and the strict decode |
-| `test/` | `node --test`; no browser, no network (the model endpoint is a stub in the test process) |
+
+## Checks are live
+
+The unit tests are gone — all of them, deliberately, at hackathon pace: only the live end-to-end
+check makes sense when the demo is what matters. `pnpm test` runs [`tools/e2e.sh`](../../tools/e2e.sh):
+it starts a stub OpenAI-compatible endpoint that speaks SSE (pi-ai streams; a plain JSON body is the
+trap that answers "Keera couldn’t answer right now."), starts this server on a free port against a
+throwaway SQLite store, and proves as facts: the page redirect and load, `piDurable: 1.8.0`, the
+three quality strikes counting 1-2-3 with `blocked` only on the third and the exact guest texts,
+`concierge.route` exactly-once under a replayed `requestId` (one model turn at the stub, not two),
+`/api/dev/answer` streaming with the guest-language rule in the system prompt, the strikes surviving
+a restart, and a sticky `noMatch` that `arrival.confirm` and `session.end` do not clear.
+The trade-off, named once: a silent regression in exactly-once or the sticky `noMatch` now shows up
+only if the e2e covers it — which is why those two are in it, and why anything else the old unit
+tests asserted is simply no longer checked. `tools/no-tests.sh` — run by `pnpm lint` and by the e2e
+itself — fails any `*.test.ts`, `*.test.mjs` or `test_*.py` that creeps back, with one line saying
+why.
 
 ## The cutover, in one paragraph
 
@@ -145,7 +162,7 @@ for them, exactly as `store.mjs` did.
 
 | this package | reference |
 |---|---|
-| durable state | `src/web-durable/store.mjs` (deleted; its 26 tests are `test/durable.test.ts`) |
+| durable state | `src/web-durable/store.mjs` (deleted) |
 | attempt rules | `src/web-app/BRIDGE.md`, "Guest verification attempts" |
 | routing tools and prompt | `ROUTER_INSTRUCTION` / `TOOLS` in `src/agent/orchestrator.ts`, mirroring `Sources/Concierge/WayfinderTools.swift` |
 | JSON-form fallback | the fallback PR #82 added, and its log line |
@@ -177,5 +194,5 @@ resumes it. `route` accepts a native tool call or the prompt's JSON form through
 and rejects anything else with `SelectionError`, whose message is the guest string and whose `detail`
 is the log line. Every turn logs
 `concierge.route: harness turn reference=… requestId=… model=…` — that line is how you tell a Harness
-turn from anything else. `pnpm typecheck` and `node --test` cover it on pi-ai's `fauxProvider` and
-on a stub OpenAI-compatible server: no model server needed.
+turn from anything else. `pnpm typecheck` covers the types; `tools/e2e.sh` covers the behaviour,
+live, on a stub OpenAI-compatible server: no model server needed.

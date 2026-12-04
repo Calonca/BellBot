@@ -10,7 +10,7 @@ Baseline error list at 1.8.0 before fixes: /data/tmp/bellbot-proto/errors-1.8.0.
   `build.mjs` reads `node_modules/quickjs-wasi/quickjs.wasm` by path.
 - `JS/.npmrc`: `dangerously-allow-all-builds=true` (pnpm refuses on ignored dependency build scripts).
 - `pnpm-lock.yaml` present; `package-lock.json` is stale (not regenerated).
-- typecheck: clean. `node build.mjs`: 3.40 MB bundle + worker. `node --test test/*.test.ts`: 3/3.
+- typecheck: clean. `node build.mjs`: 3.40 MB bundle + worker. (The three tests this line used to report were deleted at hackathon pace; `tools/e2e.sh` at the repository root is the live check.)
 - `port/commit-shim.test.ts`: 2/2, drives a real 1.8.0 Session through the new HostStorage.commit shape.
 
 ## Mechanical changes (38 of 43 errors)
