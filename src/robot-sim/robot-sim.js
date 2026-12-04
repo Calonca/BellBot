@@ -1,0 +1,1172 @@
+/* BellBot lobby sim: the robot drives through a hotel lobby and reacts with its face.
+   Plain script (no modules) so it also loads from file:// inside an app bundle.
+   Host API: window.bellbot (see the bottom of this file and INTEGRATION.md). */
+(() => {
+'use strict';
+const params = new URLSearchParams(location.search);
+const EMBED = params.get('embed') === '1' || window.bellbotEmbed === true;   // the app may set the flag instead
+const REDUCED = matchMedia('(prefers-reduced-motion: reduce)').matches;
+if (EMBED) document.documentElement.classList.add('embed');
+const V3 = THREE.Vector3;
+const FONT = '"Avenir Next", "Helvetica Neue", "Segoe UI", system-ui, sans-serif';
+
+/* ------------------------------------------------------------------ bridge */
+function emit(type, data) {
+  const msg = Object.assign({ type }, data || {});
+  const h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.bellbot;
+  if (h) { try { h.postMessage(msg); } catch (e) { /* host gone */ } }
+  else console.log('[bellbot]', JSON.stringify(msg));
+  window.dispatchEvent(new CustomEvent('bellbot', { detail: msg }));
+}
+
+/* ------------------------------------------------------------------ renderer */
+const stage = document.getElementById('stage');
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.1;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+stage.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0a1020);
+scene.fog = new THREE.Fog(0x0a1020, 14, 30);
+const camera = new THREE.PerspectiveCamera(40, 1, 0.05, 60);
+
+// small environment map for glossy highlights
+(() => {
+  const env = new THREE.Scene();
+  env.add(new THREE.Mesh(new THREE.SphereGeometry(10, 24, 12), new THREE.MeshBasicMaterial({ color: 0x1a2236, side: THREE.BackSide })));
+  const panel = (c, x, y, z, w, h) => {
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ color: c, side: THREE.DoubleSide }));
+    m.position.set(x, y, z); m.lookAt(0, 0, 0); env.add(m);
+  };
+  panel(0xffd2a0, 3, 6, 3, 4, 2); panel(0xfff0e0, -4, 4, 4, 3, 3); panel(0x4060a0, -7, 1, -2, 4, 5); panel(0x806050, 0, -6, 0, 12, 12);
+  const pm = new THREE.PMREMGenerator(renderer);
+  scene.environment = pm.fromScene(env, 0.04).texture;
+  pm.dispose();
+})();
+
+/* ------------------------------------------------------------------ helpers */
+function canvasTex(w, h, draw, repeat) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  draw(c.getContext('2d'), w, h);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 4;
+  if (repeat) { t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(repeat[0], repeat[1]); }
+  return t;
+}
+function roundedRectShape(w, h, r) {
+  const s = new THREE.Shape(), x = -w / 2, y = -h / 2;
+  s.moveTo(x + r, y); s.lineTo(x + w - r, y); s.quadraticCurveTo(x + w, y, x + w, y + r);
+  s.lineTo(x + w, y + h - r); s.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  s.lineTo(x + r, y + h); s.quadraticCurveTo(x, y + h, x, y + h - r);
+  s.lineTo(x, y + r); s.quadraticCurveTo(x, y, x + r, y);
+  return s;
+}
+function rbox(w, h, d, r, b, mat) {
+  b = Math.min(b, d / 2 - 0.0005);
+  const g = new THREE.ExtrudeGeometry(roundedRectShape(w - 2 * b, h - 2 * b, Math.max(0.001, r - b)), {
+    depth: d - 2 * b, bevelEnabled: true, bevelThickness: b, bevelSize: b, bevelSegments: 3, curveSegments: 8,
+  });
+  g.center(); g.computeVertexNormals();
+  const m = new THREE.Mesh(g, mat); m.castShadow = true;
+  return m;
+}
+function cyl(rTop, rBot, h, mat, seg = 48) {
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(rTop, rBot, h, seg), mat);
+  m.castShadow = true; return m;
+}
+function box(w, h, d, mat, x, y, z, parent) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+  m.position.set(x, y, z); m.receiveShadow = true; (parent || scene).add(m); return m;
+}
+function glowSprite(color, size) {
+  const tex = canvasTex(64, 64, (g, w, h) => {
+    const gr = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+    gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(.25, 'rgba(255,255,255,.45)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+    g.fillStyle = gr; g.fillRect(0, 0, w, h);
+  });
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, color, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false }));
+  s.scale.set(size, size, 1); return s;
+}
+function label(text, w, h, opts = {}) {
+  const px = 256, cw = Math.round(px * w / h);
+  const tex = canvasTex(cw, px, (g, W, H) => {
+    g.fillStyle = opts.bg || '#1b1410'; g.fillRect(0, 0, W, H);
+    g.fillStyle = opts.fg || '#f1dcb8'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    let fs = Math.round(H * (opts.size || .5));
+    const font = () => `${opts.weight || 600} ${fs}px ${FONT}`;
+    g.font = font();
+    while (fs > 8 && g.measureText(text).width > W * .9) { fs -= 2; g.font = font(); }
+    g.fillText(text, W / 2, H / 2 + H * .03);
+  });
+  return new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ map: tex, toneMapped: false, transparent: !!opts.transparent }));
+}
+const wrapAngle = (a) => Math.atan2(Math.sin(a), Math.cos(a));
+const clamp = THREE.MathUtils.clamp;
+const damp = (k, dt) => 1 - Math.exp(-k * dt);
+
+/* ------------------------------------------------------------------ materials */
+const M = {
+  white: new THREE.MeshPhysicalMaterial({ color: 0xf1f4f3, roughness: .34, clearcoat: .7, clearcoatRoughness: .18 }),
+  grey: new THREE.MeshStandardMaterial({ color: 0xc4cccd, roughness: .42 }),
+  dark: new THREE.MeshStandardMaterial({ color: 0x14171c, roughness: .45 }),
+  teal: new THREE.MeshStandardMaterial({ color: 0x0aa89e, roughness: .3 }),
+  glass: new THREE.MeshStandardMaterial({ color: 0x05070c, roughness: .05 }),
+  lens: new THREE.MeshStandardMaterial({ color: 0x020306, roughness: .02, metalness: .2 }),
+  lensRing: new THREE.MeshStandardMaterial({ color: 0x4a4d55, roughness: .3, metalness: 1 }),
+  lidar: new THREE.MeshBasicMaterial({ color: 0x66f0ff, toneMapped: false }),
+  laser: new THREE.MeshBasicMaterial({ color: 0xff2a1a, toneMapped: false }),
+  status: new THREE.MeshBasicMaterial({ color: 0x40ffe0, toneMapped: false }),
+  ear: new THREE.MeshStandardMaterial({ color: 0x0b6b64, emissive: 0x19e6cc, emissiveIntensity: .2, roughness: .3 }),
+  // lobby
+  wall: new THREE.MeshStandardMaterial({ color: 0x6a5a4a, roughness: .9 }),
+  wallLight: new THREE.MeshStandardMaterial({ color: 0x8a7a68, roughness: .9 }),
+  wood: new THREE.MeshStandardMaterial({ color: 0x5a3822, roughness: .6 }),
+  woodLight: new THREE.MeshStandardMaterial({ color: 0x9a6a44, roughness: .55 }),
+  stone: new THREE.MeshStandardMaterial({ color: 0xece6dc, roughness: .3 }),
+  brass: new THREE.MeshStandardMaterial({ color: 0xc9a050, metalness: 1, roughness: .3 }),
+  steel: new THREE.MeshStandardMaterial({ color: 0x9aa3ab, metalness: 1, roughness: .28 }),
+  velvet: new THREE.MeshStandardMaterial({ color: 0x9a2a32, roughness: .85 }),
+  sofa: new THREE.MeshStandardMaterial({ color: 0x2f4a5a, roughness: .85 }),
+  door: new THREE.MeshStandardMaterial({ color: 0x3c2618, roughness: .55 }),
+  plant: new THREE.MeshStandardMaterial({ color: 0x2e6a3a, roughness: .8 }),
+  pot: new THREE.MeshStandardMaterial({ color: 0xd8d2c8, roughness: .5 }),
+  glassPane: new THREE.MeshStandardMaterial({ color: 0x9ad0e0, roughness: .05, metalness: .1, transparent: true, opacity: .22, depthWrite: false }),
+  carpet: new THREE.MeshStandardMaterial({ color: 0x4a1e24, roughness: 1 }),
+};
+
+/* ------------------------------------------------------------------ lobby
+   Plan (metres, y up). Lobby x -6..6, z -5..5; the camera looks from +z.
+   Back wall (z=-5): reception desk, breakfast room door on the left.
+   Left wall: night window and seating. Right wall: two lifts, then the corridor
+   opening (z 1.6..3.4) that runs to x=18 with rooms 210-215 and the gym at the end.
+   Front wall (z=5): glass entrance doors at x=-3.5.
+   Walls are one-sided planes facing inward, so the camera sees through them from outside. */
+const lobby = new THREE.Group(); scene.add(lobby);
+const props = {};
+// Walls are one-sided, so the camera sees through them from outside. A wall is also hidden when
+// it stands between the camera and what it follows (camera in the corridor looking at the lobby).
+// Things mounted on a wall disappear with it, and while the camera is behind them.
+const walls = [], wallItems = [];
+function onWall(obj, nx, nz) { wallItems.push({ obj, n: new V3(nx, 0, nz), wall: undefined }); return obj; }
+function wallPlane(w, h, x, z, ry, mat) {
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), mat);
+  m.position.set(x, h / 2, z); m.rotation.y = ry; m.receiveShadow = true; lobby.add(m);
+  walls.push({ mesh: m, c: new V3(x, 0, z), n: new V3(Math.sin(ry), 0, Math.cos(ry)), t: new V3(Math.cos(ry), 0, -Math.sin(ry)), half: w / 2 });
+  return m;
+}
+const wv = new V3(), wf = new V3();
+function updateWalls(camPos, focus) {
+  for (const w of walls) {
+    const dc = wv.copy(camPos).sub(w.c).dot(w.n), df = wf.copy(focus).sub(w.c).dot(w.n);
+    let hide = false;
+    if (dc > 0 && df < 0) {
+      const p = wv.copy(camPos).lerp(focus, dc / (dc - df));
+      hide = Math.abs(p.sub(w.c).dot(w.t)) < w.half + .5;
+    }
+    w.mesh.visible = !hide;
+  }
+  for (const it of wallItems) {
+    if (it.wall === undefined) {
+      const p = it.obj.position;
+      it.wall = walls.find((w) => w.n.dot(it.n) > .99 && Math.abs(wv.copy(p).sub(w.c).dot(w.n)) < .2 && Math.abs(wv.copy(p).sub(w.c).dot(w.t)) < w.half + .2) || null;
+    }
+    it.obj.visible = wv.copy(camPos).sub(it.obj.position).dot(it.n) > 0 && (!it.wall || it.wall.mesh.visible);
+  }
+}
+function doorAt(x, z, ry, name, opts = {}) {
+  // a door group on a wall; the leaf pivots on its left edge. Faces the room along its local +z.
+  const g = new THREE.Group(); g.position.set(x, 0, z); g.rotation.y = ry; lobby.add(g);
+  for (const [w, h, x, y] of [[.08, 2.26, -.52, 1.13], [.08, 2.26, .52, 1.13], [1.12, .08, 0, 2.22]]) {
+    const f = new THREE.Mesh(new THREE.BoxGeometry(w, h, .06), M.woodLight); f.position.set(x, y, .01); g.add(f);
+  }
+  const inside = new THREE.Mesh(new THREE.PlaneGeometry(.96, 2.18), new THREE.MeshBasicMaterial({ color: 0x9a6c40 }));
+  inside.position.set(0, 1.09, .012); g.add(inside);
+  const pivot = new THREE.Group(); pivot.position.set(-.48, 0, .05); g.add(pivot);
+  const leaf = new THREE.Mesh(new THREE.BoxGeometry(.96, 2.14, .05), opts.mat || M.door); leaf.position.set(.48, 1.07, 0); leaf.castShadow = true; pivot.add(leaf);
+  const knob = new THREE.Mesh(new THREE.SphereGeometry(.03, 12, 8), M.brass); knob.position.set(.86, 1.02, .05); pivot.add(knob);
+  const sign = label(name, .34, .16, { size: .62, weight: 700 }); sign.position.set(.48, 1.62, .03); pivot.add(sign);
+  let lamp = null;
+  if (opts.lock) {
+    lamp = new THREE.Mesh(new THREE.BoxGeometry(.05, .1, .02), new THREE.MeshBasicMaterial({ color: 0xff3030, toneMapped: false }));
+    lamp.position.set(.86, 1.18, .04); pivot.add(lamp);
+  }
+  g.userData = { pivot, lamp, open: 0, want: 0 };
+  onWall(g, Math.sin(ry), Math.cos(ry));
+  return g;
+}
+{
+  const floorTex = canvasTex(512, 512, (g, w, h) => {
+    g.fillStyle = '#5c4e42'; g.fillRect(0, 0, w, h);
+    for (let i = 0; i < 2; i++) for (let j = 0; j < 2; j++) {
+      g.fillStyle = `hsl(30, 20%, ${44 + ((i + j) % 2) * 4}%)`; g.fillRect(i * 256 + 3, j * 256 + 3, 250, 250);
+      for (let k = 0; k < 30; k++) { g.fillStyle = `rgba(255,240,220,${Math.random() * .05})`; g.fillRect(i * 256 + Math.random() * 250, j * 256 + Math.random() * 250, 60 + Math.random() * 120, 2); }
+    }
+  }, [10, 8.33]);
+  const floor = new THREE.Mesh(new THREE.PlaneGeometry(12, 10), new THREE.MeshStandardMaterial({ map: floorTex, roughness: .35, metalness: .05 }));
+  floor.rotation.x = -Math.PI / 2; floor.receiveShadow = true; lobby.add(floor);
+  // corridor carpet
+  const cTex = canvasTex(256, 64, (g, w, h) => {
+    g.fillStyle = '#4a1e24'; g.fillRect(0, 0, w, h);
+    g.fillStyle = '#c9a050'; g.fillRect(0, 6, w, 3); g.fillRect(0, h - 9, w, 3);
+    g.fillStyle = 'rgba(201,160,80,.35)'; for (let x = 16; x < w; x += 32) { g.beginPath(); g.arc(x, h / 2, 6, 0, Math.PI * 2); g.fill(); }
+  }, [6, 1]);
+  const carpet = new THREE.Mesh(new THREE.PlaneGeometry(12.6, 1.8), new THREE.MeshStandardMaterial({ map: cTex, roughness: 1 }));
+  carpet.rotation.x = -Math.PI / 2; carpet.position.set(12.3, .001, 2.5); carpet.receiveShadow = true; lobby.add(carpet);
+
+  // walls
+  const slatTex = canvasTex(512, 256, (g, w, h) => {
+    g.fillStyle = '#2a1a10'; g.fillRect(0, 0, w, h);
+    for (let x = 0; x < w; x += 32) {
+      const gr = g.createLinearGradient(x, 0, x + 22, 0);
+      gr.addColorStop(0, '#5e3a24'); gr.addColorStop(.5, '#7e5636'); gr.addColorStop(1, '#4e3020');
+      g.fillStyle = gr; g.fillRect(x + 4, 0, 22, h);
+    }
+  }, [6, 1]);
+  wallPlane(12, 3.2, 0, -5, 0, new THREE.MeshStandardMaterial({ map: slatTex, roughness: .6 }));   // back
+  wallPlane(10, 3.2, -6, 0, Math.PI / 2, M.wall);                                                   // left
+  wallPlane(6.6, 3.2, 6, -1.7, -Math.PI / 2, M.wallLight);                                          // right, behind the lifts
+  wallPlane(1.6, 3.2, 6, 4.2, -Math.PI / 2, M.wallLight);                                           // right, front of corridor
+  wallPlane(12, 3.2, 0, 5, Math.PI, M.wall);                                                        // front
+  wallPlane(12, 3.2, 12, 1.6, 0, M.wallLight);                                                      // corridor north
+  wallPlane(12, 3.2, 12, 3.4, Math.PI, M.wallLight);                                                // corridor south
+  wallPlane(1.8, 3.2, 18, 2.5, -Math.PI / 2, M.wallLight);                                          // corridor end
+  const cfloor = new THREE.Mesh(new THREE.PlaneGeometry(12, 1.8), M.wall); cfloor.rotation.x = -Math.PI / 2; cfloor.position.set(12, -.001, 2.5); lobby.add(cfloor);
+
+  // hotel name over the desk
+  const name = label('MAISON DU RHIN', 2.6, .3, { bg: '#2a1a10', fg: '#e8c88a', size: .56, weight: 600 });
+  name.position.set(1.5, 2.55, -4.98); lobby.add(name); onWall(name, 0, 1);
+
+  // night window on the left wall
+  const winTex = canvasTex(512, 256, (g, w, h) => {
+    const gr = g.createLinearGradient(0, 0, 0, h); gr.addColorStop(0, '#0b1636'); gr.addColorStop(1, '#1a2a56');
+    g.fillStyle = gr; g.fillRect(0, 0, w, h);
+    for (let i = 0; i < 60; i++) { g.fillStyle = `rgba(255,255,255,${Math.random() * .7})`; g.fillRect(Math.random() * w, Math.random() * h * .6, 1.5, 1.5); }
+    g.fillStyle = '#0a0c12'; for (let x = 0; x <= w; x += w / 3) g.fillRect(x - 5, 0, 10, h); g.fillRect(0, 0, w, 8); g.fillRect(0, h - 8, w, 8);
+  });
+  const win = new THREE.Mesh(new THREE.PlaneGeometry(4.6, 2.2), new THREE.MeshBasicMaterial({ map: winTex, toneMapped: false }));
+  win.rotation.y = Math.PI / 2; win.position.set(-5.98, 1.55, -.6); lobby.add(win); onWall(win, 1, 0);
+
+  // reception desk (back wall, centred x=1.5)
+  const deskFront = canvasTex(512, 128, (g, w, h) => {
+    g.fillStyle = '#4a2e1c'; g.fillRect(0, 0, w, h);
+    for (let x = 10; x < w; x += 46) { g.fillStyle = '#9a6a44'; g.fillRect(x, 10, 16, h - 20); }
+  });
+  const deskMat = new THREE.MeshStandardMaterial({ color: 0x4a2e1c, roughness: .6 });
+  const desk = new THREE.Mesh(new THREE.BoxGeometry(3.2, 1.05, .8), [deskMat, deskMat, deskMat, deskMat, new THREE.MeshStandardMaterial({ map: deskFront, roughness: .55 }), deskMat]);
+  desk.position.set(1.5, .525, -3.7); desk.castShadow = desk.receiveShadow = true; lobby.add(desk);
+  const top = box(3.3, .05, .9, M.stone, 1.5, 1.075, -3.7, lobby); top.castShadow = true;
+  const mon = rbox(.55, .34, .03, .02, .008, M.dark); mon.position.set(2.1, 1.36, -3.9); lobby.add(mon);
+  const bellBase = cyl(.06, .065, .015, M.dark, 24); bellBase.position.set(.4, 1.108, -3.45); lobby.add(bellBase);
+  const bell = new THREE.Mesh(new THREE.SphereGeometry(.05, 24, 12, 0, Math.PI * 2, 0, Math.PI / 2), M.brass); bell.position.set(.4, 1.115, -3.45); lobby.add(bell);
+  const sign = label('Reception · back at 7:00', .62, .14, { bg: '#f4efe6', fg: '#2a1a10', size: .44 });
+  sign.position.set(1.0, 1.16, -3.27); sign.rotation.x = -.2; lobby.add(sign);
+  props.closedSign = sign;
+  // the ID scanner at the desk (used by the fallback demo)
+  const scanner = rbox(.26, .04, .18, .02, .01, M.dark); scanner.position.set(2.7, 1.12, -3.4); lobby.add(scanner);
+  const scanGlow = new THREE.Mesh(new THREE.PlaneGeometry(.2, .12), new THREE.MeshBasicMaterial({ color: 0x40e8ff, transparent: true, opacity: .15, toneMapped: false }));
+  scanGlow.rotation.x = -Math.PI / 2; scanGlow.position.set(2.7, 1.142, -3.4); lobby.add(scanGlow);
+  props.scanGlow = scanGlow;
+
+  // pendant lamps over the desk (glow only; one real light below)
+  for (const px of [.7, 1.5, 2.3]) {
+    const shade = new THREE.Mesh(new THREE.SphereGeometry(.16, 20, 10, 0, Math.PI * 2, 0, Math.PI / 2), new THREE.MeshStandardMaterial({ color: 0xc9a050, metalness: .9, roughness: .3, side: THREE.DoubleSide }));
+    shade.position.set(px, 2.45, -3.6); lobby.add(shade);
+    const bulb = new THREE.Mesh(new THREE.SphereGeometry(.05, 12, 6), new THREE.MeshBasicMaterial({ color: 0xffe0b0, toneMapped: false }));
+    bulb.position.set(px, 2.43, -3.6); lobby.add(bulb);
+    const gl = glowSprite(0xffb070, .7); gl.position.set(px, 2.4, -3.6); lobby.add(gl);
+  }
+
+  // breakfast room door (back wall, x=-4)
+  props.breakfastDoor = doorAt(-4, -5, 0, 'Breakfast', { mat: M.woodLight });
+  // two lifts on the right wall
+  for (const z of [-3.2, -1.4]) {
+    const g = new THREE.Group(); g.position.set(6, 0, z); g.rotation.y = -Math.PI / 2; lobby.add(g); onWall(g, -1, 0);
+    const fr = new THREE.Mesh(new THREE.BoxGeometry(1.3, 2.4, .08), M.brass); fr.position.set(0, 1.2, .02); g.add(fr);
+    for (const s of [-1, 1]) { const d = new THREE.Mesh(new THREE.BoxGeometry(.54, 2.2, .04), M.steel); d.position.set(s * .275, 1.1, .07); g.add(d); }
+    const btn = new THREE.Mesh(new THREE.CircleGeometry(.03, 16), new THREE.MeshBasicMaterial({ color: 0xffd080, toneMapped: false })); btn.position.set(.85, 1.15, .05); g.add(btn);
+  }
+  const liftSign = label('Lifts', .5, .16, { size: .6, weight: 700 }); liftSign.position.set(5.98, 2.65, -2.3); liftSign.rotation.y = -Math.PI / 2; lobby.add(liftSign); onWall(liftSign, -1, 0);
+  const corrSign = label('Rooms 210–215 · Gym →', 1.3, .2, { size: .5 }); corrSign.position.set(5.98, 2.45, .5); corrSign.rotation.y = -Math.PI / 2; lobby.add(corrSign); onWall(corrSign, -1, 0);
+
+  // corridor doors: north wall (z=1.6) even, south wall (z=3.4) odd
+  props.doors = {};
+  for (const [n, x] of [[210, 8], [212, 10.5], [214, 13]]) props.doors[n] = doorAt(x, 1.6, 0, String(n), { lock: true });
+  for (const [n, x] of [[211, 9], [213, 11.5], [215, 14]]) props.doors[n] = doorAt(x, 3.4, Math.PI, String(n), { lock: true });
+  props.gymDoor = doorAt(18, 2.5, -Math.PI / 2, 'Gym', { mat: M.woodLight });
+  // corridor wall lamps
+  for (const x of [7.4, 9.8, 12.2, 14.6, 17]) {
+    const sc = new THREE.Mesh(new THREE.BoxGeometry(.18, .26, .06), new THREE.MeshBasicMaterial({ color: 0xffd8a0, toneMapped: false }));
+    sc.position.set(x, 2.1, 1.63); lobby.add(sc); onWall(sc, 0, 1);
+    const gl = glowSprite(0xffb070, .5); gl.position.set(x, 2.1, 1.7); lobby.add(gl); onWall(gl, 0, 1);
+  }
+
+  // glass entrance (front wall, x=-3.5): two sliding panes
+  props.entrance = [];
+  for (const s of [-1, 1]) {
+    const p = new THREE.Mesh(new THREE.BoxGeometry(.9, 2.3, .03), M.glassPane); p.position.set(-3.5 + s * .45, 1.15, 4.96); lobby.add(p);
+    p.userData.home = p.position.x; p.userData.side = s; props.entrance.push(p); onWall(p, 0, -1);
+  }
+  onWall(box(2.1, .12, .12, M.steel, -3.5, 2.36, 4.96, lobby), 0, -1);
+  const mat = new THREE.Mesh(new THREE.PlaneGeometry(2, 1.2), M.carpet); mat.rotation.x = -Math.PI / 2; mat.position.set(-3.5, .002, 4.2); mat.receiveShadow = true; lobby.add(mat);
+
+  // seating by the window
+  const sofa = new THREE.Group(); sofa.position.set(-5.35, 0, -.6); sofa.rotation.y = Math.PI / 2; lobby.add(sofa);
+  { const s = rbox(2.0, .4, .8, .08, .04, M.sofa); s.position.y = .28; sofa.add(s);
+    const b = rbox(2.0, .5, .2, .08, .04, M.sofa); b.position.set(0, .62, -.32); sofa.add(b);
+    for (const k of [-1, 1]) { const a = rbox(.18, .56, .8, .06, .03, M.sofa); a.position.set(k * 1.0, .34, 0); sofa.add(a); } }
+  for (const [x, z, yaw] of [[-3.7, .9, -2.4], [-3.7, -2.1, -.7]]) {
+    const c = new THREE.Group();
+    const seat = rbox(.72, .2, .66, .06, .04, M.velvet); seat.position.y = .42; c.add(seat);
+    const back = rbox(.72, .44, .14, .06, .04, M.velvet); back.position.set(0, .66, -.27); back.rotation.x = -.15; c.add(back);
+    for (const s of [-1, 1]) { const arm = rbox(.12, .26, .66, .04, .03, M.velvet); arm.position.set(s * .36, .58, 0); c.add(arm); }
+    c.position.set(x, 0, z); c.rotation.y = yaw; lobby.add(c);
+  }
+  const table = cyl(.42, .42, .04, M.stone, 32); table.position.set(-4.4, .42, -.6); lobby.add(table);
+  const tleg = cyl(.05, .12, .4, M.brass, 16); tleg.position.set(-4.4, .2, -.6); lobby.add(tleg);
+  // plants
+  for (const [x, z] of [[-5.5, 4.4], [5.4, 4.4], [-5.4, -4.4], [-1.6, -4.5], [5.4, -4.4]]) {
+    const pot = cyl(.22, .17, .45, M.pot, 20); pot.position.set(x, .225, z); lobby.add(pot);
+    const leaves = new THREE.Mesh(new THREE.IcosahedronGeometry(.42, 1), M.plant); leaves.position.set(x, .85, z); leaves.scale.set(1, 1.3, 1); leaves.castShadow = true; lobby.add(leaves);
+  }
+  // rug in the middle of the lobby
+  const rugTex = canvasTex(256, 256, (g, w, h) => {
+    g.fillStyle = '#23364a'; g.fillRect(0, 0, w, h);
+    g.strokeStyle = '#c9a050'; g.lineWidth = 6; g.strokeRect(14, 14, w - 28, h - 28);
+    g.lineWidth = 2; g.strokeRect(30, 30, w - 60, h - 60);
+  });
+  const rug = new THREE.Mesh(new THREE.PlaneGeometry(4, 3), new THREE.MeshStandardMaterial({ map: rugTex, roughness: 1 }));
+  rug.rotation.x = -Math.PI / 2; rug.position.set(0, .002, .8); rug.receiveShadow = true; lobby.add(rug);
+
+  // charging dock beside the desk
+  const dock = cyl(.34, .36, .02, M.dark, 32); dock.position.set(-.6, .01, -3.1); dock.receiveShadow = true; lobby.add(dock);
+  const dockRing = new THREE.Mesh(new THREE.RingGeometry(.3, .33, 40), new THREE.MeshBasicMaterial({ color: 0x19c9b6, toneMapped: false }));
+  dockRing.rotation.x = -Math.PI / 2; dockRing.position.set(-.6, .022, -3.1); lobby.add(dockRing);
+}
+
+/* ------------------------------------------------------------------ lights
+   Hemisphere + one soft directional shadow that follows the robot + two point lights. */
+scene.add(new THREE.HemisphereLight(0x8ea0d0, 0x3a2818, 1.1));
+const sun = new THREE.DirectionalLight(0xffe2c0, 1.6);
+sun.castShadow = true;
+sun.shadow.mapSize.set(1024, 1024);
+sun.shadow.camera.left = -3.5; sun.shadow.camera.right = 3.5; sun.shadow.camera.top = 3.5; sun.shadow.camera.bottom = -3.5;
+sun.shadow.camera.near = .5; sun.shadow.camera.far = 14;
+sun.shadow.bias = -.0005; sun.shadow.radius = 4;
+scene.add(sun, sun.target);
+const deskLight = new THREE.PointLight(0xffb070, 6, 7, 1.6); deskLight.position.set(1.5, 2.2, -3.0); scene.add(deskLight);
+const corrLight = new THREE.PointLight(0xffc890, 5, 9, 1.4); corrLight.position.set(12, 2.4, 2.5); scene.add(corrLight);
+
+/* ------------------------------------------------------------------ robot (from the pitch) */
+const robot = new THREE.Group(); scene.add(robot);
+const hinge = new THREE.Group();
+const face = { mode: 'idle', ear: 0, mouth: 0, talking: false, look: { x: 0, y: 0 }, tLook: { x: 0, y: 0 }, blink: 0, nextBlink: 2, nextLook: 0, dim: 1 };
+{
+  const skirt = cyl(.24, .24, .05, M.dark); skirt.position.y = .035; robot.add(skirt);
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(.243, .006, 8, 64), M.lidar); ring.rotation.x = Math.PI / 2; ring.position.y = .062; robot.add(ring);
+  const core = cyl(.205, .205, .06, M.dark); core.position.y = .09; robot.add(core);
+  const fg = canvasTex(128, 128, (g, w, h) => {
+    const gr = g.createRadialGradient(64, 64, 30, 64, 64, 64);
+    gr.addColorStop(0, 'rgba(80,230,255,0)'); gr.addColorStop(.62, 'rgba(80,230,255,.55)'); gr.addColorStop(.75, 'rgba(80,230,255,.15)'); gr.addColorStop(1, 'rgba(80,230,255,0)');
+    g.fillStyle = gr; g.fillRect(0, 0, w, h);
+  });
+  const floorGlow = new THREE.Mesh(new THREE.PlaneGeometry(.8, .8), new THREE.MeshBasicMaterial({ map: fg, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false }));
+  floorGlow.rotation.x = -Math.PI / 2; floorGlow.position.y = .004; robot.add(floorGlow);
+  robot.userData.ringGlow = floorGlow;
+
+  const puck = new THREE.Group(); puck.position.set(0, .067, .225); robot.add(puck);
+  const b1 = cyl(.062, .062, .012, M.dark, 24); b1.position.y = .006; puck.add(b1);
+  const w1 = cyl(.057, .057, .026, M.glass, 24); w1.position.y = .025; puck.add(w1);
+  const las = new THREE.Mesh(new THREE.TorusGeometry(.0575, .002, 6, 32), M.laser); las.rotation.x = Math.PI / 2; las.position.y = .025; puck.add(las);
+  const t1 = cyl(.058, .062, .012, M.dark, 24); t1.position.y = .044; puck.add(t1);
+
+  const prof = [[0, .12], [.25, .12], [.285, .128], [.299, .15], [.3, .19], [.293, .25], [.28, .31], [.262, .36], [.24, .395], [.215, .415], [.19, .42], [0, .42]].map(([r, y]) => new THREE.Vector2(r, y));
+  const body = new THREE.Mesh(new THREE.LatheGeometry(prof, 64), M.white); body.castShadow = true; robot.add(body);
+  const band = cyl(.3035, .3045, .035, M.teal, 64); band.position.y = .175; robot.add(band);
+  const capProf = [[0, .415], [.2, .415], [.198, .43], [.185, .452], [.16, .465], [0, .468]].map(([r, y]) => new THREE.Vector2(r, y));
+  const cap = new THREE.Mesh(new THREE.LatheGeometry(capProf, 48), M.grey); cap.castShadow = true; robot.add(cap);
+  const st = new THREE.Mesh(new THREE.SphereGeometry(.018, 12, 6), M.status); st.scale.set(1.6, 1, .5); st.position.set(0, .31, .281); robot.add(st);
+
+  const neck = cyl(.036, .042, .34, M.white, 24); neck.position.y = .63; robot.add(neck);
+  const collar = cyl(.05, .05, .025, M.teal, 24); collar.position.y = .475; robot.add(collar);
+  const yoke = rbox(.17, .03, .05, .012, .008, M.grey); yoke.position.y = .805; robot.add(yoke);
+  for (const s of [-1, 1]) { const a = rbox(.022, .06, .05, .008, .006, M.grey); a.position.set(s * .075, .835, 0); robot.add(a); }
+
+  hinge.position.y = .845; robot.add(hinge);
+  const knuckle = cyl(.019, .019, .128, M.teal, 16); knuckle.rotation.z = Math.PI / 2; hinge.add(knuckle);
+  const FW = .38, FH = .26, FD = .036, fz = FH / 2 + .012;
+  const frame = rbox(FW, FH, FD, .03, .012, M.white); frame.position.y = fz; hinge.add(frame);
+  const bulge = rbox(FW * .6, FH * .55, .03, .02, .01, M.grey); bulge.position.set(0, fz - .01, -.022); hinge.add(bulge);
+  const bezel = new THREE.Mesh(new THREE.ShapeGeometry(roundedRectShape(FW - .03, FH - .03, .014)), new THREE.MeshStandardMaterial({ color: 0x050608, roughness: .1 }));
+  bezel.position.set(0, fz, FD / 2 + .0008); hinge.add(bezel);
+
+  const fc = document.createElement('canvas'); fc.width = 512; fc.height = 342;
+  const faceTex = new THREE.CanvasTexture(fc); faceTex.colorSpace = THREE.SRGBColorSpace; faceTex.anisotropy = 4;
+  const screen = new THREE.Mesh(new THREE.PlaneGeometry(FW - .05, (FW - .05) * 342 / 512), new THREE.MeshBasicMaterial({ map: faceTex, toneMapped: false }));
+  screen.position.set(0, fz, FD / 2 + .0015); hinge.add(screen);
+  face.canvas = fc; face.ctx = fc.getContext('2d'); face.tex = faceTex;
+  const sg = glowSprite(0x2080ff, .55); sg.position.set(0, fz, FD / 2 + .02); sg.material.opacity = .12; hinge.add(sg);
+
+  face.earSprites = [];
+  for (const s of [-1, 1]) {
+    const e = rbox(.012, .07, .03, .005, .004, M.ear); e.position.set(s * (FW / 2 + .004), fz, 0); hinge.add(e);
+    const eg = glowSprite(0x30ffe0, .16); eg.position.set(s * (FW / 2 + .01), fz, .01); eg.material.opacity = 0; hinge.add(eg); face.earSprites.push(eg);
+  }
+
+  const bz = fz + FH / 2 + .011;
+  const bar = rbox(.17, .026, .03, .01, .008, M.dark); bar.position.set(0, bz, .002); hinge.add(bar);
+  for (const [x, r] of [[0, .0075], [-.055, .0055], [.055, .0055]]) {
+    const rr = cyl(r + .0025, r + .0025, .004, M.lensRing, 16); rr.rotation.x = Math.PI / 2; rr.position.set(x, bz, .018); hinge.add(rr);
+    const l = new THREE.Mesh(new THREE.SphereGeometry(r, 12, 6), M.lens); l.scale.z = .45; l.position.set(x, bz, .02); hinge.add(l);
+  }
+
+  // scan beam (face + depth check)
+  const h = 1.1, cg = new THREE.ConeGeometry(.42, h, 32, 1, true); cg.translate(0, -h / 2, 0); cg.rotateX(-Math.PI / 2);
+  const beam = new THREE.Mesh(cg, new THREE.MeshBasicMaterial({ color: 0x40e8ff, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide, toneMapped: false }));
+  beam.position.set(0, bz, .02); hinge.add(beam);
+  robot.userData.beam = beam;
+}
+
+/* key card and ID card props */
+function makeCard(kind) {
+  const tex = canvasTex(344, 216, (g, w, h) => {
+    g.beginPath(); g.roundRect ? g.roundRect(0, 0, w, h, 18) : g.rect(0, 0, w, h); g.clip();
+    if (kind === 'key') {
+      const gr = g.createLinearGradient(0, 0, w, h); gr.addColorStop(0, '#0fb5a8'); gr.addColorStop(1, '#0b5f7a');
+      g.fillStyle = gr; g.fillRect(0, 0, w, h);
+      g.fillStyle = 'rgba(255,255,255,.95)'; g.font = `700 30px ${FONT}`; g.fillText('Room 214', 24, 52);
+      g.strokeStyle = 'rgba(255,255,255,.9)'; g.lineWidth = 8;
+      g.beginPath(); g.arc(80, 140, 26, 0, Math.PI * 2); g.stroke();
+      g.beginPath(); g.moveTo(106, 140); g.lineTo(190, 140); g.moveTo(170, 140); g.lineTo(170, 162); g.moveTo(150, 140); g.lineTo(150, 158); g.stroke();
+    } else {
+      g.fillStyle = '#f5f3ee'; g.fillRect(0, 0, w, h);
+      g.fillStyle = '#d23b4c'; g.fillRect(0, 0, w, 44);
+      g.fillStyle = '#fff'; g.font = `700 24px ${FONT}`; g.fillText('ID', 20, 31);
+      g.fillStyle = '#c9ccd2'; g.fillRect(22, 64, 90, 120);
+      g.fillStyle = '#9aa0aa'; g.beginPath(); g.arc(67, 108, 22, 0, Math.PI * 2); g.fill(); g.fillRect(37, 138, 60, 46);
+      g.fillStyle = '#b8bcc4'; for (let i = 0; i < 4; i++) g.fillRect(132, 76 + i * 28, 170 - i * 24, 12);
+    }
+  });
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(.25, .16), new THREE.MeshBasicMaterial({ map: tex, transparent: true, side: THREE.DoubleSide, toneMapped: false }));
+  m.visible = false; m.userData.s = 0; scene.add(m);
+  return m;
+}
+const cards = { key: makeCard('key'), id: makeCard('id') };
+
+/* ------------------------------------------------------------------ guest: a simple figure */
+const guest = new THREE.Group(); scene.add(guest);
+{
+  const coat = new THREE.MeshStandardMaterial({ color: 0x8a5a2e, roughness: .8 });
+  const pants = new THREE.MeshStandardMaterial({ color: 0x232838, roughness: .8 });
+  const skin = new THREE.MeshStandardMaterial({ color: 0xd8a888, roughness: .6 });
+  const hair = new THREE.MeshStandardMaterial({ color: 0x2a1c14, roughness: .9 });
+  const legs = [];
+  for (const s of [-1, 1]) {
+    const hip = new THREE.Group(); hip.position.set(s * .1, .86, 0); guest.add(hip);
+    const leg = new THREE.Mesh(new THREE.CapsuleGeometry(.065, .7, 4, 10), pants); leg.position.y = -.42; leg.castShadow = true; hip.add(leg);
+    legs.push(hip);
+  }
+  const torso = new THREE.Mesh(new THREE.CapsuleGeometry(.19, .5, 4, 14), coat); torso.position.y = 1.2; torso.scale.z = .7; torso.castShadow = true; guest.add(torso);
+  const arms = [];
+  for (const s of [-1, 1]) {
+    const sh = new THREE.Group(); sh.position.set(s * .25, 1.45, 0); guest.add(sh);
+    const arm = new THREE.Mesh(new THREE.CapsuleGeometry(.05, .5, 4, 8), coat); arm.position.y = -.3; arm.castShadow = true; sh.add(arm);
+    arms.push(sh);
+  }
+  const head = new THREE.Mesh(new THREE.SphereGeometry(.12, 20, 14), skin); head.position.y = 1.66; head.castShadow = true; guest.add(head);
+  const hr = new THREE.Mesh(new THREE.SphereGeometry(.125, 20, 10, 0, Math.PI * 2, 0, Math.PI * .55), hair); hr.position.set(0, 1.675, -.01); hr.rotation.x = -.25; guest.add(hr);
+  const nose = new THREE.Mesh(new THREE.SphereGeometry(.02, 8, 6), skin); nose.position.set(0, 1.65, .12); guest.add(nose);
+  guest.userData = { legs, arms };
+}
+const GUEST_HEAD_Y = 1.66;
+
+/* ------------------------------------------------------------------ places + waypoint graph
+   Place ids follow what the guest asks for. Each node: [x, z, facing yaw or null]. */
+const NODES = {
+  dock: [-.6, -3.1, 0],
+  reception: [1.7, -2.7, null],
+  entrance: [-3.3, 2.7, null],
+  hall: [0, 1.4, null],
+  lounge: [-2.6, -.5, null],
+  bk_mid: [-1.9, -2.9, null],
+  breakfast: [-4, -4.1, null],
+  lifts: [4.7, -2.3, null],
+  corridor: [5.3, 2.5, null],
+  c210: [8, 2.5, null],
+  c212: [10.5, 2.5, null],
+  room214: [13, 2.45, Math.PI],
+  c215: [14.6, 2.5, null],
+  gym: [17.1, 2.5, null],
+};
+const EDGES = [
+  ['dock', 'reception'], ['dock', 'hall'], ['dock', 'bk_mid'], ['reception', 'hall'], ['reception', 'lifts'],
+  ['hall', 'entrance'], ['hall', 'lounge'], ['hall', 'bk_mid'], ['hall', 'lifts'], ['hall', 'corridor'],
+  ['lounge', 'entrance'], ['lounge', 'bk_mid'], ['bk_mid', 'breakfast'], ['lifts', 'corridor'],
+  ['corridor', 'c210'], ['c210', 'c212'], ['c212', 'room214'], ['room214', 'c215'], ['c215', 'gym'],
+];
+const ALIASES = {
+  desk: 'reception', 'front desk': 'reception', lobby: 'hall', door: 'entrance', exit: 'entrance', outside: 'entrance',
+  restaurant: 'breakfast', 'breakfast room': 'breakfast', fitness: 'gym', elevator: 'lifts', elevators: 'lifts', lift: 'lifts',
+  seating: 'lounge', home: 'dock', '214': 'room214', 'room 214': 'room214',
+};
+const nodePos = (id) => new V3(NODES[id][0], 0, NODES[id][1]);
+const ADJ = {};
+for (const [a, b] of EDGES) { (ADJ[a] = ADJ[a] || []).push(b); (ADJ[b] = ADJ[b] || []).push(a); }
+function resolvePlace(id) {
+  if (!id) return null;
+  const k = String(id).trim().toLowerCase();
+  if (NODES[k] && !k.startsWith('c2') && k !== 'bk_mid') return k;
+  return ALIASES[k] || (NODES[k] ? k : null);
+}
+function nearestNode(p) {
+  let best = null, bd = 1e9;
+  for (const id in NODES) { const d = nodePos(id).distanceTo(p); if (d < bd) { bd = d; best = id; } }
+  return best;
+}
+function findPath(fromPos, goal) {
+  const start = nearestNode(fromPos);
+  const dist = { [start]: 0 }, prev = {}, open = new Set([start]);
+  while (open.size) {
+    let u = null; for (const n of open) if (u === null || dist[n] < dist[u]) u = n;
+    open.delete(u);
+    if (u === goal) break;
+    for (const v of ADJ[u] || []) {
+      const d = dist[u] + nodePos(u).distanceTo(nodePos(v));
+      if (dist[v] === undefined || d < dist[v]) { dist[v] = d; prev[v] = u; open.add(v); }
+    }
+  }
+  const ids = [goal]; while (ids[0] !== start) { const p = prev[ids[0]]; if (!p) break; ids.unshift(p); }
+  const pts = ids.map(nodePos);
+  // skip the first node when we are already past it toward the second
+  if (pts.length > 1 && fromPos.distanceTo(pts[1]) < pts[0].distanceTo(pts[1])) pts.shift();
+  if (pts.length > 1 && fromPos.distanceTo(pts[0]) < .3) pts.shift();
+  return pts;
+}
+
+/* ------------------------------------------------------------------ robot motion
+   Differential drive: turns in place when the heading error is large, eases speed in
+   and out, and slows before the last waypoint. */
+const VMAX = .8, ACC = .6, DEC = .7, WMAX = 1.9;
+const R = { pos: new V3(), yaw: 0, v: 0, w: 0, path: [], place: null, faceYaw: null, onArrive: null, trail: [], lookGuest: false, tiltOverride: null, tilt: 0, wait: false };
+function setRobot(x, z, yaw) { R.pos.set(x, 0, z); R.yaw = yaw; R.v = R.w = 0; R.path = []; R.trail = [R.pos.clone()]; R.faceYaw = null; }
+function robotGoTo(placeId) {
+  const id = resolvePlace(placeId);
+  if (!id) { emit('error', { message: 'unknown place', place: placeId }); return Promise.resolve(false); }
+  if (R.onArrive) R.onArrive(false);
+  R.path = findPath(R.pos, id); R.place = id; R.faceYaw = null; R.lookGuest = false;
+  emit('departed', { place: id });
+  return new Promise((res) => { R.onArrive = res; });
+}
+function remainingLength() {
+  let L = 0, p = R.pos;
+  for (const q of R.path) { L += p.distanceTo(q); p = q; }
+  return L;
+}
+function updateRobot(dt) {
+  let wantW = 0, wantV = 0;
+  if (R.path.length) {
+    const tgt = R.path[0], last = R.path.length === 1;
+    const dx = tgt.x - R.pos.x, dz = tgt.z - R.pos.z, dist = Math.hypot(dx, dz);
+    if (!last && dist < .35) { R.path.shift(); return updateRobot(dt); }
+    const err = wrapAngle(Math.atan2(dx, dz) - R.yaw);
+    if (last && (dist < .05 || (dist < .3 && Math.abs(err) > 1.4))) {
+      R.path = []; R.v = 0;
+      const n = NODES[R.place];
+      if (n && n[2] !== null) R.faceYaw = n[2];
+      emit('arrived', { place: R.place });
+      const cb = R.onArrive; R.onArrive = null; if (cb) cb(true);
+    } else {
+      wantW = clamp(err * 3, -WMAX, WMAX);
+      const aligned = 1 - Math.min(1, Math.abs(err) / .55);
+      wantV = VMAX * aligned * aligned;
+      wantV = Math.min(wantV, Math.sqrt(2 * DEC * Math.max(0, remainingLength() - .03)) + .05);
+      if (R.wait) wantV = 0;   // the guest fell behind
+    }
+  }
+  if (!R.path.length) {
+    let fy = R.faceYaw;
+    if (R.lookGuest) fy = Math.atan2(guest.position.x - R.pos.x, guest.position.z - R.pos.z);
+    if (fy !== null) { const err = wrapAngle(fy - R.yaw); wantW = Math.abs(err) > .02 ? clamp(err * 3, -WMAX, WMAX) : 0; }
+  }
+  R.w += (wantW - R.w) * damp(10, dt);
+  R.yaw = wrapAngle(R.yaw + R.w * dt);
+  R.v += clamp(wantV - R.v, -DEC * dt * 1.5, ACC * dt);
+  if (R.v < 0) R.v = 0;
+  R.pos.x += Math.sin(R.yaw) * R.v * dt; R.pos.z += Math.cos(R.yaw) * R.v * dt;
+  const lastT = R.trail[R.trail.length - 1];
+  if (!lastT || lastT.distanceTo(R.pos) > .05) { R.trail.push(R.pos.clone()); if (R.trail.length > 400) R.trail.shift(); }
+  robot.position.copy(R.pos); robot.rotation.y = R.yaw;
+}
+
+/* ------------------------------------------------------------------ guest motion */
+const G = { pos: new V3(), yaw: 0, v: 0, path: [], follow: false, onArrive: null, phase: 0, lookRobot: false };
+function setGuest(x, z, yaw) { G.pos.set(x, 0, z); G.yaw = yaw; G.v = 0; G.path = []; G.follow = false; guest.visible = true; }
+function guestWalk(points) {
+  G.follow = false; G.path = points.map((p) => (p.isVector3 ? p.clone() : new V3(p[0], 0, p[1])));
+  return new Promise((res) => { G.onArrive = res; });
+}
+function trailPointBehind(d) {
+  let acc = 0, p = R.pos;
+  for (let i = R.trail.length - 1; i >= 0; i--) {
+    const q = R.trail[i], s = p.distanceTo(q);
+    if (acc + s >= d) return p.clone().lerp(q, (d - acc) / Math.max(s, 1e-6));
+    acc += s; p = q;
+  }
+  return p.clone();
+}
+function updateGuest(dt) {
+  let target = null, stopAt = .05;
+  if (G.follow) {
+    // keep about a metre behind the robot, on its trail
+    if (G.pos.distanceTo(R.pos) > 1.15) { target = trailPointBehind(1.0); stopAt = .12; }
+  }
+  else if (G.path.length) {
+    target = G.path[0];
+    if (G.path.length > 1 && G.pos.distanceTo(target) < .3) { G.path.shift(); target = G.path[0]; }
+  }
+  let wantV = 0;
+  if (target) {
+    const dx = target.x - G.pos.x, dz = target.z - G.pos.z, dist = Math.hypot(dx, dz);
+    if (dist > stopAt) {
+      const want = Math.atan2(dx, dz);
+      G.yaw += wrapAngle(want - G.yaw) * damp(8, dt);
+      wantV = Math.min(1.15, dist * 1.6 + .1);
+    } else if (!G.follow && G.path.length) {
+      G.path = []; const cb = G.onArrive; G.onArrive = null; if (cb) cb(true);
+    }
+  }
+  if (!wantV && G.lookRobot) G.yaw += wrapAngle(Math.atan2(R.pos.x - G.pos.x, R.pos.z - G.pos.z) - G.yaw) * damp(5, dt);
+  G.v += (wantV - G.v) * damp(6, dt);
+  G.pos.x += Math.sin(G.yaw) * G.v * dt; G.pos.z += Math.cos(G.yaw) * G.v * dt;
+  G.phase += G.v * dt * 5.5;
+  const swing = Math.sin(G.phase) * Math.min(1, G.v * 1.2) * .5;
+  guest.userData.legs[0].rotation.x = swing; guest.userData.legs[1].rotation.x = -swing;
+  guest.userData.arms[0].rotation.x = -swing * .8; guest.userData.arms[1].rotation.x = swing * .8;
+  guest.position.set(G.pos.x, Math.abs(Math.cos(G.phase)) * .025 * Math.min(1, G.v), G.pos.z);
+  guest.rotation.y = G.yaw;
+  // the robot waits when the escorted guest falls behind
+  R.wait = G.follow && G.pos.distanceTo(R.pos) > 2.2;
+}
+
+/* ------------------------------------------------------------------ face drawing (from the pitch, 2/3 scale canvas) */
+function drawFace(t) {
+  const g = face.ctx, W = 768, H = 512, mode = face.mode;
+  g.setTransform(512 / 768, 0, 0, 512 / 768, 0, 0);
+  g.globalAlpha = 1;
+  const bg = g.createRadialGradient(W / 2, H / 2, 40, W / 2, H / 2, W * .62);
+  bg.addColorStop(0, '#0a2046'); bg.addColorStop(1, '#020611');
+  g.fillStyle = bg; g.fillRect(0, 0, W, H);
+  g.save();
+  g.globalAlpha = face.dim;
+  const ea = .14 + .86 * face.ear;
+  for (const ex of [16, W - 16]) {
+    g.save();
+    g.shadowColor = 'rgba(40,255,220,' + face.ear + ')'; g.shadowBlur = 50 * face.ear;
+    g.fillStyle = `rgba(30,235,205,${ea})`;
+    g.beginPath(); g.ellipse(ex, H * .42, 40, 92, 0, 0, Math.PI * 2); g.fill();
+    g.restore();
+  }
+  if (face.ear > .05) {
+    for (let i = 0; i < 2; i++) {
+      const p = ((t * .9 + i * .5) % 1);
+      g.strokeStyle = `rgba(60,255,225,${(1 - p) * .5 * face.ear})`; g.lineWidth = 4;
+      for (const [ex, dir] of [[16, 1], [W - 16, -1]]) { g.beginPath(); g.ellipse(ex, H * .42, 40 + p * 50, 92 + p * 40, 0, dir > 0 ? -1.1 : Math.PI - 1.1, dir > 0 ? 1.1 : Math.PI + 1.1); g.stroke(); }
+    }
+  }
+  const cyan = '#59f2ff';
+  const lx = face.look.x * 26, ly = face.look.y * 18;
+  for (const [cx, s] of [[W * .33, -1], [W * .67, 1]]) {
+    const r = mode === 'happy' ? 56 : 46;
+    const gr = g.createRadialGradient(cx + s * 30 + lx * .4, H * .66 + ly * .3, 0, cx + s * 30 + lx * .4, H * .66 + ly * .3, r);
+    gr.addColorStop(0, `rgba(255,90,128,${mode === 'happy' ? .75 : .55})`); gr.addColorStop(1, 'rgba(255,90,128,0)');
+    g.fillStyle = gr; g.fillRect(0, 0, W, H);
+  }
+  for (const ex of [W * .33, W * .67]) {
+    const x = ex + lx, y = H * .40 + ly;
+    g.fillStyle = cyan; g.strokeStyle = cyan; g.lineCap = 'round';
+    g.save(); g.shadowColor = 'rgba(90,240,255,.7)'; g.shadowBlur = 24;
+    if (mode === 'happy') {
+      g.lineWidth = 22; g.beginPath(); g.arc(x, y + 22, 44, Math.PI * 1.12, Math.PI * 1.88); g.stroke();
+    } else if (mode === 'sleep') {
+      g.lineWidth = 12; g.beginPath(); g.arc(x, y - 4, 40, Math.PI * .15, Math.PI * .85); g.stroke();
+    } else {
+      const open = 1 - face.blink;
+      const sz = mode === 'sorry' ? .86 : 1;
+      const ry = 74 * sz * Math.max(.08, open) * (mode === 'listen' ? 1.06 : 1);
+      g.beginPath(); g.ellipse(x, y + (mode === 'sorry' ? 10 : 0), 52 * sz, ry, 0, 0, Math.PI * 2); g.fill();
+      if (mode === 'sorry') {
+        const s = ex < W / 2 ? 1 : -1;
+        g.lineWidth = 12; g.beginPath(); g.moveTo(x - s * 50, y - 78); g.quadraticCurveTo(x - s * 6, y - 84, x + s * 34, y - 112); g.stroke();
+      }
+      g.restore(); g.save();
+      if (open > .4) { g.fillStyle = '#fff'; g.beginPath(); g.arc(x + 16, y - 26 * open, 14, 0, Math.PI * 2); g.fill(); }
+    }
+    g.restore();
+  }
+  const mx = W / 2 + lx * .6, my = H / 2 + ly * .5;
+  g.save(); g.shadowColor = 'rgba(90,240,255,.6)'; g.shadowBlur = 18;
+  if (mode === 'speak' || face.talking || face.mouth > .02) {
+    const o = face.mouth;
+    const w = 64 + 18 * o, hh = 10 + 46 * o;
+    g.fillStyle = '#6a1530'; g.strokeStyle = cyan; g.lineWidth = 11;
+    g.beginPath(); g.ellipse(mx, my + 66, w, hh, 0, 0, Math.PI * 2); g.fill(); g.stroke();
+    g.shadowBlur = 0; g.fillStyle = 'rgba(255,110,140,.85)';
+    if (hh > 22) { g.beginPath(); g.ellipse(mx, my + 66 + hh * .45, w * .45, hh * .32, 0, Math.PI, 0); g.fill(); }
+  } else if (mode === 'think') {
+    g.strokeStyle = cyan; g.lineWidth = 14; g.lineCap = 'round';
+    g.beginPath(); g.moveTo(mx - 36, my + 70); g.quadraticCurveTo(mx, my + 62, mx + 36, my + 74); g.stroke();
+  } else if (mode === 'sleep') {
+    g.strokeStyle = cyan; g.lineWidth = 9; g.lineCap = 'round';
+    g.beginPath(); g.arc(mx, my + 40, 22, Math.PI * .2, Math.PI * .8); g.stroke();
+  } else if (mode === 'listen') {
+    g.strokeStyle = cyan; g.lineWidth = 13; g.lineCap = 'round';
+    g.beginPath(); g.moveTo(mx - 30, my + 68); g.lineTo(mx + 30, my + 68); g.stroke();
+  } else if (mode === 'sorry') {
+    g.strokeStyle = cyan; g.lineWidth = 11; g.lineCap = 'round'; g.lineJoin = 'round';
+    g.beginPath();
+    for (let i = 0; i <= 24; i++) { const u = i / 24, px = mx - 48 + u * 96, py = my + 74 + Math.sin(u * Math.PI * 3) * 7; i ? g.lineTo(px, py) : g.moveTo(px, py); }
+    g.stroke();
+  } else if (mode === 'happy') {
+    g.fillStyle = cyan;
+    g.beginPath(); g.moveTo(mx - 108, my + 22); g.quadraticCurveTo(mx, my + 34, mx + 108, my + 22);
+    g.bezierCurveTo(mx + 100, my + 150, mx - 100, my + 150, mx - 108, my + 22); g.fill();
+  } else {
+    g.strokeStyle = cyan; g.lineWidth = 22; g.lineCap = 'round';
+    g.beginPath(); g.arc(mx, my, 92, Math.PI * (35 / 180), Math.PI * (145 / 180)); g.stroke();
+  }
+  g.restore();
+  if (mode === 'think') {
+    const a0 = Math.PI * 1.2 + ((t * .8) % 1) * Math.PI * .6;
+    g.save(); g.strokeStyle = cyan; g.lineWidth = 8; g.lineCap = 'round'; g.shadowColor = 'rgba(90,240,255,.7)'; g.shadowBlur = 16;
+    g.beginPath(); g.arc(W / 2 + lx, H * .40 + ly + 40, 170, a0, a0 + .45); g.stroke(); g.restore();
+    for (let i = 0; i < 3; i++) {
+      const a = .3 + .7 * Math.max(0, Math.sin(t * 5 - i * .8));
+      g.fillStyle = `rgba(90,240,255,${a})`; g.beginPath(); g.arc(W / 2 - 34 + i * 34 + lx, H * .40 + ly - 98, 10, 0, Math.PI * 2); g.fill();
+    }
+  }
+  if (mode === 'sleep') {
+    g.fillStyle = 'rgba(90,240,255,.8)';
+    for (let i = 0; i < 3; i++) {
+      const p = (t * .35 + i / 3) % 1;
+      g.globalAlpha = face.dim * Math.sin(p * Math.PI);
+      g.font = `700 ${30 + p * 34}px ${FONT}`;
+      g.fillText('z', W * .7 + p * 90, H * .3 - p * 110);
+    }
+    g.globalAlpha = face.dim;
+  }
+  if (mode === 'scan') {
+    const y = (Math.sin(t * 3) * .5 + .5) * H;
+    const gr = g.createLinearGradient(0, y - 30, 0, y + 30);
+    gr.addColorStop(0, 'rgba(90,240,255,0)'); gr.addColorStop(.5, 'rgba(90,240,255,.35)'); gr.addColorStop(1, 'rgba(90,240,255,0)');
+    g.fillStyle = gr; g.fillRect(0, y - 30, W, 60);
+    g.strokeStyle = 'rgba(90,240,255,.8)'; g.lineWidth = 5;
+    const c = 40, x0 = 120, y0 = 50, x1 = W - 120, y1 = H - 50;
+    for (const [px, py, sx, sy] of [[x0, y0, 1, 1], [x1, y0, -1, 1], [x0, y1, 1, -1], [x1, y1, -1, -1]]) {
+      g.beginPath(); g.moveTo(px, py + sy * c); g.lineTo(px, py); g.lineTo(px + sx * c, py); g.stroke();
+    }
+  }
+  g.restore();
+  face.tex.needsUpdate = true;
+}
+
+/* ------------------------------------------------------------------ speech bubbles */
+const bubbles = {
+  robot: { el: document.getElementById('bubble-robot'), until: 0, y: 1.32 },
+  guest: { el: document.getElementById('bubble-guest'), until: 0, y: 1.98 },
+};
+let simTime = 0;
+function showBubble(who, text, seconds) {
+  const b = bubbles[who];
+  b.el.textContent = text; b.el.classList.add('on'); b.until = simTime + seconds;
+}
+const projV = new V3();
+function placeBubbles() {
+  for (const who of ['robot', 'guest']) {
+    const b = bubbles[who];
+    if (b.until && simTime > b.until) { b.el.classList.remove('on'); b.until = 0; }
+    if (!b.until) continue;
+    const src = who === 'robot' ? R.pos : G.pos;
+    projV.set(src.x, b.y, src.z).project(camera);
+    const w = renderer.domElement.clientWidth, h = renderer.domElement.clientHeight;
+    const x = clamp((projV.x * .5 + .5) * w, 90, w - 90), y = clamp((-projV.y * .5 + .5) * h, EMBED ? 60 : 120, h - 10);
+    b.el.style.transform = `translate(${x}px, ${y}px) translate(-50%, -100%)`;
+  }
+}
+
+/* ------------------------------------------------------------------ camera: follows the action, free orbit */
+const cam = {
+  focus: new V3(0, .8, 0), az: 0, el: .42, dist: 4.6,
+  want: { az: 0, el: .42, dist: 4.6 }, userUntil: 0, hold: null,
+};
+function shot(az, el, dist) { cam.want = { az, el, dist }; }
+// a conversation shot: `offset` radians off the robot-guest line, on the side nearer the viewer (+z)
+function shotTalk(offset, el, dist) {
+  if (R.pos.x > 6) el = Math.max(el, .6);   // in the corridor: look down between the walls
+  const a = Math.atan2(G.pos.x - R.pos.x, G.pos.z - R.pos.z);
+  shot(Math.cos(a + offset) >= Math.cos(a - offset) ? a + offset : a - offset, el, dist);
+}
+{
+  const el = renderer.domElement, pts = new Map();
+  let pinch0 = 0, dist0 = 0;
+  el.addEventListener('pointerdown', (e) => { el.setPointerCapture(e.pointerId); pts.set(e.pointerId, { x: e.clientX, y: e.clientY }); if (pts.size === 2) { const [a, b] = [...pts.values()]; pinch0 = Math.hypot(a.x - b.x, a.y - b.y); dist0 = cam.dist; } });
+  el.addEventListener('pointermove', (e) => {
+    const p = pts.get(e.pointerId); if (!p) return;
+    if (pts.size === 1) {
+      cam.az -= (e.clientX - p.x) * .006; cam.el = clamp(cam.el + (e.clientY - p.y) * .004, .08, 1.35);
+      cam.want.az = cam.az; cam.want.el = cam.el;
+    }
+    p.x = e.clientX; p.y = e.clientY;
+    if (pts.size === 2) {
+      const [a, b] = [...pts.values()], d = Math.hypot(a.x - b.x, a.y - b.y);
+      cam.dist = cam.want.dist = clamp(dist0 * pinch0 / Math.max(d, 1), 1.4, 12);
+    }
+    cam.userUntil = simTime + 6;
+  });
+  const up = (e) => { pts.delete(e.pointerId); };
+  el.addEventListener('pointerup', up); el.addEventListener('pointercancel', up);
+  el.addEventListener('wheel', (e) => { e.preventDefault(); cam.dist = cam.want.dist = clamp(cam.dist * Math.exp(e.deltaY * .001), 1.4, 12); cam.userUntil = simTime + 6; }, { passive: false });
+}
+function updateCamera(dt) {
+  // focus: the robot, pulled toward the guest when they are together
+  const f = new V3(R.pos.x, .8, R.pos.z);
+  if (cam.hold) f.copy(cam.hold);
+  else if (guest.visible && G.pos.distanceTo(R.pos) < 3.5) f.lerp(new V3(G.pos.x, 1.0, G.pos.z), .4);
+  cam.focus.lerp(f, damp(2.2, dt));
+  if (simTime > cam.userUntil) {
+    cam.az += wrapAngle(cam.want.az - cam.az) * damp(1.6, dt);
+    cam.el += (cam.want.el - cam.el) * damp(1.6, dt);
+    cam.dist += (cam.want.dist - cam.dist) * damp(1.6, dt);
+  }
+  const ce = Math.cos(cam.el);
+  camera.position.set(cam.focus.x + Math.sin(cam.az) * ce * cam.dist, cam.focus.y + Math.sin(cam.el) * cam.dist, cam.focus.z + Math.cos(cam.az) * ce * cam.dist);
+  camera.lookAt(cam.focus);
+}
+
+/* ------------------------------------------------------------------ state from the host */
+const S = { listening: false, beam: 0, card: null, cardAt: null };
+function setFace(mode) {
+  const map = { ready: 'idle', listening: 'listen', thinking: 'think', speaking: 'speak', verifying: 'scan', welcome: 'happy', sleeping: 'sleep' };
+  mode = map[mode] || mode;
+  if (!['idle', 'listen', 'speak', 'think', 'happy', 'sorry', 'sleep', 'scan'].includes(mode)) return;
+  face.mode = mode;
+  S.beam = mode === 'scan' ? 1 : 0;
+}
+let sayTimer = null;
+function say(text, seconds) {
+  seconds = seconds > 0 ? seconds : clamp(String(text || '').length * .065, 1.4, 8);
+  if (text) showBubble('robot', text, seconds);
+  face.talking = true;
+  clearTimeout(sayTimer);
+  return new Promise((res) => {
+    sayTimer = setTimeout(() => { face.talking = false; emit('sayDone', {}); res(); }, seconds * 1000);
+  });
+}
+function listen(on) {
+  S.listening = !!on;
+  if (on) face.mode = 'listen';
+  else if (face.mode === 'listen') face.mode = 'idle';
+}
+function lookAtGuest() { R.lookGuest = true; R.tiltOverride = null; }
+
+/* ------------------------------------------------------------------ demos */
+let demoToken = 0;
+class Cancelled extends Error {}
+function demoCtx(name) {
+  const token = ++demoToken;
+  const check = () => { if (token !== demoToken) throw new Cancelled(); };
+  let n = 0;
+  return {
+    step(label) { check(); n++; emit('demoStep', { demo: name, step: n, label }); setCaption(label); },
+    wait: (s) => new Promise((res) => setTimeout(res, s * 1000)).then(check),
+    go: (p) => robotGoTo(p).then(check),
+    say: (t, s) => say(t, s).then(check),
+    guestSay: (t, s) => { showBubble('guest', t, s); return new Promise((res) => setTimeout(res, s * 1000)).then(check); },
+    walk: (pts) => guestWalk(pts).then(check),
+    check,
+  };
+}
+function resetWorld() {
+  for (const d of Object.values(props.doors)) d.userData.want = d.userData.open = 0;
+  props.gymDoor.userData.want = props.breakfastDoor.userData.want = 0;
+  S.card = null; S.listening = false; face.talking = false; R.lookGuest = false; R.tiltOverride = null;
+  for (const b of Object.values(bubbles)) { b.until = 0; b.el.classList.remove('on'); }
+  G.follow = false; G.lookRobot = false; R.onArrive = null; G.onArrive = null;
+  props.closedSign.visible = true; cam.hold = null; cam.userUntil = 0;
+}
+function setCaption(text) { const c = document.getElementById('caption'); if (c) c.innerHTML = '<b>' + (currentDemoLabel || 'BellBot') + '</b> · ' + text; }
+let currentDemoLabel = '';
+const DEMOS = {
+  async nightKey(d) {
+    resetWorld();
+    setRobot(-.6, -3.1, 0); setFace('sleep'); R.tiltOverride = -18;
+    setGuest(-3.5, 6.5, Math.PI); G.lookRobot = false;
+    cam.hold = new V3(-2.0, .8, .2); cam.focus.copy(cam.hold); cam.az = .3; cam.el = .55; cam.dist = 9; shot(.25, .5, 8.5);
+    d.step('2 am. A guest comes back without a key.');
+    await d.walk([[-3.5, 3.7]]);
+    G.lookRobot = true;
+    await d.wait(.4);
+    d.step('BellBot wakes up and drives over.');
+    setFace('idle'); R.tiltOverride = null; cam.hold = null; shot(.5, .45, 5.5);
+    await d.wait(.6);
+    await d.go('entrance');
+    lookAtGuest(); shotTalk(1.15, .3, 3.6);
+    await d.wait(.8);
+    d.step('Greet');
+    await d.say('Good evening! Locked out of your room?', 2.6);
+    d.step('Listen');
+    listen(true);
+    await d.guestSay('Yes, I left my key card inside. Room 214.', 2.8);
+    listen(false);
+    d.step('Verify: face match + liveness');
+    setFace('scan'); shotTalk(.95, .22, 2.9);
+    await d.say('Please look at my screen for a moment.', 2.2);
+    await d.wait(1.6);
+    setFace('think');
+    await d.wait(1.4);
+    d.step('Verified. Escort to room 214.');
+    setFace('happy');
+    await d.say('Welcome back! Follow me to room 214.', 2.4);
+    setFace('idle'); shot(.9, .5, 5.2);
+    G.follow = true;
+    await d.go('room214');
+    await d.wait(.3);
+    lookAtGuest(); setFace('happy'); shot(.35, .6, 4.4);
+    props.doors[214].userData.want = 1;
+    d.step('Door 214 unlocked.');
+    await d.say('Here we are. Your door is open. Good night!', 2.8);
+    G.follow = false;
+    await d.walk([[13.0, 1.2]]);
+    d.step('Done');
+  },
+  async wayfinding(d, place) {
+    place = place === 'breakfast' ? 'breakfast' : 'gym';
+    resetWorld();
+    setRobot(1.7, -2.7, Math.PI * .1); setFace('idle');
+    setGuest(-2.0, .6, Math.PI * .8); G.lookRobot = false;
+    cam.az = .2; cam.el = .45; cam.dist = 6; shot(.3, .4, 5);
+    d.step('A guest walks up to BellBot.');
+    await d.walk([[1.2, -1.3]]);
+    G.lookRobot = true; lookAtGuest(); shotTalk(1.15, .3, 3.6);
+    d.step('Listen');
+    listen(true);
+    await d.guestSay(place === 'gym' ? 'Hi! Where is the gym?' : 'Morning! Where do I get breakfast?', 2.2);
+    listen(false);
+    setFace('think');
+    await d.wait(1.2);
+    setFace('happy');
+    d.step('Answer');
+    await d.say(place === 'gym' ? 'The gym is at the end of the corridor. I’ll show you!' : 'Breakfast is served until 10:30. Come with me!', 2.8);
+    setFace('idle');
+    d.step('Lead the way to the ' + (place === 'gym' ? 'gym' : 'breakfast room') + '.');
+    G.follow = true; shot(place === 'gym' ? .9 : -.6, .5, 5.2);
+    await d.go(place);
+    await d.wait(.3);
+    lookAtGuest(); setFace('happy'); shotTalk(1.2, .35, 4.0);
+    (place === 'gym' ? props.gymDoor : props.breakfastDoor).userData.want = 1;
+    d.step('Arrived');
+    await d.say(place === 'gym' ? 'Here is the gym, open 24 hours. Enjoy!' : 'Here we are. Enjoy your breakfast!', 2.6);
+    G.follow = false;
+    d.step('Done');
+  },
+  async fallback(d) {
+    resetWorld();
+    setRobot(-.6, -3.1, 0); setFace('idle');
+    setGuest(-3.5, 6.5, Math.PI);
+    cam.hold = new V3(-2.0, .8, .2); cam.focus.copy(cam.hold); cam.az = .3; cam.el = .55; cam.dist = 9; shot(.25, .5, 8.5);
+    d.step('A guest asks for a new key.');
+    const walking = d.walk([[-3.5, 3.7]]);
+    await d.wait(1.0);
+    cam.hold = null; shot(.5, .45, 5.5);
+    await d.go('entrance');
+    await walking;
+    G.lookRobot = true; lookAtGuest(); shotTalk(1.15, .3, 3.6);
+    await d.say('Good evening! How can I help?', 2.0);
+    listen(true);
+    await d.guestSay('I lost my key card.', 2.0);
+    listen(false);
+    d.step('Verify: face match + liveness');
+    setFace('scan'); shotTalk(.95, .22, 2.9);
+    await d.say('Please look at my screen.', 1.8);
+    await d.wait(1.4);
+    setFace('think');
+    await d.wait(1.4);
+    d.step('Low confidence. Not sure it’s you.');
+    setFace('sorry');
+    await d.say('Sorry, I couldn’t confirm it’s you. Could you show your ID card at the desk?', 3.6);
+    d.step('Fallback: ID card at the desk.');
+    setFace('idle'); G.follow = true; shot(.2, .45, 5);
+    await d.go('reception');
+    G.follow = false;
+    await d.walk([[2.9, -2.85]]);
+    lookAtGuest(); shotTalk(1.1, .3, 3.6);
+    S.card = 'id';
+    await d.say('Please place your ID on the scanner.', 2.2);
+    setFace('scan');
+    await d.wait(2.2);
+    S.card = 'key'; setFace('happy');
+    d.step('ID checked. New key for room 214.');
+    await d.say('Thank you! Here is your new key for room 214.', 2.8);
+    S.card = null;
+    d.step('Done');
+  },
+};
+const DEMO_LABELS = { nightKey: 'Night key', wayfinding: 'Wayfinding', fallback: 'Fallback' };
+async function runDemo(name, arg) {
+  const fn = DEMOS[name];
+  if (!fn) { emit('error', { message: 'unknown demo', demo: name }); return; }
+  currentDemoLabel = DEMO_LABELS[name] + (arg ? ': ' + arg : '');
+  document.querySelectorAll('#ui button').forEach((b) => b.classList.toggle('on', b.dataset.demo === name && (b.dataset.arg || '') === (arg || '')));
+  const d = demoCtx(name);
+  try { await fn(d, arg); emit('demoDone', { demo: name }); }
+  catch (e) { if (!(e instanceof Cancelled)) { console.error(e); emit('error', { message: String(e) }); } }
+}
+function stopDemo() { demoToken++; resetWorld(); R.path = []; G.path = []; }
+
+/* ------------------------------------------------------------------ loop */
+let beamLevel = 0, tilt = 0, running = true, rafId = 0;
+const clock = new THREE.Clock();
+const tmp = new V3();
+function frame() {
+  rafId = 0;
+  if (!running) return;
+  const dt = Math.min(clock.getDelta(), .2);
+  simTime += dt; const t = simTime;
+
+  updateRobot(dt);
+  updateGuest(dt);
+
+  // screen tilt: toward the guest's head when engaged, else a resting angle
+  let wantTilt = 8;
+  const engaged = R.lookGuest || face.talking || S.listening || ['listen', 'speak', 'scan', 'happy', 'sorry'].includes(face.mode);
+  const gd = Math.hypot(G.pos.x - R.pos.x, G.pos.z - R.pos.z);
+  if (guest.visible && engaged && gd < 3) wantTilt = THREE.MathUtils.radToDeg(Math.atan2(GUEST_HEAD_Y - .985, gd));
+  if (R.tiltOverride !== null) wantTilt = R.tiltOverride;
+  wantTilt = clamp(wantTilt, -20, 35);
+  if (!REDUCED) {
+    if (face.mode === 'happy') wantTilt += Math.sin(t * 6) * 3;
+    if (face.talking) wantTilt += Math.sin(t * 2.2) * 1.5;
+    if (face.mode === 'think') wantTilt += 5;
+  }
+  tilt += (wantTilt - tilt) * damp(3.2, dt);
+  hinge.rotation.x = -THREE.MathUtils.degToRad(tilt);
+
+  // face
+  const sf = damp(8, dt);
+  face.ear += ((S.listening || face.mode === 'listen' ? 1 : 0) - face.ear) * sf;
+  const wantMouth = (face.talking || face.mode === 'speak') ? Math.max(0, .45 + .35 * Math.sin(t * 13) + .25 * Math.sin(t * 7.3 + 1) - (Math.sin(t * 1.7) > .85 ? .6 : 0)) : 0;
+  face.mouth += (wantMouth - face.mouth) * damp(20, dt);
+  face.dim += ((face.mode === 'sleep' ? .55 : 1) - face.dim) * sf;
+  if (face.mode === 'scan') { face.tLook.x = Math.sin(t * 2.5); face.tLook.y = Math.sin(t * 1.3) * .3; }
+  else if (face.mode === 'think') { face.tLook.x = .7; face.tLook.y = -.8; }
+  else if (R.v > .1) { face.tLook.x = clamp(R.w * .5, -.8, .8); face.tLook.y = 0; }
+  else if (t > face.nextLook) { face.tLook.x = (Math.random() - .5) * .6; face.tLook.y = (Math.random() - .5) * .4; face.nextLook = t + 1.5 + Math.random() * 2.5; }
+  face.look.x += (face.tLook.x - face.look.x) * damp(6, dt);
+  face.look.y += (face.tLook.y - face.look.y) * damp(6, dt);
+  if (t > face.nextBlink) { face.blinkStart = t; face.nextBlink = t + 2.5 + Math.random() * 3; }
+  const bp = face.blinkStart ? (t - face.blinkStart) / .16 : 2;
+  face.blink = bp < 1 ? Math.sin(bp * Math.PI) : 0;
+  M.ear.emissiveIntensity = .2 + face.ear * 2.6;
+  face.earSprites.forEach((e) => { e.material.opacity = face.ear * (.75 + .25 * Math.sin(t * 6)); });
+  drawFace(t);
+
+  // lidar ring: steady when parked, pulses while driving
+  const moving = clamp(R.v / VMAX + Math.abs(R.w) / WMAX * .6, 0, 1);
+  const pulse = .5 + .5 * Math.sin(t * (2 + moving * 7));
+  M.lidar.color.setHSL(.52, 1, .55 + .1 * pulse * (.3 + moving));
+  const rg = robot.userData.ringGlow;
+  rg.material.opacity = .55 + .45 * pulse * (.3 + .7 * moving);
+  rg.scale.setScalar(1 + .18 * moving * pulse);
+
+  // scan beam
+  beamLevel += (S.beam - beamLevel) * sf;
+  const beam = robot.userData.beam;
+  beam.material.opacity = beamLevel * (.1 + .05 * Math.sin(t * 9));
+  beam.visible = beamLevel > .01;
+  props.scanGlow.material.opacity = S.card === 'id' && face.mode === 'scan' ? .5 + .4 * Math.sin(t * 9) : .15;
+
+  // cards float between the robot and the guest
+  for (const name of ['key', 'id']) {
+    const c = cards[name];
+    c.userData.s += ((S.card === name ? 1 : 0) - c.userData.s) * damp(6, dt);
+    c.visible = c.userData.s > .01;
+    if (!c.visible) continue;
+    c.scale.setScalar(Math.max(.001, c.userData.s));
+    tmp.set(Math.sin(R.yaw), 0, Math.cos(R.yaw));
+    c.position.set(R.pos.x + tmp.x * .45, 1.2 + Math.sin(t * 2) * .02, R.pos.z + tmp.z * .45);
+    c.lookAt(camera.position);
+    c.rotateY(Math.sin(t * 1.6) * .3);
+  }
+
+  // doors swing, the entrance slides when someone is near it
+  for (const dr of [...Object.values(props.doors), props.gymDoor, props.breakfastDoor]) {
+    const u = dr.userData; u.open += (u.want - u.open) * damp(2.5, dt);
+    u.pivot.rotation.y = u.open * 1.4;   // swings into the room, behind the wall
+    if (u.lamp) u.lamp.material.color.set(u.want ? 0x30ff70 : 0xff3030);
+  }
+  const nearDoor = Math.min(Math.hypot(G.pos.x + 3.5, G.pos.z - 5), Math.hypot(R.pos.x + 3.5, R.pos.z - 5)) < 2.2;
+  for (const p of props.entrance) {
+    const want = p.userData.home + p.userData.side * (nearDoor ? .85 : 0);
+    p.position.x += (want - p.position.x) * damp(3, dt);
+  }
+
+  // shadow camera follows the robot
+  sun.position.set(R.pos.x + 2.5, 6, R.pos.z + 3); sun.target.position.set(R.pos.x, 0, R.pos.z);
+
+  updateCamera(dt);
+  updateWalls(camera.position, cam.focus);
+  renderer.render(scene, camera);
+  placeBubbles();
+  rafId = requestAnimationFrame(frame);
+}
+function setRunning(on) {
+  running = on;
+  if (on && !rafId) { clock.getDelta(); rafId = requestAnimationFrame(frame); }
+}
+document.addEventListener('visibilitychange', () => setRunning(!document.hidden));
+
+function resize() {
+  const w = stage.clientWidth || innerWidth, h = stage.clientHeight || innerHeight;
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h;
+  camera.fov = w / h < 1 ? 56 : 40;   // portrait (the iPad side panel) needs a wider view
+  camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize);
+resize();
+
+/* ------------------------------------------------------------------ start state + UI */
+setRobot(-.6, -3.1, 0); setFace('idle');
+setGuest(-1.4, 1.8, Math.PI * .85); G.lookRobot = true;
+cam.az = cam.want.az = .35; cam.el = cam.want.el = .45; cam.dist = cam.want.dist = 5.5;
+cam.focus.set(-.8, .8, -1.2);
+document.querySelectorAll('#ui button[data-demo]').forEach((b) => b.addEventListener('click', () => runDemo(b.dataset.demo, b.dataset.arg)));
+
+/* ------------------------------------------------------------------ host API */
+window.bellbot = {
+  /** Drive to a place: dock, reception, entrance, lounge, lifts, breakfast, gym, room214. Resolves on arrival. */
+  goTo: (place) => robotGoTo(place),
+  /** idle | listen | speak | think | happy | sorry | sleep | scan (the app's ready/listening/thinking/speaking also work) */
+  face: (mode) => { R.tiltOverride = mode === 'sleep' ? -18 : null; setFace(mode); },
+  /** Show a speech bubble and move the mouth for `seconds` (default: from the text length). */
+  say: (text, seconds) => say(text, seconds),
+  listen: (on) => listen(on),
+  /** Tilt the screen to `deg` (positive looks up); null returns to automatic. */
+  tilt: (deg) => { R.tiltOverride = deg === null || deg === undefined ? null : +deg; },
+  lookAtGuest: () => lookAtGuest(),
+  /** Show or hide the guest figure (the app may prefer only the robot). */
+  showGuest: (on) => { guest.visible = on !== false; },
+  runDemo: (name, arg) => runDemo(name, arg),
+  stopDemo: () => stopDemo(),
+  /** Pause or resume rendering (the page also pauses itself when hidden). */
+  pause: () => setRunning(false),
+  resume: () => setRunning(true),
+  places: () => Object.keys(NODES).filter((k) => resolvePlace(k) === k),
+  state: () => ({ place: R.place, moving: R.path.length > 0, x: R.pos.x, z: R.pos.z, face: face.mode, listening: S.listening, drawCalls: renderer.info.render.calls }),
+};
+rafId = requestAnimationFrame(frame);
+emit('ready', { places: window.bellbot.places() });
+if (params.get('demo')) runDemo(params.get('demo'), params.get('arg') || undefined);
+})();
