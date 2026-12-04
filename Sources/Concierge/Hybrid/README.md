@@ -25,6 +25,7 @@ Contract: `src/web-app/BRIDGE.md`. The shared build page lets the operator selec
 | `arrival.scanID` | `FrontDocumentCamera` presented natively, then `SignedStayStore` + `PassportAssessmentSession.read` |
 | `arrival.chooseSignedID`, `presentStagedID` | `UIDocumentPickerViewController` / staged file → `SignedHotelID.verify` |
 | `arrival.confirm` | `PassportAssessmentSession.confirm` → `DepthScanner.confirmCheckIn` |
+| `arrival.useDemoStay`, `acceptDemoID`, `forgetDemoStay` | Demo guests from the page's Operator setup: `AppGuestDirectory.demoStays`, `DepthScanner.confirmDemoStay` (face enrollment without a portrait), `SignedStayStore.erase` |
 | `stay.*` | `ReservationStore` (same file as the native session: Application Support/LocalGuestDemo) |
 | `models.*` | `BellBotModel`, `BellBotCatalog.shared` |
 | `concierge.route` | `WayfinderRouter().route` (Keera or local `ApertusEngine`) |
@@ -58,5 +59,5 @@ Contract: `src/web-app/BRIDGE.md`. The shared build page lets the operator selec
 
 ## Not done yet
 
-- On iPad, Operator setup uses the native form for provisioning, credentials, model imports and the interface switch. The browser emulator uses the JavaScript operator methods.
+- On iPad, Operator setup shows the page's Demo guests section (`js/demo-guests.js`) and opens the native form for provisioning, credentials, model imports and the interface switch. The browser emulator uses the JavaScript operator methods.
 - Verify overlay alignment, camera capture, picker cancellation and scene transitions on a physical iPad.

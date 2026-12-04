@@ -194,7 +194,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     // MARK: Methods
 
     private func handle(_ method: String, _ args: [String: Any]) async throws -> Any? {
-        let holdsWatcher = ["face.begin", "arrival.startSelfie", "arrival.scanID", "arrival.lookup",
+        let holdsWatcher = ["face.begin", "arrival.startSelfie", "arrival.scanID", "arrival.lookup", "arrival.useDemoStay",
                             "arrival.chooseSignedID", "arrival.presentStagedID", "arrival.confirm",
                             "gate.erase", "session.openSample"].contains(method)
         if holdsWatcher { kioskHolds += 1; reconcileKioskWatch() }
@@ -253,12 +253,28 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
                     try? await self.arrivalSpeech.speak(text)
                 }
             }
+        // Demo guests (js/demo-guests.js keeps them; BRIDGE.md "Demo guests").
+        case "arrival.useDemoStay": return ["returning": try arrival.useDemoStay(args, scanner: scanner)]
+        case "arrival.acceptDemoID": try arrival.acceptDemoID(args); return ["status": "accepted"]
+        case "arrival.forgetDemoStay": try forgetDemoStay(string(args["reference"])); return nil
+        case "demo.load": return (try? String(contentsOf: demoFile(), encoding: .utf8)) ?? ""
+        case "demo.save":
+            let state = string(args["state"])
+            guard state.utf8.count <= 262_144 else { throw HybridFailure("Too many demo guests to save.") }
+            do { try Data(state.utf8).write(to: demoFile(), options: [.atomic, .completeFileProtection]) }
+            catch { throw HybridFailure("The demo guests could not be saved. Unlock the iPad and try again.") }
+            return nil
         case "arrival.chooseSignedID": return try await arrival.chooseSignedID(presenter: presenter())
         case "arrival.presentStagedID": try arrival.importID(DemoIDImport.staged("bellbot-demo-guest.bellbotid")); return ["status": "accepted"]
         case "arrival.rescan": arrival.rescan(); return nil
         case "arrival.startOver": arrival.startOver(); return nil
         case "arrival.confirm":
             guard UIApplication.shared.applicationState == .active else { return nil }
+            if let demo = arrival.confirmDemo() {
+                scanner.confirmDemoStay(demo)
+                arrival.rescan()
+                return nil
+            }
             let (binding, id, portrait) = try arrival.confirm()
             scanner.confirmCheckIn(binding, id: id, portrait: portrait, mode: .enrolledGuest)
             arrival.rescan()
@@ -438,6 +454,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         choseModel = false
         selection = BellBotModel.localDefault
         emit("session.opened", ["snapshot": try snapshot(), "sampleChat": sampleChat, "localOnly": localOnly,
+                                "demoGuest": !localOnly && AppGuestDirectory.demoStays[booking.reference] != nil,
                                 "guest": ["guestName": booking.guestName, "bookingReference": booking.reference]] as [String: Any])
     }
 
@@ -507,6 +524,32 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         @unknown default:
             break
         }
+    }
+
+    // MARK: Demo guests
+
+    private func demoFile() throws -> URL {
+        try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+            .appendingPathComponent("DemoGuests.json")
+    }
+
+    /// Operator setup removed a demo guest: forget their face enrollment, attempts and stay ledger on this iPad.
+    private func forgetDemoStay(_ reference: String) throws {
+        guard DemoGuestBinding.validReference(reference), !AppGuestDirectory.isBundled(reference),
+              reference != SelfieDemoStay.reservation.reference else { throw HybridFailure("Only added demo guests can be removed.") }
+        guard sessionGuest?.bookingReference != reference else { throw HybridFailure("End this guest’s session first.") }
+        guard !scanner.busy, !scanner.resetting else { throw HybridFailure("Wait for the face scan to finish.") }
+        let binding = DemoGuestBinding(guestKey: DemoGuestBinding.key(for: reference), guestName: "-", bookingReference: reference)
+        do {
+            try SignedStayStore.erase(for: binding) // keyed by the code only
+            try GuestTemplateStore.erase(for: binding)
+        } catch { throw HybridFailure("The iPad could not forget this guest. Unlock it and try again.") }
+        if let support = try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: false) {
+            try? FileManager.default.removeItem(at: support.appendingPathComponent("LocalGuestDemo/\(reference).json"))
+        }
+        AppGuestDirectory.demoStays[reference] = nil
+        if scanner.checkedInGuest?.bookingReference == reference { scanner.startNewArrival() }
+        if arrival.bookingReference == reference { arrival.startOver() }
     }
 
     // MARK: Stay

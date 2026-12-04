@@ -99,42 +99,20 @@
     { reference: 'ML-3176', guestName: 'Noa Keller', documentEnding: '7316', room: 'Garden Twin', nights: 2, nightlyRateCHF: 210 },
   ];
   const HOTEL = 'Maison du Rhin';
-  // Demo guests the operator added in this browser under their real names (localStorage only).
-  const addedGuests = () => { const w = store.get('walkins', []); return Array.isArray(w) ? w : []; };
+  // Demo guests the operator added in this browser under their real names: js/demo-guests.js keeps them (localStorage).
+  const D = window.BellBotDemoGuests;
+  const addedGuests = () => D.added();
   const stays = () => DIRECTORY.concat(addedGuests());
   const lookup = (ref) => stays().find((r) => r.reference === String(ref || '').trim().toUpperCase()) || null;
-  const isDemoGuest = (r) => !!r && addedGuests().some((w) => w.reference === r.reference);
-  const NAME_PART = /^[\p{L}][\p{L}\p{M} '’-]{0,39}$/u;
-  const REF_RE = /^[A-Z0-9][A-Z0-9-]{1,15}$/;
-  /** Operator setup adds a demo guest under their real name: one store, localStorage only. */
-  function addDemoGuest({ givenName, surname, reference, nights, room, language }) {
-    const clean = (v) => String(v || '').normalize('NFC').replace(/\s+/g, ' ').trim();
-    const given = clean(givenName), family = clean(surname);
-    if (!NAME_PART.test(given) || !NAME_PART.test(family)) fail('Enter the first and last name using letters, spaces, hyphens or apostrophes (up to 40 characters each).');
-    let ref = clean(reference).toUpperCase();
-    if (ref) {
-      if (!REF_RE.test(ref)) fail('Use 2 to 16 letters, digits or hyphens for the booking reference.');
-      if (lookup(ref)) fail('That booking reference is already used.');
-    } else {
-      do { ref = 'ML-' + String(1000 + Math.floor(Math.random() * 9000)); } while (lookup(ref));
-    }
-    const n = Math.round(Number(nights) || 2);
-    if (n < 1 || n > 28) fail('Choose 1 to 28 nights.');
-    const roomName = clean(room) || 'Demo room';
-    if (roomName.length > 40) fail('Keep the room name under 40 characters.');
-    const digits = ref.replace(/\D/g, '');
-    const stay = { reference: ref, guestName: given + ' ' + family, documentEnding: (digits.slice(-4) || '0000').padStart(4, '0'), room: roomName, nights: n, nightlyRateCHF: 0,
-      language: ['en', 'de', 'fr', 'it'].includes(language) ? language : 'en', demo: true };
-    store.set('walkins', addedGuests().concat([stay]).slice(-50));
-    return stay;
-  }
+  const isDemoGuest = (r) => D.isDemo(r);
+  /** Operator setup adds a demo guest under their real name (rules and store: js/demo-guests.js). */
+  const addDemoGuest = (args) => D.add(args, (ref) => DIRECTORY.some((r) => r.reference === ref));
   function removeDemoGuest(reference) {
     const ref = String(reference || '').toUpperCase();
-    if (!addedGuests().some((w) => w.reference === ref)) fail('Only added demo guests can be removed.');
+    if (!D.find(ref)) fail('Only added demo guests can be removed.');
     if (ledger && ledger.stay.confirmationCode === ref) fail('End this guest’s session first.');
-    store.set('walkins', addedGuests().filter((w) => w.reference !== ref));
+    D.remove(ref); // also voids their demo ID
     saveRecord(ref, null); // forgets their face enrollment too
-    const ids = demoIDs(); delete ids[ref]; store.set('demoids', ids); // and voids their demo ID
     saveAttempts(ref, null);
     ledgers.delete(ref);
     if (arrival && arrival.reservation && arrival.reservation.reference === ref) resetArrival(true), pushArrival();
@@ -144,49 +122,14 @@
     return stays().map((r) => ({ reference: r.reference, guestName: r.guestName, room: r.room, nights: r.nights, language: r.language || 'en',
       demo: isDemoGuest(r), enrolled: !!record(r.reference) }));
   }
-  // The demo issuer signs an ID for the walk-in's own stay, so the identity check compares the same name.
   /* Demo IDs: the operator issues one per demo guest in Operator setup (a card with a QR code); the guest scans it
-     at step 2. Signed by the browser's demo issuer: a fixed, public demo secret, so this proves nothing outside
-     the demo, but a typed or edited code does not pass. */
-  const DEMO_ISSUER = 'bellbot-demo-issuer-v1';
-  const b64url = (str) => btoa(String.fromCharCode(...new TextEncoder().encode(str))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  const unb64url = (str) => new TextDecoder().decode(Uint8Array.from(atob(str.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0)));
-  async function demoSign(body) {
-    const h = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(DEMO_ISSUER + '.' + body));
-    return Array.from(new Uint8Array(h).slice(0, 8), (b) => b.toString(16).padStart(2, '0')).join('');
-  }
-  const demoIDs = () => store.get('demoids', {});
-  async function issueDemoIDFor(stay) {
-    const [givenName, ...rest] = stay.guestName.split(' ');
-    const body = b64url(JSON.stringify({ r: stay.reference, g: givenName, s: rest.join(' '), e: stay.documentEnding, x: Date.now() + 7 * 24 * 3600e3 }));
-    const token = 'BELLBOT-DEMOID.' + body + '.' + await demoSign(body);
-    store.set('demoids', { ...demoIDs(), [stay.reference]: token });
-    return token;
-  }
-  async function readDemoID(token) {
-    const [tag, body, sig] = String(token || '').split('.');
-    if (tag !== 'BELLBOT-DEMOID' || !body || sig !== await demoSign(body)) fail('This demo ID is not signed by the hotel’s demo issuer. Ask the front desk.');
-    let c;
-    try { c = JSON.parse(unb64url(body)); } catch (e) { fail('This demo ID could not be read.'); }
-    if (!(c.x > Date.now())) fail('This demo ID has expired. Ask the front desk for a new one.');
-    const stay = lookup(c.r);
-    if (!stay) fail('This demo ID belongs to a stay this hotel no longer has.');
-    return { stay, signedID: { reference: stay.reference, passport: { givenName: c.g, surname: c.s, documentEnding: c.e }, expiresAt: c.x } };
-  }
-  async function demoIDCard(reference) {
-    const stay = lookup(reference);
-    if (!stay || !isDemoGuest(stay)) fail('Only demo guests have demo IDs.');
-    let token = demoIDs()[stay.reference];
-    try { if (token) await readDemoID(token); } catch (e) { token = null; }
-    if (!token) token = await issueDemoIDFor(stay);
-    return { token, guestName: stay.guestName, reference: stay.reference, expiresAt: JSON.parse(unb64url(token.split('.')[1])).x };
-  }
-  // Step 2 for a demo stay, or "Scan ID" with demo IDs issued: the mock camera offers the issued cards.
-  // Demo guests added before demo IDs existed have none: issue theirs now, as adding them does today.
-  async function backfillDemoIDs() {
-    const have = demoIDs();
-    for (const g of addedGuests()) if (!have[g.reference]) await issueDemoIDFor(g);
-  }
+     at step 3. Signed with the demo's fixed, public secret (js/demo-guests.js). */
+  const demoIDs = () => D.ids();
+  const issueDemoIDFor = (stay) => D.issueID(stay);
+  const readDemoID = (token) => D.readID(token, lookup);
+  const demoIDCard = (reference) => D.card(reference, lookup);
+  // Step 3 for a demo stay, or "Scan ID" with demo IDs issued: the mock camera offers the issued cards.
+  const backfillDemoIDs = () => D.backfill();
   async function scanDemoID() {
     await backfillDemoIDs();
     const a = arrival, own = a.reservation && a.reservation.reference;
@@ -1329,7 +1272,7 @@
     }
     box.querySelector('#dcBackground').addEventListener('click', () => { emit('app.phase', { phase: 'background' }); voiceStop(); });
     box.querySelector('#dcForget').addEventListener('click', async () => {
-      store.set('records', {}); store.set('attempts', {}); store.set('walkins', []); store.set('demoids', {}); ledgers.clear();
+      store.set('records', {}); store.set('attempts', {}); D.reset(); ledgers.clear();
       // The durable service keeps its records: forget them for the stay in hand too, explicitly.
       const held = (arrival && arrival.reservation && arrival.reservation.reference) || (gate.checkedInGuest && gate.checkedInGuest.bookingReference) || null;
       if (durableUp() && held) {

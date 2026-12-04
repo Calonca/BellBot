@@ -26,7 +26,7 @@ globalThis.setInterval = (fn, ms, ...rest) => {
 };
 after(() => { for (const id of intervals) clearInterval(id); intervals.clear(); });
 
-/** Both files are classic scripts (IIFE), so they run in this context and re-run on each load. */
+/** The files are classic scripts (IIFE), so they run in this context and re-run on each load. */
 const run = (file) => vm.runInThisContext(readFileSync(path.join(SRC, file), 'utf8'), { filename: path.join(SRC, file) });
 
 const noop = () => {};
@@ -51,6 +51,7 @@ async function loadDevBackend({ durableUrl = null, records = {}, controls = {} }
   let impl = null;
   globalThis.bellbotNative = { backend: 'dev', useDevBackend: (i) => { impl = i; i.attach(noop); } };
   run('attempts.js');
+  run('demo-guests.js');
   run('dev-backend.js');
   instances++;
   return { call: (method, args) => impl.call(method, args), mem };

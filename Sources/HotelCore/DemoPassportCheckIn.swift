@@ -32,8 +32,12 @@ public struct DemoGuestBinding: Codable, Equatable, Sendable {
     public let guestName: String
     public let bookingReference: String
 
+    /// 2 to 16 uppercase letters, digits or hyphens, not starting with a hyphen. The bundled stays use `ML-` and
+    /// four digits; a demo guest added in Operator setup may have a code of the operator's choosing.
     static func validReference(_ value: String) -> Bool {
-        value.utf8.count == 7 && value.hasPrefix("ML-") && value.utf8.dropFirst(3).allSatisfy { (48...57).contains($0) }
+        let bytes = Array(value.utf8)
+        guard (2...16).contains(bytes.count), bytes[0] != 45 else { return false }
+        return bytes.allSatisfy { (48...57).contains($0) || (65...90).contains($0) || $0 == 45 }
     }
 
     static func key(for reference: String) -> String {

@@ -42,4 +42,17 @@ enum SignedArrivalProof {
         return SignedStayEnrollment(identifier: UUID(), guest: guest, template: template,
                                     issuerPublicKey: trustedKey, expiresAt: id.expiresAt)
     }
+
+    /// A demo stay from the web UI's Operator setup: no hotel-signed ID, so no portrait match. The enrollment is
+    /// stored like any other (under the installed issuer key, for 24 hours) so the returning check works unchanged.
+    static func enrollDemo(guest: DemoGuestBinding, samples: [DepthTemplate], trustedKey: Data,
+                           now: Date = Date()) throws -> SignedStayEnrollment {
+        guard guest.hasValidKey else { throw SignedArrivalError.invalidCredential }
+        guard let template = DepthTemplate(averaging: samples),
+              DepthMatch.evaluate(samples: samples, reference: template) == .matched else {
+            throw SignedArrivalError.inconsistentDepth
+        }
+        return SignedStayEnrollment(identifier: UUID(), guest: guest, template: template,
+                                    issuerPublicKey: trustedKey, expiresAt: now.addingTimeInterval(24 * 60 * 60))
+    }
 }

@@ -1624,9 +1624,9 @@
     const ui = group('Interface',
       `<button class="row" data-act="toggleWebUI" style="width:100%;text-align:left" ${dev ? 'disabled' : ''}><span class="grow">Use web UI (beta)</span><span class="switch ${st.webUI !== false ? 'on' : ''}"></span></button>`,
       dev ? 'On the iPad this switches between this web UI and the native SwiftUI screens.' : 'Off returns to the native SwiftUI screens.');
-    // Demo guests: browser only until the iPad has operator.demoGuests (BRIDGE.md).
+    // Demo guests: the same section in a browser and on the iPad (js/demo-guests.js).
     let demo = '';
-    if (dev && s.demoGuests) {
+    if (s.demoGuests) {
       const f = s.demoForm;
       const field = (k, ph, extra = '') => `<input class="text-input" data-demo="${k}" id="demoGuest_${k}" placeholder="${ph}" value="${esc(f[k] || '')}" autocomplete="off" spellcheck="false" ${busy ? 'disabled' : ''} ${extra}>`;
       const list = s.demoGuests.map((g) => rowEl(`<span class="grow"><span>${esc(g.guestName)}</span> <span class="mono footnote">${esc(g.reference)}</span>
@@ -1639,10 +1639,12 @@
         + rowEl(field('reference', 'Booking code (optional, e.g. BASEL-01)', 'maxlength="16" autocapitalize="characters"') + field('nights', 'Nights', 'inputmode="numeric" maxlength="2" style="max-width:90px"'))
         + rowEl(field('room', 'Room (optional)', 'maxlength="40"') + `<select class="text-input" data-demo="language" id="demoGuest_language" ${busy ? 'disabled' : ''}>${[['en', 'English'], ['de', 'Deutsch'], ['fr', 'Français'], ['it', 'Italiano']].map(([v, l]) => `<option value="${v}" ${f.language === v ? 'selected' : ''}>${l}</option>`).join('')}</select>`)
         + rowEl(`<button class="btn-plain" data-act="addDemoGuest" id="addDemoGuest" ${busy ? 'disabled' : ''}>Add demo guest</button>`),
-        'Demo guests live in this browser only. Adding one issues their demo ID (Demo ID: a QR card to print or show on a phone). They check in with their code or by scanning that card, then enroll their face. Removing one voids the ID and forgets their face enrollment.');
+        dev ? 'Demo guests live in this browser only. Adding one issues their demo ID (Demo ID: a QR card to print or show on a phone). They check in with their code or by scanning that card, then enroll their face. Removing one voids the ID and forgets their face enrollment.'
+          : 'Demo guests live on this iPad only. Adding one issues their demo ID (a QR card to print). They check in with their code; at the ID step the iPad uses the demo ID it issued (it does not read the card) and enrolls their face without an ID portrait. Removing one voids the ID and forgets their face enrollment.');
     }
     return `<div class="page-head"><button class="btn btn-plain" data-act="closeSetup">Done</button><span class="headline">Operator setup</span><span style="width:44px"></span></div>
-      <div class="page-body" data-keep-scroll="setup"><div class="inner">${demo}${issuer}${eightB}${tests}${keera}${speech}${ui}
+      <div class="page-body" data-keep-scroll="setup"><div class="inner">${demo}${dev ? issuer + eightB + tests + keera + speech + ui
+        : group('More settings', rowEl(`<button class="btn-plain" data-act="present" data-screen="operatorSetup" ${busy ? 'disabled' : ''}>Hotel key, models, keys and speech</button>`))}
       ${s.status && s.message ? `<p class="body">${esc(s.message)}</p>` : ''}</div></div>`;
   }
 
@@ -1650,8 +1652,8 @@
     const setup = S.setup;
     if (!setup) return;
     try {
-      setup.status = await call('operator.status');
-      if (N.backend === 'dev') setup.demoGuests = await call('operator.demoGuests').catch(() => null);
+      setup.status = N.backend === 'dev' ? await call('operator.status') : {}; // the iPad's other settings are its native form
+      setup.demoGuests = await call('operator.demoGuests').catch(() => null);
       if (setup.status.speechAddress) setup.speechAddress = setup.status.speechAddress;
     } catch (e) { setup.status = {}; setup.message = errorText(e); }
     if (S.setup === setup) render();
@@ -1838,7 +1840,6 @@
       case 'toggleExpand': S.expanded = !S.expanded; return render();
       // gate
       case 'openSetup':
-        if (N.backend === 'native') return runArrival('native.present', { screen: 'operatorSetup' });
         if (S.screen === 'setup') return;
         S.setupFrom = S.screen; S.screen = 'setup'; S.setup = { speechAddress: '', demoForm: { language: 'en' } }; render(); return loadSetup();
       case 'guideVoice': window.CheckInVoice.toggle(); return;

@@ -44,6 +44,8 @@ final class DepthScanner: NSObject, ObservableObject, @preconcurrency ARSessionD
     private var selfiePortrait: Data?
     private var selfieAttempts = IdentityAttempts()
     private var signedID: VerifiedHotelID?
+    /// A demo stay from the web UI's Operator setup: the first scan enrolls the face with no ID portrait to compare.
+    private var demoStay = false
     private var documentPortrait: Data?
     private var comparingPortrait = false
     private var session: ARSession?
@@ -74,6 +76,7 @@ final class DepthScanner: NSObject, ObservableObject, @preconcurrency ARSessionD
         selfiePortrait = nil
         selfieAttempts = IdentityAttempts()
         signedID = nil
+        demoStay = false
         documentPortrait = nil
         record = nil
         enrolled = false
@@ -133,6 +136,16 @@ final class DepthScanner: NSObject, ObservableObject, @preconcurrency ARSessionD
         message = "Match your live face to the signed portrait to enroll for this stay."
     }
 
+    func confirmDemoStay(_ guest: DemoGuestBinding) {
+        guard loaded, !busy, !resetting, !recordUnavailable, checkedInGuest == nil,
+              AppGuestDirectory.demoStays[guest.bookingReference]?.binding == guest,
+              (try? AppGuestDirectory.load().lookup(reference: guest.bookingReference)?.binding) == guest else { return }
+        demoStay = true
+        selectedAccount = guest
+        checkedInGuest = guest
+        message = "Demo stay: follow the head turn to enroll your face. No ID portrait is compared."
+    }
+
     func begin(onAuthenticated: @escaping (DemoGuestBinding) -> Void) {
         guard !busy, !resetting, !recordUnavailable, !deskRequired, let guest = checkedInGuest else { return }
         guard ARFaceTrackingConfiguration.isSupported,
@@ -154,7 +167,7 @@ final class DepthScanner: NSObject, ObservableObject, @preconcurrency ARSessionD
                 }
                 let key = try SignedStayStore.issuer()
                 guard try SignedStayStore.current(for: guest)?.identifier == record?.identifier,
-                      record != nil || (signedID?.issuerPublicKey == key && signedID?.binding == guest &&
+                      record != nil || demoStay || (signedID?.issuerPublicKey == key && signedID?.binding == guest &&
                                         (signedID?.expiresAt ?? .distantPast) > Date()) else {
                     startArrival()
                     return
@@ -367,6 +380,24 @@ final class DepthScanner: NSObject, ObservableObject, @preconcurrency ARSessionD
                 finishFailedAttempt(.quality("Hold still after the head turn so the depth samples agree."))
             } catch {
                 stop("The stay could not be verified. Start a fresh check-in.")
+            }
+            return
+        }
+
+        if demoStay, record == nil, signedID == nil, selfiePortrait == nil {
+            do {
+                let stay = try SignedArrivalProof.enrollDemo(guest: guest, samples: samples, trustedKey: SignedStayStore.issuer())
+                try SignedStayStore.record(for: guest, attempt: attempt, outcome: .matched, enrolling: stay)
+                let completion = authenticate
+                stop("Demo guest enrolled. Guest checked in.")
+                demoStay = false
+                enrolled = true
+                record = stay
+                completion?(guest)
+            } catch SignedArrivalError.inconsistentDepth {
+                finishFailedAttempt(.quality("Hold still after the head turn so the depth samples agree."))
+            } catch {
+                stop("The demo stay could not be enrolled. Start a fresh check-in.")
             }
             return
         }

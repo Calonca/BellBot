@@ -27,7 +27,10 @@ public struct GuestDirectory: Sendable {
     private let reservations: [String: GuestReservation]
 
     public init(data: Data) throws {
-        let rows = try JSONDecoder().decode([GuestReservation].self, from: data)
+        try self.init(reservations: JSONDecoder().decode([GuestReservation].self, from: data))
+    }
+
+    public init(reservations rows: [GuestReservation]) throws {
         var indexed = [String: GuestReservation]()
         for row in rows {
             guard DemoGuestBinding.validReference(row.reference),
@@ -45,6 +48,9 @@ public struct GuestDirectory: Sendable {
     }
 
     var bindings: [DemoGuestBinding] { reservations.values.map(\.binding) }
+
+    /// Every stay, ordered by booking reference.
+    public var all: [GuestReservation] { reservations.values.sorted { $0.reference < $1.reference } }
 
     public func lookup(reference: String) -> GuestReservation? {
         reservations[reference.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()]

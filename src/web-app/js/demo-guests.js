@@ -1,0 +1,158 @@
+/* Demo guests: the operator adds them in Operator setup under their real names, each with a demo ID card (QR).
+   One store for both backends (BRIDGE.md, "Demo guests"):
+   - Browser: js/dev-backend.js calls window.BellBotDemoGuests for the store, the rules and the demo IDs.
+   - iPad: this file answers operator.demoGuests / addDemoGuest / removeDemoGuest / demoIDCard in the page, and
+     hands a demo stay to the app with arrival.useDemoStay / arrival.acceptDemoID. The iPad's web view keeps no
+     storage between launches, so the store is mirrored to the app with demo.load / demo.save.
+   Demo IDs are signed with a fixed, public demo secret: they prove nothing outside the demo, but a typed or
+   edited code does not pass. */
+(() => {
+  'use strict';
+  const N = window.bellbotNative;
+  const fail = (msg) => { throw new Error(msg); };
+  const KEY = 'bellbot-dev.'; // the dev backend's keys, so a browser keeps the guests it already has
+  const get = (k, d) => { try { const v = localStorage.getItem(KEY + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } };
+  let persist = () => {};
+  const set = (k, v) => { try { localStorage.setItem(KEY + k, JSON.stringify(v)); } catch (e) { /* private window */ } persist(); };
+
+  const added = () => { const w = get('walkins', []); return Array.isArray(w) ? w : []; };
+  const ids = () => { const d = get('demoids', {}); return d && typeof d === 'object' ? d : {}; };
+  const find = (ref) => added().find((w) => w.reference === String(ref || '').trim().toUpperCase()) || null;
+  const isDemo = (r) => !!r && !!find(r.reference);
+
+  const NAME_PART = /^[\p{L}][\p{L}\p{M} '’-]{0,39}$/u;
+  const REF_RE = /^[A-Z0-9][A-Z0-9-]{1,15}$/;
+  /** Adds a demo guest. `taken(ref)` says whether another stay already uses a booking code. */
+  function add({ givenName, surname, reference, nights, room, language }, taken) {
+    const clean = (v) => String(v || '').normalize('NFC').replace(/\s+/g, ' ').trim();
+    const used = (ref) => !!find(ref) || taken(ref);
+    const given = clean(givenName), family = clean(surname);
+    if (!NAME_PART.test(given) || !NAME_PART.test(family)) fail('Enter the first and last name using letters, spaces, hyphens or apostrophes (up to 40 characters each).');
+    let ref = clean(reference).toUpperCase();
+    if (ref) {
+      if (!REF_RE.test(ref)) fail('Use 2 to 16 letters, digits or hyphens for the booking reference.');
+      if (used(ref)) fail('That booking reference is already used.');
+    } else {
+      do { ref = 'ML-' + String(1000 + Math.floor(Math.random() * 9000)); } while (used(ref));
+    }
+    const n = Math.round(Number(nights) || 2);
+    if (n < 1 || n > 28) fail('Choose 1 to 28 nights.');
+    const roomName = clean(room) || 'Demo room';
+    if (roomName.length > 40) fail('Keep the room name under 40 characters.');
+    const digits = ref.replace(/\D/g, '');
+    const stay = { reference: ref, guestName: given + ' ' + family, documentEnding: (digits.slice(-4) || '0000').padStart(4, '0'), room: roomName, nights: n, nightlyRateCHF: 0,
+      language: ['en', 'de', 'fr', 'it'].includes(language) ? language : 'en', demo: true };
+    set('walkins', added().concat([stay]).slice(-50));
+    return stay;
+  }
+  /** Removes a demo guest and voids their demo ID. Face enrollment is the backend's to forget. */
+  function remove(reference) {
+    const ref = String(reference || '').toUpperCase();
+    if (!find(ref)) fail('Only added demo guests can be removed.');
+    set('walkins', added().filter((w) => w.reference !== ref));
+    const all = ids(); delete all[ref]; set('demoids', all);
+    return ref;
+  }
+  function reset() { set('walkins', []); set('demoids', {}); }
+
+  const DEMO_ISSUER = 'bellbot-demo-issuer-v1';
+  const b64url = (str) => btoa(String.fromCharCode(...new TextEncoder().encode(str))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const unb64url = (str) => new TextDecoder().decode(Uint8Array.from(atob(str.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0)));
+  async function sign(body) {
+    const h = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(DEMO_ISSUER + '.' + body));
+    return Array.from(new Uint8Array(h).slice(0, 8), (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  async function issueID(stay) {
+    const [givenName, ...rest] = stay.guestName.split(' ');
+    const body = b64url(JSON.stringify({ r: stay.reference, g: givenName, s: rest.join(' '), e: stay.documentEnding, x: Date.now() + 7 * 24 * 3600e3 }));
+    const token = 'BELLBOT-DEMOID.' + body + '.' + await sign(body);
+    set('demoids', { ...ids(), [stay.reference]: token });
+    return token;
+  }
+  /** Checks a demo ID; `lookup(ref)` finds the stay it names. */
+  async function readID(token, lookup) {
+    const [tag, body, sig] = String(token || '').split('.');
+    if (tag !== 'BELLBOT-DEMOID' || !body || sig !== await sign(body)) fail('This demo ID is not signed by the hotel’s demo issuer. Ask the front desk.');
+    let c;
+    try { c = JSON.parse(unb64url(body)); } catch (e) { fail('This demo ID could not be read.'); }
+    if (!(c.x > Date.now())) fail('This demo ID has expired. Ask the front desk for a new one.');
+    const stay = lookup(c.r);
+    if (!stay) fail('This demo ID belongs to a stay this hotel no longer has.');
+    return { stay, signedID: { reference: stay.reference, passport: { givenName: c.g, surname: c.s, documentEnding: c.e }, expiresAt: c.x } };
+  }
+  /** The card shown in Operator setup; reissued when missing or expired. */
+  async function card(reference, lookup) {
+    const stay = lookup(reference);
+    if (!stay || !isDemo(stay)) fail('Only demo guests have demo IDs.');
+    let token = ids()[stay.reference];
+    try { if (token) await readID(token, lookup); } catch (e) { token = null; }
+    if (!token) token = await issueID(stay);
+    return { token, guestName: stay.guestName, reference: stay.reference, expiresAt: JSON.parse(unb64url(token.split('.')[1])).x };
+  }
+  // Demo guests added before demo IDs existed have none: issue theirs now, as adding them does today.
+  async function backfill() {
+    const have = ids();
+    for (const g of added()) if (!have[g.reference]) await issueID(g);
+  }
+
+  window.BellBotDemoGuests = { added, ids, find, isDemo, add, remove, reset, issueID, readID, card, backfill };
+
+  /* ------------------------------------------------------------ iPad: the same section, answered in the page */
+  if (!N || N.backend !== 'native') return;
+  const nativeCall = N.call.bind(N);
+  // The iPad's bundled stays (src/robot-sim/GuestDirectory.json) and its selfie demo stay: codes a demo guest cannot take.
+  const BUNDLED = ['ML-2048', 'ML-3176', 'ML-9901'];
+  const ready = nativeCall('demo.load').then((saved) => {
+    const s = saved ? JSON.parse(saved) : null;
+    if (s && Array.isArray(s.walkins)) {
+      localStorage.setItem(KEY + 'walkins', JSON.stringify(s.walkins));
+      localStorage.setItem(KEY + 'demoids', JSON.stringify(s.demoids || {}));
+    }
+  }).catch(() => {}).then(() => {
+    persist = () => { nativeCall('demo.save', { state: JSON.stringify({ walkins: added(), demoids: ids() }) }).catch(() => {}); };
+  });
+  let arrivalRef = null; // the booking the app's check-in holds (arrival.state)
+  N.on('arrival.state', (s) => { arrivalRef = s && s.reservation ? s.reservation.reference : null; });
+  const asStay = (g) => ({ reference: g.reference, guestName: g.guestName, room: g.room, nights: g.nights });
+
+  const handlers = {
+    'operator.demoGuests': async () => {
+      await backfill();
+      return added().map((g) => ({ reference: g.reference, guestName: g.guestName, room: g.room, nights: g.nights, language: g.language || 'en', demo: true, enrolled: false }));
+    },
+    'operator.addDemoGuest': async (args) => {
+      const stay = add(args || {}, (ref) => BUNDLED.includes(ref));
+      await issueID(stay);
+      return { reference: stay.reference };
+    },
+    'operator.removeDemoGuest': async ({ reference }) => {
+      const ref = String(reference || '').toUpperCase();
+      if (!find(ref)) fail('Only added demo guests can be removed.');
+      await nativeCall('arrival.forgetDemoStay', { reference: ref }); // face enrollment, attempts and ledger on the iPad
+      remove(ref);
+    },
+    'operator.demoIDCard': ({ reference }) => card(reference, find),
+    // Step 1: a demo guest's code goes to the app as the stay to check in.
+    'arrival.lookup': (args) => {
+      const g = find(args && args.reference);
+      return g ? nativeCall('arrival.useDemoStay', asStay(g)) : nativeCall('arrival.lookup', args);
+    },
+    // Step 3 for a demo stay: the card this iPad issued for the booking, checked here. No camera reads it.
+    'arrival.scanID': async (args) => {
+      const g = find(arrivalRef);
+      if (!g) return nativeCall('arrival.scanID', args);
+      const token = ids()[g.reference];
+      if (!token) fail('This demo guest has no demo ID yet. Ask the front desk.');
+      const { stay } = await readID(token, find);
+      if (stay.reference !== g.reference) fail('This demo ID belongs to another booking. Change the booking or ask the front desk.');
+      await nativeCall('arrival.acceptDemoID', { reference: stay.reference, guestName: stay.guestName });
+      return { status: 'read' };
+    },
+  };
+  N.call = async (method, args) => {
+    const handle = handlers[method];
+    if (!handle) return nativeCall(method, args);
+    await ready;
+    return handle(args || {});
+  };
+})();

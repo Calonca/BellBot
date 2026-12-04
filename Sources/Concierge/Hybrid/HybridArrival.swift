@@ -14,6 +14,10 @@ final class HybridArrival {
     private var observer: Any?
     private var reservation: GuestReservation?
     var hasBooking: Bool { reservation != nil }
+    var bookingReference: String? { reservation?.reference }
+    /// The reservation is a demo stay from the web UI; `demoIDAccepted` once the page checked its demo ID.
+    private var demoStay = false
+    private var demoIDAccepted = false
     private var signedID: VerifiedHotelID?
     private var scannedDocument: (passport: DemoPassport, portrait: Data)?
 
@@ -43,10 +47,16 @@ final class HybridArrival {
                      "guestName": binding?.guestName ?? ""]
         }
         let room: Any = reservation.map { ["reference": $0.reference, "guestName": $0.guestName, "room": $0.room, "nights": $0.nights] as [String: Any] as Any } ?? NSNull()
-        let holdsID = reservation != nil && signedID?.binding == reservation?.binding
+        var holdsID = reservation != nil && signedID?.binding == reservation?.binding
             && (assessedPassport == nil || signedID?.passport == assessedPassport)
-        return ["reservation": room, "check": check, "signedID": holdsID,
-                "stagedIDAvailable": FileManager.default.fileExists(atPath: DemoIDImport.staged("bellbot-demo-guest.bellbotid").path)]
+        if demoStay && demoIDAccepted, let stay = reservation {
+            // The page checked the demo ID; no document was read and no portrait is held.
+            check = ["state": "assessed", "verdict": "consistent", "issues": [String](), "eligible": true, "guestName": stay.guestName]
+            holdsID = true
+        }
+        let demo: Any = demoStay ? (["guestName": reservation?.guestName ?? ""] as Any) : (NSNull() as Any)
+        return ["reservation": room, "check": check, "signedID": holdsID, "demoGuest": demo,
+                "stagedIDAvailable": !demoStay && FileManager.default.fileExists(atPath: DemoIDImport.staged("bellbot-demo-guest.bellbotid").path)]
     }
 
     private var progressText: String {
@@ -70,8 +80,52 @@ final class HybridArrival {
             if try scanner.returning(found.binding) { return true }
         } catch { throw HybridFailure("Your booking or enrollment could not be opened. Please ask reception for help.") }
         reservation = found
+        demoStay = AppGuestDirectory.demoStays[found.reference] != nil
+        demoIDAccepted = false
         onChange?()
         return false
+    }
+
+    /// A demo guest from the web UI's Operator setup: the page sends the stay, never a bundled booking's code.
+    func useDemoStay(_ args: [String: Any], scanner: DepthScanner) throws -> Bool {
+        let reference = (args["reference"] as? String ?? "").uppercased()
+        let name = args["guestName"] as? String ?? ""
+        let room = args["room"] as? String ?? ""
+        let nights = (args["nights"] as? NSNumber)?.intValue ?? 0
+        guard DemoGuestBinding.validReference(reference), !AppGuestDirectory.isBundled(reference),
+              reference != SelfieDemoStay.reservation.reference, (1...81).contains(name.count), (1...40).contains(room.count),
+              (1...28).contains(nights), name == name.trimmingCharacters(in: .whitespacesAndNewlines),
+              name.rangeOfCharacter(from: .controlCharacters) == nil, room.rangeOfCharacter(from: .controlCharacters) == nil else {
+            throw HybridFailure("This demo guest could not be checked in. Check them in Operator setup.")
+        }
+        let stay = GuestReservation(reference: reference, guestName: name, documentEnding: "0000", room: room,
+                                    nights: nights, nightlyRateCHF: SelfieDemoStay.reservation.nightlyRateCHF)
+        AppGuestDirectory.demoStays[reference] = stay
+        do {
+            if try scanner.returning(stay.binding) { return true }
+        } catch { throw HybridFailure("Your booking or enrollment could not be opened. Please ask reception for help.") }
+        startOver()
+        reservation = stay
+        demoStay = true
+        onChange?()
+        return false
+    }
+
+    /// The page checked this demo stay's demo ID (js/demo-guests.js). Nothing here verifies it: it is a demo.
+    func acceptDemoID(_ args: [String: Any]) throws {
+        guard demoStay, let stay = reservation, args["reference"] as? String == stay.reference,
+              args["guestName"] as? String == stay.guestName else {
+            throw HybridFailure("This demo ID belongs to another booking. Change the booking or ask the front desk.")
+        }
+        session.reset()
+        demoIDAccepted = true
+        onChange?()
+    }
+
+    /// The demo stay to enroll once its demo ID was accepted; nil for every other booking.
+    func confirmDemo() -> DemoGuestBinding? {
+        guard demoStay, demoIDAccepted, let stay = reservation else { return nil }
+        return stay.binding
     }
 
     /// Shows FrontDocumentCamera natively over the page and waits for it.
@@ -165,6 +219,7 @@ final class HybridArrival {
     }
 
     func rescan() {
+        demoIDAccepted = false
         signedID = nil
         scannedDocument = nil
         session.reset()
@@ -173,6 +228,7 @@ final class HybridArrival {
 
     func startOver() {
         reservation = nil
+        demoStay = false
         rescan()
     }
 }
