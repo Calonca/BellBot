@@ -43,9 +43,93 @@
   const errorText = (e) => (e && e.message) || String(e || 'Something went wrong.');
   const call = (method, args) => N.call(method, args);
 
+  /* ------------------------------------------------------------ 2D / 3D view */
+  function initialView() {
+    const v = new URLSearchParams(location.search).get('view');
+    if (v === '2d' || v === '3d') return v;
+    return N.backend === 'native' ? '2d' : '3d';
+  }
+  const viewBar = document.createElement('div');
+  viewBar.className = 'view-toggle';
+  document.body.appendChild(viewBar);
+  let zoomed = false;
+  function renderViewBar() {
+    viewBar.hidden = N.backend === 'native' || REDUCED; // 3D needs the lobby frame on the same origin
+    viewBar.innerHTML = `<div class="segmented" role="group" aria-label="View">
+        <button data-view="2d" class="${S.view === '2d' ? 'on' : ''}" aria-pressed="${S.view === '2d'}">${icon('square')}2D</button>
+        <button data-view="3d" class="${S.view === '3d' ? 'on' : ''}" aria-pressed="${S.view === '3d'}">${icon('box')}3D</button></div>
+      ${S.view === '3d' ? `<button class="view-zoom" data-zoom="1">${icon(zoomed ? 'eye' : 'zoom-in')}${zoomed ? 'Observer view' : 'Zoom to screen'}</button>` : ''}`;
+  }
+  viewBar.addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    if (b.dataset.view) setView(b.dataset.view);
+    else if (b.dataset.zoom) { zoomed = !zoomed; sceneCall(zoomed ? 'focusTablet' : 'observe'); renderViewBar(); }
+  });
+  function setView(v) {
+    if (S.view === v) return;
+    S.view = v;
+    zoomed = false;
+    const url = new URL(location.href);
+    url.searchParams.set('view', v);
+    history.replaceState(null, '', url);
+    if (tablet) { tablet.root.style.transform = ''; tablet.root.style.visibility = ''; }
+    applyView();
+    render();
+  }
+  function applyView() {
+    lobby.classList.toggle('view-2d', S.view === '2d');
+    lobby.classList.toggle('view-3d', S.view === '3d');
+    renderViewBar();
+    if (!S.sceneReady) return;
+    if (S.view === '3d') { sceneCall('resume'); sceneCall('observe'); } else sceneCall('pause');
+  }
+  // 3D: map the live screen (a 768×512 DOM element) onto the robot screen's projected corners every frame.
+  const SCREEN_W = 768, SCREEN_H = 512;
+  function adj(m) {
+    return [m[4] * m[8] - m[5] * m[7], m[2] * m[7] - m[1] * m[8], m[1] * m[5] - m[2] * m[4],
+      m[5] * m[6] - m[3] * m[8], m[0] * m[8] - m[2] * m[6], m[2] * m[3] - m[0] * m[5],
+      m[3] * m[7] - m[4] * m[6], m[1] * m[6] - m[0] * m[7], m[0] * m[4] - m[1] * m[3]];
+  }
+  function mul(a, b) {
+    const c = [];
+    for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) c[3 * i + j] = a[3 * i] * b[j] + a[3 * i + 1] * b[3 + j] + a[3 * i + 2] * b[6 + j];
+    return c;
+  }
+  function basis(p) {
+    const m = [p[0][0], p[1][0], p[2][0], p[0][1], p[1][1], p[2][1], 1, 1, 1];
+    const a = adj(m), v = [p[3][0], p[3][1], 1];
+    const k = [a[0] * v[0] + a[1] * v[1] + a[2] * v[2], a[3] * v[0] + a[4] * v[1] + a[5] * v[2], a[6] * v[0] + a[7] * v[1] + a[8] * v[2]];
+    return mul(m, [k[0], 0, 0, 0, k[1], 0, 0, 0, k[2]]);
+  }
+  function projectScreen() {
+    requestAnimationFrame(projectScreen);
+    if (S.view !== '3d' || !tablet) return;
+    let shot = null;
+    try { const api = scene.contentWindow && scene.contentWindow.bellbot; shot = api && api.screenCorners && api.screenCorners(); } catch (e) { /* not reachable */ }
+    if (!shot) { tablet.root.style.visibility = 'hidden'; return; }
+    const src = [[0, 0], [SCREEN_W, 0], [SCREEN_W, SCREEN_H], [0, SCREEN_H]];
+    const t = mul(basis(shot.corners), adj(basis(src)));
+    const n = t.map((x) => x / t[8]);
+    tablet.root.style.transform = `matrix3d(${n[0]},${n[3]},0,${n[6]},${n[1]},${n[4]},0,${n[7]},0,0,1,0,${n[2]},${n[5]},0,${n[8]})`;
+    tablet.root.style.visibility = shot.facing ? '' : 'hidden';
+  }
+  requestAnimationFrame(projectScreen);
+  // Mirror BellBot's mood on the robot in 3D (ears, mouth, scan beam).
+  let sceneMood = null;
+  function mirrorMood() {
+    if (S.view !== '3d' || !S.sceneReady) return;
+    const m = S.screen === 'concierge' ? mood() : (S.gate && S.gate.busy ? 'scan' : 'idle');
+    if (m === sceneMood) return;
+    sceneMood = m;
+    sceneCall('face', m);
+    sceneCall('listen', m === 'listening');
+  }
+
   /* ------------------------------------------------------------ state */
   const S = {
     tabletOpen: false, expanded: false, sceneReady: false,
+    view: initialView(), // 2d: the guest's screen full size · 3d: the lobby seen by an observer, the screen on the robot
     screen: 'gate', // gate | setup | concierge
     gate: { loaded: false }, arrival: { reservation: null, check: { state: 'idle' } },
     reference: '', note: '', showingHelp: false, confirmingReset: false,
@@ -85,7 +169,7 @@
     if (msg.type === 'ready') {
       S.sceneReady = true;
       scene.classList.add('ready');
-      if (S.tabletOpen) { sceneCall('focusTablet'); setTimeout(() => { if (S.tabletOpen) sceneCall('pause'); }, 350); }
+      applyView();
       render();
     }
     if (msg.type === 'openCheckIn' && !S.tabletOpen) openTablet();
@@ -134,6 +218,7 @@
     const sel = focusId && 'selectionStart' in active ? [active.selectionStart, active.selectionEnd] : null;
     const scroll = [...app.querySelectorAll('[data-keep-scroll]')].map((el) => [el.dataset.keepScroll, el.scrollTop]);
 
+    S.tabletOpen = true; // both views always show the guest's screen
     if (!S.tabletOpen) {
       tablet = null;
       lobbyUI.innerHTML = lobbyCard();
@@ -152,6 +237,7 @@
       }
     }
     requestAnimationFrame(syncPreview);
+    mirrorMood();
   }
 
   function lobbyCard() {
@@ -175,23 +261,25 @@
       lobbyUI.innerHTML = '<div class="tablet-dim"></div><div class="tablet"><div class="tablet-header"></div><div class="caption semibold" id="sampleChatGuest" style="text-align:center;padding:3px" hidden>Demo guest · Alex Morgan</div><div class="tablet-content"></div></div>';
       tablet = { root: lobbyUI.querySelector('.tablet'), dim: lobbyUI.querySelector('.tablet-dim'), header: lobbyUI.querySelector('.tablet-header'), content: lobbyUI.querySelector('.tablet-content'), kind: null, avatar: null };
     }
+    const in3d = S.view === '3d';
+    tablet.root.classList.toggle('in3d', in3d);
     tablet.dim.classList.toggle('roomy', roomy);
-    tablet.root.classList.toggle('roomy', roomy && !full);
-    tablet.root.classList.toggle('full', full);
-    const w = full ? W : roomy ? W - 12 : width;
-    const h = full ? H : roomy ? H - 12 : width * 342 / 512;
+    tablet.root.classList.toggle('roomy', false);
+    tablet.root.classList.toggle('full', !in3d);
+    const w = in3d ? SCREEN_W : W;
+    const h = in3d ? SCREEN_H : H;
     tablet.root.style.width = w + 'px';
     tablet.root.style.height = h + 'px';
-    tablet.header.hidden = full;
+    tablet.header.hidden = true; // the guest's screen has no host chrome in either view
     const badge = tablet.root.querySelector('#sampleChatGuest');
     badge.hidden = !S.session?.sampleChat;
-    if (!full) {
+    if (false) {
       const canExpand = !REDUCED && S.sceneReady;
       tablet.header.innerHTML = `<span class="headline" style="display:inline-flex;gap:8px;align-items:center">${icon('tablet')}Guest tablet</span><span class="grow"></span>
         ${canExpand ? `<button class="btn icon-btn" data-act="toggleExpand" aria-label="${S.expanded ? 'Fit tablet to robot' : 'Expand tablet'}">${icon(S.expanded ? 'minimize-2' : 'maximize-2')}</button>` : ''}
         <button class="btn" data-act="closeTablet" id="returnToLobby">${icon('undo-2')}<span>Return to lobby</span></button>`;
     }
-    renderContent(w, h - (full ? 0 : 44) - badge.offsetHeight);
+    renderContent(w, h - badge.offsetHeight);
   }
 
   function setKind(kind, skeleton) {
@@ -1197,6 +1285,7 @@
   (async () => {
     try { S.info = Object.assign(S.info, await call('app.info')); } catch (e) { /* defaults */ }
     if (N.backend === 'dev') document.body.insertAdjacentHTML('beforeend', '<div class="dev-badge">Browser · dev backend</div>');
+    applyView();
     render();
     loadScene();
     try { S.gate = await call('gate.load'); } catch (e) { S.gate = { loaded: true, message: errorText(e), recordUnavailable: true }; }

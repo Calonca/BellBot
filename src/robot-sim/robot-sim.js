@@ -869,6 +869,20 @@ function placeTabletLauncher() {
   tabletLauncher.style.left = clamp((projectedTablet.x + 1) * w / 2, 65, w - 65) + 'px';
   tabletLauncher.style.top = clamp((1 - projectedTablet.y) * h / 2 + 22, 8, h - 52) + 'px';
 }
+const screenCorner = new V3(), toCamera = new V3();
+function screenCorners() {
+  const { width, height } = tabletScreen.geometry.parameters, w = stage.clientWidth, h = stage.clientHeight;
+  tabletScreen.updateWorldMatrix(true, false);
+  const corners = [[-1, 1], [1, 1], [1, -1], [-1, -1]].map(([sx, sy]) => {
+    screenCorner.set(sx * width / 2, sy * height / 2, 0);
+    tabletScreen.localToWorld(screenCorner).project(camera);
+    return [(screenCorner.x + 1) * w / 2, (1 - screenCorner.y) * h / 2, screenCorner.z];
+  });
+  tabletScreen.getWorldPosition(tabletCenter);
+  tabletScreen.getWorldDirection(tabletNormal);
+  toCamera.copy(camera.position).sub(tabletCenter);
+  return { corners: corners.map(c => [c[0], c[1]]), facing: tabletNormal.dot(toCamera) > 0 && corners.every(c => c[2] < 1) };
+}
 const tabletRay = new THREE.Raycaster(), pointer = new THREE.Vector2();
 function hitsTablet(x, y) {
   if (!tabletEnabled || tabletView) return false;
@@ -1262,6 +1276,15 @@ window.bellbot = {
   focusTablet: () => { if (nativeCheckIn) focusTablet(); },
   leaveTablet: () => { if (nativeCheckIn) leaveTablet(); },
   places: () => Object.keys(NODES).filter((k) => resolvePlace(k) === k),
+  /** Observer view: the guest stands in front of BellBot's screen and a wide camera sees both. */
+  observe: () => {
+    leaveTablet();
+    setGuest(R.pos.x + Math.sin(R.yaw) * .8, R.pos.z + Math.cos(R.yaw) * .8, R.yaw + Math.PI);
+    G.lookRobot = true; R.lookGuest = true; cam.hold = null; cam.userUntil = 0;
+    shotTalk(1.05, .32, 2.6);
+  },
+  /** BellBot's screen in this page's CSS px: corners [top-left, top-right, bottom-right, bottom-left], and whether it faces the camera. */
+  screenCorners: () => screenCorners(),
   state: () => ({ place: R.place, moving: R.path.length > 0, x: R.pos.x, z: R.pos.z, face: face.mode, listening: S.listening, drawCalls: renderer.info.render.calls }),
 };
 rafId = requestAnimationFrame(frame);
