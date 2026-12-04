@@ -845,10 +845,12 @@
         rec.recorder = new MediaRecorder(stream);
         rec.recorder.ondataavailable = (e) => e.data.size && rec && rec.chunks.push(e.data);
         rec.recorder.start(400); // 400 ms slices so partial transcripts can be sent while the guest speaks
-        rec.meter = meterLevel(stream, current);
+        rec.meter = meterLevel(stream, current, rec);
         // Partial transcripts need the transcriber; without one the recording is still taken.
         if (rec.transcribe) rec.partials = setInterval(() => partialTranscript(rec, current), 1300);
-        rec.timer = setTimeout(() => { if (rec && voice.state === 'recording') { rec.recorder.stop(); setVoice('recorded'); } }, 30000);
+        // 30 s cap on a turn, counted only once the guest has started speaking; silence just keeps listening.
+        const cap = () => { if (rec && voice.state === 'recording') { if (!rec.spoke) { rec.timer = setTimeout(cap, 30000); return; } rec.recorder.stop(); setVoice('recorded'); } };
+        rec.timer = setTimeout(cap, 30000);
       } else rec.typed = true;
     }
     setVoice('recording');
@@ -856,17 +858,22 @@
   // Sends the mic volume (0–1) as voice.level about 20 times a second, like the iPad's recorder meter.
   // Streams words while the guest speaks: re-transcribes the audio so far, one request at a time.
   async function partialTranscript(r, attempt) {
-    if (!r || r.busy || attempt !== voiceAttempt || r.chunks.length === r.sent) return;
+    // Nothing is sent to the transcriber before the guest has started speaking: silence gives Whisper nothing
+    // to read and it invents words ("you", "Thank you.").
+    if (!r || !r.spoke || r.busy || attempt !== voiceAttempt || r.chunks.length === r.sent) return;
     r.busy = true;
     r.sent = r.chunks.length;
     try {
       const blob = new Blob(r.chunks, { type: r.recorder.mimeType || 'audio/webm' });
       const res = await (await fetch('/api/stt?lang=en', { method: 'POST', body: blob })).json();
-      if (attempt === voiceAttempt && voice.state === 'recording' && res.ok && res.text) emit('voice.partial', { text: res.text.trim() });
+      const words = res.ok ? spokenText(res.text) : '';
+      if (attempt === voiceAttempt && voice.state === 'recording' && words) emit('voice.partial', { text: words });
     } catch (e) { /* the final transcript still runs */ }
     r.busy = false;
   }
-  function meterLevel(stream, attempt) {
+  // Whisper's markers for silence or noise ("[BLANK_AUDIO]", "(silence)", "[Music]") are not words.
+  const spokenText = (t) => String(t || '').replace(/\[[^\]]*\]|\([^)]*\)|\*[^*]*\*/g, ' ').replace(/\s+/g, ' ').trim();
+  function meterLevel(stream, attempt, r) {
     const ac = new AudioContext();
     const an = ac.createAnalyser();
     an.fftSize = 1024;
@@ -881,7 +888,7 @@
       emit('voice.level', { level });
       // End of speech: after the guest has spoken, 1.2 s of quiet finishes the turn.
       const now = performance.now();
-      if (level > 0.35) { spoke = true; quietSince = now; }
+      if (level > 0.35) { spoke = true; quietSince = now; if (r) r.spoke = true; }
       else if (spoke && level < 0.2 && now - quietSince > 1200 && attempt === voiceAttempt && voice.state === 'recording') {
         spoke = false;
         emit('voice.endpoint', {});
@@ -912,6 +919,12 @@
       clearInterval(r.partials);
       r.stream.getTracks().forEach((t) => t.stop());
       if (current !== voiceAttempt) fail('Cancelled.');
+      if (!r.spoke) {
+        // The microphone never heard speech: nothing is sent, and the turn ends quietly.
+        rec = null;
+        voiceStop();
+        return { text: '', noSpeech: true };
+      }
       setVoice('transcribing');
       if (!r.transcribe) {
         // Recorded through the real microphone, but there is no transcriber behind it: say so and take
@@ -925,7 +938,7 @@
         try { res = await (await fetch('/api/stt?lang=en', { method: 'POST', body: blob })).json(); } catch (e) { res = { ok: false }; }
         if (current !== voiceAttempt) fail('Cancelled.');
         if (!res.ok) { voiceStop(); fail('The microphone couldn’t record. Try again or type your message.'); }
-        text = res.text;
+        text = spokenText(res.text);
       }
     }
     if (current !== voiceAttempt) fail('Cancelled.');

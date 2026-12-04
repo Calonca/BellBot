@@ -1327,6 +1327,7 @@
         // The recorder is idle when finish resolves, even if WebKit delivers the state event later.
         c.voice.state = 'idle';
         const text = (result?.text || '').trim();
+        if (!text && result?.noSpeech) { c.partial = ''; c.audio = false; render(); return; } // silence: nothing sent
         if (!text) throw new Error('No speech was recognized. Try again or type your message.');
         c.partial = '';
         c.audio = false;
@@ -1978,6 +1979,14 @@
     if (e.key === 'Enter' && !e.shiftKey && e.target.id === 'dashMessage') { e.preventDefault(); if (S.dash.message.trim()) ask(); }
     if (e.key === 'Escape' && (S.showingOptions || S.showingHelp)) { S.showingOptions = false; S.showingHelp = false; render(); }
     if (e.key === 'Escape' && S.menu) { S.menu = null; render(); }
+  });
+  // Space starts voice mode in a guest's chat (and finishes the turn if pressed again), unless the guest is typing.
+  document.addEventListener('keydown', (e) => {
+    if (e.code !== 'Space' || e.repeat || e.ctrlKey || e.metaKey || e.altKey || !S.chat || S.screen !== 'concierge') return;
+    const t = e.target;
+    if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT|BUTTON)$/.test(t.tagName))) return;
+    e.preventDefault();
+    act('voice'); // the mic button's own action: start, finish, or stop a reply in progress
   });
   app.addEventListener('click', (e) => {
     const el = e.target.closest('[data-act]');
