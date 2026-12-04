@@ -7,9 +7,10 @@ enum VoiceLanguage: String, CaseIterable, Identifiable, Sendable {
 }
 
 /// Where ONNX Runtime runs the graphs. Core ML falls back to the CPU for operators it does not support.
-enum VoiceCompute: String, CaseIterable, Identifiable, Sendable {
+enum VoiceCompute: String, Identifiable, Sendable {
     case cpu = "CPU"
     case coreML = "Core ML"
+    case system = "iPadOS"
     var id: String { rawValue }
 }
 
@@ -120,16 +121,21 @@ actor VoiceBenchWorker {
         return LoadReport(seconds: seconds, footprintBefore: before, footprintAfter: MemoryProbe.footprint(), peak: peak)
     }
 
-    func synthesize(text: String, language: VoiceLanguage, voice: VoiceOption)
-        throws -> (output: SynthesisOutput, seconds: Double, before: UInt64?, peak: UInt64) {
-        guard let engine else { throw VoiceBenchError("Load a model first.") }
+    func synthesize(model: VoiceModelID, text: String, language: VoiceLanguage, voice: VoiceOption)
+        async throws -> (output: SynthesisOutput, seconds: Double, before: UInt64?, peak: UInt64) {
         let before = MemoryProbe.footprint()
         let sampler = FootprintSampler()
         sampler.start()
         let start = ProcessInfo.processInfo.systemUptime
         let output: SynthesisOutput
         do {
-            output = try engine.synthesize(text: text, language: language, voice: voice)
+            if model == .system {
+                output = try await SystemVoiceEngine.synthesize(text: text, language: language)
+            } else if model == loaded, let engine {
+                output = try engine.synthesize(text: text, language: language, voice: voice)
+            } else {
+                throw VoiceBenchError("Load the selected model first.")
+            }
         } catch {
             _ = sampler.stop()
             throw error

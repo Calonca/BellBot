@@ -1,0 +1,18 @@
+appId: ${APP_ID}
+---
+# Start on the Voice models screen in a fresh install.
+- assertVisible: ".*iPad system voice.*"
+- assertNotVisible: "Load"
+- scrollUntilVisible:
+    element:
+      id: voiceBenchPlay
+    direction: DOWN
+- tapOn:
+    id: voiceBenchPlay
+- scrollUntilVisible:
+    element:
+      id: voiceBenchLastRun
+    direction: DOWN
+    timeout: 30000
+- assertNotVisible:
+    id: voiceBenchError

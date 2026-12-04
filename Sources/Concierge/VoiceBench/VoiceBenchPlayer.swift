@@ -17,9 +17,13 @@ final class VoiceBenchPlayer: ObservableObject {
                                          channels: 1, interleaved: false),
               let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)),
               let channel = buffer.floatChannelData?[0] else { throw VoiceBenchError("No audio to play.") }
-        samples.withUnsafeBufferPointer { source in
-            for index in 0..<source.count { channel[index] = max(-1, min(1, source[index])) }
+        var peak: Float = 0
+        for (index, sample) in samples.enumerated() {
+            guard sample.isFinite else { throw VoiceBenchError("The voice produced invalid audio. Try another preset or voice.") }
+            peak = max(peak, abs(sample))
+            channel[index] = max(-1, min(1, sample))
         }
+        guard peak > 0 else { throw VoiceBenchError("The voice produced a silent sample. Try another preset or voice.") }
         buffer.frameLength = AVAudioFrameCount(samples.count)
 
         let session = AVAudioSession.sharedInstance()
