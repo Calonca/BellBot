@@ -96,6 +96,7 @@ struct ConciergeView: View {
             }
             .onDisappear { cancelRequest() }
         }
+        .preference(key: GuestFaceVisibleKey.self, value: showingChat)
         .task { await runDeviceCheck() }
         .environment(\.calendar, ReservationStore.calendar)
         .environment(\.timeZone, ReservationStore.calendar.timeZone)
