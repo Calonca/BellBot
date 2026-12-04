@@ -258,6 +258,7 @@ final class DepthScanner: NSObject, ObservableObject, @preconcurrency ARSessionD
         let configuration = ARFaceTrackingConfiguration()
         configuration.videoFormat = format
         configuration.maximumNumberOfTrackedFaces = ARFaceTrackingConfiguration.supportedNumberOfTrackedFaces
+        resetTracking()
         let capture = ARSession()
         session = capture
         capture.delegateQueue = .main
@@ -319,8 +320,9 @@ final class DepthScanner: NSObject, ObservableObject, @preconcurrency ARSessionD
 
     private func resetTracking() {
         faceID = nil
-        guide = HeadTurnGuide()
-        stage = .center
+        // A returning guest's TrueDepth check skips the head turn and goes straight to the depth samples.
+        guide = HeadTurnGuide(skipTurn: record != nil)
+        stage = guide.stage
         stepPercent = 0
         samples.removeAll()
         progress = 0
@@ -432,7 +434,7 @@ final class DepthScanner: NSObject, ObservableObject, @preconcurrency ARSessionD
             } catch SignedArrivalError.depthMismatch {
                 finishFailedAttempt(.noMatch)
             } catch SignedArrivalError.inconsistentDepth {
-                finishFailedAttempt(.quality("Hold still after the head turn so the depth samples agree."))
+                finishFailedAttempt(.quality("Hold still so the depth samples agree."))
             } catch {
                 stop("The stay could not be verified. Start a fresh check-in.")
             }

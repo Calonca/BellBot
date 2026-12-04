@@ -11,9 +11,17 @@ struct HeadTurnGuide {
     private var holdStart: TimeInterval?
     private var holdYaw: Float = 0
     private var baseline: Float = 0
+    private var turnSkipped = false
+
+    init(skipTurn: Bool = false) {
+        guard skipTurn else { return }
+        stage = .complete
+        progress = 1
+        turnSkipped = true
+    }
 
     func isCentered(yaw: Float) -> Bool {
-        stage != .center && abs(yaw) <= 0.21 && abs(yaw - baseline) <= 0.09
+        stage != .center && abs(yaw) <= 0.21 && (turnSkipped || abs(yaw - baseline) <= 0.09)
     }
 
     // Yaw is camera-relative, in radians, with zero facing the camera.
