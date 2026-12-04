@@ -825,7 +825,7 @@
     // Check in sits top right; anyone (no booking needed) can ask BellBot from the big mic at the bottom.
     return `${line}<div class="home-top">${dot}<span class="grow"></span>
       <button class="capsule home-checkin ${S.recognize.invite ? 'invite' : ''}" data-act="goCheckIn" id="homeCheckIn">${icon('key-round')}Check in</button></div>
-      ${ask ? `<div class="home-bar"><div class="voice" style="pointer-events:auto"><button class="voice-btn" data-act="askBellBot" id="homeAsk">${icon('mic')}Talk to BellBot</button><div class="voice-state"><i></i>On-device voice</div></div></div>` : ''}`;
+      ${ask ? `<div class="home-bar"><div class="voice"><div class="voice-state" id="homeListen"><i></i>Listening — say hello whenever you are ready</div></div></div>` : ''}`;
   }
   // Visitor chat: hotel info and wayfinding without a stay. Shown only when the backend says it has it (app.info).
   const visitorChat = () => !!S.info.visitorChat;
@@ -1126,17 +1126,14 @@
     const suggestions = showSuggestions ? `<div class="suggestions">${suggestion('Directions to Basel SBB', 'tram-front', 'guestStation', 'navigate', 'Basel SBB')}<span class="spacer"></span>${suggestion('Find a nearby café', 'coffee', 'guestCafe', 'nearby', 'café')}</div>` : '';
 
     const st = c.voice.state;
-    // Standby is a waiting posture, not a second idle: the microphone is open and the guest may take
-    // their time, so the button still invites speech instead of offering to stop a recording.
-    const symbol = (st === 'idle' || st === 'standby') && !c.working ? 'mic' : st === 'recorded' ? 'audio-waveform' : 'square';
-    const vtitle = { idle: c.working ? 'Cancel response' : 'Talk to BellBot', standby: 'Talk to BellBot', preparingSpeech: 'Stop playback', speaking: 'Stop playback', recording: 'Finish recording', recorded: 'Transcribe recording', transcribing: 'Cancel transcription' }[st];
+    // There is no Talk button: the screen always listens, and standby is where it rests. What is left
+    // is the control a live turn needs — stop the playback, cancel the transcription, discard a clip.
+    const symbol = st === 'recorded' ? 'audio-waveform' : 'square';
+    const vtitle = { preparingSpeech: 'Stop playback', speaking: 'Stop playback', recorded: 'Transcribe recording', transcribing: 'Cancel transcription' }[st];
     const round = portrait && !compact;
-    // Standby means the microphone is already open and waiting for the guest: the Talk button has
-    // nothing left to do, so it goes away and a Stop takes its place (a live mic must be visible).
-    const listening = st === 'standby';
-    const voiceBtn = listening ? '' : round
-      ? `<button class="voice-btn round" data-act="voice" id="guestVoice" ${c.audio && st === 'idle' ? 'disabled' : ''}><span class="disc">${icon(symbol, symbol === 'square' ? 'fill' : '')}</span><span class="headline">${vtitle}</span></button>`
-      : `<button class="voice-btn" data-act="voice" id="guestVoice" ${c.audio && st === 'idle' ? 'disabled' : ''}>${icon(symbol, symbol === 'square' ? 'fill' : '')}${vtitle}</button>`;
+    const voiceBtn = vtitle ? round
+      ? `<button class="voice-btn round" data-act="voice" id="guestVoice"><span class="disc">${icon(symbol, symbol === 'square' ? 'fill' : '')}</span><span class="headline">${vtitle}</span></button>`
+      : `<button class="voice-btn" data-act="voice" id="guestVoice">${icon(symbol, symbol === 'square' ? 'fill' : '')}${vtitle}</button>` : '';
     const stateLine = `<div class="voice-state" id="guestState" aria-label="${esc(voiceStatus())}"><i class="${st === 'recording' ? 'rec' : ''}"></i>${esc(st === 'idle' && !c.working ? (c.voice.useHotelSpeech ? 'Hotel speech service' : 'On-device voice') : voiceStatus())}</div>`;
     const guestTurn = last?.guest ? last : c.lines[c.lines.length - 2];
     const capturing = st === 'recording' || st === 'recorded' || st === 'transcribing';
@@ -2216,6 +2213,21 @@
     e.preventDefault();
     act(home ? 'askBellBot' : 'voice'); // the mic button's own action: start, finish, or stop a reply in progress
   }
+  // The guest screen always listens. The first gesture anywhere arms the microphone — the browser
+  // will not open one without one — so there is no Talk button to press: on BellBot's face the same
+  // gesture opens the visitor chat, which starts listening, and a live chat goes to standby.
+  let armedByGesture = false;
+  function armOnGesture() {
+    if (armedByGesture) return;
+    if (S.devSheet || S.screen === 'gate' || S.screen === 'arrival' || S.screen === 'setup') return;
+    const home = S.screen === 'home' && !S.session && visitorChat();
+    if (!home && !(S.chat && S.screen === 'concierge')) return;
+    armedByGesture = true;
+    if (home) { openVisitor(); return; }
+    if (S.chat.voice.state === 'idle') call('voice.start').then(render).catch(() => {});
+  }
+  document.addEventListener('pointerdown', armOnGesture, { capture: true, passive: true });
+  document.addEventListener('keydown', armOnGesture, { capture: true });
   app.addEventListener('click', (e) => {
     const el = e.target.closest('[data-act]');
     if (!el || el.disabled) return;

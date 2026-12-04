@@ -871,7 +871,19 @@
     try { speechSynthesis.cancel(); } catch (e) { /* none */ }
     if (voice.state !== 'idle') setVoice('idle');
   }
+  // The screen always listens: once the guest has touched the page the microphone stays armed, and
+  // after a reply it rests in standby instead of going dark. There is no Talk button to press.
+  let armed = false;
+  async function restVoice() {
+    if (!armed || voice.state !== 'idle') return;
+    if (voice.useHotelSpeech && ctl.offline) return;
+    try {
+      await voiceStart();
+      if (voice.state === 'recording') setVoice('standby'); // resting: the guest speaks when they like
+    } catch (e) { /* a refused microphone is reported by voiceStart itself */ }
+  }
   async function voiceStart() {
+    armed = true;
     // Talk in standby asks for the same turn back: the recorder never stopped, so nothing new opens.
     if (voice.state === 'standby' && rec) { setVoice('recording'); return; }
     voiceStop();
@@ -1117,7 +1129,7 @@
       closed = true;
       urls.forEach((u) => URL.revokeObjectURL(u));
       if (playback && playback.id === current) playback = null;
-      if (current === voiceAttempt) setVoice('idle');
+      if (current === voiceAttempt) restVoice();
       resolveFinished();
     };
     playback = { id: current, stop: () => { ended = true; queue.length = 0; if (audio) audio.pause(); try { speechSynthesis.cancel(); } catch (e) { /* none */ } close(); } };
@@ -1167,7 +1179,7 @@
     if (current !== voiceAttempt) { if (first) URL.revokeObjectURL(first); return; }
     await new Promise((resolve, reject) => {
       const urls = [];
-      const finish = (err) => { if (playback && playback.id === current) playback = null; urls.forEach((u) => u && URL.revokeObjectURL(u)); if (current === voiceAttempt) setVoice('idle'); err ? reject(err) : resolve(); };
+      const finish = (err) => { if (playback && playback.id === current) playback = null; urls.forEach((u) => u && URL.revokeObjectURL(u)); if (current === voiceAttempt) restVoice(); err ? reject(err) : resolve(); };
       if (first) {
         let audio = null, stopped = false;
         playback = { id: current, stop: () => { stopped = true; if (audio) audio.pause(); finish(); } };

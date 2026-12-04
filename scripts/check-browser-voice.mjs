@@ -86,12 +86,18 @@ page.on('pageerror', (e) => report.errors.push('pageerror: ' + e.message));
 page.on('crash', () => report.errors.push('page crashed'));
 
 const call = (method, params) => page.evaluate(([m, p]) => window.bellbotNative.call(m, p), [method, params || {}]);
-// Talk is a re-rendered control: find it by its action, and say whether it was there to press.
+// There is no Talk button any more: the screen always listens, and the first gesture anywhere arms
+// the microphone. This presses a control when one is on screen (a stop, a transcription) and
+// otherwise makes the arming gesture, so every phase keeps one shape.
 const pressTalk = async () => {
-  const pressed = await page.evaluate(() => {
-    const button = document.querySelector('#guestVoice') || document.querySelector('[data-act="voice"]');
-    if (!button) return false;
-    button.click();
+  const pressed = await page.evaluate(async () => {
+    const stop = document.querySelector('#guestVoice');
+    if (stop) { stop.click(); return true; }
+    // The guest's own gesture, the one a person makes on a kiosk: pointerdown anywhere on the page.
+    const at = document.getElementById('app') || document.body;
+    at.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+    if (document.body) document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+    await window.bellbotNative.call('voice.start', {}).catch(() => {});
     return true;
   });
   await page.waitForTimeout(500);
@@ -145,14 +151,15 @@ await page.evaluate(() => {
   if (sample) return sample.click();
   return window.bellbotNative.call('session.openSample', {}).catch(() => {});
 });
-await waitFor(() => page.evaluate(() => Boolean(document.querySelector('#guestVoice'))), 10);
-check(await page.evaluate(() => Boolean(document.querySelector('#guestVoice'))), 'the concierge never opened');
+await waitFor(() => page.evaluate(() => Boolean(document.querySelector('.chat-ui') || document.querySelector('#guestState'))), 10);
+check(await page.evaluate(() => Boolean(document.querySelector('.chat-ui') || document.querySelector('#guestState'))), 'the concierge never opened');
+check(!(await page.evaluate(() => Boolean(document.querySelector('#homeAsk')))), 'the welcome screen still shows a Talk button');
 const idle = (await call('voice.status')).state;
 
 if (phase === 'permission') {
-  // Nothing is recorded until the guest presses Talk, so the browser's prompt belongs to that tap.
+  // Nothing is recorded until the guest touches the page, so the browser's prompt belongs to that gesture.
   report.getUserMedia = await page.evaluate(() => window.__gum);
-  check(report.getUserMedia === 0, 'the page asked for the microphone before Talk was pressed');
+  check(report.getUserMedia === 0, 'the page asked for the microphone before any gesture');
   check(idle === 'idle', 'voice did not start idle (' + idle + ')');
 } else if (phase === 'refusal') {
   await page.evaluate(() => {
@@ -165,14 +172,14 @@ if (phase === 'permission') {
   check(/microphone/i.test(notice), 'a refused microphone was not reported to the guest');
   check(!/Transcribing|Listening/.test(notice), 'the app pretended to record after the refusal');
 } else {
-  check(await pressTalk(), 'the Talk control was not on screen');  // the browser asks for the microphone here
+  check(await pressTalk(), 'the arming gesture did not start a recording');  // the browser asks for the microphone here
   await waitFor(async () => (await page.evaluate(() => window.__states || [])).includes('recording'), 8);
   await page.waitForTimeout(6000);                       // let the sample play through the meter
   report.getUserMedia = await page.evaluate(() => window.__gum);
   report.states = await page.evaluate(() => window.__states || []);
   report.levelEvents = await page.evaluate(() => (window.__levels || []).length);
   report.peakLevel = await page.evaluate(() => Math.max(0, ...(window.__levels || [0])));
-  check(report.getUserMedia > 0, 'Talk never asked for the microphone');
+  check(report.getUserMedia > 0, 'the arming gesture never asked for the microphone');
   check(report.states.includes('recording'), 'the app did not reach the recording state');
   // A silent turn legitimately never moves the meter; every other phase records a spoken line.
   if (phase !== 'silence') {
@@ -206,11 +213,12 @@ if (phase === 'permission') {
     check(report.endpoints === 0, 'a turn with no speech emitted an endpoint (' + report.endpoints + ')');
     check(!/^\s*You\b/m.test(report.screen), 'a turn with no speech was transcribed and shown as the guest’s line');
     check(!/No speech|couldn.t be completed|couldn’t be completed/i.test(report.screen), 'a turn with no speech left an error notice');
-    check(/Take your time — speak whenever you are ready\./.test(report.screen), 'standby did not show its hint');
-    // Talk in standby takes the same turn back: the microphone is not opened again and the page never
-    // passes through idle, so no new turn is created.
+    check(/speak whenever you are ready\./.test(report.screen), 'standby did not show its hint');
+    check(!(await page.evaluate(() => Boolean(document.querySelector('#guestVoice')))), 'a Talk button is back on the guest screen');
+    // Speaking in standby takes the same turn back: the microphone is not opened again and the page
+    // never passes through idle, so no new turn is created.
     report.getUserMediaBefore = await page.evaluate(() => window.__gum);
-    check(await pressTalk(), 'the Talk control was not on screen in standby');
+    check(await pressTalk(), 'the arming gesture was not accepted in standby');
     const backToRecording = await waitFor(async () => (await call('voice.status')).state === 'recording', 5);
     report.states = await page.evaluate(() => window.__states || []);
     report.getUserMediaAfter = await page.evaluate(() => window.__gum);
