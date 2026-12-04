@@ -54,7 +54,7 @@ private enum SelfiePhoto {
 }
 
 struct SelfieCaptureView: UIViewControllerRepresentable {
-    let onCapture: (Data) -> Void
+    let onCapture: (Data, UIImage) -> Void
     let onCancel: () -> Void
     let onFailure: (String) -> Void
 
@@ -215,7 +215,20 @@ struct SelfieCaptureView: UIViewControllerRepresentable {
         @objc private func capture() {
             guard !closed, shutter.isEnabled, let rotation else { return }
             if let acceptedPhoto {
-                finish { $0.onCapture(acceptedPhoto) }
+                shutter.isEnabled = false
+                retake.isEnabled = false
+                prompt.text = "Creating your demo ID…"
+                queue.async {
+                    let cardJPEG = try? SelfieSpecimen.render(portraitJPEG: acceptedPhoto)
+                    DispatchQueue.main.async {
+                        guard !self.closed else { return }
+                        guard let cardJPEG, let card = UIImage(data: cardJPEG) else {
+                            self.fail("BellBot couldn’t create the specimen. Please take another selfie.")
+                            return
+                        }
+                        self.finish { $0.onCapture(acceptedPhoto, card) }
+                    }
+                }
                 return
             }
             shutter.isEnabled = false
