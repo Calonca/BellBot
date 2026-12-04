@@ -769,12 +769,19 @@
   // Only consecutive valid camera observations can establish absence.
   const DEPARTURE_MS = 8000;
   const LOOKS = 5, HITS = 2;
+  // The current guest is never reset while they are talking with BellBot (recording, transcribing, a reply in
+  // progress or being spoken) or for 20 s after the last exchange, and seeing them again never reopens their
+  // session. Only once they have been out of view for 8 s and the chat is idle can someone else take over.
+  let chatActiveAt = 0;
+  const chatBusy = () => !!S.chat && (S.chat.voice.state !== 'idle' || S.chat.working || S.chat.audio ||
+    Date.now() - chatActiveAt < 20000);
   async function recognizeLoop() {
     recognizeRunning = true;
     const looks = [];
     let absentSince = null;
     let generation;
     let visit;
+    let seenAt = Date.now(), seenRef = null;
     try {
       while (watching()) {
         if (generation !== watchVersion || visit !== visitVersion) {
@@ -799,11 +806,13 @@
           if (looks.length > 2 * LOOKS) looks.shift();
           const recent = looks.slice(-LOOKS);
           const current = S.session && S.session.guest && S.session.guest.bookingReference;
-          const currentGone = (n) => !current || !looks.slice(-n).some((l) => l.refs.has(current));
+          if (current !== seenRef) { seenRef = current; seenAt = Date.now(); }
+          if (current && guests.some((g) => g.reference === current)) seenAt = Date.now();
+          const currentGone = () => !current || (Date.now() - seenAt > 8000 && !chatBusy());
           for (const g of guests) {
             if (S.screen === 'gate' || S.recognize.invite) break;
             if (g.reference === current || recent.filter((l) => l.refs.has(g.reference)).length < HITS) continue;
-            if (current && (looks.length < LOOKS || !currentGone(LOOKS))) continue;
+            if (current && !currentGone()) continue;
             if (await onRecognized(g)) { looks.length = 0; break; }
           }
           if (S.screen !== 'gate' && unknown && recent.filter((l) => l.unknown > 0).length >= HITS && !guests.length) {
@@ -811,7 +820,7 @@
               if (S.gate.checkedInGuest) call('session.end').catch(() => {});
               onUnknown();
             }
-            else if (current && looks.length >= 2 * LOOKS && currentGone(2 * LOOKS)) {
+            else if (current && currentGone()) {
               call('session.end').catch(() => {});
               onUnknown();
               looks.length = 0;
@@ -819,7 +828,7 @@
           }
           if (r.status === 'noFace' && (S.screen !== 'home' || S.recognize.invite)) {
             absentSince ??= performance.now();
-            if (performance.now() - absentSince >= DEPARTURE_MS) {
+            if (performance.now() - absentSince >= DEPARTURE_MS && !chatBusy()) {
               call('session.end').catch(() => {});
               kioskDeparture();
             }
@@ -1036,6 +1045,7 @@
   const line = (guest, text, action) => ({ id: ++lineSeq, guest, text, action: action || null });
 
   async function submit(text, readAloud, restoreDraft, spoken = false) {
+    chatActiveAt = Date.now();
     const c = S.chat;
     if (!canSubmit()) return;
     c.notice = '';
@@ -1908,7 +1918,7 @@
   N.on('arrival.state', (a) => { S.arrival = a; if (a.reservation) S.enterReference = false; else S.stayConfirmed = null; if (S.screen === 'gate') render(); });
   window.addEventListener('checkinvoicechange', () => { if (S.screen === 'gate') render(); });
   N.on('session.opened', (p) => openConcierge(p));
-  N.on('voice.state', (v) => { if (S.chat) { Object.assign(S.chat.voice, v); render(); } });
+  N.on('voice.state', (v) => { if (S.chat) { Object.assign(S.chat.voice, v); chatActiveAt = Date.now(); render(); } });
   N.on('concierge.delta', (p) => { if (S.chat && S.chat.streamLine) { S.chat.streamLine.text = String(p && p.text || ''); render(); } });
   N.on('voice.partial', (p) => { if (S.chat && S.chat.voice.state === 'recording') { S.chat.partial = String(p && p.text || ''); render(); } });
   N.on('voice.endpoint', (event) => {
