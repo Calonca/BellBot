@@ -1,7 +1,5 @@
 import SwiftUI
 
-private let miniModelID = "local-apertus-mini"
-private let eightBModelID = "local-apertus-8b"
 private let hotelGreen = Color(red: 0.13, green: 0.37, blue: 0.31)
 
 struct ConciergeView: View {
@@ -12,12 +10,14 @@ struct ConciergeView: View {
     let engine: ApertusEngine
     @State private var message = ""
     @State private var result = ""
-    @State private var modelID: String
+    @State private var selection = BellBotModel.localDefault
+    private let catalog = BellBotCatalog.shared
     @State private var showingModelTest = false
-    private var localModel: LocalApertusModel { modelID == eightBModelID ? .eightB : .mini }
+    @State private var showingVoiceModels = false
+    private var localModel: LocalApertusModel { selection.local ?? .mini }
     @State private var requestID: UUID?
     private var isThinking: Bool { requestID != nil }
-    private var cloudModel: KeeraModel? { KeeraModel(rawValue: modelID) }
+    private var cloudModel: KeeraModel? { selection.cloud }
     @State private var inference: Task<Void, Never>?
     @State private var destination: HotelScreen?
     @State private var showingChat = true
@@ -30,7 +30,6 @@ struct ConciergeView: View {
         self.engine = engine
         self.onLock = onLock
         _snapshot = State(initialValue: store.snapshot)
-        _modelID = State(initialValue: LocalEightBWeights.isInstalled ? eightBModelID : miniModelID)
     }
 
     var body: some View {
@@ -62,9 +61,13 @@ struct ConciergeView: View {
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
                         modelPicker
-                        if cloudModel == nil {
-                            Button("Test selected model", systemImage: "play.circle") { showingModelTest = true }
+                        Button(catalog.refreshing ? "Refreshing Keera models…" : "Refresh Keera models") {
+                            Task { await catalog.refresh() }
                         }
+                        .disabled(catalog.refreshing || BellBotModel.forcedOffline)
+                        if let error = catalog.error { Text(error) }
+                        Button("Test selected model", systemImage: "play.circle") { showingModelTest = true }
+                        Button("Voice models", systemImage: "waveform") { showingVoiceModels = true }
                     } label: {
                         Label(cloudModel?.label ?? localModel.shortLabel, systemImage: cloudModel == nil ? "cpu" : "cloud")
                             .labelStyle(.titleAndIcon)
@@ -86,10 +89,11 @@ struct ConciergeView: View {
                     snapshot = store.snapshot
                 }
             }
-            .onChange(of: modelID) { _, _ in cancelRequest(); result = "" }
+            .onChange(of: selection) { _, _ in cancelRequest(); result = "" }
             .sheet(isPresented: $showingModelTest) {
-                LocalModelTestView(model: localModel, engine: engine)
+                LocalModelTestView(selection: selection, engine: engine)
             }
+            .navigationDestination(isPresented: $showingVoiceModels) { VoiceBenchView() }
             .onDisappear { cancelRequest() }
         }
         .task { await runDeviceCheck() }
@@ -98,17 +102,7 @@ struct ConciergeView: View {
     }
 
     private var modelPicker: some View {
-        Picker("Model", selection: $modelID) {
-            Text("Apertus Mini 1.5B · On this iPad").tag(miniModelID)
-            Text(LocalEightBWeights.isInstalled ? "Apertus v1.5 8B · On this iPad" : "Apertus v1.5 8B · Import in Operator setup")
-                .tag(eightBModelID)
-                .disabled(!LocalEightBWeights.isInstalled)
-            if ProcessInfo.processInfo.environment["BELLBOT_FORCE_OFFLINE"] != "1" {
-                ForEach(KeeraModel.allCases) { model in
-                    Text("\(model.label) · Keera cloud").tag(model.rawValue)
-                }
-            }
-        }
+        BellBotModelPicker(selection: $selection)
     }
 
     private var dashboard: some View {

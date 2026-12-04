@@ -11,9 +11,9 @@ struct HotelConciergeApp: App {
     var body: some Scene {
         WindowGroup {
             GuestSessionView(bootstrapError: bootstrapError, engine: engine)
-                .task { _ = await OfflineDemoCheck.runIfRequested(engine: engine) }
+                .task { if Self.testID == nil { _ = await OfflineDemoCheck.runIfRequested(engine: engine) } }
                 .sheet(isPresented: $showingModelTest) {
-                    LocalModelTestView(model: .eightB, engine: engine, receiptID: Self.testID)
+                    LocalModelTestView(selection: .local(.eightB), engine: engine, receiptID: Self.testID)
                 }
         }
     }

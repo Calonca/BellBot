@@ -14,6 +14,22 @@ enum KeeraClientChecks {
             let messages = body["messages"] as! [[String: String]]
             precondition(messages.count == 2 && messages.last == ["role": "user", "content": guest])
         }
+        let catalog = Data("""
+            {"data":[{"id":"demo/chat"},{"id":"demo/chat"},{"id":"custom-vector","display_name":"BGE M3"},
+                     {"id":"demo/whisper-large-v3"},{"id":"search","kind":"rerank"},{"id":"local-apertus-mini"},
+                     {"id":"router","destinations":["demo/chat"]},{"id":"apertus-v1-5-8b"}]}
+            """.utf8)
+        let choices = try KeeraClient.models(from: catalog)
+        precondition(choices.map(\.id) == ["apertus-v1-5-8b", "demo/chat", "router"])
+        for model in choices {
+            let request = try KeeraClient.testRequest(model: model, apiKey: "test-only")
+            let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+            let messages = body["messages"] as! [[String: String]]
+            precondition(messages == [["role": "user", "content": KeeraClient.testPrompt]])
+            precondition(body["model"] as? String == model.rawValue && body["tools"] == nil)
+        }
+        let sample = try KeeraClient.content(from: response(content: " Basel. "))
+        precondition(sample == "Basel.")
         precondition((try? KeeraClient.request(guest, model: .eightB, apiKey: "a\nb")) == nil)
         for action in HotelAction.allCases {
             let result = try KeeraClient.action(from: response(content: action.rawValue))
@@ -28,7 +44,7 @@ enum KeeraClientChecks {
         ] {
             do { _ = try KeeraClient.action(from: data); fatalError("Accepted malformed output") } catch {}
         }
-        print("Keera request and response checks passed for all four models.")
+        print("Keera catalog, model test and classification checks passed.")
     }
 
     static func response(content: String, finish: String = "stop", extra: [String: Any] = [:]) -> Data {

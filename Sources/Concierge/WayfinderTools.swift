@@ -125,14 +125,14 @@ struct WayfinderRouter {
     static func request(_ message: String, model: KeeraModel, apiKey: String) throws -> URLRequest {
         var request = try KeeraClient.request(message, model: model, apiKey: apiKey)
         var prompt = instruction
-        if model.isThinking {
+        if !model.usesNativeTools {
             prompt += "\nReply with one JSON object with keys name and arguments. arguments is an object with one string value named value, or an empty object for stay. Tools:\n"
             prompt += Tool.allCases.map { "\($0.rawValue): \($0.description)" }.joined(separator: "\n")
         }
         var body: [String: Any] = ["model": model.rawValue, "temperature": 0, "stream": false,
             "messages": [["role": "system", "content": prompt], ["role": "user", "content": message]],
             "max_tokens": model.isThinking ? 2048 : 256]
-        if !model.isThinking {
+        if model.usesNativeTools {
             body["tools"] = Tool.allCases.map(\.schema)
             body["tool_choice"] = "required"
         }
@@ -146,7 +146,7 @@ struct WayfinderRouter {
               let message = choices[0]["message"] as? [String: Any], message["role"] as? String == "assistant",
               message["function_call"] == nil || message["function_call"] is NSNull else { throw Failure.selection }
         let finish = choices[0]["finish_reason"] as? String
-        if model.isThinking {
+        if !model.usesNativeTools {
             guard finish == "stop", message["tool_calls"] == nil || message["tool_calls"] is NSNull || (message["tool_calls"] as? [Any])?.isEmpty == true,
                   let content = message["content"] as? String,
                   let obj = try JSONSerialization.jsonObject(with: Data(content.utf8)) as? [String: Any],

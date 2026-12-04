@@ -145,7 +145,8 @@ static Ort::MemoryInfo &CPUMemory() {
         std::vector<std::string> declared = InputNames(*_lm);
         for (size_t i = 0; i < declared.size(); i++) {
             if (declared[i] != _lmInputs[2]) continue;
-            auto info = _lm->GetInputTypeInfo(i).GetTensorTypeAndShapeInfo();
+            auto type = _lm->GetInputTypeInfo(i);
+            auto info = type.GetTensorTypeAndShapeInfo();
             if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
                 if (error) *error = BBError(@"This language model keeps its KV cache in float16. Use the q4 or fp32 language model.");
                 return nil;
