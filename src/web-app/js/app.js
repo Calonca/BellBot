@@ -1028,10 +1028,19 @@
     // the browser runs its own recognition camera; on the iPad the arrival watcher reports through kioskStatus
     const camText = S.camera === 'noModel' ? 'No face model' : S.camera === 'unavailable' ? 'Camera off' : 'Camera on';
     const dot = N.backend === 'dev' ? `<span class="camera-on ${S.camera && S.camera !== 'active' ? 'off' : ''}" id="cameraOn"><i></i>${camText}</span>` : '';
+    // The model capsule sits beside Check in, so the operator can switch models before a guest opens a chat.
+    if (!S.models) loadHomeModels();
     // Check in sits top right; anyone (no booking needed) can ask BellBot from the big mic at the bottom.
-    return `${line}<div class="home-top">${dot}<span class="grow"></span>
+    return `${line}<div class="home-top">${dot}<span class="grow"></span>${modelControl(false)}
       <button class="capsule home-checkin ${S.recognize.invite ? 'invite' : ''}" data-act="goCheckIn" id="homeCheckIn">${icon('key-round')}Check in</button></div>
       ${ask ? `<div class="home-bar"><div class="voice"><div class="voice-state" id="homeListen"><i></i>Listening — say hello whenever you are ready</div></div></div>` : ''}`;
+  }
+  let homeModelsLoading = false;
+  function loadHomeModels() {
+    if (homeModelsLoading) return;
+    homeModelsLoading = true;
+    call('models.list').then((m) => { if (m && !S.models) { S.models = m; render(); } })
+      .catch(() => {}).finally(() => { homeModelsLoading = false; });
   }
   // Visitor chat: hotel info and wayfinding without a stay. Shown only when the backend says it has it (app.info).
   const visitorChat = () => !!S.info.visitorChat;
@@ -2430,8 +2439,10 @@
   // will not open one without one — so there is no Talk button to press: on BellBot's face the same
   // gesture opens the visitor chat, which starts listening, and a live chat goes to standby.
   let armedByGesture = false;
-  function armOnGesture() {
+  function armOnGesture(e) {
     if (armedByGesture) return;
+    // Switching models is the operator's gesture, not a guest saying hello.
+    if (e && e.target && e.target.closest && e.target.closest('.model-capsule, .menu-layer, [data-act="pickModel"], [data-act="refreshModels"], [data-act="present"]')) return;
     if (S.devSheet || S.screen === 'gate' || S.screen === 'arrival' || S.screen === 'setup') return;
     const home = S.screen === 'home' && !S.session && visitorChat();
     if (!home && !(S.chat && S.screen === 'concierge')) return;
