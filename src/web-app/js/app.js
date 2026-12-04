@@ -134,6 +134,8 @@
   // Third person view: BellBot's screen is for looking at, not using. A click on it is not passed to the app;
   // it flies the camera into the screen (Robot screen view), where the guest UI is usable.
   document.addEventListener('click', (e) => {
+    // Operator setup is a form: its clicks belong to the form (Save key), not to the camera.
+    if (S.screen === 'setup') return;
     if (S.view !== '3d' || !tablet || !tablet.root.contains(e.target)) return;
     e.preventDefault();
     e.stopPropagation();
@@ -2180,11 +2182,11 @@
       `Choose ${esc(st.eightBFile || 'apertus-v1.5-8b-text-q4_k_m.gguf')} from Files.`);
     const tests = group('Model tests', rowEl(`<button class="btn-plain" data-act="present" data-screen="modelTest" ${s.importing || busy ? 'disabled' : ''}>Choose a model to test</button>`));
     const keera = group('Keera API key',
-      (st.keeraConfigured === undefined || st.keeraConfigured === null ? '' : rowEl(`${icon(st.keeraConfigured ? 'key-round' : 'key')}<span>${st.keeraConfigured ? (dev ? 'Key held by the dev server' : 'Key saved on this iPad') : 'No key configured'}</span>`))
-      + rowEl(`<input class="text-input" type="password" id="keeraKey" placeholder="Enter a new API key" autocomplete="off" autocapitalize="none" spellcheck="false" ${busy || dev ? 'disabled' : ''}>`)
-      + rowEl(`<button class="btn-plain" data-act="saveKey" ${busy || dev ? 'disabled' : ''}>${st.keeraConfigured ? 'Replace key' : 'Save key'}</button>`)
-      + (st.keeraConfigured && !dev ? rowEl(`<button class="btn-danger" data-act="askRemoveKey" ${busy ? 'disabled' : ''}>Remove key</button>`) : ''),
-      dev ? 'In a browser the key stays in the dev server (LLM_API_KEY or the git-ignored .env). It never reaches the page.' : '');
+      (st.keeraConfigured === undefined || st.keeraConfigured === null ? '' : rowEl(`${icon(st.keeraConfigured ? 'key-round' : 'key')}<span>${st.keeraConfigured ? (dev ? 'Key saved on the dev server' : 'Key saved on this iPad') : 'No key configured'}</span>`))
+      + rowEl(`<input class="text-input" type="password" id="keeraKey" placeholder="Enter a new API key" autocomplete="off" autocapitalize="none" spellcheck="false" ${busy ? 'disabled' : ''}>`)
+      + rowEl(`<button class="btn-plain" data-act="saveKey" ${busy ? 'disabled' : ''}>${st.keeraConfigured ? 'Replace key' : 'Save key'}</button>`)
+      + (st.keeraConfigured ? rowEl(`<button class="btn-danger" data-act="askRemoveKey" ${busy ? 'disabled' : ''}>Remove key</button>`) : ''),
+      dev ? 'The key is saved on the dev server (the git-ignored .env, mode 0600) and never returns to the page. It is used from the next request, without a restart.' : '');
     const speech = group('Hotel speech service',
       (st.speechHost ? rowEl(`${icon('audio-waveform')}<span>Saved service · ${esc(st.speechHost)}</span>`) : '')
       + rowEl(`<input class="text-input" id="speechAddress" placeholder="HTTPS service address" inputmode="url" autocapitalize="none" spellcheck="false" value="${esc(s.speechAddress)}" ${busy || dev ? 'disabled' : ''}>`)

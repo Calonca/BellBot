@@ -1863,12 +1863,32 @@
     'voice.stop': () => voiceStop(),
     'voice.setHotelSpeech': ({ on }) => { voice.useHotelSpeech = !localOnly && !!on; emit('voice.state', voiceStatus()); return voiceStatus(); },
     'native.present': (args) => present(args),
-    'operator.status': async () => { await ready; return { issuerInstalled: true, issuerStaged: false, eightBInstalled: downloads.ready, eightBNote: 'Not used in the browser (Apertus runs on Keera).', eightBFile: 'apertus-v1.5-8b-text-q4_k_m.gguf', keeraConfigured: !!server.llm, speechHost: server.tts ? 'dev server (Kokoro, whisper)' : null, speechAddress: '', webUI: true }; },
+    'operator.status': async () => {
+      await ready;
+      // The key lives on the server: the only thing the page learns is whether one is configured.
+      const s = await serverStatus();
+      return { issuerInstalled: true, issuerStaged: false, eightBInstalled: downloads.ready, eightBNote: 'Not used in the browser (Apertus runs on Keera).', eightBFile: 'apertus-v1.5-8b-text-q4_k_m.gguf', keeraConfigured: !!s.keeraConfigured, speechHost: s.tts ? 'dev server (Kokoro, whisper)' : null, speechAddress: '', webUI: true };
+    },
     'operator.chooseIssuerKey': () => ({ message: 'The browser uses a built-in demo issuer. Hotel public key installed.' }),
     'operator.importEightB': () => fail('The offline 8B model runs only on the iPad. In a browser, Apertus runs on Keera through the dev server.'),
     'operator.cancelImport': () => {},
-    'operator.saveKeeraKey': () => fail('In a browser the Keera key stays in the dev server (LLM_API_KEY or the git-ignored .env).'),
-    'operator.removeKeeraKey': () => fail('In a browser the Keera key stays in the dev server (LLM_API_KEY or the git-ignored .env).'),
+    // In a browser the key is the dev server's: one POST to the same origin, and the server writes it
+    // to the git-ignored .env (0600) and swaps it into the running config. Nothing comes back but
+    // "configured", and the field is cleared before the call so the key is not left in the DOM.
+    'operator.saveKeeraKey': async ({ key } = {}) => {
+      const r = await fetch('/api/operator/keera-key', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key }) });
+      const data = await r.json().catch(() => ({ ok: false, error: 'The dev server returned an invalid response.' }));
+      if (!r.ok || !data.ok) throw new Error(data.error || 'The dev server refused the key.');
+      await serverStatus();
+      return { message: 'Key saved on the dev server. It never reaches this page, and the next request uses it.' };
+    },
+    'operator.removeKeeraKey': async () => {
+      const r = await fetch('/api/operator/keera-key', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ remove: true }) });
+      const data = await r.json().catch(() => ({ ok: false, error: 'The dev server returned an invalid response.' }));
+      if (!r.ok || !data.ok) throw new Error(data.error || 'The dev server could not remove the key.');
+      await serverStatus();
+      return { message: 'Key removed from the dev server.' };
+    },
     'operator.saveSpeech': () => fail('In a browser the dev server provides speech (Kokoro and whisper).'),
     'operator.setWebUI': () => fail('The native SwiftUI screens exist only on the iPad.'),
     'lobby.call': () => {},
