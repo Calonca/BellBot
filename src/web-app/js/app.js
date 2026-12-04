@@ -210,9 +210,9 @@
   }
 
   /* ------------------------------------------------------------ state */
-  const START_SCREEN = N.backend === 'dev' ? 'home' : 'gate';
+  const START_SCREEN = 'home'; // BellBot's face; check-in is one tap (or one recognition) away
   const S = {
-    recognize: { greeted: {}, unknownSince: 0, quietUntil: 0, greeting: null },
+    recognize: { greeted: {}, unknownSince: 0, quietUntil: 0, greeting: null, invite: '', invitedAt: 0 },
     tabletOpen: false, expanded: false, sceneReady: false,
     view: initialView(), // 2d: the guest's screen full size · 3d: the lobby seen by an observer, the screen on the robot
     // home (BellBot's face, looking for a known guest) | gate (check-in) | setup | concierge. The iPad starts at
@@ -233,6 +233,7 @@
         S.devSheet || S.setup) return false;
     if (S.screen === 'concierge') return true;
     if (S.dialog || S.menu || S.sheet) return false;
+    if (S.screen === 'home') return !S.session;
     const g = S.gate;
     if (S.screen !== 'gate' || !g.loaded || g.busy || g.resetting || g.recordUnavailable) return false;
     if (g.deskRequired) return true;
@@ -719,11 +720,23 @@
      A face that matches nobody for ~2 s → a short line, then the check-in page. No face → idle. */
   let recognizeRunning = false;
   function homeUI() {
-    return `<div class="home-bar"><span class="camera-on" id="cameraOn" title="Camera on"><i></i>Camera on</span>
-      <span class="grow"></span>
-      <button class="capsule home-checkin" data-act="goCheckIn" id="homeCheckIn">${icon('key-round')}Check in</button></div>`;
+    const line = S.recognize.invite ? `<p class="home-line" id="homeInvite" role="status">${esc(S.recognize.invite)}</p>` : '';
+    // the browser runs its own recognition camera; on the iPad the arrival watcher reports through kioskStatus
+    const dot = N.backend === 'dev' ? '<span class="camera-on" id="cameraOn" title="Camera on"><i></i>Camera on</span>' : '';
+    return `${line}<div class="home-bar">${dot}<span class="grow"></span>
+      <button class="capsule home-checkin ${S.recognize.invite ? 'invite' : ''}" data-act="goCheckIn" id="homeCheckIn">${icon('key-round')}Check in</button></div>`;
+  }
+  /** Shows a line and a prominent Check in button on the face; spoken at most once per 20 s. */
+  function invite(text) {
+    S.recognize.invite = text;
+    if (Date.now() - (S.recognize.invitedAt || 0) >= 20000) {
+      S.recognize.invitedAt = Date.now();
+      call('voice.speak', { text }).catch(() => {});
+    }
+    if (S.screen === 'home') render();
   }
   function syncRecognize() {
+    if (N.backend !== 'dev') return; // face.recognize is a native TODO; the iPad uses kiosk.watch
     if (S.screen === 'home' && !S.session && !recognizeRunning) recognizeLoop();
   }
   const onHome = () => S.screen === 'home' && !S.session && S.tabletOpen;
@@ -740,7 +753,7 @@
         if (r && r.status === 'recognized') { S.recognize.unknownSince = 0; if (await onRecognized(r)) break; }
         if (r && r.status === 'unknown' && Date.now() > S.recognize.quietUntil) {
           if (!S.recognize.unknownSince) S.recognize.unknownSince = Date.now();
-          else if (Date.now() - S.recognize.unknownSince >= 2000) { await onUnknown(); break; }
+          else if (Date.now() - S.recognize.unknownSince >= 2000) onUnknown();
         } else if (r && r.status !== 'paused') S.recognize.unknownSince = 0;
         await new Promise((ok) => setTimeout(ok, r && (r.status === 'unavailable' || r.status === 'noCamera') ? 4000 : 500));
       }
@@ -759,11 +772,7 @@
       : { text: `Welcome, ${r.guestName}, shall we check you in?`, action: { kind: 'checkin', value: r.reference } };
     try { await call('face.openRecognized', { reference: r.reference }); return true; } catch (e) { S.recognize.greeting = null; return false; }
   }
-  async function onUnknown() {
-    call('voice.speak', { text: 'I don’t think we’ve met. Let’s find your booking.' }).catch(() => {});
-    S.screen = 'gate';
-    render();
-  }
+  function onUnknown() { invite('Hello! I don’t think we’ve met. Tap Check in to start.'); }
   // From the recognized guest's chat: leave the session and go straight into check-in for their booking.
   function startCheckIn(reference) {
     endSession(false);
@@ -1609,6 +1618,7 @@
     S.sheet = null;
     S.menu = null;
     S.screen = 'concierge';
+    S.recognize.invite = '';
     const greeting = S.recognize.greeting;
     S.recognize.greeting = null;
     if (greeting) S.chat.lines.push(line(false, greeting.text, greeting.action));
@@ -1628,6 +1638,7 @@
     S.models = null; S.setup = null; S.showingHelp = false; S.confirmingReset = false;
     S.screen = START_SCREEN;
     S.recognize.quietUntil = Date.now() + 20000; // the guest who just left is still standing there
+    S.recognize.invite = '';
     if (leaving) S.recognize.greeted[leaving] = Date.now() + 10000; // and is not greeted again for 20 s
     S.reference = ''; S.note = ''; S.enterReference = false; S.showingOptions = false; S.arrivalPending = null;
     window.CheckInVoice.stop();
@@ -1640,12 +1651,16 @@
 
   /* ------------------------------------------------------------ events from the backend */
   N.on('kiosk.status', ({ state }) => { kioskState = state; showKioskStatus(); });
+  // A new visitor (iPad watcher, or the browser's simulator): the previous guest's UI goes, BellBot's face stays,
+  // and a Check in button invites them. A known visitor still verifies their face on the check-in page.
   N.on('kiosk.arrival', ({ known }) => {
     if (!known) S.gate = { loaded: true };
     S.arrival = { reservation: null, check: { state: 'idle' } };
     clearGuestUI();
     S.tabletOpen = true;
-    setView('2d', true);
+    if (N.backend === 'native') setView('2d', true);
+    S.screen = 'home';
+    invite(known ? 'Welcome back! Tap Check in to verify your face and open your stay.' : 'Hello! I don’t think we’ve met. Tap Check in to start.');
     render();
   });
   document.addEventListener('visibilitychange', syncKioskWatch);
@@ -1790,7 +1805,7 @@
       case 'erase': S.confirmingReset = false; return runArrival('gate.erase');
       // operator setup
       case 'closeSetup': S.screen = S.setupFrom === 'home' ? 'home' : 'gate'; S.setup = null; return render();
-      case 'goCheckIn': S.screen = 'gate'; return render();
+      case 'goCheckIn': S.screen = 'gate'; S.recognize.invite = ''; return render();
       case 'goHome': S.screen = 'home'; S.note = ''; S.recognize.quietUntil = Date.now() + 20000; return render();
       case 'addDemoGuest': {
         const f = S.setup.demoForm;
