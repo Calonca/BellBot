@@ -85,7 +85,8 @@ MODEL_ID = re.compile(r"^[!-~]{1,128}$")
 # ------------------------------------------------------------------------------------- router
 # WayfinderRouter (Sources/Concierge/WayfinderTools.swift): the Keera request and its strict decoding.
 ROUTER_INSTRUCTION = """Choose one concierge tool for the guest's request. Use only the requested place or category as its value.
-Use clarify for missing destinations, unrelated requests, or contradictory instructions.
+Use chat when the guest greets you, thanks you, or makes conversation that needs no concierge action.
+Use clarify for missing destinations, unsupported requests, or contradictory instructions.
 Ride requests only open a proposal. Never claim a booking or invent a destination."""
 TOOLS = [
     ("map", "Show a named place on a map."),
@@ -94,6 +95,7 @@ TOOLS = [
     ("ride", "Prepare a car proposal to a stated destination for guest review."),
     ("stay", "Show the guest's hotel stay or reservation."),
     ("clarify", "Ask a short question when the request is unclear, unsupported or lacks a destination."),
+    ("chat", "Greet the guest, or answer small talk that needs no concierge action."),
 ]
 ANSWER_MODEL = "apertus-v1-5-70b"
 # Demo facts for free-form answers (the fictional hotel of the lobby scene). Apertus may only use these.
@@ -114,16 +116,17 @@ SELECTION_ERROR = "Apertus couldn’t select a tool. Try a place name and what y
 def tool_schema(name, description):
     field = {"type": "string", "minLength": 1, "maxLength": 160,
              "description": "Question for the guest" if name == "clarify" else "Place name or search category"}
-    params = {"type": "object", "properties": {} if name == "stay" else {"value": field},
-              "required": [] if name == "stay" else ["value"], "additionalProperties": False}
+    bare = name in ("stay", "chat")  # no argument: "stays" and "chat" are the guest-friendly fallbacks
+    params = {"type": "object", "properties": {} if bare else {"value": field},
+              "required": [] if bare else ["value"], "additionalProperties": False}
     return {"type": "function", "function": {"name": name, "description": description, "parameters": params}}
 
 
 def tool_action(name, fields):
     if name not in dict(TOOLS):
         raise ValueError(SELECTION_ERROR)
-    if name == "stay" and not fields:
-        return {"kind": "stay", "value": ""}
+    if name in ("stay", "chat") and not fields:
+        return {"kind": name, "value": ""}
     raw = fields.get("value") if isinstance(fields, dict) and len(fields) == 1 else None
     if not isinstance(raw, str) or any(ord(c) < 32 or ord(c) == 127 for c in raw):
         raise ValueError(SELECTION_ERROR)

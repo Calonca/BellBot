@@ -1039,7 +1039,10 @@
     const symbol = (st === 'idle' || st === 'standby') && !c.working ? 'mic' : st === 'recorded' ? 'audio-waveform' : 'square';
     const vtitle = { idle: c.working ? 'Cancel response' : 'Talk to BellBot', standby: 'Talk to BellBot', preparingSpeech: 'Stop playback', speaking: 'Stop playback', recording: 'Finish recording', recorded: 'Transcribe recording', transcribing: 'Cancel transcription' }[st];
     const round = portrait && !compact;
-    const voiceBtn = round
+    // Standby means the microphone is already open and waiting for the guest: the Talk button has
+    // nothing left to do, so it goes away and a Stop takes its place (a live mic must be visible).
+    const listening = st === 'standby';
+    const voiceBtn = listening ? '' : round
       ? `<button class="voice-btn round" data-act="voice" id="guestVoice" ${c.audio && st === 'idle' ? 'disabled' : ''}><span class="disc">${icon(symbol, symbol === 'square' ? 'fill' : '')}</span><span class="headline">${vtitle}</span></button>`
       : `<button class="voice-btn" data-act="voice" id="guestVoice" ${c.audio && st === 'idle' ? 'disabled' : ''}>${icon(symbol, symbol === 'square' ? 'fill' : '')}${vtitle}</button>`;
     const stateLine = `<div class="voice-state" id="guestState" aria-label="${esc(voiceStatus())}"><i class="${st === 'recording' ? 'rec' : ''}"></i>${esc(st === 'idle' && !c.working ? (c.voice.useHotelSpeech ? 'Hotel speech service' : 'On-device voice') : voiceStatus())}</div>`;
@@ -1050,7 +1053,7 @@
     // Nothing is transcribed while the turn stands by, so the guest is told the microphone is still
     // theirs rather than being asked to say it again (the iPad draws the same line).
     const hint = st === 'standby'
-      ? `<div class="voice-hint caption" id="guestStandby" style="color:var(--muted);text-align:center">Take your time — speak whenever you are ready.</div>`
+      ? `<div class="voice-hint caption" id="guestStandby" style="color:var(--muted);text-align:center;display:flex;gap:10px;align-items:center;justify-content:center">Listening — speak whenever you are ready.<button class="guide-link" data-act="stopListening" id="guestListenStop" aria-label="Stop listening">Stop</button></div>`
       : '';
     const voice = `<div class="voice">${live}${voiceBtn}${stateLine}${hint}</div>`;
     let zone;
@@ -1115,7 +1118,7 @@
       if (indoor) {
         if (answer) call('concierge.dropAnswer').catch(() => {});
         offerIndoor(indoor, readAloud && c.readVoiceReplies);
-      } else if (answer && action.kind === 'clarify' && !(await Promise.race([answer, Promise.resolve(null)]))?.error) {
+      } else if (answer && (action.kind === 'clarify' || action.kind === 'chat') && !(await Promise.race([answer, Promise.resolve(null)]))?.error) {
         const ln = line(false, '');
         c.lines.push(ln);
         c.streamLine = ln;
@@ -1124,7 +1127,7 @@
         const res = await answer;
         c.streamLine = null;
         if (token !== c.token) return;
-        ln.text = res.error || !res.text ? (action.value || ln.text) : res.text;
+        ln.text = res.error || !res.text ? (action.value || ln.text || 'I’m here. Ask me for directions, a ride, or your stay.') : res.text;
         if (res.error && readAloud) play(ln.text);
       } else {
         if (answer) call('concierge.dropAnswer').catch(() => {});
@@ -2103,6 +2106,11 @@
       case 'voice':
         if (c.working || isPlayback() || c.voice.state === 'transcribing') return cancelChat();
         return toggleRecording();
+      case 'stopListening':
+        c.voice.state = 'idle';
+        c.partial = '';
+        call('voice.stop').catch(() => {});
+        return render();
       case 'cancel': return cancelChat();
       case 'compose': c.showingEditor = true; render(); { const t = document.getElementById('guestDraft'); if (t && !c.voiceDraft) t.focus(); } return;
       case 'closeEditor': c.showingEditor = false; return render();
