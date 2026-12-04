@@ -52,7 +52,7 @@ struct WayfinderChatView<ModelControl: View>: View {
 
     private var mood: BellBotAvatar.Mood {
         switch voice.state {
-        case .recording: return .listening
+        case .recording, .standby: return .listening
         case .speaking: return .speaking
         case .transcribing, .preparingSpeech: return .thinking
         default: return working ? .thinking : .ready
@@ -62,6 +62,7 @@ struct WayfinderChatView<ModelControl: View>: View {
     private var status: String {
         switch voice.state {
         case .recording: return "Listening"
+        case .standby: return "Waiting for you"
         case .recorded: return "Recording ready"
         case .transcribing: return "Transcribing"
         case .preparingSpeech: return "Preparing voice"
@@ -84,7 +85,12 @@ struct WayfinderChatView<ModelControl: View>: View {
             .padding(.bottom, 10)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .background { BellBotAvatar(mood: mood).ignoresSafeArea().accessibilityHidden(true) }
+        .background {
+            // The canvas keeps the listening posture, dimmed: the guest is not being recorded yet.
+            BellBotAvatar(mood: mood)
+                .opacity(voice.state == .standby ? 0.55 : 1)
+                .ignoresSafeArea().accessibilityHidden(true)
+        }
         .foregroundStyle(.white)
         .tint(.white)
         .buttonStyle(.plain)
@@ -151,7 +157,10 @@ struct WayfinderChatView<ModelControl: View>: View {
     private let stationRequest = "Directions to Basel SBB"
     private let cafeRequest = "Find a nearby café"
 
-    private var canSubmit: Bool { !working && voice.state == .idle && audio == nil }
+    /// Standby is a guest who has not spoken yet, not a busy screen: they may type instead.
+    private var canSubmit: Bool {
+        !working && (voice.state == .idle || voice.state == .standby) && audio == nil
+    }
     private var isPlayback: Bool { voice.state == .preparingSpeech || voice.state == .speaking }
 
     private func stageHeader(compact: Bool) -> some View {
@@ -341,10 +350,17 @@ struct WayfinderChatView<ModelControl: View>: View {
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(status)
             .accessibilityIdentifier("guestState")
+            if voice.state == .standby {
+                Text("Take your time — speak whenever you are ready.")
+                    .font(.caption.weight(.medium)).foregroundStyle(.white.opacity(0.6))
+                    .multilineTextAlignment(.center)
+                    .accessibilityIdentifier("guestStandbyHint")
+            }
         }
     }
 
     private var voiceSymbol: String {
+        if voice.state == .standby { return "mic.fill" }
         if voice.state == .idle && !working { return "mic.fill" }
         return voice.state == .recorded ? "waveform" : "stop.fill"
     }
@@ -352,6 +368,7 @@ struct WayfinderChatView<ModelControl: View>: View {
     private var voiceButtonTitle: String {
         switch voice.state {
         case .idle: return working ? "Cancel response" : "Talk to BellBot"
+        case .standby: return "Talk to BellBot"
         case .preparingSpeech, .speaking: return "Stop playback"
         case .recording: return "Finish recording"
         case .recorded: return "Transcribe recording"
@@ -435,7 +452,8 @@ struct WayfinderChatView<ModelControl: View>: View {
         }
         .buttonStyle(.borderedProminent).tint(pine)
         .accessibilityIdentifier("guestSend")
-        .disabled(!working && (draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || voice.state != .idle))
+        .disabled(!working && (draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                              || (voice.state != .idle && voice.state != .standby)))
     }
 
     private func send() {
@@ -449,6 +467,9 @@ struct WayfinderChatView<ModelControl: View>: View {
 
     private func submit(_ text: String, readAloud: Bool = false, restoreDraftOnFailure: Bool = false) {
         guard canSubmit else { return }
+        // A typed turn ends the standby first: the nudge goes with it and the microphone closes, so
+        // the words the guest chose are the turn and nothing is listening behind it.
+        if voice.state == .standby { voice.stop() }
         notice = ""
         composing = false
         showingEditor = false

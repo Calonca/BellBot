@@ -813,6 +813,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         case .recording: state = "recording"
         case .recorded: state = "recorded"
         case .transcribing: state = "transcribing"
+        case .standby: state = "standby"
         case .preparingSpeech: state = "preparingSpeech"
         case .speaking: state = "speaking"
         }
