@@ -60,7 +60,9 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     }
 
     private func loadLobby(in view: WKWebView) {
-        guard let index = HybridBundle.index, let root = HybridBundle.root else { return }
+        guard let index = HybridBundle.index else { return }
+        // WebKit checks the file URL against the granted path before resolving iPadOS's /var alias.
+        let root = index.deletingLastPathComponent().deletingLastPathComponent()
         needsPageReload = false
         view.loadFileURL(index, allowingReadAccessTo: root)
     }
