@@ -232,6 +232,10 @@
     if (!durableUp()) return A.read(attemptsAll(), ref);
     return (await durableCall('arrival.lookup', { reference: ref })).record;
   }
+  async function clearAttemptsFor(ref) {
+    if (durableUp()) await durableCall('gate.startNewArrival', { reference: ref, requestId: requestIdFor('gate.retryFace:' + ref + ':' + (++scanSeq)) }).catch(() => {});
+    else saveAttempts(ref, A.clear());
+  }
   /** A.begin: claim the scan under its requestId. */
   async function beginAttempt(ref, requestId) {
     if (!durableUp()) return saveAttempts(ref, A.begin(A.read(attemptsAll(), ref), requestId));
@@ -1264,6 +1268,7 @@
       }
     }
     emit('face.debugState', { status, faces: faces.length });
+    emit('face.debugLabels', { faces: status === 'live' ? faces.map((f) => f.debug || { label: 'Face', matched: false }) : [] });
   }
   async function recognizeCamera(generation) {
     if (!recognizer.video) {
@@ -1368,6 +1373,8 @@
       const who = best && (lookup(best)?.guestName || best);
       face.label = best && bestScore >= MATCH ? `${who} · ${bestScore.toFixed(2)}` : `Unknown${who ? ` (closest ${who} · ${bestScore.toFixed(2)})` : ''}`;
       face.known = !!best && bestScore >= MATCH;
+      face.debug = { label: face.label, matched: face.known, guestName: who || undefined, reference: best || undefined,
+        score: best ? bestScore : undefined, threshold: MATCH, enrolledFaces: enrolled.length };
     }
     if (generation !== cameraVersion) return { status: 'paused' };
     debugCamera('live', faces);
@@ -1633,6 +1640,35 @@
       startArrival();
     },
     'gate.retry': () => { gate.loaded = true; startArrival(); },
+    // "Try again" after a failed face match: forget the stay's attempts and reopen the verify step.
+    'gate.retryFace': async () => {
+      const g = gate.checkedInGuest;
+      if (!g || gate.busy || gate.resetting) return { ...gate };
+      await clearAttemptsFor(g.bookingReference);
+      Object.assign(gate, { deskRequired: false, recordUnavailable: false });
+      if (record(g.bookingReference)) Object.assign(gate, { enrolled: true, message: 'Let’s try again. Look straight at the camera.' });
+      else if (signedForGate && signedForGate.reference === g.bookingReference) gate.message = 'Let’s try again. Look straight at the camera.';
+      else startArrival();
+      pushGate();
+      return { ...gate };
+    },
+    'debug.guests': async () => Promise.all(stays().map(async (r) => {
+      const rec = record(r.reference);
+      const a = await attempts(r.reference).catch(() => A.empty());
+      return { reference: r.reference, guestName: r.guestName, room: r.room, enrolled: !!rec, hasFace: !!(rec && rec.embedding),
+        blocked: blocked(a), qualityFailures: a.qualityFailures || 0, attemptText: guestText(a),
+        inSession: !!(ledger && ledger.stay && ledger.stay.confirmationCode === r.reference),
+        atGate: !!(gate.checkedInGuest && gate.checkedInGuest.bookingReference === r.reference) };
+    })),
+    'debug.reverify': async ({ reference } = {}) => {
+      const r = lookup(reference);
+      if (!r) throw new Error(`No booking ${reference}.`);
+      if (gate.busy) throw new Error('A face scan is running. Cancel it first.');
+      await clearVisit();
+      await clearAttemptsFor(r.reference);
+      if (!(await returning(r))) throw new Error(`${r.guestName} has no current face enrollment. Check them in first.`);
+      return { returning: true };
+    },
     'gate.erase': async () => {
       if (gate.busy || gate.resetting) return;
       gate.resetting = true; gate.message = 'The device owner must authenticate to clear enrollment.'; pushGate();

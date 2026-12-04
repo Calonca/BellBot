@@ -23,6 +23,13 @@
     <svg id="cameraDebugBoxes" focusable="false"></svg>
   </div>
   <p id="cameraDebugStatus" role="status">Starting camera…</p>
+  <div class="camera-debug-info">
+    <ul id="cameraDebugFaces" class="camera-debug-faces" aria-label="Faces in view"></ul>
+    <dl id="cameraDebugState" class="camera-debug-state"></dl>
+    <div class="camera-debug-head"><span>Re-verify as</span><button type="button" id="cameraDebugRefresh" aria-label="Refresh guests">↻</button></div>
+    <ul id="cameraDebugGuests" class="camera-debug-guests"></ul>
+    <p id="cameraDebugNote" class="camera-debug-note" role="status"></p>
+  </div>
 </details>
 <script src="js/icons.js"></script>
 <script src="js/bridge.js"></script>

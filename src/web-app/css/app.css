@@ -493,6 +493,26 @@ body:has(.dev-bar .dev-pill) .camera-debug { bottom: max(52px, calc(env(safe-are
 #cameraDebugBoxes text { fill: #79f5bc; font-family: system-ui, sans-serif; font-weight: 700; paint-order: stroke; stroke: rgba(0,0,0,.8); stroke-width: 6px; }
 #cameraDebugBoxes text.unknown { fill: #ffb35c; }
 #cameraDebugStatus { margin: 0; padding: 8px 12px; color: #c6d9d2; font: 500 12px/1.4 var(--sans); }
+.camera-debug[open] { width: clamp(220px, 26vw, 300px); max-height: calc(100vh - 80px); overflow-y: auto; }
+.camera-debug-info { padding: 0 12px 10px; font: 500 12px/1.35 var(--sans); color: #c6d9d2; }
+.camera-debug-faces, .camera-debug-guests { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.camera-debug-faces li { display: flex; gap: 6px; align-items: center; padding: 5px 7px; border-radius: 8px; background: #1a2626; }
+.camera-debug-faces li.matched { box-shadow: inset 3px 0 #79f5bc; }
+.camera-debug-faces li.unknown { box-shadow: inset 3px 0 #ffb35c; }
+.camera-debug-faces li span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.camera-debug-faces .score { color: #8fa39d; font-variant-numeric: tabular-nums; }
+.camera-debug-state { display: grid; grid-template-columns: auto 1fr; gap: 2px 8px; margin: 8px 0; }
+.camera-debug-state dt { color: #8fa39d; }
+.camera-debug-state dd { margin: 0; overflow-wrap: anywhere; color: #ecf5f1; }
+.camera-debug-head { display: flex; align-items: center; justify-content: space-between; margin: 8px 0 4px; color: #8fa39d; text-transform: uppercase; letter-spacing: .04em; font-size: 10.5px; }
+.camera-debug-head button { background: none; border: 0; color: #b9cac4; font-size: 15px; min-width: 32px; min-height: 28px; cursor: pointer; }
+.camera-debug-guests button { width: 100%; display: flex; flex-direction: column; align-items: flex-start; gap: 1px; text-align: left; padding: 7px 9px; border-radius: 8px; border: 1px solid #2c3b39; background: #162121; color: #ecf5f1; font: 600 12.5px/1.25 var(--sans); cursor: pointer; }
+.camera-debug-guests button:active { background: #213130; }
+.camera-debug-guests button:disabled { opacity: .45; cursor: default; }
+.camera-debug-guests small { font: 500 11px/1.3 var(--sans); color: #8fa39d; }
+.camera-debug-guests small.warn { color: #ffb35c; }
+.camera-debug-note { margin: 6px 0 0; min-height: 0; color: #ffc276; }
+.camera-debug-note:empty { display: none; }
 .dev-pill { font: 600 11px/1 var(--sans); color: #0b1220; background: #ffd166; padding: 5px 8px; border-radius: 999px; opacity: .9; pointer-events: none; }
 .demo-tag { display: inline-block; font: 600 11px/1 var(--sans); color: #0b1220; background: #ffd166; padding: 3px 6px; border-radius: 999px; vertical-align: 1px; }
 .demo-id-card { width: 100%; border-radius: 14px; padding: 14px; background: #fff; color: #111; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, .12); text-align: left; }

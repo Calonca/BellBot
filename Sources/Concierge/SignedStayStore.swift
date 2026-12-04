@@ -124,6 +124,15 @@ enum SignedStayStore {
         return record.attempts
     }
 
+    /// Debug / "Try again": forgets the stay's verification attempts (including a sticky noMatch).
+    static func clearAttempts(for guest: DemoGuestBinding) throws {
+        let (record, exists) = try load(guest)
+        guard exists else { return }
+        var next = record
+        next.attempts = IdentityAttempts()
+        try save(next, replacing: true)
+    }
+
     /// Keeps the guest's latest appearance embedding with the current enrollment. Erased with the stay.
     static func rememberAppearance(_ embedding: [Double], for guest: DemoGuestBinding) throws {
         var (record, exists) = try load(guest)

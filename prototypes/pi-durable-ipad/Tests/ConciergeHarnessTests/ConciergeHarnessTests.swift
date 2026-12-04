@@ -27,9 +27,9 @@ struct ConciergeHarnessTests {
     func nativeToolCall() async throws {
         let database = try temporaryDatabase()
         let faux = FauxProvider()
+        let harness = try await makeHarness(database: database, faux: faux)
         try await faux.append(.toolCall("map", ["value": "Basel SBB"]))
 
-        let harness = try await makeHarness(database: database, faux: faux)
         let result = try await harness.route("Where is Basel SBB on the map?", reference: "BK-1042")
 
         #expect(result.ok)
@@ -43,10 +43,10 @@ struct ConciergeHarnessTests {
     func jsonFormFallback() async throws {
         let database = try temporaryDatabase()
         let faux = FauxProvider()
+        let harness = try await makeHarness(database: database, faux: faux)
         try await faux.append(
             .text(#"{"name":"navigate","arguments":{"value":"Marktplatz"}}"#), stopReason: .stop)
 
-        let harness = try await makeHarness(database: database, faux: faux)
         let result = try await harness.route("How do I walk to Marktplatz?", reference: "BK-1042")
 
         #expect(result.ok)
@@ -58,9 +58,9 @@ struct ConciergeHarnessTests {
     func rejectedReply() async throws {
         let database = try temporaryDatabase()
         let faux = FauxProvider()
+        let harness = try await makeHarness(database: database, faux: faux)
         try await faux.append(.text("I would rather not."))
 
-        let harness = try await makeHarness(database: database, faux: faux)
         let result = try await harness.route("Book me a tiger.", reference: "BK-1042")
 
         #expect(result.action == nil)
@@ -78,8 +78,8 @@ struct ConciergeHarnessTests {
         let database = try temporaryDatabase()
 
         let firstFaux = FauxProvider()
-        try await firstFaux.append(.toolCall("map", ["value": "Basel SBB"]))
         let first = try await makeHarness(database: database, faux: firstFaux)
+        try await firstFaux.append(.toolCall("map", ["value": "Basel SBB"]))
         let firstResult = try await first.route("Where is Basel SBB?", reference: "BK-777")
         #expect(firstResult.action == ConciergeAction(kind: "map", value: "Basel SBB"))
         let created = try await first.conversationID(for: "BK-777")
@@ -88,8 +88,8 @@ struct ConciergeHarnessTests {
 
         // A new process: new Models, new faux queue, same SQLite file and booking reference.
         let secondFaux = FauxProvider()
-        try await secondFaux.append(.toolCall("nearby", ["value": "pharmacies"]))
         let second = try await makeHarness(database: database, faux: secondFaux)
+        try await secondFaux.append(.toolCall("nearby", ["value": "pharmacies"]))
         let reopened = try await second.conversationID(for: "BK-777")
         #expect(reopened == created)
 

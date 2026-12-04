@@ -34,6 +34,8 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
     var labelsFaces = false {
         didSet { if !labelsFaces { preview.labels = [:] } }
     }
+    /// Debug: each labelled face, for the page's debug panel (name, reference, score, matched).
+    var onLabels: (([[String: Any]]) -> Void)?
     private let labeler = FaceLabeler()
     private var labeling = false
     private var lastLabelTime: TimeInterval = -.infinity
@@ -386,6 +388,7 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
                 var labels = [UUID: String]()
                 for (id, vector) in zip(ids, vectors) { labels[id] = Self.label(vector, known: known) }
                 self.preview.labels = labels
+                self.onLabels?(vectors.map { Self.debugEntry($0, known: known) })
             }
             if vectors.count == 1, let vector = vectors[0] { self.noteAppearance(vector, known: known) }
         }
@@ -394,6 +397,15 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
     private static func closest(_ vector: [Double], known: [(guest: DemoGuestBinding, embedding: [Double])])
         -> (guest: DemoGuestBinding, score: Double)? {
         known.map { ($0.guest, zip($0.embedding, vector).reduce(0.0) { $0 + $1.0 * $1.1 }) }.max { $0.1 < $1.1 }
+    }
+
+    private static func debugEntry(_ vector: [Double]?, known: [(guest: DemoGuestBinding, embedding: [Double])]) -> [String: Any] {
+        guard let vector else { return ["label": "Face not clear", "matched": false] }
+        guard let best = closest(vector, known: known) else { return ["label": "Unknown", "matched": false, "enrolledFaces": known.count] }
+        let matched = best.score >= PortraitFaceMatcher.Result.threshold
+        return ["label": label(vector, known: known), "matched": matched, "guestName": best.guest.guestName,
+                "reference": best.guest.bookingReference, "score": best.score,
+                "threshold": PortraitFaceMatcher.Result.threshold, "enrolledFaces": known.count]
     }
 
     private static func label(_ vector: [Double]?, known: [(guest: DemoGuestBinding, embedding: [Double])]) -> String {

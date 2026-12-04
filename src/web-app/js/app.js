@@ -286,6 +286,77 @@
     }
     if (debugStatus.textContent !== label) debugStatus.textContent = label;
   });
+  /* Debug info: who the camera sees, the gate/session state, and one-tap re-verify for any enrolled guest. */
+  const debugFacesEl = document.getElementById('cameraDebugFaces');
+  const debugStateEl = document.getElementById('cameraDebugState');
+  const debugGuestsEl = document.getElementById('cameraDebugGuests');
+  const debugNoteEl = document.getElementById('cameraDebugNote');
+  let debugFacesAt = 0;
+  N.on('face.debugLabels', ({ faces }) => {
+    debugFacesAt = Date.now();
+    debugFacesEl.innerHTML = (faces || []).map((f) => {
+      const score = typeof f.score === 'number' ? `<b class="score">${f.score.toFixed(2)}${f.threshold ? ` / ${Number(f.threshold).toFixed(2)}` : ''}</b>` : '';
+      const name = f.matched ? f.guestName : f.guestName ? `Unknown · closest ${f.guestName}` : f.label;
+      return `<li class="${f.matched ? 'matched' : 'unknown'}"><span>${esc(name || 'Face')}</span>${score}</li>`;
+    }).join('');
+  });
+  function renderDebugState() {
+    if (debugPanel.hidden || !debugPanel.open) return;
+    if (Date.now() - debugFacesAt > 2500 && debugFacesEl.childElementCount) debugFacesEl.innerHTML = '';
+    const g = S.gate || {};
+    const who = S.session?.guest ? `${S.session.guest.guestName} (${S.session.guest.bookingReference})` : S.session?.visitor ? 'Visitor' : '—';
+    const rows = [
+      ['Backend', N.backend], ['Screen', S.screen], ['Arrival cam', kioskState], ['Session', who],
+      ['Gate guest', g.checkedInGuest ? `${g.checkedInGuest.guestName} (${g.checkedInGuest.bookingReference})` : '—'],
+      ['Gate', [g.busy && 'scanning', g.enrolled && 'enrolled', g.deskRequired && 'desk required', g.recordUnavailable && 'record unavailable'].filter(Boolean).join(', ') || 'idle'],
+      ['Message', g.message || '—'],
+    ];
+    const html = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(String(v))}</dd>`).join('');
+    if (debugStateEl.innerHTML !== html) debugStateEl.innerHTML = html;
+  }
+  let debugGuestsBusy = false;
+  async function loadDebugGuests() {
+    if (debugGuestsBusy || debugPanel.hidden || !debugPanel.open) return;
+    debugGuestsBusy = true;
+    try {
+      const guests = await call('debug.guests');
+      debugGuestsEl.innerHTML = (guests || []).map((g) => {
+        const bits = [g.reference, g.room, g.enrolled ? (g.hasFace ? 'enrolled + face' : 'enrolled') : 'not enrolled',
+          g.inSession && 'in session', g.atGate && 'at gate'].filter(Boolean).join(' · ');
+        const warn = g.blocked ? `<small class="warn">Blocked: ${esc(g.attemptText || 'needs reception')}</small>`
+          : g.qualityFailures ? `<small class="warn">${g.qualityFailures} failed scan(s)</small>` : '';
+        return `<li><button type="button" data-reverify="${esc(g.reference)}" ${g.enrolled ? '' : 'disabled'}>
+          <span>${esc(g.guestName)}</span><small>${esc(bits)}</small>${warn}</button></li>`;
+      }).join('') || '<li><small>No bookings</small></li>';
+    } catch (e) {
+      debugNoteEl.textContent = errorText(e);
+    } finally { debugGuestsBusy = false; }
+  }
+  debugGuestsEl.addEventListener('click', async (ev) => {
+    const btn = ev.target.closest('[data-reverify]');
+    if (!btn) return;
+    const reference = btn.dataset.reverify;
+    debugNoteEl.textContent = `Starting verify for ${reference}…`;
+    try {
+      if (S.gate?.busy) await call('face.cancel').catch(() => {});
+      clearGuestUI();
+      await call('debug.reverify', { reference });
+      S.automaticArrival = false;
+      S.screen = 'gate';
+      S.note = '';
+      if (!S.tabletOpen) openTablet();
+      render();
+      debugNoteEl.textContent = '';
+    } catch (e) {
+      debugNoteEl.textContent = errorText(e);
+      render();
+    }
+    loadDebugGuests();
+  });
+  document.getElementById('cameraDebugRefresh').addEventListener('click', (ev) => { ev.preventDefault(); loadDebugGuests(); });
+  setInterval(renderDebugState, 700);
+  setInterval(loadDebugGuests, 4000);
+  debugPanel.addEventListener('toggle', () => { renderDebugState(); loadDebugGuests(); });
   debugPanel.addEventListener('toggle', placeDebugPreview);
   const debugLayout = new ResizeObserver(placeDebugPreview);
   debugLayout.observe(debugViewport);
@@ -634,7 +705,8 @@
         : guideAction('Retry guest record', 'rotate-cw', 'gateRetry', 'gateRetry');
       return guidedScreen({ key: 'reception', title: g.resetting ? 'One moment.' : g.deskRequired ? 'Let’s get you some help.' : g.missingIssuer ? 'This iPad needs the hotel key.' : 'Your stay is unavailable.',
         speech: 'Please follow the instructions on screen.', body: `<p class="guide-caption" id="depthStatus" role="status">${esc(g.message)}</p>`,
-        actions: g.resetting ? '' : g.recordUnavailable ? retry : guideAction('Call the hotel', 'phone', 'askDesk', 'help') });
+        actions: g.resetting ? '' : g.recordUnavailable ? retry
+          : (g.deskRequired && g.checkedInGuest ? guideAction('Try again', 'rotate-cw', 'faceRetry', 'faceRetry') + guideLink('Call the hotel', 'help', 'askDesk') : guideAction('Call the hotel', 'phone', 'askDesk', 'help')) });
     }
     const title = g.enrolled ? 'Welcome back.' : 'Ready for a face check?';
     const caption = g.enrolled ? 'Look at the iPad so I can open your stay.' : 'With your permission, I’ll match your face to the photo on your signed ID.';
@@ -2307,6 +2379,9 @@
       case 'erase': S.confirmingReset = false; return runArrival('gate.erase');
       // operator setup
       case 'closeSetup': S.screen = S.setupFrom === 'home' ? 'home' : 'gate'; S.setup = null; return render();
+      case 'faceRetry':
+        S.note = '';
+        return call('gate.retryFace').then((g) => { if (g) { S.gate = g; render(); } }, (e) => { S.note = errorText(e); render(); });
       case 'goCheckIn': S.automaticArrival = false; S.screen = 'gate'; S.recognize.invite = ''; return render();
       case 'goHome': return endSession(false);
       case 'askBellBot': return openVisitor();

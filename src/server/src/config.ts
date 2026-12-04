@@ -1,5 +1,6 @@
 /** Everything the server reads from the environment, in one place. */
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 export type Config = {
   /** Where the page and its assets are served from. */
@@ -45,7 +46,8 @@ const number = (name: string, fallback: number): number => {
   return Number.isFinite(parsed) ? parsed : fallback;
 };
 
-const repoRoot = new URL("../../..", import.meta.url).pathname;
+// fileURLToPath, not .pathname: a checkout under a folder with a space would otherwise serve 404s.
+const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
 
 export const config: Config = {
   webRoot: env("BELLBOT_WEB_ROOT") ?? path.join(repoRoot, "src/web-app"),

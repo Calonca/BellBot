@@ -92,6 +92,10 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             if followed { self.emit("models.state", self.models()) }
         }
         scanner.objectWillChange.sink { [weak self] _ in self?.scheduleGateState() }.store(in: &observers)
+        kioskWatcher.onLabels = { [weak self] faces in
+            guard let self, self.kioskPageReady else { return }
+            self.emit("face.debugLabels", ["faces": faces])
+        }
         scanner.load()
     }
 
@@ -281,6 +285,25 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             while scanner.busy { try? await Task.sleep(for: .milliseconds(200)) }
             return nil
         case "face.cancel": scanner.stop("Scan cancelled. Access stays locked."); return nil
+        case "gate.retryFace":
+            try scanner.retryAfterFailure()
+            if scanner.checkedInGuest == nil { arrival.startOver() }
+            emit("gate.state", gateState())
+            return gateState()
+        case "debug.guests": return debugGuests()
+        case "debug.reverify":
+            let reference = string(args["reference"])
+            guard let booking = try AppGuestDirectory.load().lookup(reference: reference) else {
+                throw HybridFailure("No booking \(reference) on this iPad.")
+            }
+            guard !scanner.busy else { throw HybridFailure("A face scan is running. Cancel it first.") }
+            endSession()
+            arrival.startOver()
+            let returning = try scanner.reverify(booking.binding)
+            emit("gate.state", gateState())
+            emitArrival()
+            guard returning else { throw HybridFailure("\(booking.guestName) has no current face enrollment on this iPad. Check them in first.") }
+            return ["returning": true]
         case "arrival.promptAvailable": return VoiceBenchWorker.hasInstalledGuestVoice || (try? OfflineSpeech.utterance(for: "Welcome.")) != nil
         case "arrival.speakPrompt":
             guard store == nil, !scanner.busy, UIApplication.shared.applicationState == .active else { return false }
@@ -455,6 +478,20 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
                 "checkedInGuest": guest, "message": scanner.message, "stage": stage,
                 "stepPercent": scanner.stepPercent, "progress": scanner.progress,
                 "tracking": scanner.tracking, "depthVisible": scanner.depthVisible]
+    }
+
+    private func debugGuests() -> [[String: Any]] {
+        guard let directory = try? AppGuestDirectory.load() else { return [] }
+        return directory.all.map { r in
+            let guest = r.binding
+            let stay = try? SignedStayStore.current(for: guest)
+            let attempts = try? SignedStayStore.attempts(for: guest)
+            return ["reference": r.reference, "guestName": r.guestName, "room": r.room,
+                    "enrolled": stay != nil, "hasFace": stay?.faceEmbedding != nil,
+                    "blocked": attempts?.blocked ?? false, "qualityFailures": attempts?.qualityFailures ?? 0,
+                    "attemptText": attempts?.guestText ?? "", "inSession": guest == sessionGuest,
+                    "atGate": guest == scanner.checkedInGuest] as [String: Any]
+        }
     }
 
     private func emitArrival() { emit("arrival.state", arrival.state()) }
@@ -783,9 +820,19 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             WayfinderTurn(guest: $0["guest"] as? Bool ?? false, text: $0["text"] as? String ?? "")
         }
         let engine = engine
+        let localModel = (chosen.local ?? .mini).runnable
+        let reference = sessionGuest?.bookingReference ?? ""
+        // On by default; `defaults write <bundle id> BellBotConciergeHarness -bool NO` turns the harness off.
+        let harnessOn = UserDefaults.standard.object(forKey: "BellBotConciergeHarness") as? Bool ?? true
+        let turn: WayfinderRouter.HarnessTurn = { text in
+            guard let action = try await ConciergeHarnessRoute.shared.route(
+                text, reference: reference, engine: engine, localModel: localModel) else { return nil }
+            return (kind: action.kind, value: action.value)
+        }
+        let harness = harnessOn ? turn : nil
         let action = try await runInference {
             try await WayfinderRouter().route(text, model: chosen.cloud, engine: engine, history: Array(history),
-                                              localModel: (chosen.local ?? .mini).runnable)
+                                              localModel: localModel, harness: harness)
         }
         switch action {
         case .map(let v): return ["kind": "map", "value": v]
