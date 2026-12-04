@@ -188,7 +188,7 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
         feed.update(frame: frame, face: faces.count == 1 ? faces.first : nil)
         guard faces.count == 1, let face = faces.first else {
             if faceID != nil { resetTracking() }
-            instruct(faces.isEmpty ? "Move your face into the outline." : "Only one face should be in the frame.")
+            instruct(faces.isEmpty ? "Face the iPad’s front camera and move slowly until it detects your face." : "Only one face should be in the frame.")
             return
         }
         if let faceID, faceID != face.identifier { resetTracking() }
@@ -221,7 +221,7 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
                 return
             }
             guard recentDepth else { instruct("Face tracked. Waiting for TrueDepth. Keep the front sensor clear."); return }
-            instruct("Hold still while the depth samples fill in.")
+            instruct("Hold still with a relaxed expression while the depth samples fill in.")
             guard hasDepth, frame.capturedDepthDataTimestamp > lastTimestamp + 0.10,
                   let sample = DepthTemplate(vertices: face.geometry.vertices) else { return }
             lastTimestamp = frame.capturedDepthDataTimestamp
@@ -234,12 +234,14 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
 
     private func finish() {
         guard let guest = checkedInGuest else { stop("Complete guest check-in first."); return }
-        guard let template = DepthTemplate(averaging: samples) else { stop("Incomplete scan. Try again."); return }
         if let reference {
-            // Prototype thresholds in normalized coordinates, pending hardware calibration.
-            guard samples.allSatisfy({ $0.distance(to: reference) < 0.019 }),
-                  template.distance(to: reference) < 0.017 else {
-                stop("Face did not match the enrolled guest. Access stays locked.")
+            switch DepthMatch.evaluate(samples: samples, reference: reference) {
+            case .matched: break
+            case .retry:
+                stop("The samples gave inconsistent results. Tap Verify guest and hold still with a relaxed expression after the turn.")
+                return
+            case .mismatch:
+                stop("The scan did not match the saved face. Access stays locked. Tap Verify guest to try again.")
                 return
             }
             do {
@@ -254,6 +256,7 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
             stop("Guest verified.")
             completion?(guest)
         } else {
+            guard let template = DepthTemplate(averaging: samples) else { stop("Incomplete scan. Try again."); return }
             do {
                 try GuestTemplateStore.enroll(template, guest: guest)
                 stop("Guest enrolled. Start a new scan to verify.")
@@ -280,6 +283,8 @@ struct DepthGateView: View {
     @State private var confirmingReset = false
     @State private var reloadOnReturn = false
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
 
     var body: some View {
         VStack {
@@ -295,6 +300,14 @@ struct DepthGateView: View {
         }
         .onAppear { scanner.load() }
         .onDisappear { scanner.stop("Scan ended.") }
+        .task(id: scanner.message) {
+            guard voiceOverEnabled, scenePhase == .active,
+                  scanner.checkedInGuest != nil || scanner.recordUnavailable else { return }
+            // Brief tracking changes can arrive every camera frame. Speak the current instruction once it settles.
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            guard scenePhase == .active else { return }
+            AccessibilityNotification.Announcement(scanner.message).post()
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background {
                 scanner.stop("Camera paused. Start a fresh scan.")
@@ -321,6 +334,7 @@ struct DepthGateView: View {
                     .accessibilityHidden(true)
                 Text(scanner.recordUnavailable ? "Guest record unavailable" : (scanner.enrolled ? "Verify your stay" : "Guest enrollment"))
                     .font(.system(.largeTitle, design: .serif))
+                    .accessibilityAddTraits(.isHeader)
                 if !scanner.recordUnavailable, let guest = scanner.checkedInGuest {
                     Text(scanner.enrolled
                      ? "Verify your face to open the hotel concierge."
@@ -344,20 +358,23 @@ struct DepthGateView: View {
                             .padding(.vertical, 5)
                     }
                     .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
                 }
                 Text("TrueDepth measures your face shape. The template and its link to your demo stay are saved in this device’s Keychain. Camera images stay in memory. The device owner can delete the enrollment.")
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.primary)
                 Text("Demo matching can accept another person or reject the guest. It opens a sample stay on this device.")
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.primary)
                 if scanner.enrolled || scanner.recordUnavailable {
-                    Button("Clear demo enrollment", role: .destructive) { confirmingReset = true }
+                    Button(role: .destructive) { confirmingReset = true } label: {
+                        Text("Clear demo enrollment").frame(minHeight: 44)
+                    }
                         .font(.footnote)
                         .disabled(scanner.busy || scanner.resetting)
                 }
             }
-            .frame(maxWidth: 460, alignment: .leading)
+            .frame(maxWidth: typeSize.isAccessibilitySize ? 720 : 460, alignment: .leading)
             .padding(28)
             .frame(maxWidth: .infinity)
         }
@@ -365,11 +382,12 @@ struct DepthGateView: View {
 
     private var scanningView: some View {
         GeometryReader { bounds in
-            let wide = bounds.size.width > 700 && bounds.size.width > bounds.size.height
+            let wide = bounds.size.width > 700 && bounds.size.width > bounds.size.height && !typeSize.isAccessibilitySize
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     Text(scanner.enrolled ? "Verify your face" : "Enroll your face")
                         .font(.system(.largeTitle, design: .serif))
+                        .accessibilityAddTraits(.isHeader)
                     let layout = wide ? AnyLayout(HStackLayout(alignment: .center, spacing: 24))
                                       : AnyLayout(VStackLayout(alignment: .leading, spacing: 18))
                     layout {
@@ -393,6 +411,7 @@ struct DepthGateView: View {
         VStack(alignment: .leading, spacing: 16) {
             Label(stageTitle, systemImage: stageIcon)
                 .font(.title3.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
             Text(scanner.message)
                 .font(.headline)
                 .accessibilityIdentifier("depthStatus")
@@ -411,6 +430,7 @@ struct DepthGateView: View {
             .foregroundStyle(.secondary)
             Button("Cancel scan") { scanner.stop("Scan cancelled. Access stays locked.") }
                 .buttonStyle(.bordered)
+                .controlSize(.large)
         }
     }
 

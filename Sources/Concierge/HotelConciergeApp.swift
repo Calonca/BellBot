@@ -14,6 +14,7 @@ private struct GuestSessionView: View {
     let bootstrapError: String?
     @State private var showingSetup = false
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var colorScheme
     @State private var store: ReservationStore?
     @State private var error: String?
 
@@ -27,13 +28,15 @@ private struct GuestSessionView: View {
             } else {
                 VStack {
                     gate
-                    Button("Operator setup") { showingSetup = true }
-                        .padding(.bottom)
+                    Button { showingSetup = true } label: {
+                        Text("Operator setup").frame(minHeight: 44)
+                    }
+                    .padding(.bottom)
                 }
             }
         }
         .onAppear { if let bootstrapError { error = bootstrapError } }
-        .tint(Color(red: 0.13, green: 0.37, blue: 0.31))
+        .tint(colorScheme == .dark ? .accentColor : Color(red: 0.13, green: 0.37, blue: 0.31))
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { store = nil }
             if phase == .background { showingSetup = false }
@@ -65,6 +68,9 @@ private struct GuestSessionView: View {
                     return
                 }
                 store = reservation
+                if UIAccessibility.isVoiceOverRunning {
+                    AccessibilityNotification.Announcement("Guest verified. The hotel concierge is open.").post()
+                }
             } catch {
                 self.error = "The local reservation could not be opened. Unlock the iPad and try again."
             }

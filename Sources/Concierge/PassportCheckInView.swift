@@ -5,7 +5,11 @@ struct PassportCheckInView: View {
 
     @State private var useSampleGuest = true
     @State private var hasRead = false
-    @AccessibilityFocusState private var resultFocused: Bool
+    private enum FocusTarget: Hashable {
+        case instructions, result
+    }
+
+    @AccessibilityFocusState private var focusedTarget: FocusTarget?
     @Environment(\.dynamicTypeSize) private var typeSize
 
     private var passport: DemoPassport {
@@ -53,6 +57,7 @@ struct PassportCheckInView: View {
                 .font(.system(.title2, design: .serif))
             Text(passport.documentID)
                 .font(.system(.body, design: .monospaced))
+                .accessibilityLabel("Document number \(passport.documentID)")
         }
         .padding(24)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -64,26 +69,36 @@ struct PassportCheckInView: View {
     private var controls: some View {
         VStack(alignment: .leading, spacing: 14) {
             if hasRead {
-                Text("Passport read")
-                    .font(.title2.bold())
-                    .accessibilityAddTraits(.isHeader)
-                    .accessibilityFocused($resultFocused)
-                if let binding = DemoPassportCheckIn.match(passport) {
-                    Text("Stay found for \(binding.guestName).")
-                    Text("Booking \(binding.bookingReference)").foregroundStyle(.secondary)
+                let binding = DemoPassportCheckIn.match(passport)
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("Passport read")
+                        .font(.title2.bold())
+                    if let binding {
+                        Text("Stay found for \(binding.guestName).")
+                        Text("Booking \(binding.bookingReference)").foregroundStyle(.primary)
+                    } else {
+                        Text("No stay matches this demo passport.")
+                    }
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityFocused($focusedTarget, equals: .result)
+                if let binding {
                     Button("Confirm and continue") { onConfirm(binding) }
                         .buttonStyle(.borderedProminent)
-                } else {
-                    Text("No stay matches this demo passport.")
                 }
                 Button("Choose another passport") { hasRead = false }
                     .buttonStyle(.bordered)
             } else {
-                Text("Present a demo passport")
-                    .font(.title2.bold())
-                    .accessibilityAddTraits(.isHeader)
-                Text("Choose a sample to read its details and find the guest’s stay.")
-                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("Present a demo passport")
+                        .font(.title2.bold())
+                    Text("Choose a fictional passport below, then tap Read demo passport to find the guest’s stay.")
+                        .foregroundStyle(.primary)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityFocused($focusedTarget, equals: .instructions)
                 Picker("Demo passport", selection: $useSampleGuest) {
                     Text("Guest with a booking").tag(true)
                     Text("Guest without a booking").tag(false)
@@ -95,6 +110,8 @@ struct PassportCheckInView: View {
         }
         .controlSize(.large)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .onChange(of: hasRead) { _, read in resultFocused = read }
+        .onChange(of: hasRead) { _, read in
+            focusedTarget = read ? .result : .instructions
+        }
     }
 }
