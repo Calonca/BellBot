@@ -76,6 +76,8 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
     private var playingTranscriptReply = false
     #endif
     private var recorder: AVAudioRecorder?
+    private var endpointMonitor: Task<Void, Never>?
+    private var onEndpoint: (() -> Void)?
     private var recordingURL: URL?
     private var player: AVAudioPlayer?
     private var requestSession: URLSession?
@@ -99,7 +101,7 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
             }
     }
 
-    func startRecording() async throws {
+    func startRecording(onEndpoint: (() -> Void)? = nil) async throws {
         stop()
         recordingUsesHotelSpeech = useHotelSpeech
         if recordingUsesHotelSpeech {
@@ -131,8 +133,11 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
             ])
             recorder = capture
             capture.delegate = self
+            capture.isMeteringEnabled = onEndpoint != nil
             guard capture.record(forDuration: 30) else { throw VoiceError.recording }
             state = .recording
+            self.onEndpoint = onEndpoint
+            if onEndpoint != nil { monitorSilence(in: capture) }
             #if BELLBOT_TEST_GUEST
             journey?.record(.microphoneStarted)
             #endif
@@ -200,10 +205,51 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
 
     func audioRecorderDidFinishRecording(_ recorder: AVAudioRecorder, successfully flag: Bool) {
         guard recorder === self.recorder, state == .recording else { return }
-        if flag { endCapture() } else { stop() }
+        if flag { completeAutomatically() } else { stop() }
+    }
+
+    func audioRecorderEncodeErrorDidOccur(_ recorder: AVAudioRecorder, error: Error?) {
+        if recorder === self.recorder { stop() }
+    }
+
+    private func monitorSilence(in capture: AVAudioRecorder) {
+        endpointMonitor = Task { [weak self, weak capture] in
+            var consecutiveVoicedSamples = 0
+            var lastVoice: TimeInterval?
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
+                guard let self, let capture, capture === self.recorder,
+                      self.state == .recording, capture.isRecording else { return }
+                capture.updateMeters()
+                let time = capture.currentTime
+                if capture.averagePower(forChannel: 0) >= -42 {
+                    consecutiveVoicedSamples += 1
+                    if consecutiveVoicedSamples >= 2 || lastVoice != nil { lastVoice = time }
+                } else {
+                    consecutiveVoicedSamples = 0
+                    if let lastVoice, time - lastVoice >= 1.2 {
+                        self.completeAutomatically()
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    private func completeAutomatically() {
+        let notify = onEndpoint
+        endCapture()
+        notify?()
+    }
+
+    private func clearEndpointMonitor() {
+        endpointMonitor?.cancel()
+        endpointMonitor = nil
+        onEndpoint = nil
     }
 
     private func endCapture() {
+        clearEndpointMonitor()
         recorder?.delegate = nil
         recorder?.stop()
         recorder = nil
@@ -240,6 +286,7 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
     }
 
     func stop() {
+        clearEndpointMonitor()
         attempt = UUID()
         requestSession?.invalidateAndCancel()
         requestSession = nil
