@@ -30,6 +30,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     private var observers = Set<AnyCancellable>()
     private var gatePending = false
     private var reloadOnReturn = false
+    private var needsPageReload = false
     private var cancelSelfie: (() -> Void)?
 
     private var store: ReservationStore?
@@ -55,6 +56,20 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     func attach(_ view: WKWebView) {
         webView = view
         lobby.webView = view
+        loadLobby(in: view)
+    }
+
+    private func loadLobby(in view: WKWebView) {
+        guard let index = HybridBundle.index, let root = HybridBundle.root else { return }
+        needsPageReload = false
+        view.loadFileURL(index, allowingReadAccessTo: root)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ view: WKWebView) {
+        guard view === webView else { return }
+        needsPageReload = true
+        endSession()
+        if UIApplication.shared.applicationState == .active { loadLobby(in: view) }
     }
 
     func shutdown() {
@@ -344,6 +359,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             scanner.pauseIfCapturing()
             if store != nil && !WayfinderVoice.requestingMicrophonePermission { endSession() }
         case .active:
+            if needsPageReload, let webView { loadLobby(in: webView) }
             emit("app.phase", ["phase": "active"])
             if reloadOnReturn { reloadOnReturn = false; scanner.load() }
         @unknown default:

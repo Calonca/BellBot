@@ -75,9 +75,6 @@ private struct HybridWebView: UIViewRepresentable {
         if #available(iOS 16.4, *) { view.isInspectable = true }
         #endif
         bridge.attach(view)
-        if let index = HybridBundle.index, let root = HybridBundle.root {
-            view.loadFileURL(index, allowingReadAccessTo: root)
-        }
         return view
     }
 
