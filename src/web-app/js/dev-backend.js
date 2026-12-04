@@ -25,9 +25,40 @@
 
   /* ------------------------------------------------------------ server */
   let server = { llm: false, tts: false, stt: false, defaultModel: 'apertus-v1-5-70b' };
-  // Whole-string greetings and pleasantries only: "how is it going, can I get a taxi" is a request.
-  const SMALL_TALK = /^(?:hi|hey|hello(?: there)?|good (?:morning|afternoon|evening)|how (?:is it going|are you|are things|do you do)|how'?s it going|what'?s up|thanks|thank you|nice to meet you|who are you|what can you do|good to see you)[^\p{L}\p{N}]*$/iu;
-  const smallTalk = (text) => SMALL_TALK.test(String(text || '').trim());
+  // The browser routes the way the iPad does (WayfinderRouter.explicitLocalAction): a fixed rule
+  // list decides the ordinary requests and everything else is conversation. The forced-tool router
+  // answered "stay" for both "directions to Basel SBB" and "how is it going", so it is not asked.
+  const CITY_PLACE = /\b(sbb|station|airport|museum|m[üu]nster|cathedral|marktplatz|rhine|bridge|old town|basel)\b/i;
+  function placeValue(text, place) {
+    if (place) return place;
+    const s = String(text);
+    const m = s.match(/\b(?:to|for|at|in)\s+([^\n]{2,40})$/i)
+      || s.match(/\b(?:where(?:'s| is| are)|find|locate|show me)\s+(?:the\s+|a\s+|an\s+)?([^\n]{2,40})$/i);
+    return m ? m[1].trim().replace(/[.?!]+$/, '') : '';
+  }
+  function localRoute(text) {
+    const t = String(text || '').trim();
+    if (!t) return { kind: 'chat', value: '' };
+    const place = (window.FloorPlan && window.FloorPlan.placeFor(t)) || null;
+    if (/\b(reservation|booking|my stay|my room|checkout|check-out|check out|late check)\b/i.test(t)) return { kind: 'stay', value: '' };
+    if (/\b(ride|taxi|cab|car|chauffeur|driver|transfer|pick me up)\b/i.test(t)) {
+      const dest = placeValue(t, place);
+      return dest ? { kind: 'ride', value: dest } : { kind: 'clarify', value: 'Where should the car take you?' };
+    }
+    if (/\b(directions?|walk|walking|route|navigate|take me|bring me|lead me|way to|how (do|can) i get|how to get)\b/i.test(t)) {
+      const dest = placeValue(t, place);
+      return dest ? { kind: 'navigate', value: dest } : { kind: 'clarify', value: 'Where would you like to go?' };
+    }
+    if (/\b(nearby|near me|near here|near the hotel|around here|nearest|closest)\b/i.test(t)) {
+      const cat = (t.match(/\b(caf[ée]|coffee|restaurant|bar|pharmacy|chemist|atm|bank|supermarket|shop|hospital|bakery)\b/i) || [])[1];
+      return { kind: 'nearby', value: cat || 'caf\u00e9' };
+    }
+    // Naming a place is not a request to see it: "what time is breakfast" is a question.
+    if (/\b(where|show me|find|map|locate)\b/i.test(t) && (place || CITY_PLACE.test(t))) {
+      return { kind: 'map', value: placeValue(t, place) };
+    }
+    return { kind: 'chat', value: '' };
+  }
   const ready = fetch('/api/dev/status').then((r) => r.json()).then((s) => { server = s; }).catch(() => {});
   // /api/dev/status again. The dev server prepares whisper in the background, so the copy fetched at
   // load can still say "preparing" when the guest finally speaks.
@@ -1693,16 +1724,10 @@
       emit('models.state', state);
       return state;
     },
-    'concierge.route': async ({ text, history, model, requestId }) => {
-      // A greeting is not a request. The router is forced to pick one tool, so asked “how is it
-      // going” it answers "stay" and the guest is told to open a reservation. Small talk never
-      // reaches it: it becomes a chat turn, which the concierge answers in its own words.
-      if (smallTalk(text)) return { kind: 'chat', value: '' };
-      // The server turns this into one durable Harness turn; the same requestId is the same turn if
-      // the page retries it. The server mints one when the call carries none (X-Bellbot-Request-Id).
-      const res = await keeraCall('/api/dev/route', { text, history: (history || []).slice(-6), model: cloudModel(model), requestId: requestId || requestIdFor('concierge.route:' + String(text || '')) });
-      return res.action;
-    },
+    // Decided here, not by the router: the iPad has always routed with a fixed rule list, and the
+    // guest's own words are the only thing a route needs. A chat turn streams the concierge's own
+    // answer in app.js; a greeting never becomes "open your reservation".
+    'concierge.route': async ({ text }) => localRoute(text),
     'concierge.classify': async ({ text, model }) => {
       const res = await keeraCall('/api/dev/classify', { text, model: cloudModel(model) });
       return { action: res.action };
