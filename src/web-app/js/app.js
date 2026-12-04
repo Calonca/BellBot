@@ -1852,10 +1852,22 @@
   N.on('voice.partial', (p) => { if (S.chat && S.chat.voice.state === 'recording') { S.chat.partial = String(p && p.text || ''); render(); } });
   N.on('voice.endpoint', (event) => {
     const c = S.chat;
-    if (!c || c.audio) return;
+    if (!c) return;
+    // While a reply is playing, the guest took the floor: the interruption is this turn.
+    if (c.playback) { c.playback = null; c.audio = false; return toggleRecording(true); }
+    if (c.audio) return;
     if (c.voice.state === 'recording' || (event?.state === 'recorded' && c.voice.state === 'recorded')) {
       toggleRecording(true);
     }
+  });
+  // The guest only drew breath: the turn goes on, so the read the pause started is dropped.
+  N.on('voice.resumed', () => {
+    const c = S.chat;
+    if (!c) return;
+    c.voice.state = 'recording';
+    c.audio = false;
+    c.partial = '';
+    render();
   });
   N.on('models.state', (m) => { S.models = m; render(); });
   N.on('models.downloads', (d) => { S.downloads = d || { models: [] }; syncDownloads(); });
