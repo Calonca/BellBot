@@ -34,6 +34,11 @@ bundle_id=${CONCIERGE_BUNDLE_ID:-ch.maisonlimmat.concierge.demo.$(printf '%s' "$
 app="$derived/Build/Products/Release-iphoneos/Concierge.app"
 web_ui=${BELLBOT_WEB_UI_DEFAULT:-NO}
 [[ "$web_ui" == YES || "$web_ui" == NO ]] || fail "BELLBOT_WEB_UI_DEFAULT must be YES or NO."
+display_name=BellBot
+if [[ "$web_ui" == YES ]]; then
+  bundle_id="$bundle_id.web"
+  display_name="BellBot Web"
+fi
 
 # Xcode's resource copier writes a second full copy of the 935 MiB model.
 # Stage it in the bundle before signing, sharing APFS blocks with the prepared model.
@@ -47,7 +52,7 @@ fi
 xcrun xcodebuild -quiet -project Concierge.xcodeproj -scheme Concierge -configuration Release \
   -destination 'generic/platform=iOS' -derivedDataPath "$derived" -allowProvisioningUpdates \
   DEVELOPMENT_TEAM="$team" PRODUCT_BUNDLE_IDENTIFIER="$bundle_id" \
-  BELLBOT_WEB_UI_DEFAULT="$web_ui" \
+  BELLBOT_WEB_UI_DEFAULT="$web_ui" BELLBOT_DISPLAY_NAME="$display_name" \
   EXCLUDED_SOURCE_FILE_NAMES=ApertusMini.gguf COMPILER_INDEX_STORE_ENABLE=NO build
 
 for resource in Concierge ApertusMini.gguf ggml-tiny.en-q5_1.bin web-app/index.html web-app/js/app.js \
@@ -57,7 +62,7 @@ for resource in Concierge ApertusMini.gguf ggml-tiny.en-q5_1.bin web-app/index.h
 done
 codesign --verify --deep --strict "$app"
 
-python3 - "$app" "$team" "$bundle_id" "$web_ui" <<'PY'
+python3 - "$app" "$team" "$bundle_id" "$web_ui" "$display_name" <<'PY'
 import datetime
 import fnmatch
 import pathlib
@@ -66,7 +71,7 @@ import subprocess
 import sys
 
 app = pathlib.Path(sys.argv[1])
-team, bundle, web_ui = sys.argv[2:]
+team, bundle, web_ui, display_name = sys.argv[2:]
 def read_output(command):
     return plistlib.loads(subprocess.check_output(command))
 
@@ -76,6 +81,8 @@ with (app / "Info.plist").open("rb") as stream:
     actual_bundle = info["CFBundleIdentifier"]
 if info.get("BellBotWebUIDefault") != web_ui:
     sys.exit("Unexpected guest interface in the built app.")
+if info.get("CFBundleDisplayName") != display_name:
+    sys.exit("Unexpected Home Screen name in the built app.")
 if actual_bundle != bundle or team not in profile.get("TeamIdentifier", []):
     sys.exit("Unexpected bundle identifier or provisioning team.")
 if profile["ExpirationDate"] <= datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None):

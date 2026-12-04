@@ -2,13 +2,13 @@
 
 On the same Wi-Fi as the build Mac, open the HTTPS address printed by `scripts/start-ipad-build-server.sh`. The operator supplies the certificate fingerprint and team password privately. Compare the certificate’s SHA-256 fingerprint before accepting the self-signed certificate, then sign in as **team**.
 
-1. Select **Build with web UI** or **Build with native UI**. Both build the Concierge app from this checkout and sign it with the Mac’s Apple Development identity. The choice sets the initial guest interface. A preference saved in **Operator setup → Use web UI** takes priority on subsequent installs. The page refreshes during the build.
+1. Select **Build with web UI** for **BellBot Web** or **Build with native UI** for **BellBot**. Both apps can be installed together. Each has its own guest data and operator settings. The page refreshes during the build.
 2. Select **Download signed IPA**. The page lists the commit, interface and build time. The download is about 1 GB because it includes the offline models.
 3. Connect a registered iPad to a Mac, unlock it, and enable Developer Mode. Open Apple Configurator, select the iPad, and drag `BellBot.ipa` onto it.
 
 ## Run the build Mac
 
-Use a logged-in Mac with full Xcode, a valid Apple Development signing identity and a provisioning profile that covers BellBot and the intended iPads. Pair and register each additional iPad in Xcode before building for it. The bundle identifier defaults to the same team-specific one as `scripts/install-ipad.sh`.
+Use a logged-in Mac with full Xcode, an Apple Development signing identity and provisioning for the intended iPads. Pair and register each additional iPad in Xcode before building for it. The native bundle identifier defaults to the same team-specific one as `scripts/install-ipad.sh`. BellBot Web adds `.web` to that identifier.
 
 Run from the checkout containing the code the team wants to build. Prepare the dependencies after cloning or changing their versions.
 
