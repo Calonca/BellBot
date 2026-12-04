@@ -39,13 +39,20 @@ appId: ${APP_ID}
 - tapOn:
     id: guestDraft
     waitToSettleTimeoutMs: 150
-- inputText: "Find nearby restaurants"
+# Keep the system voice speaking long enough to tap Stop playback.
+- inputText: "Directions to the red post box by the shop on the left of the bus stop at the end of the road that runs from the old art museum to the main train station in Basel"
 - tapOn:
     id: guestSend
     waitToSettleTimeoutMs: 150
-- assertVisible: "See nearby places"
-- assertVisible:
-    id: guestReplyAction
+- assertVisible: "View directions"
+- tapOn:
+    id: guestReadAloud
+    waitToSettleTimeoutMs: 1
+- assertVisible: "Speaking"
+- tapOn:
+    text: "Stop playback"
+    waitToSettleTimeoutMs: 1
+- assertVisible: "Talk to BellBot"
 - tapOn:
     id: guestVoice
     waitToSettleTimeoutMs: 150
