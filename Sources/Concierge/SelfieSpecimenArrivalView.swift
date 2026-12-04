@@ -1,9 +1,8 @@
-import ImageIO
 import SwiftUI
 
 enum SelfieDemoStay {
-    static let reservation = GuestReservation(reference: "ML-9901", guestName: "Mira Rhein",
-                                             documentEnding: "9901", room: "Basel demo room",
+    static let reservation = GuestReservation(reference: "ML-9901", guestName: SelfieSpecimen.passport.guestName,
+                                             documentEnding: String(SelfieSpecimen.passport.documentID.suffix(4)), room: "Basel demo room",
                                              nights: 1, nightlyRateCHF: 180)
 }
 
@@ -15,7 +14,6 @@ struct SelfieSpecimenArrivalView: View {
     @StateObject private var session = PassportAssessmentSession()
     @State private var photo: Data?
     @State private var card: UIImage?
-    @State private var passport: DemoPassport?
     @State private var error: String?
     @State private var captureID = UUID()
     @Environment(\.scenePhase) private var phase
@@ -28,7 +26,7 @@ struct SelfieSpecimenArrivalView: View {
                     Button("Take another selfie", action: retake).buttonStyle(.borderedProminent)
                     Button("Back to arrival", action: onCancel)
                 }.padding()
-            } else if let card, let passport, let photo {
+            } else if let card, let photo {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         Text("Your demo ID").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
@@ -39,7 +37,7 @@ struct SelfieSpecimenArrivalView: View {
                         case .idle:
                             Text("Use this ID to check in as Mira Rhein for a fictional one-night stay in Basel.")
                             Button("Use this demo ID") {
-                                session.read(passport, reservation: SelfieDemoStay.reservation, engine: engine)
+                                session.read(SelfieSpecimen.passport, reservation: SelfieDemoStay.reservation, engine: engine)
                             }
                             .accessibilityIdentifier("useSelfieID")
                             .buttonStyle(.borderedProminent)
@@ -59,7 +57,7 @@ struct SelfieSpecimenArrivalView: View {
                             }
                         case let .failed(message):
                             Text(message)
-                            Button("Retry ID check") { session.read(passport, reservation: SelfieDemoStay.reservation, engine: engine) }
+                            Button("Retry ID check") { session.read(SelfieSpecimen.passport, reservation: SelfieDemoStay.reservation, engine: engine) }
                         }
                         Button("Retake selfie", action: retake)
                         Button("Cancel", action: onCancel)
@@ -79,21 +77,14 @@ struct SelfieSpecimenArrivalView: View {
         .task(id: photo != nil) {
             guard let photo else { return }
             do {
-                let (data, read) = try await Task.detached(priority: .userInitiated) {
-                    let jpeg = try SelfieSpecimen.render(portraitJPEG: photo)
-                    guard let source = CGImageSourceCreateWithData(jpeg as CFData, nil),
-                          let page = CGImageSourceCreateImageAtIndex(source, 0, nil) else { throw PassportMRZ.ReadError.unreadable }
-                    return (jpeg, try SpecimenPassportOCR.read(page))
+                let data = try await Task.detached(priority: .userInitiated) {
+                    try SelfieSpecimen.render(portraitJPEG: photo)
                 }.value
                 try Task.checkCancellation()
-                let parsed = DemoPassport(mrz: read)
-                guard SelfieDemoStay.reservation.matches(parsed), let image = UIImage(data: data) else {
-                    throw PassportMRZ.ReadError.unreadable
-                }
-                passport = parsed
+                guard let image = UIImage(data: data) else { throw SelfieSpecimen.RenderError.drawingFailed }
                 card = image
             } catch {
-                if !Task.isCancelled { self.error = "BellBot couldn’t read the generated specimen. Please try another selfie." }
+                if !Task.isCancelled { self.error = "BellBot couldn’t create the specimen. Please take another selfie." }
             }
         }
         .onDisappear { session.reset() }
@@ -102,7 +93,6 @@ struct SelfieSpecimenArrivalView: View {
     private func retake() {
         session.reset()
         error = nil
-        passport = nil
         card = nil
         photo = nil
         captureID = UUID()

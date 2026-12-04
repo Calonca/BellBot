@@ -6,6 +6,8 @@ import UniformTypeIdentifiers
 
 /// Draws the fixed fictional demo persona in the Basel event specimen layout.
 enum SelfieSpecimen {
+    static let passport = DemoPassport(givenName: "Mira", surname: "Rhein", documentID: "TST009901")
+
     enum RenderError: Error { case unreadablePortrait, drawingFailed }
 
     static func render(portraitJPEG: Data) throws -> Data {
@@ -55,13 +57,13 @@ enum SelfieSpecimen {
                                          width: size.width, height: size.height))
         canvas.restoreGState()
         label("HackApertus · Basel", x: 383, baseline: 111, size: 25, color: ink, maxWidth: 345, bold: true)
-        label("TST009901", x: 775, baseline: 109, size: 31, color: ink, maxWidth: 187, bold: true)
+        label(passport.documentID, x: 775, baseline: 109, size: 31, color: ink, maxWidth: 187, bold: true)
         label("SPECIMEN", x: 383, baseline: 215, size: 61, color: accent, maxWidth: 580, bold: true)
         label("Fictional demo identity", x: 383, baseline: 259, size: 26, color: muted, maxWidth: 580)
         label("Name · Nom · Cognome · Num · Surname", x: 383, baseline: 315, size: 18, color: muted, maxWidth: 600)
-        label("RHEIN", x: 383, baseline: 351, size: 30, color: ink, maxWidth: 600, bold: true)
+        label(passport.surname.uppercased(), x: 383, baseline: 351, size: 30, color: ink, maxWidth: 600, bold: true)
         label("Vorname(n) · Prénom(s) · Nome(i) · Prenum(s) · Given name(s)", x: 383, baseline: 395, size: 18, color: muted, maxWidth: 600)
-        label("MIRA", x: 383, baseline: 431, size: 30, color: ink, maxWidth: 600, bold: true)
+        label(passport.givenName.uppercased(), x: 383, baseline: 431, size: 30, color: ink, maxWidth: 600, bold: true)
         label("Geburtsdatum · Date of birth", x: 383, baseline: 570, size: 18, color: muted, maxWidth: 290)
         label("Gültig bis · Date of expiry", x: 705, baseline: 570, size: 18, color: muted, maxWidth: 260)
         label("12.04.1994", x: 383, baseline: 611, size: 30, color: ink, maxWidth: 280, bold: true)
