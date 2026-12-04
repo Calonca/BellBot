@@ -1,6 +1,6 @@
 # BellBot iPad concierge
 
-BellBot opens in an interactive Three.js hotel lobby. On a TrueDepth iPad, tap the robot’s tablet or **Open guest tablet** to use the native SwiftUI app inside the tablet panel. A guest enters a booking reference, scans a printed fictional passport and reviews the matched stay. After consent and enrollment, a separate face scan unlocks the concierge for directions, checkout changes and car reservations.
+BellBot opens in a 3D hotel lobby. Tap the robot’s tablet to check in. The iPad verifies a hotel-signed demo ID, compares the live guest with its portrait, and uses TrueDepth to open the same stay on return visits. Guests can then request directions, change checkout or book a car.
 
 ## Rehearse arrival in a browser
 
@@ -46,11 +46,11 @@ scripts/install-ipad.sh
 
 The Mac downloads checksum-pinned llama.cpp, Apertus Mini, whisper.cpp and English Whisper weights when needed. The installer embeds them, signs the app and launches a hardware check with cloud connections disabled. The iPad needs no model downloads or API keys for the demo. Set `IPAD_UDID` or `DEVELOPMENT_TEAM` to select a different device or team. Open BellBot from the Home Screen for a regular launch.
 
-Before the first check-in, install local Apertus v1.5 8B through **Operator setup** as described below. Print the [fictional specimen passports](docs/specimen-passports.html).
+Before the first check-in, install local Apertus v1.5 8B through **Operator setup**, provision the hotel’s public key and issue a signed portrait for a consenting guest. [Issuer setup and two-person iPad test](tools/hotel-id/README.md)
 
-1. In the lobby, tap the robot’s tablet or **Open guest tablet**. Enter `ML-2048` for Alex Morgan or `ML-3176` for Noa Keller, then tap **Find my booking**. Tap **Open camera**, frame the matching card with the SPECIMEN label and both machine-readable lines visible, and save the scan. VisionKit captures the page and Vision reads the text on the iPad. BellBot validates the TD3 fields, check digits and dates. Local Apertus compares the name and masked document ending with the booking. If both the model assessment and the independent field comparison agree, review the stay and tap **Confirm and continue**. To try a mismatch, scan the other guest’s card.
-2. Tap **Agree and enroll** and allow camera access. Center your face in the live preview, turn slightly to either side, then face the camera again. The outline follows your face and the counter fills as TrueDepth captures 12 samples. The device-only Keychain holds the face template and a link to the sample stay.
-3. Tap **Verify guest** and complete a separate scan. A returning guest verifies against the template linked to their stay. An older, unlinked enrollment requires a matching specimen and a successful comparison with the previously enrolled face.
+1. Open the guest tablet, enter `ML-2048` or `ML-3176` and present the signed demo ID for that booking. Local Apertus assesses the guest name and masked document ending. Review the stay and tap **Confirm and continue**. To rehearse rear-camera OCR first, scan a [printed specimen](docs/specimen-passports.html), then present the signed ID when prompted.
+2. Tap **Agree and enroll**. Center your face, turn slightly, then face the camera again. BellBot compares the signed portrait with the live face in the frame that supplied the twelfth depth sample. A match saves a stay-specific template in the device-only Keychain and opens the concierge.
+3. On return, enter the same booking and tap **Verify guest**. BellBot checks the current signed enrollment and a fresh TrueDepth scan. Older enrollments created from unsigned specimen cards require a new signed check-in.
 4. After verification, BellBot opens the chat. Tap **Talk to BellBot**, say “Directions to Basel SBB,” and tap **Finish recording**. Review the transcript, tap **Send**, then **View directions**. The 3D concierge reacts while listening and speaking. Tap **Type** for a written request, **Read aloud** to hear a reply, or **Conversation history** to revisit earlier messages. The offline guide includes a schematic of central Basel, nearby places and estimated walks from the hotel. For a spoken chat reply, try “How do you say thank you in German?”
 5. Say or type “Book a car to EuroAirport Basel.” Tap **Review ride**, choose a pickup time, review the fare and tap **Confirm change**. Under **Guest services**, you can check the saved ride or change checkout. Ride confirmations are stored on this iPad.
 6. **End session** or backgrounding the app locks the concierge. Use **Check in another guest** at the gate to start a different arrival. **Clear demo enrollment** requires device-owner authentication and removes the selected guest’s template.
@@ -61,7 +61,7 @@ During an installer launch, BellBot also synthesizes and transcribes a sample lo
 
 The stage currently uses the demo robot. To supply the team’s artwork, add `BellBotCharacter.scn` or `BellBotCharacter.usdz` to `Sources/Concierge/`. The stage centers and scales the asset. Use Y up and face +Z. Optional clip names are `ready`, `listening`, `thinking` and `speaking`. Reduce Motion keeps the pose still.
 
-The hotel, bookings, prices and cards are fictional. The check compares the scan with an independent reservation in the bundled directory. Someone with the matching specimen and reference can enroll. Authenticating an issuing authority’s document and proving that it belongs to the person holding it require independent evidence. Later face verification compares the guest with the person who enrolled.
+The hotel, bookings and cards are fictional. The Mac issuer signs a portrait and reservation details for 24 hours. An iPad owner approves the public key. On-device signature, booking, portrait and depth checks govern access to the demo stay.
 
 Neon is an operator tool for seeding the two fictional bookings and exporting the snapshot before building the app. Guest check-in reads the bundled JSON offline. No guest scans, booking lookups, assessments or biometric data are sent to Neon. [Directory snapshot](src/robot-sim/GuestDirectory.json) · [Operator seed and export instructions](tools/guest-directory/README.md)
 

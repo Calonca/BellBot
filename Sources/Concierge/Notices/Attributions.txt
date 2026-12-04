@@ -12,3 +12,7 @@ The Q5_1 weights were converted for whisper.cpp by ggerganov.
 Quantized model: https://huggingface.co/ggerganov/whisper.cpp/blob/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny.en-q5_1.bin
 The app bundles whisper.cpp v1.8.2, distributed under the MIT License.
 Runtime: https://github.com/ggml-org/whisper.cpp/releases/tag/v1.8.2
+
+Face verification uses Intel Open Model Zoo face-reidentification-retail-0095,
+converted to Core ML. The Apache 2.0 license accompanies the model.
+https://github.com/openvinotoolkit/open_model_zoo/tree/master/models/intel/face-reidentification-retail-0095

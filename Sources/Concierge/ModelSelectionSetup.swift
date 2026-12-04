@@ -23,6 +23,7 @@ struct ModelSelectionSetup: View {
     var body: some View {
         NavigationStack {
             Form {
+                SignedIssuerSetupSection()
                 Section {
                     Label(eightBInstalled ? "Installed on this iPad" : "Not installed · 5.06 GB",
                           systemImage: eightBInstalled ? "checkmark.circle" : "internaldrive")

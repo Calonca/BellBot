@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 private let arrivalInk = Color(red: 0.10, green: 0.18, blue: 0.16)
 private let arrivalPine = Color(red: 0.09, green: 0.29, blue: 0.23)
@@ -6,13 +7,17 @@ private let arrivalPaper = Color(red: 0.98, green: 0.97, blue: 0.94)
 
 struct PassportCheckInView: View {
     let engine: ApertusEngine
-    let onConfirm: (DemoGuestBinding) -> Void
+    let onConfirm: (DemoGuestBinding, VerifiedHotelID?) -> Void
+    let onReturn: (DemoGuestBinding) throws -> Bool
     var testFixturesAllowed = false
 
     private struct Capture: Identifiable { let id = UUID() }
     @State private var reference = ""
     @State private var reservation: GuestReservation?
     @State private var capture: Capture?
+    @State private var signedID: VerifiedHotelID?
+    @State private var importingID = false
+    @State private var importingBooking: DemoGuestBinding?
     @State private var note = ""
     @State private var showingHelp = false
     @State private var diagnostics = false
@@ -43,6 +48,7 @@ struct PassportCheckInView: View {
         .preferredColorScheme(.light)
         .foregroundStyle(arrivalInk)
         .tint(arrivalPine)
+        .fileImporter(isPresented: $importingID, allowedContentTypes: [.data], onCompletion: importID)
         .sheet(item: $capture) { attempt in
             PassportDocumentScanner(onRead: { result in
                 guard capture?.id == attempt.id else { return }
@@ -148,8 +154,13 @@ struct PassportCheckInView: View {
 
     private func scanStep(_ stay: GuestReservation) -> some View {
         VStack(alignment: .leading, spacing: 16) {
-            title("Scan your specimen")
-            Text("Use the fictional hotel card for booking \(stay.reference). Place it on a flat surface with the SPECIMEN label and both printed lines visible.")
+            title(testFixturesAllowed ? "Scan your specimen" : "Present your hotel demo ID")
+            if !testFixturesAllowed {
+                Text("Choose the signed ID for booking \(stay.reference). The iPad will compare its photo with your face.")
+                primary("Choose signed demo ID", icon: "person.text.rectangle", id: "signedIDImport") { chooseID(stay) }
+                stagedID(stay)
+            }
+            Text("For a printed specimen, place the card on a flat surface with the SPECIMEN label and both printed lines visible.")
             primary("Open camera", icon: "viewfinder", id: "passportScan") {
                 rescan()
                 capture = Capture()
@@ -196,12 +207,16 @@ struct PassportCheckInView: View {
         }
         Text(modelSummary(assessment)).font(.callout)
             .accessibilityValue(assessment.verdict.rawValue).accessibilityIdentifier("passportModelVerdict")
-        if binding != nil {
+        if binding != nil && (testFixturesAllowed || signedID?.binding == stay.binding) {
             primary("Confirm and continue", icon: "checkmark", id: "passportConfirm") {
                 guard phase == .active, UIApplication.shared.applicationState == .active,
                       let confirmed = session.confirm(passport) else { return }
-                onConfirm(confirmed)
+                onConfirm(confirmed, signedID)
             }
+        } else if binding != nil {
+            Text("Add your hotel-signed portrait to continue to face verification.")
+            primary("Choose signed demo ID", icon: "person.text.rectangle", id: "signedIDImport") { chooseID(stay) }
+            stagedID(stay)
         }
         Button("Scan another specimen", action: rescan).accessibilityIdentifier("passportChooseAnother")
         restart
@@ -269,8 +284,41 @@ struct PassportCheckInView: View {
                 return
             }
             note = ""
+            if !testFixturesAllowed, try onReturn(found.binding) { return }
             reservation = found
-        } catch { announce("The booking list is unavailable. Please ask reception for help.") }
+        } catch { announce("Your booking or enrollment could not be opened. Please ask reception for help.") }
+    }
+
+    private func chooseID(_ stay: GuestReservation) {
+        importingBooking = stay.binding
+        importingID = true
+    }
+
+    @ViewBuilder private func stagedID(_ stay: GuestReservation) -> some View {
+        let url = DemoIDImport.staged("bellbot-demo-guest.bellbotid")
+        if FileManager.default.fileExists(atPath: url.path) {
+            Button("Present demo ID from this iPad") {
+                importingBooking = stay.binding
+                importID(.success(url))
+            }.accessibilityIdentifier("signedIDFromUSB")
+        }
+    }
+
+    private func importID(_ selection: Result<URL, Error>) {
+        defer { importingBooking = nil }
+        guard case let .success(url) = selection, let stay = reservation, stay.binding == importingBooking else { return }
+        signedID = nil
+        do {
+            let key = try SignedStayStore.issuer()
+            let verified = try SignedHotelID.verify(DemoIDImport.read(url, maximumBytes: SignedHotelID.maximumFileBytes),
+                                                    issuerPublicKey: key, directory: AppGuestDirectory.load())
+            guard verified.binding == stay.binding else { throw SignedArrivalError.invalidCredential }
+            signedID = verified
+            note = ""
+            if case let .assessed(passport, _) = session.state, passport == verified.passport { return }
+            session.read(verified.passport, reservation: stay, engine: engine)
+        } catch let error as SignedStayStore.Failure { announce(error.localizedDescription) }
+        catch { announce("This ID could not be verified for this booking. Choose a current hotel-signed ID or ask reception.") }
     }
 
     private func announce(_ message: String) {
@@ -325,6 +373,9 @@ struct PassportCheckInView: View {
         fixtureRequest = nil
         #endif
         capture = nil
+        signedID = nil
+        importingID = false
+        importingBooking = nil
         diagnostics = false
         note = ""
         session.reset()
