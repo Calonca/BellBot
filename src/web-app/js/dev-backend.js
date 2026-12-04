@@ -45,8 +45,11 @@
      When it does not, this file keeps the same records exactly as before, in localStorage.
      `durableBackend()` is what the dev panel and app.info report, so a stale localStorage can never
      quietly stand in for a broken service. */
-  const DURABLE_URL = String(new URLSearchParams(location.search).get('durable') || store.get('durableUrl', '') || 'http://127.0.0.1:8792').replace(/\/+$/, '');
-  const durable = { state: 'probing', url: DURABLE_URL, store: null, piDurable: null, owns: [], error: null };
+  // Same origin by default: the page's Content Security Policy allows connect-src 'self', not an
+  // arbitrary loopback port, and src/web-app/dev_server.py proxies /durable/* to the Node service.
+  // `?durable=http://host:port` still points at a service directly, which needs that origin in the CSP.
+  const DURABLE_BASE = String(new URLSearchParams(location.search).get('durable') || store.get('durableUrl', '')).replace(/\/+$/, '');
+  const durable = { state: 'probing', url: DURABLE_BASE || 'same origin', store: null, piDurable: null, owns: [], error: null };
   const durableUp = () => durable.state === 'up';
   const durableBackend = () => ({
     live: durableUp() ? 'node' : 'local', state: durable.state, url: durable.url,
@@ -63,7 +66,7 @@
     if (!actions.has(key)) actions.set(key, { id: newRequestId(), at: now });
     return actions.get(key).id;
   }
-  const durableReady = fetch(durable.url + '/durable/status', { cache: 'no-store' })
+  const durableReady = fetch(DURABLE_BASE + '/durable/status', { cache: 'no-store' })
     .then((r) => (r.ok ? r.json() : Promise.reject(new Error('status ' + r.status))))
     .then((s) => {
       if (!s || s.available !== true) throw new Error('not available');
@@ -79,7 +82,7 @@
     if (!durableUp()) fail('The durable service is not running.');
     let r;
     try {
-      r = await fetch(durable.url + '/durable/call', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ method, args: args || {} }) });
+      r = await fetch(DURABLE_BASE + '/durable/call', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ method, args: args || {} }) });
     } catch (e) {
       durable.state = 'down'; durable.error = e.message || 'unreachable'; refreshPanel();
       fail('The durable service stopped answering. Start node src/web-durable/server.mjs, or reload to fall back to localStorage.');
