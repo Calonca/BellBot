@@ -36,6 +36,9 @@ The iPad app's screens as a web page: develop in any browser, run on the iPad in
 
 - Full method and event table: [BRIDGE.md](BRIDGE.md).
 - `bellbotNative.call(method, args)` → Promise; `bellbotNative.on(event, fn)`.
+- Guest verification attempts (three strikes, sticky `noMatch`, exactly-once) are declared in
+  [BRIDGE.md](BRIDGE.md#guest-verification-attempts); `js/attempts.js` holds the rules, the dev backend only stores them.
+  Tests: `node --test src/web-app/js/attempts.test.mjs`.
 
 ## Native vs web
 
