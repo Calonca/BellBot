@@ -405,3 +405,8 @@ p { margin: 0; }
 .indoor-go { min-height: 64px; flex: 1; font: 600 20px/24px var(--sans); border-radius: 16px; gap: 12px; }
 .indoor-go svg { width: 24px; height: 24px; }
 .indoor-status { display: flex; gap: 8px; align-items: center; min-height: 64px; }
+
+/* Third person view: occluders over the live screen, and the still copy used while switching views. */
+.lobby-front { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 3; pointer-events: none; }
+.lobby.view-2d .lobby-front { display: none; }
+.view-still { pointer-events: none; z-index: 4; }

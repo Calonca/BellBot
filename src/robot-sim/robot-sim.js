@@ -870,6 +870,49 @@ function placeTabletLauncher() {
   tabletLauncher.style.top = clamp((1 - projectedTablet.y) * h / 2 + 22, 8, h - 52) + 'px';
 }
 let frameHook = null;
+/* Occluders over the host's screen: the host lays its live DOM screen over BellBot's screen, above this page.
+   A second, transparent canvas (owned by the host, above that DOM) draws only what lies between the camera
+   and the screen plane, inside the screen's rectangle, so the guest's body hides the screen as it should. */
+let front = null;
+const frontPlane = new THREE.Plane(), frontSize = new THREE.Vector2();
+function renderFront() {
+  const c = front.domElement, w = c.clientWidth, h = c.clientHeight;
+  if (!w || !h) return;
+  if (front.getPixelRatio() !== renderer.getPixelRatio()) front.setPixelRatio(renderer.getPixelRatio());
+  front.getSize(frontSize);
+  if (frontSize.x !== w || frontSize.y !== h) front.setSize(w, h, false);
+  front.setScissorTest(false);
+  front.clear();
+  if (guestAlpha < 1) return; // mid-flight the faded guest would blend twice
+  const shot = screenCorners();
+  if (!shot.facing) return;
+  const xs = shot.corners.map((p) => p[0]), ys = shot.corners.map((p) => p[1]);
+  const x0 = Math.max(0, Math.floor(Math.min(...xs))), x1 = Math.min(w, Math.ceil(Math.max(...xs)));
+  const y0 = Math.max(0, Math.floor(Math.min(...ys))), y1 = Math.min(h, Math.ceil(Math.max(...ys)));
+  if (x1 <= x0 || y1 <= y0) return;
+  // keep only geometry on the camera's side of the screen (a few millimetres in front of it)
+  frontPlane.setFromNormalAndCoplanarPoint(tabletNormal, tabletCenter);
+  frontPlane.constant -= .006;
+  front.clippingPlanes = [frontPlane];
+  front.setScissor(x0, h - y1, x1 - x0, y1 - y0);
+  front.setScissorTest(true);
+  const bg = scene.background;
+  scene.background = null;
+  front.render(scene, camera);
+  scene.background = bg;
+}
+function useFrontCanvas(canvas) {
+  if (front) { front.dispose(); front = null; }
+  if (!canvas) return;
+  front = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, premultipliedAlpha: true });
+  front.setClearColor(0x000000, 0);
+  front.setPixelRatio(renderer.getPixelRatio());
+  front.toneMapping = renderer.toneMapping;
+  front.toneMappingExposure = renderer.toneMappingExposure;
+  front.outputColorSpace = renderer.outputColorSpace;
+  front.shadowMap.enabled = renderer.shadowMap.enabled;
+  front.shadowMap.type = renderer.shadowMap.type;
+}
 let lastPoseAt = 0, poseWasMoving = false;
 function robotPose() {
   return { x: R.pos.x, z: R.pos.z, yaw: R.yaw, gx: G.pos.x, gz: G.pos.z, place: R.place, moving: R.path.length > 0 };
@@ -958,8 +1001,59 @@ function hitsTablet(x, y) {
   el.addEventListener('pointerup', up); el.addEventListener('pointercancel', up);
   el.addEventListener('wheel', (e) => { e.preventDefault(); if (tabletView) return; cam.dist = cam.want.dist = clamp(cam.dist * Math.exp(e.deltaY * .001), 1.4, 12); cam.userUntil = simTime + 6; }, { passive: false });
 }
+/* Camera flights for the host's view switch: from BellBot's screen (filling the window) out to the
+   observer shot, or back in. The guest figure fades with the flight. */
+let fly = null, guestAlpha = 1, guestMaterialsOwn = false;
+const flyEnd = { focus: new V3(), az: 0, el: 0, dist: 0 };
+function screenPose(out) {
+  tabletScreen.getWorldPosition(tabletCenter);
+  tabletScreen.getWorldDirection(tabletNormal);
+  const { width, height } = tabletScreen.geometry.parameters, t = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+  out.focus.copy(tabletCenter);
+  out.az = Math.atan2(tabletNormal.x, tabletNormal.z);
+  out.el = Math.asin(clamp(tabletNormal.y, -1, 1));
+  out.dist = Math.min(width / (2 * t * camera.aspect), height / (2 * t)); // the screen covers the window
+  return out;
+}
+function setGuestAlpha(a) {
+  if (!guestMaterialsOwn) { guest.traverse((o) => { if (o.isMesh) o.material = o.material.clone(); }); guestMaterialsOwn = true; }
+  guestAlpha = a;
+  guest.traverse((o) => { if (o.isMesh) { o.material.transparent = a < 1; o.material.opacity = a; o.material.depthWrite = a >= 1; } });
+}
+function observerShot() {
+  leaveTablet();
+  setGuest(R.pos.x + Math.sin(R.yaw) * .8, R.pos.z + Math.cos(R.yaw) * .8, R.yaw + Math.PI);
+  G.lookRobot = true; R.lookGuest = true; cam.hold = null; cam.userUntil = 0;
+  shotTalk(1.05, .32, 2.6);
+}
+function flyTo(target, ms, fromScreen) {
+  leaveTablet();
+  if (fromScreen) { const p = screenPose({ focus: cam.focus, az: 0, el: 0, dist: 0 }); cam.az = p.az; cam.el = p.el; cam.dist = p.dist; }
+  if (target === 'observer') observerShot();
+  const reduced = REDUCED || !(ms > 0);
+  fly = { target, t0: performance.now(), ms: reduced ? 0 : ms, from: { focus: cam.focus.clone(), az: cam.az, el: cam.el, dist: cam.dist }, alpha0: target === 'observer' && fromScreen ? 0 : guestAlpha };
+  if (fly.target === 'observer' && fromScreen) setGuestAlpha(0);
+}
+function updateFly() {
+  const k = fly.ms ? clamp((performance.now() - fly.t0) / fly.ms, 0, 1) : 1;
+  const e = k < .5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2;   // ease in-out
+  if (fly.target === 'screen') screenPose(flyEnd);
+  else {
+    // where the lobby camera settles: the robot, pulled toward the guest
+    flyEnd.focus.set(R.pos.x, .8, R.pos.z).lerp(new V3(G.pos.x, 1.0, G.pos.z), .4);
+    flyEnd.az = cam.want.az; flyEnd.el = cam.want.el; flyEnd.dist = cam.want.dist;
+  }
+  cam.focus.copy(fly.from.focus).lerp(flyEnd.focus, e);
+  cam.az = fly.from.az + wrapAngle(flyEnd.az - fly.from.az) * e;
+  cam.el = fly.from.el + (flyEnd.el - fly.from.el) * e;
+  cam.dist = fly.from.dist + (flyEnd.dist - fly.from.dist) * e;
+  const alpha = fly.target === 'screen' ? fly.alpha0 * (1 - clamp(k * 1.6, 0, 1)) : fly.alpha0 + (1 - fly.alpha0) * clamp(k * 1.3, 0, 1);
+  if (alpha !== guestAlpha) setGuestAlpha(alpha);
+  if (k >= 1 && fly.target === 'observer') fly = null;   // the screen target holds until the next call
+}
 function updateCamera(dt) {
-  if (tabletView) updateTabletCamera(dt);
+  if (fly) updateFly();
+  else if (tabletView) updateTabletCamera(dt);
   else updateLobbyCamera(dt);
   const ce = Math.cos(cam.el);
   camera.position.set(cam.focus.x + Math.sin(cam.az) * ce * cam.dist, cam.focus.y + Math.sin(cam.el) * cam.dist, cam.focus.z + Math.cos(cam.az) * ce * cam.dist);
@@ -1253,6 +1347,7 @@ function frame() {
   updateWalls(camera.position, cam.focus);
   renderer.render(scene, camera);
   if (frameHook) { try { frameHook(); } catch (e) { /* host error */ } }
+  if (front) renderFront();
   // Position for the host's floor-plan map: ~10/s while BellBot moves, once more when it stops.
   const posing = R.path.length > 0 || R.v > .01;
   if ((posing || poseWasMoving) && simTime - lastPoseAt > .1) { lastPoseAt = simTime; poseWasMoving = posing; emitQuiet('pose', robotPose()); }
@@ -1306,12 +1401,12 @@ window.bellbot = {
   leaveTablet: () => { if (nativeCheckIn) leaveTablet(); },
   places: () => Object.keys(NODES).filter((k) => resolvePlace(k) === k),
   /** Observer view: the guest stands in front of BellBot's screen and a wide camera sees both. */
-  observe: () => {
-    leaveTablet();
-    setGuest(R.pos.x + Math.sin(R.yaw) * .8, R.pos.z + Math.cos(R.yaw) * .8, R.yaw + Math.PI);
-    G.lookRobot = true; R.lookGuest = true; cam.hold = null; cam.userUntil = 0;
-    shotTalk(1.05, .32, 2.6);
-  },
+  observe: () => { fly = null; if (guestAlpha < 1) setGuestAlpha(1); observerShot(); },
+  /** Fly the camera to 'screen' (BellBot's screen covering the window) or 'observer', over `ms` (0: at once).
+      `fromScreen` starts the flight at the screen. The guest fades out toward the screen and in toward the observer. */
+  /** A transparent canvas (from the host page, above its DOM screen) for what stands in front of BellBot's screen; null stops it. */
+  frontCanvas: (canvas) => useFrontCanvas(canvas),
+  flyTo: (target, ms, fromScreen) => flyTo(target === 'screen' ? 'screen' : 'observer', +ms || 0, !!fromScreen),
   /** BellBot's screen in this page's CSS px: corners [top-left, top-right, bottom-right, bottom-left], and whether it faces the camera. */
   screenCorners: () => screenCorners(),
   /** Lead the guest to a place (escort). Resolves true on arrival. Emits `pose` while moving, then `arrived`. */

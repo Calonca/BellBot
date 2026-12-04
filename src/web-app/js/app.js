@@ -56,8 +56,8 @@
   function renderViewBar() {
     viewBar.hidden = N.backend === 'native' || REDUCED; // 3D needs the lobby frame on the same origin
     viewBar.innerHTML = `<div class="segmented" role="group" aria-label="View">
-        <button data-view="2d" class="${S.view === '2d' ? 'on' : ''}" aria-pressed="${S.view === '2d'}" title="What the guest sees on BellBot’s screen">${icon('square')}Robot screen</button>
-        <button data-view="3d" class="${S.view === '3d' ? 'on' : ''}" aria-pressed="${S.view === '3d'}" title="The lobby seen by an observer, with BellBot’s live screen">${icon('box')}Third person view</button></div>`;
+        <button data-view="2d" class="${(S.pendingView || S.view) === '2d' ? 'on' : ''}" aria-pressed="${(S.pendingView || S.view) === '2d'}" title="What the guest sees on BellBot’s screen">${icon('square')}Robot screen</button>
+        <button data-view="3d" class="${(S.pendingView || S.view) === '3d' ? 'on' : ''}" aria-pressed="${(S.pendingView || S.view) === '3d'}" title="The lobby seen by an observer, with BellBot’s live screen">${icon('box')}Third person view</button></div>`;
   }
   viewBar.addEventListener('click', (e) => {
     const b = e.target.closest('button');
@@ -65,24 +65,77 @@
     if (b.dataset.view) setView(b.dataset.view);
     else if (b.dataset.zoom) { zoomed = !zoomed; sceneCall(zoomed ? 'focusTablet' : 'observe'); renderViewBar(); }
   });
+  // Robot screen ⇄ third person: the camera flies out of BellBot's screen (filling the window) to the
+  // observer shot, or back in; a still copy of the screen cross-fades so nothing jumps.
+  const FLY_MS = +new URLSearchParams(location.search).get('flyMs') || 900; // ?flyMs= slows it down for checks
+  let flight = null; // { target, timer }
   function setView(v) {
-    if (S.view === v) return;
-    S.view = v;
-    zoomed = false;
+    const animate = S.sceneReady && !REDUCED && tablet;
+    if (flight) { clearTimeout(flight.timer); flight = null; }
+    if (S.view === v) {
+      S.pendingView = null;
+      // clicked again mid-flight (back toward the view we are still in): fly back out
+      if (v === '3d' && animate) sceneCall('flyTo', 'observer', FLY_MS);
+      renderViewBar();
+      return;
+    }
     const url = new URL(location.href);
     url.searchParams.set('view', v);
     history.replaceState(null, '', url);
+    if (!animate) { switchView(v); sceneCall(v === '3d' ? 'observe' : 'pause'); return; }
+    if (v === '3d') {
+      const still = snapshot();
+      sceneCall('resume');
+      sceneCall('flyTo', 'observer', FLY_MS, true); // starts at the screen, then flies out
+      switchView('3d');
+      fadeOut(still, 420);
+    } else {
+      flight = { target: '2d', timer: 0 };
+      S.pendingView = '2d';
+      renderViewBar();
+      sceneCall('flyTo', 'screen', FLY_MS);
+      flight.timer = setTimeout(() => {
+        flight = null;
+        S.pendingView = null;
+        const still = snapshot();
+        switchView('2d');
+        sceneCall('pause');
+        fadeOut(still, 260);
+      }, FLY_MS + 40);
+    }
+  }
+  function switchView(v) {
+    S.view = v;
+    zoomed = false;
     if (tablet) { tablet.root.style.transform = ''; tablet.root.style.visibility = ''; }
     lastMatrix = ''; lastVisible = null;
-    applyView();
+    applyView(true);
     render();
   }
-  function applyView() {
+  function applyView(quiet) {
     lobby.classList.toggle('view-2d', S.view === '2d');
     lobby.classList.toggle('view-3d', S.view === '3d');
     renderViewBar();
-    if (!S.sceneReady) return;
+    if (!S.sceneReady || quiet) return;
     if (S.view === '3d') { sceneCall('resume'); sceneCall('observe'); } else sceneCall('pause');
+  }
+  // A still copy of the guest's screen as it looks now (canvases copied), laid over the live one.
+  function snapshot() {
+    if (!tablet) return null;
+    const copy = tablet.root.cloneNode(true);
+    copy.querySelectorAll('[id]').forEach((el) => el.removeAttribute('id'));
+    const from = tablet.root.querySelectorAll('canvas'), to = copy.querySelectorAll('canvas');
+    from.forEach((c, i) => { try { to[i].getContext('2d').drawImage(c, 0, 0); } catch (e) { /* empty canvas */ } });
+    copy.classList.add('view-still');
+    copy.setAttribute('aria-hidden', 'true');
+    lobbyUI.appendChild(copy);
+    return copy;
+  }
+  function fadeOut(el, ms) {
+    if (!el) return;
+    el.style.transition = `opacity ${ms}ms ease-in-out`;
+    requestAnimationFrame(() => requestAnimationFrame(() => { el.style.opacity = '0'; }));
+    setTimeout(() => el.remove(), ms + 60);
   }
   // 3D: map the live screen (a 768×512 DOM element) onto the robot screen's projected corners every frame.
   const SCREEN_W = 768, SCREEN_H = 512;
@@ -118,6 +171,7 @@
     try {
       const api = scene.contentWindow && scene.contentWindow.bellbot;
       if (api && api.onFrame) api.onFrame(() => projectScreen(api));
+      if (api && api.frontCanvas) api.frontCanvas(frontCanvas);
     } catch (e) { /* frame not reachable: the screen stays 2D-only */ }
   }
   // Wheel and trackpad pinch (ctrl+wheel) over the 3D view dolly the camera, never the page.
@@ -173,6 +227,11 @@
     <iframe class="lobby-scene" title="BellBot in the hotel lobby" aria-hidden="true" tabindex="-1"></iframe>
     <div class="lobby-ui"></div>`;
   app.appendChild(lobby);
+  // What stands in front of BellBot's screen (the guest, furniture) is drawn here, above the live screen.
+  const frontCanvas = document.createElement('canvas');
+  frontCanvas.className = 'lobby-front';
+  frontCanvas.setAttribute('aria-hidden', 'true');
+  lobby.appendChild(frontCanvas);
   const scene = lobby.querySelector('iframe');
   const lobbyUI = lobby.querySelector('.lobby-ui');
 
