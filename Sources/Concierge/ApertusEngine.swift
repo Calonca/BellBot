@@ -1,5 +1,8 @@
 import Foundation
 import llama
+#if canImport(HotelCore)
+import HotelCore
+#endif
 
 /// Runs one independent turn at a time. Only the read-only weights survive across turns.
 actor ApertusEngine {
@@ -15,7 +18,14 @@ actor ApertusEngine {
         self.modelURL = modelURL
     }
 
-    func reply(to prompt: String) async throws -> String {
+    func classify(_ message: String) async throws -> HotelAction? {
+        try Task.checkCancellation()
+        guard let request = ActionClassifier.request(for: message) else { return nil }
+        let summary = try await reply(to: request.prompt, grammar: request.grammar)
+        return request.action(for: summary)
+    }
+
+    private func reply(to prompt: String, grammar: String) async throws -> String {
         try Task.checkCancellation()
         guard !prompt.isEmpty, prompt.utf8.count <= 24_576 else { throw Failure.inputSize }
         guard let modelURL else { throw Failure.missingModel }
@@ -47,8 +57,13 @@ actor ApertusEngine {
         defer { llama_free(context) }
         guard let batch = llama_batch_ext_init(context) else { throw Failure.memory }
         defer { llama_batch_ext_free(batch) }
-        guard let sampler = llama_sampler_init_greedy() else { throw Failure.memory }
+        guard let sampler = llama_sampler_chain_init(llama_sampler_chain_default_params()) else { throw Failure.memory }
         defer { llama_sampler_free(sampler) }
+
+        guard let constraint = llama_sampler_init_grammar(vocab, grammar, "root") else { throw Failure.inference }
+        llama_sampler_chain_add(sampler, constraint)
+        guard let greedy = llama_sampler_init_greedy() else { throw Failure.memory }
+        llama_sampler_chain_add(sampler, greedy)
 
         var position: Int32 = 0
         func decode(_ tokens: ArraySlice<llama_token>, requestLastLogits: Bool) throws {

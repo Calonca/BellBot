@@ -11,7 +11,7 @@ struct LocalModelChecks {
             let missingEngine = ApertusEngine(modelURL: nil)
             let cancelled = Task {
                 withUnsafeCurrentTask { $0?.cancel() }
-                return try await missingEngine.reply(to: "test")
+                return try await missingEngine.classify("Book a car")
             }
             do {
                 _ = try await cancelled.value

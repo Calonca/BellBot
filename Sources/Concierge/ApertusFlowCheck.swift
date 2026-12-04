@@ -20,14 +20,19 @@ enum ApertusFlowCheck {
             ("What car have I booked?", .showCar),
             ("Please cancel my car reservation", .cancelCar),
             ("Show my hotel reservation", .list),
-            ("What is the capital of Spain?", nil)
+            ("What is the capital of Spain?", nil),
+            ("Can I move my departure to Friday?", .changeCheckout),
+            ("I need a ride to the station", .bookCar),
+            ("What time is my driver coming?", .showCar),
+            ("Extend my stay and book a cab", nil)
         ]
-        for (message, expected) in cases {
-            let raw = try await engine.reply(to: ActionClassifier.prompt(for: message))
-            let action = ActionClassifier.parse(raw)
-            guard action == expected, expected != nil || raw == "unknown" else {
-                throw CheckFailure("“\(message)” returned \(raw.debugDescription), expected \(expected?.rawValue ?? "unknown").")
+        for (index, test) in cases.enumerated() {
+            let (message, expected) = test
+            let action = try await engine.classify(message)
+            guard action == expected else {
+                throw CheckFailure("“\(message)” returned \(action?.rawValue ?? "unknown"), expected \(expected?.rawValue ?? "unknown").")
             }
+            guard index < 2 else { continue }
             let before = store.snapshot
             let proposal: ReservationProposal
             switch action {
@@ -46,7 +51,7 @@ enum ApertusFlowCheck {
               reopened.car?.destination == destination else {
             throw CheckFailure("Reopened reservations did not contain the confirmed stay and car.")
         }
-        return "All six messages routed correctly. Checkout and car changes persisted only after confirmation."
+        return "All ten messages routed correctly. Checkout and car changes persisted only after confirmation."
     }
 
     private struct CheckFailure: LocalizedError {

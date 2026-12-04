@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 @main
 struct HotelConciergeApp: App {
@@ -19,6 +20,7 @@ private struct GuestSessionView: View {
                     .privacySensitive()
             } else {
                 DepthGateView {
+                    guard scenePhase == .active, UIApplication.shared.applicationState == .active else { return }
                     do {
                         let support = try FileManager.default.url(for: .applicationSupportDirectory,
                             in: .userDomainMask, appropriateFor: nil, create: true)

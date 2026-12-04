@@ -120,15 +120,15 @@ struct ConciergeView: View {
 
     private func ask() {
         guard !isThinking else { return }
-        let prompt = ActionClassifier.prompt(for: message)
+        let request = message
         isThinking = true
         result = ""
         inference = Task { @MainActor in
             defer { isThinking = false }
             do {
-                let output = try await engine.reply(to: prompt)
+                let parsed = try await engine.classify(request)
                 try Task.checkCancellation()
-                guard let action = ActionClassifier.parse(output) else {
+                guard let action = parsed else {
                     result = "Try asking about your checkout or a car pickup. You can also use the buttons above."
                     return
                 }

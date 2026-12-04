@@ -34,4 +34,6 @@ scripts/test-local-model.sh
 
 The Swift package exercises proposal validation, confirmation, persistence, competing updates and action parsing. The model check uses the bundled runtime and weights on an Apple silicon Mac and exercises reservations in a temporary fixture. To run the geometry checks, compile `Sources/Concierge/DepthTemplate.swift` and `Tests/DepthChecks/DepthTemplateChecks.swift` together with `swiftc` and run the executable. These host checks complement camera testing on a physical iPad.
 
+The English request router narrows the choices to hotel or transport, then uses Apertus to select an action with constrained text generation. For an unresolved request, the booking and car buttons open the same forms. The Mac model check covers eight model-routed messages and two requests the router declines, then reopens the saved checkout and airport pickup. The synthetic geometry checks exercise the face-shape calculation. Physical False Accept Rate (FAR), False Reject Rate (FRR), and iPad latency still need device measurements.
+
 The model is the Q4_K_M GGUF of the Swiss AI Initiative's Apertus Mini v1.1 1.5B Instruct. The native engine uses llama.cpp b12977. The preparation scripts pin the artifacts by SHA-256. The app bundles the model and runtime notices under `Sources/Concierge/Notices`.

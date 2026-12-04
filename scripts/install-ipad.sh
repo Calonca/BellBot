@@ -5,8 +5,8 @@ cd "$(dirname "$0")/.."
 if [[ -z ${DEVELOPER_DIR:-} && -d /Applications/Xcode.app/Contents/Developer ]]; then
   export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 fi
-if ! xcrun --sdk iphoneos --show-sdk-path >/dev/null 2>&1; then
-  echo "The iPadOS SDK is unavailable. Finish installing Xcode and its iOS platform support." >&2
+if ! xcrun --sdk iphoneos --show-sdk-path >/dev/null; then
+  echo "Open full Xcode and finish its first-launch setup, including iOS platform support." >&2
   exit 1
 fi
 scripts/prepare-model.sh
@@ -16,7 +16,7 @@ team=${DEVELOPMENT_TEAM:-}
 if [[ -z "$team" ]]; then
   # The organizational unit in a development certificate is its signing team.
   team=$(security find-certificate -c 'Apple Development' -p |
-    openssl x509 -noout -subject -nameopt sep_multiline | awk -F= '/^[[:space:]]*OU=/{print $2; exit}')
+    openssl x509 -noout -subject -nameopt sep_multiline | awk -F= '/^[[:space:]]*OU=/{print $2; exit}') || team=""
 fi
 if [[ ! "$team" =~ ^[A-Z0-9]{10}$ ]]; then
   echo "Select an Apple development team in Xcode or provide DEVELOPMENT_TEAM." >&2
@@ -58,9 +58,15 @@ xcrun devicectl device process launch --device "$device" --terminate-existing \
 echo "On the iPad, enroll the demo guest and complete the separate verification scan."
 echo "Waiting for the on-device booking and car test (Ctrl-C leaves the app installed)."
 report="$build_dir/check-$check_id.txt"
+deadline=$((SECONDS + 600))
 while ! xcrun devicectl device copy from --quiet --timeout 10 --device "$device" \
     --domain-type appDataContainer --domain-identifier "$bundle_id" \
-    --source "Documents/check-$check_id.txt" --destination "$report" >/dev/null 2>&1; do
+    --source "Documents/check-$check_id.txt" --destination "$report" >"$build_dir/receipt-status.log" 2>&1; do
+  if (( SECONDS >= deadline )); then
+    echo "No test receipt after ten minutes. Check the iPad for the scan prompt or result." >&2
+    cat "$build_dir/receipt-status.log" >&2
+    exit 1
+  fi
   sleep 5
 done
 cat "$report"

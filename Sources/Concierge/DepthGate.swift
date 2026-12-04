@@ -105,6 +105,10 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
         message = outcome
     }
 
+    func pauseIfCapturing() {
+        if session != nil { stop("Camera paused. Start a fresh scan.") }
+    }
+
     func erase() {
         guard !busy, !resetting else { return }
         let context = LAContext()
@@ -277,8 +281,9 @@ struct DepthGateView: View {
         }
         .onAppear { scanner.load() }
         .onDisappear { scanner.stop("Scan ended.") }
-        .onChange(of: scenePhase) { phase in
+        .onChange(of: scenePhase) { _, phase in
             if phase == .background { scanner.stop("Camera paused. Start a fresh scan.") }
+            if phase == .inactive { scanner.pauseIfCapturing() }
         }
         .confirmationDialog("Delete the enrolled guest’s face template?", isPresented: $confirmingReset) {
             Button("Delete enrollment", role: .destructive) { scanner.erase() }
