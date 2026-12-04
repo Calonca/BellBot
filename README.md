@@ -16,12 +16,12 @@ scripts/install-ipad.sh
 
 The script downloads checksum-pinned llama.cpp and Q4_K_M model files when needed, builds and signs the app, installs it, and launches an on-device flow check. It picks a single wired iPad and an Apple development certificate. Set `IPAD_UDID` or `DEVELOPMENT_TEAM` to select a different device or team. A release build includes the entire model, so the app can run offline. For a regular launch without the automatic check, open BellBot from the iPad Home Screen, or run the Concierge scheme in Xcode after preparing the model and runtime.
 
-1. Tap **Agree and enroll**, allow camera access, and follow the blink and hold-still prompts. Enrollment saves a device-only Keychain template.
+1. Tap **Agree and enroll** and allow camera access. Center your face in the live preview, turn slightly to either side, then face the camera again. The outline follows your face and the counter fills as TrueDepth captures 12 samples. Enrollment saves a device-only Keychain template.
 2. Tap **Verify guest** and complete a second scan. During a check launched by the install script, the concierge now tests the booking and car flows in a fresh sample record. A receipt appears on the iPad and the Mac.
 3. To use your own demo record, ask “I’d like to extend my stay.” Select a checkout date, review the room total and confirm. Ask “Book a car to Zurich airport.” Enter the destination and pickup time, review the fare and confirm. Review or cancel the ride under **Your car**.
 4. **End session** locks the concierge. Moving the app out of the active state also locks the guest session. To delete enrollment, use **Clear demo enrollment** at the locked gate and authenticate as the iPad owner.
 
-The sample stay, prices and rides are fictional. The matcher uses ARKit face geometry, depth frames and a blink challenge. Its thresholds need calibration and its acceptance and rejection rates have not been established. Use consenting participants and demo reservations. Bookings and rides are recorded only in the local demo store. The sample guest’s reservation file survives enrollment reset.
+The sample stay, prices and rides are fictional. The matcher uses ARKit face geometry, depth frames and a guided head turn. Its thresholds need calibration and its acceptance and rejection rates have not been established. Use consenting participants and demo reservations. Bookings and rides are recorded only in the local demo store. The sample guest’s reservation file survives enrollment reset.
 
 ## Choose an inference model
 
@@ -41,7 +41,7 @@ scripts/test-keera.sh
 
 Use `scripts/test-keera.sh --live` on the Mac to send two synthetic requests per model to the specified Keera endpoint. The test reads the API key privately, creates a temporary stay per model, confirms checkout and car changes, and reopens each local store.
 
-The Swift package exercises proposal validation, confirmation, persistence, competing updates and action parsing. The model check uses the bundled runtime and weights on an Apple silicon Mac and exercises reservations in a temporary fixture. To run the geometry checks, compile `Sources/Concierge/DepthTemplate.swift` and `Tests/DepthChecks/DepthTemplateChecks.swift` together with `swiftc` and run the executable. These host checks complement camera testing on a physical iPad.
+The Swift package exercises proposal validation, confirmation, persistence, competing updates and action parsing. The model check uses the bundled runtime and weights on an Apple silicon Mac and exercises reservations in a temporary fixture. To run the geometry checks, compile `Sources/Concierge/DepthTemplate.swift` and `Tests/DepthChecks/DepthTemplateChecks.swift` together with `swiftc` and run the executable. Compile `Sources/Concierge/HeadTurnGuide.swift` and `Tests/DepthChecks/HeadTurnGuideChecks.swift` together to exercise the movement sequence. These host checks complement camera testing on a physical iPad.
 
 The English request router narrows the choices to hotel or transport, then uses Apertus to select an action with constrained text generation. For an unresolved request, the booking and car buttons open the same forms. The Mac model check covers eight model-routed messages and two requests the router declines, then reopens the saved checkout and airport pickup. The synthetic geometry checks exercise the face-shape calculation. Physical False Accept Rate (FAR), False Reject Rate (FRR), and iPad latency still need device measurements.
 

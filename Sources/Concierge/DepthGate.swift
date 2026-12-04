@@ -12,6 +12,13 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
     @Published private(set) var recordUnavailable = false
     private var ownerContext: LAContext?
     @Published private(set) var progress = 0
+    @Published private(set) var stage = HeadTurnGuide.Stage.center
+    @Published private(set) var stepPercent = 0
+    @Published private(set) var tracking = false
+    @Published private(set) var depthVisible = false
+    let feed = ScanPreviewFeed()
+    private var guide = HeadTurnGuide()
+    private var latestDepthFrame: TimeInterval?
     private var reference: DepthTemplate?
     private var session: ARSession?
     private var attempt = UUID()
@@ -20,8 +27,6 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
     private var samples = [DepthTemplate]()
     private var faceID: UUID?
     private var lastTimestamp: TimeInterval = 0
-    private enum Blink { case eyesOpen, closeEyes, reopenEyes, ready }
-    private var blink = Blink.eyesOpen
 
     func load() {
         do {
@@ -77,11 +82,17 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
         let configuration = ARFaceTrackingConfiguration()
         configuration.maximumNumberOfTrackedFaces = ARFaceTrackingConfiguration.supportedNumberOfTrackedFaces
         capture.run(configuration, options: [.resetTracking, .removeExistingAnchors])
-        message = "Look straight at the front camera with both eyes open."
+        message = "Opening the front camera…"
+        startDeadline(token: token)
+    }
+
+    private func startDeadline(token: UUID) {
+        deadline?.cancel()
         deadline = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 24_000_000_000)
+            try? await Task.sleep(nanoseconds: 35_000_000_000)
             guard !Task.isCancelled, let self, self.attempt == token else { return }
-            self.stop("Scan timed out. Face the camera and try again.")
+            let lastInstruction = self.message
+            self.stop("Scan timed out. Last step: " + lastInstruction)
         }
     }
 
@@ -95,18 +106,32 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
         session?.delegate = nil
         session?.pause()
         session = nil
+        feed.clear()
         authenticate = nil
-        faceID = nil
-        blink = .eyesOpen
-        samples.removeAll()
-        progress = 0
-        lastTimestamp = 0
+        resetTracking()
         busy = false
         message = outcome
     }
 
     func pauseIfCapturing() {
         if session != nil { stop("Camera paused. Start a fresh scan.") }
+    }
+
+    private func resetTracking() {
+        faceID = nil
+        guide = HeadTurnGuide()
+        stage = .center
+        stepPercent = 0
+        samples.removeAll()
+        progress = 0
+        lastTimestamp = 0
+        latestDepthFrame = nil
+        tracking = false
+        depthVisible = false
+    }
+
+    private func instruct(_ instruction: String) {
+        if message != instruction { message = instruction }
     }
 
     func erase() {
@@ -139,43 +164,47 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         guard session === self.session, busy else { return }
         let faces = frame.anchors.compactMap { $0 as? ARFaceAnchor }.filter { $0.isTracked }
+        feed.update(frame: frame, face: faces.count == 1 ? faces.first : nil)
         guard faces.count == 1, let face = faces.first else {
-            if faceID != nil { stop("Face tracking changed. Start a fresh scan.") }
+            if faceID != nil { resetTracking() }
+            instruct(faces.isEmpty ? "Move your face into the outline." : "Only one face should be in the frame.")
             return
         }
-        guard faceID == nil || faceID == face.identifier else {
-            stop("Face tracking changed. Start a fresh scan.")
-            return
-        }
-        guard frame.capturedDepthData != nil,
-              frame.capturedDepthDataTimestamp > lastTimestamp + 0.10 else { return }
-        lastTimestamp = frame.capturedDepthDataTimestamp
+        if let faceID, faceID != face.identifier { resetTracking() }
         faceID = face.identifier
-        guard let left = face.blendShapes[.eyeBlinkLeft]?.floatValue,
-              let right = face.blendShapes[.eyeBlinkRight]?.floatValue else { return }
-        switch blink {
-        case .eyesOpen:
-            if max(left, right) < 0.25 {
-                blink = .closeEyes
-                message = "Close both eyes briefly."
+        if !tracking { tracking = true }
+        let hasDepth = frame.capturedDepthData != nil && frame.capturedDepthDataTimestamp > 0
+        if hasDepth { latestDepthFrame = frame.timestamp }
+        let recentDepth = latestDepthFrame.map { frame.timestamp - $0 < 0.8 } ?? false
+        if depthVisible != recentDepth { depthVisible = recentDepth }
+
+        // Express the direction to the camera in the face's own axes so left/right
+        // stays relative to the guest in portrait and either landscape orientation.
+        let cameraInFace = simd_inverse(face.transform) * frame.camera.transform.columns.3
+        let yaw = atan2(cameraInFace.x, cameraInFace.z)
+        guide.update(yaw: yaw, timestamp: frame.timestamp)
+        if stage != guide.stage {
+            stage = guide.stage
+            startDeadline(token: attempt)
+        }
+        let percent = Int(100 * guide.progress)
+        if stepPercent != percent { stepPercent = percent }
+        switch stage {
+        case .center: instruct("Face the camera and hold still for a moment.")
+        case .turn: instruct("Slowly turn your head a little to either side.")
+        case .returnToCenter: instruct("Turn back to face the camera.")
+        case .complete:
+            guard guide.isCentered(yaw: yaw) else {
+                if !samples.isEmpty { samples.removeAll(); progress = 0 }
+                instruct("Face the camera again to capture your depth samples.")
+                return
             }
-        case .closeEyes:
-            if min(left, right) > 0.55 {
-                blink = .reopenEyes
-                message = "Open your eyes and relax your face."
-            }
-        case .reopenEyes:
-            if max(left, right) < 0.25 {
-                blink = .ready
-                message = "Hold still with a relaxed expression."
-            }
-        case .ready:
-            guard max(left, right) < 0.25, let sample = DepthTemplate(vertices: face.geometry.vertices) else { return }
-            if let first = samples.first, first.distance(to: sample) > 0.012 {
-                samples.removeAll()
-                progress = 0
-                message = "Hold still with a relaxed expression."
-            }
+            guard recentDepth else { instruct("Face tracked. Waiting for TrueDepth. Keep the front sensor clear."); return }
+            instruct("Hold still while the depth samples fill in.")
+            guard hasDepth, frame.capturedDepthDataTimestamp > lastTimestamp + 0.10,
+                  let sample = DepthTemplate(vertices: face.geometry.vertices) else { return }
+            lastTimestamp = frame.capturedDepthDataTimestamp
+            if let first = samples.first, first.distance(to: sample) > 0.012 { samples.removeAll() }
             samples.append(sample)
             progress = samples.count
             if samples.count == 12 { finish() }
@@ -227,6 +256,22 @@ struct DepthGateView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
+        VStack {
+            if scanner.busy { scanningView } else { welcomeView }
+        }
+        .onAppear { scanner.load() }
+        .onDisappear { scanner.stop("Scan ended.") }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { scanner.stop("Camera paused. Start a fresh scan.") }
+            if phase == .inactive { scanner.pauseIfCapturing() }
+        }
+        .confirmationDialog("Delete the enrolled guest’s face template?", isPresented: $confirmingReset) {
+            Button("Delete enrollment", role: .destructive) { scanner.erase() }
+            Button("Cancel", role: .cancel) {}
+        }
+    }
+
+    private var welcomeView: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 Image(systemName: "faceid")
@@ -249,10 +294,6 @@ struct DepthGateView: View {
                     ProgressView("Verifying device owner")
                 } else if scanner.recordUnavailable {
                     Button("Retry guest record") { scanner.load() }
-                } else if scanner.busy {
-                    ProgressView(value: Double(scanner.progress), total: 12)
-                        .accessibilityLabel("Depth capture progress")
-                    Button("Cancel scan") { scanner.stop("Scan cancelled. Access stays locked.") }
                 } else {
                     Button {
                         scanner.begin(onAuthenticated: onAuthenticated)
@@ -279,15 +320,74 @@ struct DepthGateView: View {
             .padding(28)
             .frame(maxWidth: .infinity)
         }
-        .onAppear { scanner.load() }
-        .onDisappear { scanner.stop("Scan ended.") }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .background { scanner.stop("Camera paused. Start a fresh scan.") }
-            if phase == .inactive { scanner.pauseIfCapturing() }
+    }
+
+    private var scanningView: some View {
+        GeometryReader { bounds in
+            let wide = bounds.size.width > 700 && bounds.size.width > bounds.size.height
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    Text(scanner.enrolled ? "Verify your face" : "Enroll your face")
+                        .font(.system(.largeTitle, design: .serif))
+                    let layout = wide ? AnyLayout(HStackLayout(alignment: .center, spacing: 24))
+                                      : AnyLayout(VStackLayout(alignment: .leading, spacing: 18))
+                    layout {
+                        ScanPreview(feed: scanner.feed)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: max(175, min(wide ? 460 : 430, bounds.size.height * (wide ? 0.73 : 0.48))))
+                            .clipShape(RoundedRectangle(cornerRadius: 18))
+                            .accessibilityHidden(true)
+                        scanFeedback
+                            .frame(maxWidth: wide ? 320 : .infinity, alignment: .leading)
+                    }
+                }
+                .padding(22)
+                .frame(maxWidth: wide ? 1050 : 620)
+                .frame(maxWidth: .infinity)
+            }
         }
-        .confirmationDialog("Delete the enrolled guest’s face template?", isPresented: $confirmingReset) {
-            Button("Delete enrollment", role: .destructive) { scanner.erase() }
-            Button("Cancel", role: .cancel) {}
+    }
+
+    private var scanFeedback: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Label(stageTitle, systemImage: stageIcon)
+                .font(.title3.weight(.semibold))
+            Text(scanner.message)
+                .font(.headline)
+                .accessibilityIdentifier("depthStatus")
+            ProgressView(value: 0.65 * Double(scanner.stepPercent) / 100 + 0.35 * Double(scanner.progress) / 12)
+                .accessibilityLabel("Face scan progress")
+            if scanner.stage == .complete {
+                Text("\(scanner.progress) of 12 depth samples").monospacedDigit()
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                Label(scanner.tracking ? "Face tracked" : "Looking for one face",
+                      systemImage: scanner.tracking ? "checkmark.circle.fill" : "viewfinder")
+                Label(scanner.depthVisible ? "Depth detected" : "Waiting for depth",
+                      systemImage: scanner.depthVisible ? "checkmark.circle.fill" : "sensor")
+            }
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            Button("Cancel scan") { scanner.stop("Scan cancelled. Access stays locked.") }
+                .buttonStyle(.bordered)
+        }
+    }
+
+    private var stageTitle: String {
+        switch scanner.stage {
+        case .center: return "Center your face"
+        case .turn: return "Turn to either side"
+        case .returnToCenter: return "Return to center"
+        case .complete: return "Capture depth"
+        }
+    }
+
+    private var stageIcon: String {
+        switch scanner.stage {
+        case .center: return "viewfinder"
+        case .turn: return "arrow.left.and.right"
+        case .returnToCenter: return "arrow.uturn.backward"
+        case .complete: return "camera.metering.center.weighted"
         }
     }
 }
