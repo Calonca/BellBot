@@ -401,6 +401,10 @@ class WhisperSTT:
         self.bin = cfg.get("WHISPER_SERVER")
         self.model = cfg.get("WHISPER_MODEL")
         self.ffmpeg = shutil.which("ffmpeg")
+        # Silero VAD, pinned beside the whisper model (scripts/prepare-speech.sh): tiny.en loops on the
+        # silence and room noise after the guest's words ("Hello there." x7, "You You You"); with only
+        # the speech decoded it answers once, as OfflineWhisper.m does on the iPad.
+        self.vad = cfg.get("WHISPER_VAD_MODEL")
         self.proc = None
         self.port = None
         self.lock = threading.Lock()
@@ -413,8 +417,12 @@ class WhisperSTT:
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             self.port = s.getsockname()[1]
-        self.proc = subprocess.Popen([self.bin, "-m", self.model, "-l", "auto", "-t", "4", "-bo", "1", "-bs", "1",
-                                      "-nf", "--host", "127.0.0.1", "--port", str(self.port)],
+        # No context carry-over, no non-speech tokens, temperature fallback (the request sends the increment).
+        args = [self.bin, "-m", self.model, "-l", "auto", "-t", "4", "-bo", "1", "-bs", "1", "-mc", "0", "-sns"]
+        vad = self.vad or os.path.join(os.path.dirname(self.model), "ggml-silero-v5.1.2.bin")
+        if os.path.exists(vad):
+            args += ["--vad", "-vm", vad]
+        self.proc = subprocess.Popen(args + ["--host", "127.0.0.1", "--port", str(self.port)],
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         deadline = time.time() + 30
         while time.time() < deadline:
@@ -438,7 +446,8 @@ class WhisperSTT:
                 wav_bytes = f.read()
         bd = "----webtwin"
         dur = max(0.0, (len(wav_bytes) - 44) / 32000)
-        fields = [("response_format", "verbose_json"), ("temperature", "0.0"), ("language", lang or "auto")]
+        fields = [("response_format", "verbose_json"), ("temperature", "0.0"), ("temperature_inc", "0.2"),
+                  ("language", lang or "auto")]
         if dur < 24:  # a shorter encoder window for short clips, as in the team's live STT
             fields.append(("audio_ctx", str(min(1500, max(768, int(dur * 50) + 128)))))  # under ~768 whisper loops and misreads the language
         parts = [(f"--{bd}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n"
@@ -452,6 +461,9 @@ class WhisperSTT:
             with urllib.request.urlopen(req, timeout=60) as r:
                 data = json.loads(r.read().decode("utf-8", "replace"))
         text = " ".join(data.get("text", "").split())
+        # Last guard against a decode loop: a sentence or word repeated back to back is said once.
+        text = re.sub(r"(\b[^.!?]+[.!?])(?:\s+\1)+", r"\1", text, flags=re.I)
+        text = re.sub(r"\b(\w+)(?:\s+\1\b)+", r"\1", text, flags=re.I)
         if re.fullmatch(r"[\s.\-_,!?…]*", text) or (text.startswith("[") and text.endswith("]")):
             text = ""
         names = {"english": "en", "german": "de", "french": "fr", "italian": "it"}
