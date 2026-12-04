@@ -75,3 +75,48 @@ checkout mutations must be idempotent on the guest's booking reference *inside*
   recorded next to the harness overhead above;
 - one kill-mid-turn test on device (open the app, start a turn, force-quit from the app
   switcher, relaunch) — `resume()` must surface the interrupted tool rather than rerun it.
+
+## Status: the 1.8.0 port is done up to the one hard piece
+
+The pin to 1.4.0 was the main objection to adopting PiDurableKit. That objection is now
+quantified, and mostly retired.
+
+Starting from pristine PiDurableKit `4e1120bb`, bumping all four `@earendil-works/*`
+packages to **1.8.0** produced **43 TypeScript errors: 38 mechanical, 5 structural**. All 38
+mechanical ones are fixed — chord `Context`/`JsonValue` moved to subpath imports,
+`WatchChange`→`FileChange` (tagged), `FileWatcher.close`→`stop`, `FileSystem.flushDir`,
+`SqliteExecutor.runCounted`, `Storage.commit(batches, receive)`, tagged
+`WatchEnd`/`SessionEnd`/`WatchCall`/`Report`, `subscribeCommits`→`observeCommits`,
+`taskGraph`→`observeTaskGraph`, `viewState`→`observeConversation`. Verified here:
+
+```
+tsc --noEmit -p .          clean          (2.2 s)
+node build.mjs             3.40 MB bundle (0.5 s)
+node --test test/*.test.ts 3/3 pass       (+2 in port/commit-shim.test.ts, 5/5 total)
+```
+
+The two new tests drive a real 1.8.0 `Session` through the new commit shape, so the port is
+proven against the actual package, not against its types.
+
+**What is not done, and cannot be done mechanically:**
+
+- `watchEvents()` — removed upstream in 1.5. Stubbed to throw. Rebuilding the event
+  vocabulary from `CommitPublication.changes` + `ConversationView` is **1–3 days** of design
+  work, and it is the piece `conversation.events` (the UI stream) needs.
+- `retryTask` — **removed outright** in 1.8; parked tasks became `task_interrupted` reports.
+  No upstream replacement. That is a product decision, not a port.
+- Three Swift touchpoints must change: `Session.swift`'s `commit(_ writes:) -> Int` against
+  the new `commit(batches, receive) -> CommitResult`, `Reports.swift` switching on
+  `info["type"]` where 1.8 now tags by `kind` (the port shims this in JS, it is not a fix),
+  and the two removed methods above.
+
+The patch and the per-change rationale are in `vendor/`:
+`pi-durable-1.8.0.patch` (17 files, 36 KB, against pristine `4e1120bb`) and
+`PORT-NOTES.md`.
+
+**Consequence for the decision.** Updating PiDurableKit is no longer weeks of unknown work:
+it is 38 mechanical fixes (done, in the patch) plus one bounded design piece. But
+`conversation.events` staying dead until that piece lands means a chat UI cannot stream from
+the harness on 1.8.0 yet — which is exactly what BellBot's web UI would want. So the honest
+sequencing is: prove 1.4.0 on the A2925 first (the three tests in this package), then decide
+whether to spend the 1–3 days.
