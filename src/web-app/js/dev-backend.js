@@ -140,6 +140,7 @@
     if (arrival && arrival.reservation && arrival.reservation.reference === ref) resetArrival(true), pushArrival();
   }
   function demoGuestList() {
+    backfillDemoIDs().catch(() => {});
     return stays().map((r) => ({ reference: r.reference, guestName: r.guestName, room: r.room, nights: r.nights, language: r.language || 'en',
       demo: isDemoGuest(r), enrolled: !!record(r.reference) }));
   }
@@ -181,8 +182,16 @@
     return { token, guestName: stay.guestName, reference: stay.reference, expiresAt: JSON.parse(unb64url(token.split('.')[1])).x };
   }
   // Step 2 for a demo stay, or "Scan ID" with demo IDs issued: the mock camera offers the issued cards.
+  // Demo guests added before demo IDs existed have none: issue theirs now, as adding them does today.
+  async function backfillDemoIDs() {
+    const have = demoIDs();
+    for (const g of addedGuests()) if (!have[g.reference]) await issueDemoIDFor(g);
+  }
   async function scanDemoID() {
-    const a = arrival, issued = Object.entries(demoIDs()).filter(([ref]) => lookup(ref));
+    await backfillDemoIDs();
+    const a = arrival, own = a.reservation && a.reservation.reference;
+    // this booking's card first, so the mock camera "sees" the guest's own ID unless another is picked
+    const issued = Object.entries(demoIDs()).filter(([ref]) => lookup(ref)).sort(([x], [y]) => (y === own) - (x === own));
     const key = await chooser('Mock ID camera', 'Hold up the demo ID card the front desk gave you.',
       issued.map(([ref]) => ['demo:' + ref, `Demo ID · ${lookup(ref).guestName} · ${ref}`]).concat([['specimen', 'Another ID (specimen card)']]));
     if (!key || a !== arrival) return { status: 'cancelled' };
@@ -514,7 +523,7 @@
     const a = arrival;
     const forced = ctl.id !== 'normal' ? ctl.id : null;
     if (pendingChooser) fail('Finish the current capture first.');
-    if (!forced && (isDemoGuest(a.reservation) || (!a.reservation && Object.keys(demoIDs()).some((ref) => lookup(ref))))) {
+    if (!forced && (isDemoGuest(a.reservation) || (!a.reservation && addedGuests().length))) {
       const r = await scanDemoID();
       if (r) return r;
     }
