@@ -3,7 +3,7 @@
    dev backend talks to, and that it falls back to localStorage when nothing answers. */
 
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test, { after } from 'node:test';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -12,6 +12,20 @@ import { fileURLToPath } from 'node:url';
 import { startServer } from '../server.mjs';
 
 const SRC = path.join(path.dirname(fileURLToPath(import.meta.url)), '../../web-app/js');
+
+/* dev-backend.js starts a one-second live-reload poll (it fetches /api/dev/version for the
+   browser). Loading it here leaves that interval holding the event loop open, so this file
+   never finished: 27 tests, 26 passing, and the runner waiting until it killed the process.
+   Keep every interval this file starts and clear them once, after the last test. */
+const intervals = new Set();
+const setIntervalInProcess = globalThis.setInterval;
+globalThis.setInterval = (fn, ms, ...rest) => {
+  const id = setIntervalInProcess(fn, ms, ...rest);
+  intervals.add(id);
+  return id;
+};
+after(() => { for (const id of intervals) clearInterval(id); intervals.clear(); });
+
 /** Both files are classic scripts (IIFE), so they run in this context and re-run on each load. */
 const run = (file) => vm.runInThisContext(readFileSync(path.join(SRC, file), 'utf8'), { filename: path.join(SRC, file) });
 
