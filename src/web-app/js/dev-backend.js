@@ -535,7 +535,7 @@
   }
   let sessionModel = null;
   let visitEpoch = 0;
-  async function openSession(ref) {
+  async function openSession(ref, sampleChat = false) {
     if (ledger) return;
     const r = lookup(ref);
     if (!ledgers.has(ref)) ledgers.set(ref, freshLedger(r));
@@ -545,7 +545,7 @@
     // A returning guest resumes the durable ledger; on a fresh stay the seeded facts are what
     // the payload below already computed.
     if (stayIsDurable()) await seedDurableStay(ref).catch((e) => console.warn('[dev] durable stay seed failed:', e.message));
-    emit('session.opened', { snapshot: snapshot(), guest: binding(r), localOnly: false, sampleChat: false });
+    emit('session.opened', { snapshot: snapshot(), guest: binding(r), localOnly: false, sampleChat });
   }
   function openDisposableStay(r, sampleChat) {
     if (ledger) return;
@@ -1091,7 +1091,8 @@
       resetArrival(true);
       pushGate();
     },
-    'session.openSample': () => openDisposableStay(lookup('ML-2048'), true),
+    // The demo guest opens the same full stay as a checked-in guest (Keera models included), not an on-device-only one.
+    'session.openSample': () => openSession('ML-2048', true),
     'session.end': async () => {
       if (pendingChooser) pendingChooser(null);
       if (gate.busy || gate.resetting) stop('Scan ended.');
