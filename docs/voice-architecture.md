@@ -2,11 +2,15 @@
 
 Decision record and research for how BellBot hears the guest, when it speaks, and how it keeps talking while another model thinks. Written 2026-12-04 for the Basel demo. Tracking issue: #84.
 
-## Today, in one paragraph
+## Today, after phase 0
 
-The guest presses the microphone, speaks, presses again (or the recorder's own 1.2 s of silence ends it), and the app transcribes the finished file with the bundled `ggml-tiny.en` Whisper model (`Sources/Concierge/OfflineSpeech.swift`). The transcript goes to `WayfinderRouter` (`Sources/Concierge/WayfinderTools.swift`): a regex prefilter, then Apertus Mini for a free-form `reply`, or Keera's 8B/70B with native tools when a key is configured. The reply is synthesized whole (Kokoro on-device, else `AVSpeechSynthesizer`, else the hotel's HTTPS speech service) and played (`WayfinderVoice.speak`). The audio session is `.record` while listening and `.playback` while speaking; the microphone is never open while the robot talks, so there is no echo cancellation and no barge-in. The web page's spoken check-in copy (`src/web-app/js/checkin-voice.js`) rides the same native path through `arrival.speakPrompt`.
+The guest taps the microphone and talks. `ConversationAudioPlane` (`Sources/Concierge/ConversationAudio.swift`) holds one `AVAudioEngine` under `.playAndRecord` / `.voiceChat` with the input node's voice processing on, so the microphone and the speaker are open together and the system subtracts the robot's own voice. A 20 ms energy gate with an adaptive floor ends the turn after **400 ms** of silence; the turn stays resumable for a grace window, and speech that returns inside it abandons the read in flight instead of sending twice. The microphone can also open a turn on its own: 300 ms of voiced input while the robot talks stops playback and keeps the last second of pre-roll, so an interruption is already being recorded when `voice.speak` returns.
 
-So: turn-based, no partials, no interruption, and one reply is one audio blob.
+The transcript goes, unchanged, to `WayfinderRouter` (`Sources/Concierge/WayfinderTools.swift`): a regex prefilter, then Apertus Mini for a free-form `reply`, or Keera's 8B/70B with native tools when a key is configured. The reply is spoken **clause by clause** (`SpokenReply.clauses`, `Sources/Concierge/SpokenReply.swift`): the first clause is synthesized and playing while the rest of the sentence is still going into the voice, and the next clause is synthesized during the current one's playback. Voice order is Kokoro on-device, else the iPad's own voice rendered to a file, else the hotel's HTTPS speech service. While a slower model thinks, the router's request shape chooses one of a fixed set of hold lines (`SpokenReply.holds`) — never generated, never claiming that something has happened. Keera's route and TLS session are warmed at the moment the guest starts talking (`KeeraClient.prewarm`), not when the answer is due.
+
+The hotel speech service keeps its own path: `.record` then a whole-file upload, no barge-in, no cloud audio unless the operator opted in. Audio and transcripts stay on the iPad either way.
+
+Still true: no partials during the turn, no semantic end-of-turn model, and nothing measured on the demo iPad yet.
 
 ## What GPT-Live actually did (and what transfers)
 
@@ -96,13 +100,14 @@ Published guidance converges on two seconds: silence becomes noticeable well bef
 
 ## Build order
 
-Phase 0, feel live without a new model (one afternoon): the audio plane with VPIO and a mic gate; a 400 ms VAD endpoint with a resume grace window; barge-in that stops playback and keeps the audio; per-clause TTS; filler templates chosen by the router, not generated; the Keera session warmed at conversation start and cancellable.
+Phase 0, feel live without a new model — **built, unmeasured on hardware**. The audio plane with voice processing and a mic gate (`ConversationAudioPlane`); a 400 ms VAD endpoint with a resume grace window (`TurnGate`); barge-in that stops playback and keeps the pre-roll; per-clause TTS with the next clause synthesized during playback; hold lines chosen by the request's shape (`SpokenReply.holds`); Keera's route warmed when the guest starts speaking (`KeeraClient.prewarm`). The web page gets `voice.level` and `voice.resumed` alongside `voice.endpoint` (`src/web-app/BRIDGE.md`).
 
 Phase 1, better turn ends: Smart Turn v3 after the VAD pause, defaulting to a 2 s hangover when unsure.
 
 Phase 2, real streaming ASR: partials during the turn (whisper.cpp at a 500 ms step, or Parakeet-EOU CoreML at 320 ms chunks) so the router runs on the partial and the final only confirms.
 
-Phase 3, measurement on the iPad: extend `VoiceBenchRun` with end-of-speech to first audio, first audio to last audio, ASR finalize, and delegation latency; run warm, cold, and after eleven minutes of continuous inference.
+Phase 3, measurement on the iPad: extend `VoiceBenchRun` with end-of-speech to first audio, first audio to last audio, ASR finalize, and delegation latency; run warm, cold, and after eleven minutes of continuous inference. Nothing in phase 0 has been timed on the demo iPad yet: the engine restart on suspend, the echo canceller's convergence, and clause-by-clause Kokoro are all unmeasured.
+
 
 ## What we deliberately do not do
 

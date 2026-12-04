@@ -885,15 +885,20 @@
       const db = 20 * Math.log10(Math.sqrt(sum / buf.length) + 1e-6);
       const level = Math.max(0, Math.min(1, (db + 55) / 40));
       emit('voice.level', { level });
-      // End of speech: after the guest has spoken, 1.2 s of quiet finishes the turn.
+      // End of speech: after the guest has spoken, 400 ms of quiet ends the turn; speech that
+      // returns inside the grace window keeps the same turn, as it does on the iPad.
       const now = performance.now();
-      if (level > 0.35) { spoke = true; quietSince = now; }
-      else if (spoke && level < 0.2 && now - quietSince > 1200 && attempt === voiceAttempt && voice.state === 'recording') {
+      if (level > 0.35) {
+        spoke = true;
+        quietSince = now;
+        if (endedAt && now - endedAt < 1600) { endedAt = 0; emit('voice.resumed', {}); }
+      } else if (spoke && level < 0.2 && now - quietSince > 400 && attempt === voiceAttempt && voice.state === 'recording') {
         spoke = false;
+        endedAt = now;
         emit('voice.endpoint', {});
       }
     }, 50);
-    let spoke = false, quietSince = performance.now();
+    let spoke = false, endedAt = 0, quietSince = performance.now();
     return () => { clearInterval(timer); ac.close().catch(() => {}); };
   }
   async function voiceFinish() {
