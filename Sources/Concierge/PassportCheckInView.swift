@@ -10,6 +10,7 @@ struct PassportCheckInView: View {
     let onConfirm: (DemoGuestBinding, VerifiedHotelID?, Data?) -> Void
     let onReturn: (DemoGuestBinding) throws -> Bool
     var testFixturesAllowed = false
+    var onStartSelfie: () -> Void = {}
 
     private struct Capture: Identifiable { let id = UUID() }
     @State private var reference = ""
@@ -158,7 +159,12 @@ struct PassportCheckInView: View {
                 }
             } else {
                 title("Welcome to Basel.")
-                Text("Enter the booking reference from your confirmation to begin your stay.")
+                if !testFixturesAllowed {
+                    Text("Take a selfie to create your specimen ID on this iPad.")
+                    primary("Take a selfie", icon: "camera", id: "startSelfieID", action: onStartSelfie)
+                    Divider()
+                }
+                Text("For an existing booking, enter your reference.")
                 VStack(alignment: .leading, spacing: 7) {
                     Text("Booking reference").font(.headline)
                     TextField("e.g. ML-2048", text: $reference)
