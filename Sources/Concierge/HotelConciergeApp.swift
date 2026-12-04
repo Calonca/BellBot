@@ -10,7 +10,10 @@ struct HotelConciergeApp: App {
 
     var body: some Scene {
         WindowGroup {
-            LobbyGuestExperience { GuestSessionView(bootstrapError: bootstrapError, engine: engine) }
+            LobbyGuestExperience { opensSampleChat, closeTablet in
+                GuestSessionView(bootstrapError: bootstrapError, engine: engine,
+                                 opensSampleChat: opensSampleChat, closeTablet: closeTablet)
+            }
                 .task {
                     guard Self.testID == nil else { return }
                     #if BELLBOT_TEST_GUEST
@@ -28,6 +31,9 @@ struct HotelConciergeApp: App {
 private struct GuestSessionView: View {
     let bootstrapError: String?
     let engine: ApertusEngine
+    let opensSampleChat: Bool
+    let closeTablet: () -> Void
+    @State private var sampleDirectory: URL?
     @State private var showingSetup = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
@@ -35,18 +41,29 @@ private struct GuestSessionView: View {
     @State private var error: String?
     @State private var gateMode = GuestGateMode.enrolledGuest
     @State private var demoDirectory: URL?
+    #if BELLBOT_TEST_GUEST
+    @State private var journey: GuestJourneyEvidence?
+    #endif
 
     var body: some View {
         Group {
             if let store {
-                ConciergeView(store: store, engine: engine, onLock: endSession)
+                ConciergeView(store: store, engine: engine, onLock: lockGuestSession)
+                    #if BELLBOT_TEST_GUEST
+                    .environment(\.guestJourney, journey)
+                    #endif
                     .privacySensitive()
+            } else if opensSampleChat {
+                ProgressView().onAppear(perform: openSampleChat)
             } else if showingSetup {
                 ModelSelectionSetup(engine: engine) { showingSetup = false }
             } else {
                 VStack {
                     gate
                     if gateMode == .enrolledGuest {
+                        Button("Chat as Alex Morgan", action: openSampleChat)
+                            .frame(minHeight: 44)
+                            .accessibilityIdentifier("chatAsAlexMorgan")
                         #if BELLBOT_TEST_GUEST
                         Button("Start test guest check-in") { gateMode = .testGuest }
                             .buttonStyle(.bordered)
@@ -61,7 +78,17 @@ private struct GuestSessionView: View {
                 }
             }
         }
-        .environment(\.localGuestServicesOnly, gateMode != .enrolledGuest)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if sampleDirectory != nil {
+                Text("Demo guest · Alex Morgan")
+                    .font(.caption.weight(.semibold))
+                    .padding(.vertical, 3)
+                    .frame(maxWidth: .infinity)
+                    .background(.bar)
+                    .accessibilityIdentifier("sampleChatGuest")
+            }
+        }
+        .environment(\.localGuestServicesOnly, gateMode != .enrolledGuest || sampleDirectory != nil)
         #if BELLBOT_TEST_GUEST
         .safeAreaInset(edge: .top, spacing: 0) {
             if gateMode == .testGuest {
@@ -81,10 +108,10 @@ private struct GuestSessionView: View {
         }
         #endif
         .onDisappear { endSession() }
-        .onAppear { if let bootstrapError { error = bootstrapError } }
+        .onAppear { if !opensSampleChat, let bootstrapError { error = bootstrapError } }
         .tint(colorScheme == .dark ? .accentColor : Color(red: 0.13, green: 0.37, blue: 0.31))
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background || (phase == .inactive && store != nil && !WayfinderVoice.requestingMicrophonePermission) { endSession() }
+            if phase == .background || (phase == .inactive && store != nil && !WayfinderVoice.requestingMicrophonePermission) { lockGuestSession() }
             if phase == .background { showingSetup = false }
         }
         .alert("BellBot", isPresented: Binding(get: { error != nil },
@@ -93,8 +120,33 @@ private struct GuestSessionView: View {
         } message: { Text(error ?? "") }
     }
 
+    private func openSampleChat() {
+        guard store == nil else { return }
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("BellBot-sample-" + UUID().uuidString, isDirectory: true)
+        do {
+            store = try ReservationStore(fileURL: directory.appendingPathComponent("stay.json"), reservation: .sample)
+            sampleDirectory = directory
+        } catch {
+            try? FileManager.default.removeItem(at: directory)
+            self.error = "BellBot could not open the sample stay. Return to the lobby and try again."
+        }
+    }
+
+    private func lockGuestSession() {
+        if sampleDirectory != nil { closeTablet() }
+        endSession()
+    }
+
     private func endSession() {
+        if let sampleDirectory {
+            try? FileManager.default.removeItem(at: sampleDirectory)
+            self.sampleDirectory = nil
+        }
         store = nil
+        #if BELLBOT_TEST_GUEST
+        journey = nil
+        #endif
         gateMode = .enrolledGuest
         if let demoDirectory {
             try? FileManager.default.removeItem(at: demoDirectory)
@@ -119,6 +171,10 @@ private struct GuestSessionView: View {
                 // Preserve the original demo guest's saved ledger across upgrades.
                 let filename = guest == .sample ? "basel-stay.json" : booking.reference + ".json"
                 store = try ReservationStore(fileURL: directory.appendingPathComponent(filename), reservation: booking)
+                #if BELLBOT_TEST_GUEST
+                journey = mode == .enrolledGuest ? GuestJourneyEvidence.authenticating : nil
+                journey?.record(.conciergeUnlocked)
+                #endif
                 if UIAccessibility.isVoiceOverRunning {
                     AccessibilityNotification.Announcement("The hotel concierge is open.").post()
                 }

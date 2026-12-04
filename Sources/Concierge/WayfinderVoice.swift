@@ -70,6 +70,11 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
     private(set) static var requestingMicrophonePermission = false
     private var recordingUsesHotelSpeech = false
     private var synthesizer: AVSpeechSynthesizer?
+    #if BELLBOT_TEST_GUEST
+    weak var journey: GuestJourneyEvidence?
+    var transcriptReply: UUID?
+    private var playingTranscriptReply = false
+    #endif
     private var recorder: AVAudioRecorder?
     private var recordingURL: URL?
     private var player: AVAudioPlayer?
@@ -128,6 +133,9 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
             capture.delegate = self
             guard capture.record(forDuration: 30) else { throw VoiceError.recording }
             state = .recording
+            #if BELLBOT_TEST_GUEST
+            journey?.record(.microphoneStarted)
+            #endif
         } catch {
             stop()
             throw error
@@ -150,11 +158,17 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
             text = try await OfflineSpeech.transcribe(url)
         }
         guard current == attempt, !Task.isCancelled else { throw CancellationError() }
+        #if BELLBOT_TEST_GUEST
+        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { journey?.record(.transcriptReady) }
+        #endif
         return text
     }
 
-    func speak(_ text: String) async throws {
+    func speak(_ text: String, replyID: UUID? = nil) async throws {
         stop()
+        #if BELLBOT_TEST_GUEST
+        playingTranscriptReply = replyID != nil && replyID == transcriptReply
+        #endif
         let current = attempt
         state = .preparingSpeech
         do {
@@ -198,7 +212,11 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
     }
 
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        if player === self.player { stop() }
+        guard player === self.player else { return }
+        #if BELLBOT_TEST_GUEST
+        if flag && playingTranscriptReply { journey?.record(.replyPlaybackFinished) }
+        #endif
+        stop()
     }
 
     func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
@@ -210,7 +228,11 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
     }
 
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        if synthesizer === self.synthesizer { stop() }
+        guard synthesizer === self.synthesizer else { return }
+        #if BELLBOT_TEST_GUEST
+        if playingTranscriptReply { journey?.record(.replyPlaybackFinished) }
+        #endif
+        stop()
     }
 
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {

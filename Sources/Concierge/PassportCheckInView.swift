@@ -29,6 +29,7 @@ struct PassportCheckInView: View {
     @State private var showingHelp = false
     @State private var diagnostics = false
     #if BELLBOT_TEST_GUEST
+    @Environment(\.guestJourney) private var journey
     @State private var matchingSpecimen = true
     @State private var fixtureRequest: UUID?
     @State private var diagnosticCaptureNotice = ""
@@ -174,17 +175,22 @@ struct PassportCheckInView: View {
                     TextField("e.g. ML-2048", text: $reference)
                         .textInputAutocapitalization(.characters).autocorrectionDisabled()
                         .font(.body.monospaced()).focused($typing)
-                        .submitLabel(.go).onSubmit(lookup)
+                        .submitLabel(.go).onSubmit { lookup(reference) }
                         .padding(14).background(.white, in: RoundedRectangle(cornerRadius: 10))
                         .overlay(RoundedRectangle(cornerRadius: 10).stroke(arrivalInk.opacity(0.35)))
                         .accessibilityLabel("Booking reference").accessibilityIdentifier("bookingReference")
                 }
-                primary("Find my booking", icon: "arrow.right", id: "bookingLookup", action: lookup)
+                primary("Find my booking", icon: "arrow.right", id: "bookingLookup") { lookup(reference) }
                     .disabled(reference.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                Button("Skip booking number and scan ID") {
+                Button("Scan ID to find my booking") {
                     typing = false
                     rescan()
                     capture = Capture()
+                }
+                .frame(minHeight: 44)
+                .accessibilityIdentifier("scanToFindBooking")
+                Button("Skip typing and use \(DemoGuestBinding.sample.bookingReference)") {
+                    lookup(DemoGuestBinding.sample.bookingReference)
                 }
                 .frame(minHeight: 44)
                 .accessibilityIdentifier("skipBookingNumber")
@@ -355,10 +361,11 @@ struct PassportCheckInView: View {
         #endif
     }
 
-    private func lookup() {
+    private func lookup(_ bookingReference: String) {
         typing = false
+        reference = bookingReference
         do {
-            guard let found = try AppGuestDirectory.load().lookup(reference: reference) else {
+            guard let found = try AppGuestDirectory.load().lookup(reference: bookingReference) else {
                 announce("We couldn’t find that reference. Check your confirmation and try again.")
                 return
             }
@@ -373,6 +380,7 @@ struct PassportCheckInView: View {
             let stay = try reservation ?? AppGuestDirectory.load().uniqueReservation(matching: passport)
             #if BELLBOT_TEST_GUEST
             if testFixturesAllowed { recordCameraAttempt(attempt, bookingMatch: stay?.matches(passport) ?? false) }
+            journey?.scanned(attempt, matching: stay.flatMap { $0.matches(passport) ? $0.binding : nil })
             #endif
             guard let stay else {
                 announce("We couldn’t identify a single booking from this ID. Enter your booking reference or ask the front desk.")
@@ -426,6 +434,14 @@ struct PassportCheckInView: View {
             signedID = verified
             note = ""
             if case let .assessed(passport, _) = session.state, passport == verified.passport { return }
+            #if BELLBOT_TEST_GUEST
+            switch session.state {
+            case let .assessed(read, _) where session.confirmableBinding(for: read) == stay.binding:
+                break
+            default:
+                journey?.discardPendingScan()
+            }
+            #endif
             session.read(verified.passport, reservation: stay, engine: engine)
         } catch let error as SignedStayStore.Failure { announce(error.localizedDescription) }
         catch { announce("This ID could not be verified for this booking. Choose a current hotel-signed ID or ask reception.") }
@@ -534,6 +550,7 @@ struct PassportCheckInView: View {
 
     private func rescan() {
         #if BELLBOT_TEST_GUEST
+        journey?.discardPendingScan()
         fixtureRequest = nil
         diagnosticCaptureNotice = ""
         #endif

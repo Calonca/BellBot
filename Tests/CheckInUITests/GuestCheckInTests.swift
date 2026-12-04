@@ -2,6 +2,34 @@ import XCTest
 
 final class GuestCheckInTests: XCTestCase {
     @MainActor
+    func testLobbyShortcutOpensDisposableAlexMorganChat() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchEnvironment["BELLBOT_FORCE_OFFLINE"] = "1"
+        app.launch()
+
+        let shortcut = app.buttons["chatAsAlexMorgan"]
+        XCTAssertTrue(shortcut.waitForExistence(timeout: 20))
+        shortcut.tap()
+        XCTAssertTrue(app.staticTexts["sampleChatGuest"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.staticTexts["testGuestMode"].exists)
+        let services = app.buttons["Guest services"]
+        XCTAssertTrue(services.waitForExistence(timeout: 10))
+        services.tap()
+        app.buttons["View stay"].tap()
+        for detail in ["Alex Morgan", "ML-2048", "River View King"] {
+            let row = app.descendants(matching: .any).matching(
+                NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", detail, detail)).firstMatch
+            XCTAssertTrue(row.waitForExistence(timeout: 10), "Missing sample booking detail: " + detail)
+        }
+        app.buttons["Close"].tap()
+        services.tap()
+        app.buttons["End session"].tap()
+        XCTAssertTrue(app.staticTexts["checkInLobby"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.staticTexts["sampleChatGuest"].exists)
+    }
+
+    @MainActor
     func testLocalAssessmentBeforeGuestAccess() throws {
         continueAfterFailure = false
         let app = XCUIApplication()
@@ -29,6 +57,13 @@ final class GuestCheckInTests: XCTestCase {
         let reference = app.textFields["bookingReference"]
         XCTAssertTrue(reference.waitForExistence(timeout: 20))
         capture(app, name: "Arrival lobby")
+        let sampleBooking = app.buttons["skipBookingNumber"]
+        XCTAssertTrue(sampleBooking.exists)
+        XCTAssertTrue(sampleBooking.label.contains("ML-2048"))
+        sampleBooking.tap()
+        XCTAssertTrue(app.buttons["passportScan"].waitForExistence(timeout: 10))
+        app.buttons["changeBooking"].tap()
+        XCTAssertTrue(reference.waitForExistence(timeout: 10))
         reference.tap()
         reference.typeText("ML-2048\n")
         XCTAssertTrue(app.buttons["passportScan"].waitForExistence(timeout: 10))
