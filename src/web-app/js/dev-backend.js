@@ -19,7 +19,7 @@
     get(k, d) { try { const v = localStorage.getItem('bellbot-dev.' + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
     set(k, v) { try { localStorage.setItem('bellbot-dev.' + k, JSON.stringify(v)); } catch (e) { /* private window */ } },
   };
-  const ctl = Object.assign({ face: 'pass', id: 'normal', check: 'normal', offline: false, mic: 'auto' }, store.get('controls', {}));
+  const ctl = Object.assign({ face: 'pass', id: 'normal', check: 'normal', offline: false, mic: 'auto', fakeDownload: false }, store.get('controls', {}));
   const saveCtl = () => store.set('controls', ctl);
 
   /* ------------------------------------------------------------ server */
@@ -96,12 +96,64 @@
     { reference: 'ML-3176', guestName: 'Noa Keller', documentEnding: '7316', room: 'Garden Twin', nights: 2, nightlyRateCHF: 210 },
   ];
   const HOTEL = 'Maison du Rhin';
-  const lookup = (ref) => DIRECTORY.find((r) => r.reference === String(ref || '').trim().toUpperCase()) || null;
+  // Demo guests the operator added in this browser under their real names (localStorage only).
+  const addedGuests = () => { const w = store.get('walkins', []); return Array.isArray(w) ? w : []; };
+  const stays = () => DIRECTORY.concat(addedGuests());
+  const lookup = (ref) => stays().find((r) => r.reference === String(ref || '').trim().toUpperCase()) || null;
+  const isDemoGuest = (r) => !!r && addedGuests().some((w) => w.reference === r.reference);
+  const NAME_PART = /^[\p{L}][\p{L}\p{M} '’-]{0,39}$/u;
+  const REF_RE = /^[A-Z0-9][A-Z0-9-]{1,15}$/;
+  /** Operator setup adds a demo guest under their real name: one store, localStorage only. */
+  function addDemoGuest({ givenName, surname, reference, nights, room, language }) {
+    const clean = (v) => String(v || '').normalize('NFC').replace(/\s+/g, ' ').trim();
+    const given = clean(givenName), family = clean(surname);
+    if (!NAME_PART.test(given) || !NAME_PART.test(family)) fail('Enter the first and last name using letters, spaces, hyphens or apostrophes (up to 40 characters each).');
+    let ref = clean(reference).toUpperCase();
+    if (ref) {
+      if (!REF_RE.test(ref)) fail('Use 2 to 16 letters, digits or hyphens for the booking reference.');
+      if (lookup(ref)) fail('That booking reference is already used.');
+    } else {
+      do { ref = 'ML-' + String(1000 + Math.floor(Math.random() * 9000)); } while (lookup(ref));
+    }
+    const n = Math.round(Number(nights) || 2);
+    if (n < 1 || n > 28) fail('Choose 1 to 28 nights.');
+    const roomName = clean(room) || 'Demo room';
+    if (roomName.length > 40) fail('Keep the room name under 40 characters.');
+    const digits = ref.replace(/\D/g, '');
+    const stay = { reference: ref, guestName: given + ' ' + family, documentEnding: (digits.slice(-4) || '0000').padStart(4, '0'), room: roomName, nights: n, nightlyRateCHF: 0,
+      language: ['en', 'de', 'fr', 'it'].includes(language) ? language : 'en', demo: true };
+    store.set('walkins', addedGuests().concat([stay]).slice(-50));
+    return stay;
+  }
+  function removeDemoGuest(reference) {
+    const ref = String(reference || '').toUpperCase();
+    if (!addedGuests().some((w) => w.reference === ref)) fail('Only added demo guests can be removed.');
+    if (ledger && ledger.stay.confirmationCode === ref) fail('End this guest’s session first.');
+    store.set('walkins', addedGuests().filter((w) => w.reference !== ref));
+    saveRecord(ref, null); // forgets their face enrollment too
+    saveAttempts(ref, null);
+    ledgers.delete(ref);
+    if (arrival && arrival.reservation && arrival.reservation.reference === ref) resetArrival(true), pushArrival();
+  }
+  function demoGuestList() {
+    return stays().map((r) => ({ reference: r.reference, guestName: r.guestName, room: r.room, nights: r.nights, language: r.language || 'en',
+      demo: isDemoGuest(r), enrolled: !!record(r.reference) }));
+  }
+  // The demo issuer signs an ID for the walk-in's own stay, so the identity check compares the same name.
+  function issueDemoID() {
+    const a = arrival, stay = a.reservation;
+    if (!stay || !isDemoGuest(stay)) fail('A demo ID can only be issued for a demo guest added in Operator setup.');
+    const [givenName, ...rest] = stay.guestName.split(' ');
+    a.signedID = { reference: stay.reference, passport: { givenName, surname: rest.join(' '), documentEnding: stay.documentEnding }, expiresAt: Date.now() + 24 * 3600e3 };
+    a.scanned = null;
+    if (a.check.state === 'assessed' && samePassport(a.passport, a.signedID.passport)) return pushArrival();
+    readPassport(a.signedID.passport);
+  }
   const binding = (r) => ({ guestName: r.guestName, bookingReference: r.reference });
   const passportName = (p) => [p.givenName, p.surname].filter(Boolean).join(' ');
   const matches = (r, p) => r.guestName.toLowerCase() === passportName(p).toLowerCase() && p.documentEnding === r.documentEnding;
   const samePassport = (a, b) => !!a && !!b && a.givenName === b.givenName && a.surname === b.surname && a.documentEnding === b.documentEnding;
-  const uniqueMatch = (p) => { const m = DIRECTORY.filter((r) => matches(r, p)); return m.length === 1 ? m[0] : null; };
+  const uniqueMatch = (p) => { const m = stays().filter((r) => matches(r, p)); return m.length === 1 ? m[0] : null; };
   // Specimen cards the mock camera can "read" (HelblingSpecimen / DemoPassport fixtures).
   const SPECIMENS = {
     alex: { label: 'Alex Morgan · specimen TST002048', passport: { givenName: 'Alex', surname: 'Morgan', documentEnding: '2048' } },
@@ -293,7 +345,8 @@
     }
     emit('arrival.state', {
       reservation: r ? { reference: r.reference, room: r.room, nights: r.nights } : null, check: out,
-      signedID: !!(a.signedID && r && a.signedID.reference === r.reference), stagedIDAvailable: !!r,
+      signedID: !!(a.signedID && r && a.signedID.reference === r.reference), stagedIDAvailable: !!r && !isDemoGuest(r),
+      demoGuest: isDemoGuest(r) ? { guestName: r.guestName } : null,
     });
   }
   function confirmable() {
@@ -594,7 +647,7 @@
     // the payload below already computed.
     if (stayIsDurable()) await seedDurableStay(ref).catch((e) => console.warn('[dev] durable stay seed failed:', e.message));
     if (!ledger || visitEpoch !== epoch) return;
-    emit('session.opened', { snapshot: snapshot(), guest: binding(r), localOnly: false, sampleChat });
+    emit('session.opened', { snapshot: snapshot(), guest: binding(r), localOnly: false, sampleChat, demoGuest: isDemoGuest(r) });
   }
   function openDisposableStay(r, sampleChat) {
     if (ledger) return;
@@ -642,6 +695,8 @@
     ? 'cloud:' + server.defaultModel
     : (downloads.ready ? 'local:eightB' : 'local:mini');
   function downloadsState() {
+    // A browser runs Apertus on Keera and fetches nothing; the progress is only replayed on request (dev controls).
+    if (!ctl.fakeDownload) return { models: [] };
     const state = downloads.ready ? 'ready' : downloads.timer ? 'downloading' : 'waiting';
     return { models: [{ ...DEFAULT_MODEL, detail: 'Reads the ID at check-in on this iPad.',
       done: downloads.ready ? downloads.total : downloads.done, state }] };
@@ -1147,6 +1202,7 @@
         <b>Arrival check (on-device model)</b>${opt('check', 'normal', 'Simulated on-device assessment')}${opt('check', 'fail', 'Check fails')}${opt('check', 'missing', '8B not installed')}
         <b>Microphone</b>${opt('mic', 'auto', 'Mic + whisper, else typed')}${opt('mic', 'typed', 'Always typed')}
         <label style="display:block;margin-top:6px"><input type="checkbox" id="dcOffline" ${ctl.offline ? 'checked' : ''}> Offline (no Keera)</label>
+        <label style="display:block"><input type="checkbox" id="dcFakeDownload" ${ctl.fakeDownload ? 'checked' : ''}> Replay the 8B download (UI review)</label>
         <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">
           <button id="dcBackground" style="background:#fff;box-shadow:inset 0 0 0 1px #ccc;border-radius:6px;padding:4px 8px">App to background</button>
           <button id="dcForget" style="background:#fff;box-shadow:inset 0 0 0 1px #ccc;border-radius:6px;padding:4px 8px">Forget enrollments</button>
@@ -1173,6 +1229,12 @@
     body.addEventListener('change', (e) => {
       const t = e.target;
       if (t.type === 'radio') ctl[t.name.slice(3)] = t.value;
+      if (t.id === 'dcFakeDownload') {
+        ctl.fakeDownload = t.checked;
+        if (ctl.fakeDownload) startDefaultDownload();
+        else { clearInterval(downloads.timer); Object.assign(downloads, { ready: false, done: 0, timer: null }); }
+        emit('models.downloads', downloadsState());
+      }
       if (t.id === 'dcOffline') { ctl.offline = t.checked; emit('models.state', modelsState()); emit('voice.state', voiceStatus()); }
       saveCtl();
     });
@@ -1185,7 +1247,7 @@
     }
     box.querySelector('#dcBackground').addEventListener('click', () => { emit('app.phase', { phase: 'background' }); voiceStop(); });
     box.querySelector('#dcForget').addEventListener('click', async () => {
-      store.set('records', {}); store.set('attempts', {}); ledgers.clear();
+      store.set('records', {}); store.set('attempts', {}); store.set('walkins', []); ledgers.clear();
       // The durable service keeps its records: forget them for the stay in hand too, explicitly.
       const held = (arrival && arrival.reservation && arrival.reservation.reference) || (gate.checkedInGuest && gate.checkedInGuest.bookingReference) || null;
       if (durableUp() && held) {
@@ -1281,6 +1343,10 @@
       return { returning: false };
     },
     'arrival.startSelfie': () => startSelfie(),
+    'operator.demoGuests': () => demoGuestList(),
+    'operator.addDemoGuest': (args) => { const st = addDemoGuest(args || {}); return { reference: st.reference }; },
+    'operator.removeDemoGuest': ({ reference }) => { removeDemoGuest(reference); },
+    'arrival.issueDemoID': () => { issueDemoID(); return { status: 'accepted' }; },
     'arrival.scanID': () => scanID(),
     'arrival.chooseSignedID': async () => {
       if (!arrival.reservation) return { status: 'cancelled' };
@@ -1317,7 +1383,7 @@
     'stay.propose': (args) => proposeStay(args),
     'stay.confirm': (args) => confirmStay(args),
     'models.list': async () => { await ready; return modelsState(); },
-    'models.downloads': () => { startDefaultDownload(); return downloadsState(); },
+    'models.downloads': () => { if (ctl.fakeDownload) startDefaultDownload(); return downloadsState(); },
     'models.select': ({ id }) => { if (!localOnly || String(id).startsWith('local:')) { sessionModel = String(id); choseModel = true; } },
     'models.refresh': async () => {
       if (localOnly || ctl.offline || models.refreshing) return modelsState();
@@ -1350,7 +1416,7 @@
     'voice.stop': () => voiceStop(),
     'voice.setHotelSpeech': ({ on }) => { voice.useHotelSpeech = !localOnly && !!on; emit('voice.state', voiceStatus()); return voiceStatus(); },
     'native.present': (args) => present(args),
-    'operator.status': async () => { await ready; return { issuerInstalled: true, issuerStaged: false, eightBInstalled: downloads.ready, eightBFile: 'apertus-v1.5-8b-text-q4_k_m.gguf', keeraConfigured: !!server.llm, speechHost: server.tts ? 'dev server (Kokoro, whisper)' : null, speechAddress: '', webUI: true }; },
+    'operator.status': async () => { await ready; return { issuerInstalled: true, issuerStaged: false, eightBInstalled: downloads.ready, eightBNote: 'Not used in the browser (Apertus runs on Keera).', eightBFile: 'apertus-v1.5-8b-text-q4_k_m.gguf', keeraConfigured: !!server.llm, speechHost: server.tts ? 'dev server (Kokoro, whisper)' : null, speechAddress: '', webUI: true }; },
     'operator.chooseIssuerKey': () => ({ message: 'The browser uses a built-in demo issuer. Hotel public key installed.' }),
     'operator.importEightB': () => fail('The offline 8B model runs only on the iPad. In a browser, Apertus runs on Keera through the dev server.'),
     'operator.cancelImport': () => {},

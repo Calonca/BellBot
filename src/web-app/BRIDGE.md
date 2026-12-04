@@ -50,6 +50,7 @@ ArrivalState = {
   },
   signedID: bool,                    // a verified signed ID for this reservation's binding is held
   stagedIDAvailable: bool            // Documents/bellbot-demo-guest.bellbotid exists (native only)
+  demoGuest: { guestName } | null    // the stay is a demo guest added in Operator setup (dev only for now)
 }
 Snapshot = {
   stay: { guestName, hotelName, roomName, confirmationCode, checkIn, checkOut, nightlyRateCHF },
@@ -130,6 +131,10 @@ AttemptRecord = {
 | `face.recognize` | `{ rect }` (preview placement, as `face.preview`) | `{ status: 'recognized', reference, guestName, checkedIn } \| { status: 'unknown' \| 'noFace' \| 'paused' } \| { status: 'unavailable' \| 'noCamera', message }` | One recognition attempt while the home screen (BellBot's face) shows; the page calls it in a loop. Compares the face only with guests who enrolled for a stay; nothing is stored for a face that matches nobody. `checkedIn`: the stay is already open on this device. Native: TODO, returns `unavailable`. Dev: YuNet + SFace in the browser when `face-models/` is installed (`scripts/get-face-models.sh`), against embeddings saved with this browser's enrollments; else `unavailable` ("Recognition model not configured."). |
 | `face.recognizeStop` | – | – | Stops the recognition camera. |
 | `face.openRecognized` | `{ reference }` | – | Opens the session (emits `session.opened`) of the guest the last `face.recognize` reported, within 30 s; any other reference is refused. Native: TODO, rejects. |
+| `arrival.issueDemoID` | – | `{ status: 'accepted' }` | For a demo guest (see below) on step 2: the demo issuer signs an ID in the stay's name, then the usual check runs. Native: TODO (not offered). |
+| `operator.demoGuests` | – | `[{ reference, guestName, room, nights, language, demo, enrolled }]` | The stays this device knows: samples (`demo: false`) and demo guests added by the operator. Native: TODO; the section is hidden there. |
+| `operator.addDemoGuest` | `{ givenName, surname, reference?, nights?, room?, language? }` | `{ reference }` | Adds a demo guest under their real name. Names: letters, spaces, hyphens, apostrophes, 1–40 each. `reference`: 2–16 letters, digits or hyphens, unique; empty → `ML-xxxx`. Dev: localStorage only. Native: TODO. |
+| `operator.removeDemoGuest` | `{ reference }` | – | Removes an added demo guest and forgets their face enrollment and attempts. Native: TODO. |
 | `dev.recognizeAs` | `{ reference }` | – | Dev only: the next `face.recognize` reports that guest. |
 | `arrival.startSelfie` | – | `{ status: "verified" \| "cancelled" }` | Presents the native selfie specimen, local ID assessment, and TrueDepth check. A verified Mira Rhein binding opens a fresh disposable local stay and emits `session.opened`. Images remain native. The browser offers an explicitly simulated specimen and face-check result. |
 | `arrival.lookup` | `{ reference }` | `{ returning: bool }` | `PassportCheckInView.lookup()`: `AppGuestDirectory.lookup`, then `DepthScanner.returning`. Not found → reject "We couldn’t find that reference. Check your confirmation and try again." |
@@ -181,7 +186,7 @@ AttemptRecord = {
 |---|---|---|
 | `gate.state` | `GateState` | Any change of the scanner state (coalesce to one per run loop) |
 | `arrival.state` | `ArrivalState` | Any change of reservation, assessment or signed ID |
-| `session.opened` | `{ snapshot: Snapshot, guest: { guestName, bookingReference }, localOnly, sampleChat }` | A verified stay, selfie stay or Alex Morgan sample chat opened. Sample chat displays the demo guest banner and returns to the lobby when locked. |
+| `session.opened` | `{ snapshot: Snapshot, guest: { guestName, bookingReference }, localOnly, sampleChat, demoGuest? }` | A verified stay, selfie stay or Alex Morgan sample chat opened. Browser: sample chat shows a "Chatting as Alex Morgan" dev pill, a demo guest (`demoGuest: true`) a "Demo guest · name" pill; and returns to the lobby when locked. |
 | `voice.state` | `VoiceStatus` | Voice state changes |
 | `concierge.delta` | `{ text }` | While `concierge.answer` streams: the answer so far |
 | `voice.partial` | `{ text }` | While recording: the words heard so far (replaces the previous partial) |

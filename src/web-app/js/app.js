@@ -734,7 +734,7 @@
         if (!onHome()) break;
         const dot = document.getElementById('cameraOn');
         if (dot) dot.classList.toggle('off', !!r && (r.status === 'unavailable' || r.status === 'noCamera'));
-        if (r && r.status === 'recognized') { S.recognize.unknownSince = 0; if (await onRecognized(r)) break; continue; }
+        if (r && r.status === 'recognized') { S.recognize.unknownSince = 0; if (await onRecognized(r)) break; }
         if (r && r.status === 'unknown' && Date.now() > S.recognize.quietUntil) {
           if (!S.recognize.unknownSince) S.recognize.unknownSince = Date.now();
           else if (Date.now() - S.recognize.unknownSince >= 2000) { await onUnknown(); break; }
@@ -780,13 +780,16 @@
         const b = e.target.closest('button[data-dev]');
         if (!b) return;
         if (b.dataset.dev === 'chat') act('openSample');
+        if (b.dataset.dev === 'setup') act('openSetup');
         if (b.dataset.dev === 'recognize') call('dev.recognizeAs', { reference: 'ML-2048' }).catch(() => {});
       });
       document.body.appendChild(devBar);
     }
     const html = S.session?.sampleChat
       ? '<span class="dev-pill" id="chattingAsAlexMorgan">Chatting as Alex Morgan</span>'
-      : '<button class="dev-badge" data-dev="recognize" id="recognizeAsAlexMorgan">Recognize as Alex Morgan</button><button class="dev-badge" data-dev="chat" id="chatAsAlexMorgan">Chat as Alex Morgan</button>';
+      : S.session?.demoGuest
+      ? `<span class="dev-pill" id="demoGuestPill">Demo guest · ${esc(S.session.guest && S.session.guest.guestName || '')}</span>`
+      : '<button class="dev-badge" data-dev="recognize" id="recognizeAsAlexMorgan">Recognize as Alex Morgan</button><button class="dev-badge" data-dev="chat" id="chatAsAlexMorgan">Chat as Alex Morgan</button><button class="dev-badge" data-dev="setup" id="operatorSetup">Operator setup</button>';
     if (devBar.dataset.html !== html) { devBar.innerHTML = html; devBar.dataset.html = html; }
   }
 
@@ -1527,7 +1530,7 @@
       + (st.issuerStaged ? rowEl(`<button class="btn-plain" data-act="issuerKey" data-staged="1" ${busy ? 'disabled' : ''}>Use hotel key staged by USB</button>`) : '')
       + rowEl(`<span class="footnote">${esc(s.issuerStatus || (st.issuerInstalled ? 'Hotel public key installed. Replacing it invalidates existing stays.' : "Import the public.bellbotkey file from the hotel's issuer."))}</span>`));
     const eightB = group('Offline Apertus 8B',
-      rowEl(`${icon(st.eightBInstalled ? 'circle-check' : 'hard-drive')}<span>${st.eightBInstalled ? 'Installed on this iPad' : 'Not installed · 5.06 GB'}</span>`)
+      rowEl(`${icon(st.eightBInstalled ? 'circle-check' : 'hard-drive')}<span>${st.eightBInstalled ? 'Installed on this iPad' : st.eightBNote ? esc(st.eightBNote) : 'Not installed · 5.06 GB'}</span>`)
       + '<div class="row" data-download-row></div>'
       + (s.importing ? rowEl(`<div style="flex:1;display:flex;flex-direction:column;gap:6px"><span>Importing and verifying · ${s.importProgress || 0}%</span><div class="bar"><i style="width:${s.importProgress || 0}%"></i></div></div>`) + rowEl('<button class="btn-plain" data-act="cancelImport">Cancel import</button>')
         : rowEl(`<button class="btn-plain" data-act="importEightB" ${busy ? 'disabled' : ''}>${st.eightBInstalled ? 'Replace GGUF from Files' : 'Import GGUF from Files'}</button>`))
@@ -1548,8 +1551,24 @@
     const ui = group('Interface',
       `<button class="row" data-act="toggleWebUI" style="width:100%;text-align:left" ${dev ? 'disabled' : ''}><span class="grow">Use web UI (beta)</span><span class="switch ${st.webUI !== false ? 'on' : ''}"></span></button>`,
       dev ? 'On the iPad this switches between this web UI and the native SwiftUI screens.' : 'Off returns to the native SwiftUI screens.');
+    // Demo guests: browser only until the iPad has operator.demoGuests (BRIDGE.md).
+    let demo = '';
+    if (dev && s.demoGuests) {
+      const f = s.demoForm;
+      const field = (k, ph, extra = '') => `<input class="text-input" data-demo="${k}" id="demoGuest_${k}" placeholder="${ph}" value="${esc(f[k] || '')}" autocomplete="off" spellcheck="false" ${busy ? 'disabled' : ''} ${extra}>`;
+      const list = s.demoGuests.map((g) => rowEl(`<span class="grow"><span>${esc(g.guestName)}</span> <span class="mono footnote">${esc(g.reference)}</span>
+          ${g.demo ? '<span class="demo-tag">Demo</span>' : '<span class="footnote">sample</span>'}${g.enrolled ? ' <span class="footnote">· face enrolled</span>' : ''}
+          <br><span class="footnote">${esc(g.room)} · ${g.nights} ${g.nights === 1 ? 'night' : 'nights'}</span></span>
+          ${g.demo ? `<button class="btn-danger" data-act="removeDemoGuest" data-ref="${esc(g.reference)}" ${busy ? 'disabled' : ''}>Remove</button>` : ''}`)).join('');
+      demo = group('Demo guests', list
+        + rowEl(field('givenName', 'First name', 'maxlength="40"') + field('surname', 'Last name', 'maxlength="40"'))
+        + rowEl(field('reference', 'Booking code (optional, e.g. BASEL-01)', 'maxlength="16" autocapitalize="characters"') + field('nights', 'Nights', 'inputmode="numeric" maxlength="2" style="max-width:90px"'))
+        + rowEl(field('room', 'Room (optional)', 'maxlength="40"') + `<select class="text-input" data-demo="language" id="demoGuest_language" ${busy ? 'disabled' : ''}>${[['en', 'English'], ['de', 'Deutsch'], ['fr', 'Français'], ['it', 'Italiano']].map(([v, l]) => `<option value="${v}" ${f.language === v ? 'selected' : ''}>${l}</option>`).join('')}</select>`)
+        + rowEl(`<button class="btn-plain" data-act="addDemoGuest" id="addDemoGuest" ${busy ? 'disabled' : ''}>Add demo guest</button>`),
+        'Demo guests live in this browser only. They check in with their code (or Scan ID), get a demo ID from the demo issuer and enroll their face. Removing one forgets their face enrollment.');
+    }
     return `<div class="page-head"><button class="btn btn-plain" data-act="closeSetup">Done</button><span class="headline">Operator setup</span><span style="width:44px"></span></div>
-      <div class="page-body" data-keep-scroll="setup"><div class="inner">${issuer}${eightB}${tests}${keera}${speech}${ui}
+      <div class="page-body" data-keep-scroll="setup"><div class="inner">${demo}${issuer}${eightB}${tests}${keera}${speech}${ui}
       ${s.status && s.message ? `<p class="body">${esc(s.message)}</p>` : ''}</div></div>`;
   }
 
@@ -1558,6 +1577,7 @@
     if (!setup) return;
     try {
       setup.status = await call('operator.status');
+      if (N.backend === 'dev') setup.demoGuests = await call('operator.demoGuests').catch(() => null);
       if (setup.status.speechAddress) setup.speechAddress = setup.status.speechAddress;
     } catch (e) { setup.status = {}; setup.message = errorText(e); }
     if (S.setup === setup) render();
@@ -1594,6 +1614,7 @@
     if (greeting) play(greeting.text);
   }
   function clearGuestUI() {
+    const leaving = S.session && S.session.guest && S.session.guest.bookingReference;
     cancelAnimationFrame(simulated);
     if (S.chat) S.chat.token++;
     if (S.dash) S.dash.token++;
@@ -1601,6 +1622,7 @@
     S.models = null; S.setup = null; S.showingHelp = false; S.confirmingReset = false;
     S.screen = START_SCREEN;
     S.recognize.quietUntil = Date.now() + 20000; // the guest who just left is still standing there
+    if (leaving) S.recognize.greeted[leaving] = Date.now() + 10000; // and is not greeted again for 20 s
     S.reference = ''; S.note = ''; S.enterReference = false; S.showingOptions = false; S.arrivalPending = null;
     window.CheckInVoice.stop();
   }
@@ -1675,6 +1697,7 @@
       if (b) b.disabled = S.dash.thinking || !S.dash.message.trim();
     } else if (t.id === 'dropoff') S.sheet.dropoff = t.value;
     else if (t.id === 'speechAddress') S.setup.speechAddress = t.value;
+    else if (t.dataset && t.dataset.demo && S.setup) S.setup.demoForm[t.dataset.demo] = t.value;
   });
   app.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && e.target.id === 'bookingReference') { e.preventDefault(); act('lookup', e.target); }
@@ -1722,7 +1745,8 @@
       // gate
       case 'openSetup':
         if (N.backend === 'native') return runArrival('native.present', { screen: 'operatorSetup' });
-        S.screen = 'setup'; S.setup = { speechAddress: '' }; render(); return loadSetup();
+        if (S.screen === 'setup') return;
+        S.setupFrom = S.screen; S.screen = 'setup'; S.setup = { speechAddress: '', demoForm: { language: 'en' } }; render(); return loadSetup();
       case 'guideVoice': window.CheckInVoice.toggle(); return;
       case 'guideOptions': S.showingOptions = true; return render();
       case 'closeGuideOptions': return render();
@@ -1759,9 +1783,16 @@
       case 'cancelReset': S.confirmingReset = false; return render();
       case 'erase': S.confirmingReset = false; return runArrival('gate.erase');
       // operator setup
-      case 'closeSetup': S.screen = 'gate'; S.setup = null; return render();
+      case 'closeSetup': S.screen = S.setupFrom === 'home' ? 'home' : 'gate'; S.setup = null; return render();
       case 'goCheckIn': S.screen = 'gate'; return render();
       case 'goHome': S.screen = 'home'; S.note = ''; S.recognize.quietUntil = Date.now() + 20000; return render();
+      case 'addDemoGuest': {
+        const f = S.setup.demoForm;
+        return setupAction('operator.addDemoGuest', { givenName: f.givenName, surname: f.surname, reference: f.reference, nights: f.nights || 2, room: f.room, language: f.language },
+          (r) => { S.setup.demoForm = { language: 'en' }; S.setup.message = `Added demo guest with booking code ${r.reference}.`; });
+      }
+      case 'removeDemoGuest': return setupAction('operator.removeDemoGuest', { reference: el.dataset.ref });
+      case 'issueDemoID': return runArrival('arrival.issueDemoID');
       case 'issuerKey': return setupAction('operator.chooseIssuerKey', { staged: !!el.dataset.staged }, (r) => { if (r && r.message) S.setup.issuerStatus = r.message; });
       case 'importEightB': S.setup.importError = null; return setupAction('operator.importEightB');
       case 'cancelImport': return call('operator.cancelImport').catch(() => {});
