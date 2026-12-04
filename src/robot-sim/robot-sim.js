@@ -870,6 +870,30 @@ function placeTabletLauncher() {
   tabletLauncher.style.top = clamp((1 - projectedTablet.y) * h / 2 + 22, 8, h - 52) + 'px';
 }
 let frameHook = null;
+let lastPoseAt = 0, poseWasMoving = false;
+function robotPose() {
+  return { x: R.pos.x, z: R.pos.z, yaw: R.yaw, gx: G.pos.x, gz: G.pos.z, place: R.place, moving: R.path.length > 0 };
+}
+// Like emit(), without a console line (sent several times a second).
+function emitQuiet(type, data) {
+  const msg = Object.assign({ type }, data || {});
+  const h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.bellbot;
+  if (h) { try { h.postMessage(msg); } catch (e) { /* host gone */ } }
+  window.dispatchEvent(new CustomEvent('bellbot', { detail: msg }));
+}
+/** Lead the guest to a place: the guest follows a step behind, the camera keeps both in view. */
+async function escortTo(place) {
+  const id = resolvePlace(place);
+  if (!id) return false;
+  leaveTablet();
+  if (!guest.visible || G.pos.distanceTo(R.pos) > 2.5) setGuest(R.pos.x + Math.sin(R.yaw) * .9, R.pos.z + Math.cos(R.yaw) * .9, R.yaw + Math.PI);
+  G.path = []; G.follow = true; G.lookRobot = false; R.lookGuest = false; cam.hold = null; cam.userUntil = 0;
+  shot(NODES[id][0] > 6 ? .9 : -.6, .5, 5.2);
+  const ok = await robotGoTo(id);
+  G.follow = false; G.lookRobot = true;
+  if (ok) { lookAtGuest(); shotTalk(1.2, .35, 4.0); }
+  return ok;
+}
 const screenCorner = new V3(), toCamera = new V3();
 function screenCorners() {
   const { width, height } = tabletScreen.geometry.parameters, w = stage.clientWidth, h = stage.clientHeight;
@@ -1229,6 +1253,9 @@ function frame() {
   updateWalls(camera.position, cam.focus);
   renderer.render(scene, camera);
   if (frameHook) { try { frameHook(); } catch (e) { /* host error */ } }
+  // Position for the host's floor-plan map: ~10/s while BellBot moves, once more when it stops.
+  const posing = R.path.length > 0 || R.v > .01;
+  if ((posing || poseWasMoving) && simTime - lastPoseAt > .1) { lastPoseAt = simTime; poseWasMoving = posing; emitQuiet('pose', robotPose()); }
   placeBubbles();
   placeTabletLauncher();
   rafId = requestAnimationFrame(frame);
@@ -1287,6 +1314,12 @@ window.bellbot = {
   },
   /** BellBot's screen in this page's CSS px: corners [top-left, top-right, bottom-right, bottom-left], and whether it faces the camera. */
   screenCorners: () => screenCorners(),
+  /** Lead the guest to a place (escort). Resolves true on arrival. Emits `pose` while moving, then `arrived`. */
+  escort: (place) => escortTo(place),
+  /** The guest figure follows BellBot a step behind (true) or stops (false). */
+  followRobot: (on) => { G.follow = on !== false; G.lookRobot = !G.follow; },
+  /** BellBot's and the guest's position and heading on the floor (x, z in metres; yaw in radians). */
+  pose: () => robotPose(),
   /** Called right after each rendered frame (one host callback; null removes it). */
   onFrame: (fn) => { frameHook = typeof fn === 'function' ? fn : null; },
   /** Dolly the camera like the mouse wheel; `deltaY` as in a wheel event. */

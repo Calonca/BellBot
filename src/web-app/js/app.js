@@ -56,8 +56,8 @@
   function renderViewBar() {
     viewBar.hidden = N.backend === 'native' || REDUCED; // 3D needs the lobby frame on the same origin
     viewBar.innerHTML = `<div class="segmented" role="group" aria-label="View">
-        <button data-view="2d" class="${S.view === '2d' ? 'on' : ''}" aria-pressed="${S.view === '2d'}">${icon('square')}2D</button>
-        <button data-view="3d" class="${S.view === '3d' ? 'on' : ''}" aria-pressed="${S.view === '3d'}">${icon('box')}3D</button></div>
+        <button data-view="2d" class="${S.view === '2d' ? 'on' : ''}" aria-pressed="${S.view === '2d'}" title="What the guest sees on BellBot’s screen">${icon('square')}Robot screen</button>
+        <button data-view="3d" class="${S.view === '3d' ? 'on' : ''}" aria-pressed="${S.view === '3d'}" title="The lobby seen by an observer, with BellBot’s live screen">${icon('box')}Third person view</button></div>
       ${S.view === '3d' ? `<button class="view-zoom" data-zoom="1">${icon(zoomed ? 'eye' : 'zoom-in')}${zoomed ? 'Observer view' : 'Zoom to screen'}</button>` : ''}`;
   }
   viewBar.addEventListener('click', (e) => {
@@ -193,6 +193,8 @@
       render();
     }
     if (msg.type === 'openCheckIn' && !S.tabletOpen) openTablet();
+    if (msg.type === 'pose') indoorPose(msg);
+    if (msg.type === 'arrived') indoorArrived(msg.place);
   }
   async function loadScene() {
     if (REDUCED) return;
@@ -526,7 +528,7 @@
   }
 
   function buttonTitle(a) {
-    return { map: 'Open map', nearby: 'See nearby places', navigate: 'View directions', ride: 'Review ride', stay: 'View stay' }[a.kind] || 'Reply';
+    return { indoor: 'Show the way', map: 'Open map', nearby: 'See nearby places', navigate: 'View directions', ride: 'Review ride', stay: 'View stay' }[a.kind] || 'Reply';
   }
 
   function chatUI(w, h) {
@@ -614,7 +616,11 @@
       const answer = call('concierge.answer', { text, history }).catch((e) => ({ error: e }));
       const action = await call('concierge.route', { text, history, model: S.models && S.models.selected });
       if (token !== c.token) return;
-      if (action.kind === 'clarify' && !(await Promise.race([answer, Promise.resolve(null)]))?.error) {
+      const indoor = indoorTarget(action, text);
+      if (indoor) {
+        call('concierge.dropAnswer').catch(() => {});
+        offerIndoor(indoor, readAloud);
+      } else if (action.kind === 'clarify' && !(await Promise.race([answer, Promise.resolve(null)]))?.error) {
         const ln = line(false, '');
         c.lines.push(ln);
         c.streamLine = ln;
@@ -649,8 +655,107 @@
     submit(text, speak, true);
   }
 
+  /* ------------------------------------------------------------ indoor wayfinding: floor plan + escort */
+  const FP = window.FloorPlan;
+  let lastPose = null;
+  function indoorTarget(action, text) {
+    if (['map', 'navigate', 'nearby'].includes(action.kind)) return FP.placeFor(action.value) || (!action.value ? FP.placeFor(text) : null);
+    if (/\b(directions?|where('s| is| are)|take me|bring me|lead me|show me the way|way to|how (do|can) i (get|find))\b/i.test(text)) return FP.placeFor(text);
+    return null;
+  }
+  function currentPose() {
+    try { const api = scene.contentWindow && scene.contentWindow.bellbot; if (api && api.pose) return api.pose(); } catch (e) { /* not reachable */ }
+    return lastPose || FP.dock;
+  }
+  function offerIndoor(place, readAloud, reopen) {
+    const c = S.chat;
+    const robot = currentPose();
+    c.indoor = { place, state: 'offer', robot, guest: robot.gx !== undefined ? { x: robot.gx, z: robot.gz } : null, route: FP.route([robot.x, robot.z], place) };
+    if (!reopen) {
+      const text = `I can take you to ${FP.NAMES[place]}. The way is on the map.`;
+      c.lines.push(line(false, text, { kind: 'indoor', value: place }));
+      if (readAloud) play(text);
+    }
+    render();
+  }
+  const capital = (t) => t.charAt(0).toUpperCase() + t.slice(1);
+  function indoorPanel() {
+    const ind = S.chat.indoor, name = FP.NAMES[ind.place];
+    const metres = Math.round(FP.length(ind.route)), minutes = Math.max(1, Math.round(metres / 60));
+    let head, actions;
+    if (ind.state === 'offer') {
+      head = `<h1 class="large-title">Way to ${esc(name)}</h1><p class="body">About ${metres} m · ${minutes} min on foot. BellBot leads the way.</p>`;
+      actions = `<button class="btn-prominent indoor-go center" data-act="indoorGo" id="indoorGo">${icon('footprints')}<span>Take me there</span></button>
+        <button class="btn btn-plain" data-act="indoorClose">Not now</button>`;
+    } else if (ind.state === 'walking') {
+      head = `<h1 class="large-title">Walking to ${esc(name)}</h1><p class="body">Follow BellBot. The arrow shows where it is.</p>`;
+      actions = `<p class="callout secondary indoor-status"><span class="spinner small"></span>On the way…</p>`;
+    } else {
+      head = `<h1 class="large-title">Here is ${esc(name)}.</h1><p class="body">BellBot goes back to the lobby when you are ready.</p>`;
+      actions = `<button class="btn-prominent indoor-go center" data-act="indoorBack" id="indoorBack">${icon('undo-2')}<span>Back to the lobby</span></button>
+        <button class="btn btn-plain" data-act="indoorClose">Stay here</button>`;
+    }
+    return `<div class="overlay indoor-layer"><div class="indoor" role="dialog" aria-label="${esc(capital(name))}">
+      <div class="indoor-head">${head}</div>
+      <div class="indoor-map" id="indoorMap">${FP.svg({ route: ind.route, goal: ind.place, robot: ind.robot, guest: ind.guest })}</div>
+      <div class="indoor-actions">${actions}</div></div></div>`;
+  }
+  function redrawIndoor() {
+    const ind = S.chat && S.chat.indoor, el = document.getElementById('indoorMap');
+    if (ind && el) el.innerHTML = FP.svg({ route: ind.route, goal: ind.place, robot: ind.robot, guest: ind.guest });
+  }
+  let simulated = 0;
+  function indoorPose(p) {
+    lastPose = p;
+    const ind = S.chat && S.chat.indoor;
+    if (!ind || ind.state !== 'walking') return;
+    ind.posed = true;
+    ind.robot = p;
+    ind.guest = { x: p.gx, z: p.gz };
+    redrawIndoor();
+  }
+  function indoorArrived(place) {
+    const c = S.chat, ind = c && c.indoor;
+    if (!ind || ind.state !== 'walking' || place !== ind.place) return;
+    cancelAnimationFrame(simulated);
+    ind.state = 'arrived';
+    const text = `Here is ${FP.NAMES[place]}.`;
+    c.lines.push(line(false, capital(text)));
+    sceneCall('face', 'happy');
+    render();
+    play(capital(text));
+  }
+  function indoorGo() {
+    const ind = S.chat.indoor;
+    ind.state = 'walking';
+    ind.posed = false;
+    sceneCall('resume');
+    sceneCall('escort', ind.place);
+    render();
+    // Without the lobby scene (or its events) the map still shows the walk, at BellBot's pace.
+    setTimeout(() => { if (ind.state === 'walking' && !ind.posed && S.chat && S.chat.indoor === ind) simulateWalk(ind); }, 1500);
+  }
+  function simulateWalk(ind) {
+    const pts = ind.route, total = FP.length(pts), speed = .8;
+    const t0 = performance.now();
+    const step = (now) => {
+      if (S.chat.indoor !== ind || ind.state !== 'walking') return;
+      let d = (now - t0) / 1000 * speed, i = 1;
+      while (i < pts.length - 1 && d > Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1])) { d -= Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]); i++; }
+      const a = pts[i - 1], b = pts[i], seg = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1, t = Math.min(1, d / seg);
+      const x = a[0] + (b[0] - a[0]) * t, z = a[1] + (b[1] - a[1]) * t, yaw = Math.atan2(b[0] - a[0], b[1] - a[1]);
+      ind.robot = { x, z, yaw };
+      ind.guest = { x: x - Math.sin(yaw) * .9, z: z - Math.cos(yaw) * .9 };
+      redrawIndoor();
+      if ((now - t0) / 1000 * speed >= total) indoorArrived(ind.place);
+      else simulated = requestAnimationFrame(step);
+    };
+    simulated = requestAnimationFrame(step);
+  }
+
   function openAction(a) {
     const c = S.chat;
+    if (a.kind === 'indoor') return offerIndoor(a.value, false, true);
     if (a.kind === 'ride') openSheet({ kind: 'carEditor', place: a.value || '' });
     else if (a.kind === 'stay') openSheet({ kind: 'stay' });
     else if (['map', 'nearby', 'navigate'].includes(a.kind)) { c.map = { action: a, selection: null, walking: false }; render(); }
@@ -1018,6 +1123,7 @@
     if (S.screen === 'concierge') {
       const c = S.chat;
       if (S.sheet) out += reservationSheet();
+      else if (c.indoor) out += indoorPanel();
       else if (c.map) out += mapSheet();
       else if (c.showingEditor) out += editorSheet();
       else if (c.showingHistory) out += historySheet();
@@ -1271,6 +1377,9 @@
       case 'historyAction': { const l = c.lines.find((x) => x.id === +el.dataset.id); c.showingHistory = false; return openAction(l.action); }
       case 'historyRead': { if (isPlayback()) return cancelChat(); const l = c.lines.find((x) => x.id === +el.dataset.id); return play(l.text); }
       case 'closeMap': c.map = null; return render();
+      case 'indoorGo': return indoorGo();
+      case 'indoorClose': cancelAnimationFrame(simulated); c.indoor = null; return render();
+      case 'indoorBack': c.indoor = null; sceneCall('goTo', 'dock'); return render();
       case 'pickStop': c.map.selection = el.dataset.id; return render();
       case 'walk': c.map.walking = true; return render();
       // dashboard + reservation sheet
