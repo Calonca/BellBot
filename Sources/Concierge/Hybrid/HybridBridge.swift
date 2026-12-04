@@ -226,6 +226,11 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             try await arrivalSpeech.speak(string(args["text"]))
             return true
         case "arrival.stopPrompt": stopArrivalPrompt(); return nil
+        // TODO: recognize the person in front of the robot (Vision face detection + SFace embedding compared
+        // with the enrolled guests' stay records, preview at args["rect"]). Until then the page keeps the
+        // booking reference and ID scan as the ways in.
+        case "face.recognize": return ["status": "unavailable", "message": "Face recognition is not set up on this iPad yet."]
+        case "face.recognizeStop": return nil
         case "face.preview":
             if let r = args["rect"] as? [String: Any], let x = number(r["x"]), let y = number(r["y"]),
                let w = number(r["width"]), let h = number(r["height"]), w > 0, h > 0 {

@@ -41,3 +41,6 @@ xcuserdata/
 *.bellbotid
 *.bellbotkey
 issuer.private
+
+# Browser face models (scripts/get-face-models.sh)
+src/web-app/face-models/

@@ -211,6 +211,7 @@
 
   /* ------------------------------------------------------------ state */
   const S = {
+    recognize: { status: 'Looking for you…', greeted: {} },
     tabletOpen: false, expanded: false, sceneReady: false,
     view: initialView(), // 2d: the guest's screen full size · 3d: the lobby seen by an observer, the screen on the robot
     screen: 'gate', // gate | setup | concierge
@@ -373,6 +374,8 @@
     } else {
       renderTablet();
     }
+    syncRecognize();
+    devButtons();
     for (const [key, top] of scroll) {
       const el = app.querySelector(`[data-keep-scroll="${key}"]`);
       if (el) el.scrollTop = top;
@@ -406,7 +409,7 @@
     const roomy = S.expanded || REDUCED || !S.sceneReady || H < 500;
     const full = faceVisible();
     if (!tablet) {
-      lobbyUI.innerHTML = '<div class="tablet-dim"></div><div class="tablet"><div class="tablet-header"></div><div class="caption semibold" id="sampleChatGuest" style="text-align:center;padding:3px" hidden>Demo guest · Alex Morgan</div><div id="kioskStatus" class="kiosk-status" role="status" hidden></div><div class="tablet-content"></div></div>';
+      lobbyUI.innerHTML = '<div class="tablet-dim"></div><div class="tablet"><div class="tablet-header"></div><div id="kioskStatus" class="kiosk-status" role="status" hidden></div><div class="tablet-content"></div></div>';
       tablet = { root: lobbyUI.querySelector('.tablet'), dim: lobbyUI.querySelector('.tablet-dim'), header: lobbyUI.querySelector('.tablet-header'), content: lobbyUI.querySelector('.tablet-content'), kind: null, avatar: null };
     }
     const in3d = S.view === '3d';
@@ -431,15 +434,13 @@
       lobby.style.background = bg && bg !== 'rgba(0, 0, 0, 0)' ? bg : '#020611';
     } else lobby.style.background = '';
     tablet.header.hidden = true; // the guest's screen has no host chrome in either view
-    const badge = tablet.root.querySelector('#sampleChatGuest');
-    badge.hidden = !S.session?.sampleChat;
     if (false) {
       const canExpand = !REDUCED && S.sceneReady;
       tablet.header.innerHTML = `<span class="headline" style="display:inline-flex;gap:8px;align-items:center">${icon('tablet')}Guest tablet</span><span class="grow"></span>
         ${canExpand ? `<button class="btn icon-btn" data-act="toggleExpand" aria-label="${S.expanded ? 'Fit tablet to robot' : 'Expand tablet'}">${icon(S.expanded ? 'minimize-2' : 'maximize-2')}</button>` : ''}
         <button class="btn" data-act="closeTablet" id="returnToLobby">${icon('undo-2')}<span>Return to lobby</span></button>`;
     }
-    renderContent(w, h - badge.offsetHeight);
+    renderContent(w, h);
   }
 
   function setKind(kind, skeleton) {
@@ -698,6 +699,89 @@
     return guidedScreen({ key: 'welcome', step: 1, title: 'Welcome to Basel.', speech: 'Welcome to Basel. I’m BellBot. May I scan your ID to find your stay?',
       caption: 'May I scan your ID to find your stay?', actions: scan + guideLink('Use a booking reference', 'guideReference'),
       footer: icon('lock') + 'Your ID is checked on this iPad.' });
+  }
+
+  /* ------------------------------------------------------------ arrival: recognize the person in front of the robot
+     While step 1 shows, the camera looks for a face and compares it with enrolled guests only (face.recognize).
+     Checked in → "Hi Alex!" (at most once per 10 s per guest). Booked, not checked in → straight into check-in
+     for that booking. Nobody known → stay on this page (booking reference or ID scan). */
+  const RECOGNIZE_TEXT = {
+    noFace: 'Looking for you…',
+    unknown: 'I don’t recognize you yet. Enter your booking reference or scan your ID.',
+    noCamera: 'The camera is not available. Enter your booking reference or scan your ID.',
+  };
+  let recognizeRunning = false;
+  const previewHost = document.createElement('div');
+  previewHost.id = 'recognizePreview';
+  previewHost.className = 'recognize-preview';
+  function recognizeStatus(text) {
+    S.recognize.status = text;
+    const el = document.getElementById('recognizeStatus');
+    if (el && el.textContent !== text) el.textContent = text;
+  }
+  function syncRecognize() {
+    const slot = tablet && tablet.content.querySelector('#recognizeSlot');
+    if (slot && previewHost.parentNode !== slot) slot.appendChild(previewHost);
+    if (slot && !recognizeRunning) recognizeLoop();
+  }
+  const recognizeSlotRect = () => {
+    const el = document.getElementById('recognizeSlot');
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    return { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height), radius: 12 };
+  };
+  async function recognizeLoop() {
+    recognizeRunning = true;
+    try {
+      while (document.getElementById('recognizeSlot') && !S.session) {
+        let r = null;
+        try { r = await call('face.recognize', { rect: recognizeSlotRect() }); } catch (e) { r = { status: 'unavailable', message: errorText(e) }; }
+        if (!document.getElementById('recognizeSlot')) break;
+        if (r && r.status === 'recognized') { await onRecognized(r); continue; }
+        if (r && r.status !== 'paused') recognizeStatus(RECOGNIZE_TEXT[r.status] || r.message || RECOGNIZE_TEXT.noFace);
+        await new Promise((ok) => setTimeout(ok, r && (r.status === 'unavailable' || r.status === 'noCamera') ? 4000 : 600));
+      }
+    } finally {
+      recognizeRunning = false;
+      call('face.recognizeStop').catch(() => {});
+    }
+  }
+  async function onRecognized(r) {
+    const first = String(r.guestName || '').split(' ')[0] || 'there';
+    if (r.checkedIn) {
+      const last = S.recognize.greeted[r.reference] || 0;
+      if (Date.now() - last >= 10000) {
+        S.recognize.greeted[r.reference] = Date.now();
+        recognizeStatus(`Hi ${first}!`);
+        call('voice.speak', { text: `Hi ${first}!` }).catch(() => {});
+      }
+      await new Promise((ok) => setTimeout(ok, 1500));
+      return;
+    }
+    recognizeStatus(`Welcome, ${r.guestName}. Let’s check you in.`);
+    call('voice.speak', { text: `Welcome, ${first}. Let’s check you in.` }).catch(() => {});
+    try { await call('arrival.lookup', { reference: r.reference }); S.note = ''; render(); } catch (e) { S.note = errorText(e); render(); }
+  }
+
+  /* Browser only: yellow developer shortcuts in the bottom-right corner, not part of the guest UI. */
+  let devBar = null;
+  function devButtons() {
+    if (N.backend !== 'dev') return;
+    if (!devBar) {
+      devBar = document.createElement('div');
+      devBar.className = 'dev-bar';
+      devBar.addEventListener('click', (e) => {
+        const b = e.target.closest('button[data-dev]');
+        if (!b) return;
+        if (b.dataset.dev === 'chat') act('openSample');
+        if (b.dataset.dev === 'recognize') call('dev.recognizeAs', { reference: 'ML-2048' }).catch(() => {});
+      });
+      document.body.appendChild(devBar);
+    }
+    const html = S.session?.sampleChat
+      ? '<span class="dev-pill" id="chattingAsAlexMorgan">Chatting as Alex Morgan</span>'
+      : '<button class="dev-badge" data-dev="recognize" id="recognizeAsAlexMorgan">Recognize as Alex Morgan</button><button class="dev-badge" data-dev="chat" id="chatAsAlexMorgan">Chat as Alex Morgan</button>';
+    if (devBar.dataset.html !== html) { devBar.innerHTML = html; devBar.dataset.html = html; }
   }
 
   /* ------------------------------------------------------------ concierge chat: WayfinderChatView */
@@ -1782,10 +1866,6 @@
 
   /* ------------------------------------------------------------ start */
   // Browser only: a dev shortcut, yellow so it reads as a developer button, not part of the guest UI.
-  if (N.backend === 'dev') {
-    document.body.insertAdjacentHTML('beforeend', '<button class="dev-badge" id="chatAsAlexMorgan">Chat as Alex Morgan</button>');
-    document.getElementById('chatAsAlexMorgan').addEventListener('click', () => act('openSample'));
-  }
   applyView();
   render();
   if (S.view === '3d' || (N.backend === 'dev' && !REDUCED)) loadScene();

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self' file:; script-src 'self' file: 'unsafe-inline' https://maps.googleapis.com https://maps.gstatic.com; style-src 'self' file: 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' file: data: blob: https://*.googleapis.com https://*.gstatic.com https://*.google.com https://*.googleusercontent.com; media-src 'self' file: blob: data:; connect-src 'self' file: https://*.googleapis.com https://*.gstatic.com https://*.google.com blob: data:; font-src 'self' file: https://fonts.gstatic.com; frame-src 'self' file: https://*.google.com; worker-src 'self' blob:; object-src 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' file:; script-src 'self' file: 'unsafe-inline' 'wasm-unsafe-eval' https://maps.googleapis.com https://maps.gstatic.com; style-src 'self' file: 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' file: data: blob: https://*.googleapis.com https://*.gstatic.com https://*.google.com https://*.googleusercontent.com; media-src 'self' file: blob: data:; connect-src 'self' file: https://*.googleapis.com https://*.gstatic.com https://*.google.com blob: data:; font-src 'self' file: https://fonts.gstatic.com; frame-src 'self' file: https://*.google.com; worker-src 'self' blob:; object-src 'none'">
 <link rel="icon" href="data:,">
 <title>BellBot</title>
 <link rel="stylesheet" href="css/app.css">
@@ -15,6 +15,7 @@
 <script src="js/icons.js"></script>
 <script src="js/bridge.js"></script>
 <script src="js/attempts.js"></script>
+<script src="js/face-recognizer.js"></script>
 <script src="js/dev-backend.js"></script>
 <script src="js/places.js"></script>
 <script src="js/floorplan.js"></script>

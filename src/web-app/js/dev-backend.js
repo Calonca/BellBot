@@ -262,7 +262,9 @@
     if (result === 'fail') return failAttempt('noMatch', requestId);
     if (result === 'unsure') return failAttempt(A.quality('The photos were too close to call. Face the camera in even light.'), requestId);
     await recordOutcome(ref, 'matched', requestId);
-    saveRecord(ref, { expiresAt: signedForGate.expiresAt });
+    // The guest enrolled (consented): keep their face embedding with the stay record, if the browser model
+    // is configured, so the arrival screen can recognize them later. Unknown faces are never stored.
+    saveRecord(ref, { expiresAt: signedForGate.expiresAt, embedding: await enrollEmbedding(camera.video()) });
     stop('Signed portrait matched. Guest checked in.');
     signedForGate = null;
     gate.enrolled = true;
@@ -993,6 +995,63 @@
     });
   }
 
+  /* ------------------------------------------------------------ face.recognize: who stands in front of the robot
+     Real when face-models/ is installed (YuNet + SFace in the browser), compared only with guests who enrolled
+     in this browser; otherwise "not configured". Nothing is kept for a face that matches nobody. */
+  const MATCH = 0.363; // SFace's demo cosine threshold: a starting point, not a calibrated operating point
+  const recognizer = { video: null, stream: null, as: null };
+  async function enrollEmbedding(video) {
+    try {
+      const F = window.bellbotFace;
+      if (!F || !video || !(await F.load())) return null;
+      const face = await F.detect(video);
+      return face ? await F.embed(video, face) : null;
+    } catch (e) { return null; }
+  }
+  async function recognizeCamera() {
+    if (!recognizer.video) {
+      recognizer.video = document.createElement('video');
+      recognizer.video.muted = true; recognizer.video.playsInline = true;
+      recognizer.video.className = 'recognize-video';
+    }
+    const host = document.getElementById('recognizePreview');
+    if (host && recognizer.video.parentNode !== host) host.appendChild(recognizer.video);
+    if (recognizer.stream) return true;
+    if (!navigator.mediaDevices || ctl.webcam === false) return false;
+    try {
+      recognizer.stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480, facingMode: 'user' } });
+      recognizer.video.srcObject = recognizer.stream;
+      await recognizer.video.play();
+      return true;
+    } catch (e) { recognizer.stream = null; return false; }
+  }
+  function recognizeStop() {
+    if (recognizer.stream) recognizer.stream.getTracks().forEach((t) => t.stop());
+    recognizer.stream = null;
+    if (recognizer.video) { recognizer.video.srcObject = null; recognizer.video.remove(); }
+  }
+  function recognized(ref) {
+    const r = lookup(ref);
+    return { status: 'recognized', reference: ref, guestName: r ? r.guestName : ref, checkedIn: !!record(ref) };
+  }
+  async function recognize() {
+    if (ledger || gate.busy) return { status: 'paused' };
+    if (recognizer.as) { const ref = recognizer.as; recognizer.as = null; return recognized(ref); }
+    if (!(await recognizeCamera())) return { status: 'noCamera', message: 'The camera is not available.' };
+    const F = window.bellbotFace;
+    if (!F || !(await F.load())) return { status: 'unavailable', message: 'Recognition model not configured.' };
+    const face = await F.detect(recognizer.video);
+    if (!face) return { status: 'noFace' };
+    const probe = await F.embed(recognizer.video, face);
+    let best = null, bestScore = -1;
+    for (const [ref, r] of Object.entries(records())) {
+      if (!r || !r.embedding || r.expiresAt <= Date.now()) continue;
+      const score = F.cosine(probe, r.embedding);
+      if (score > bestScore) { best = ref; bestScore = score; }
+    }
+    return best && bestScore >= MATCH ? recognized(best) : { status: 'unknown' };
+  }
+
   /* ------------------------------------------------------------ mock camera at the face.preview rect */
   const camera = (() => {
     let el = null, video = null, stream = null, active = false;
@@ -1035,6 +1094,7 @@
     api.scanning = (on) => { active = on; if (on) api.outcome = null; if (el) el.querySelectorAll('button[data-o]').forEach((x) => { x.style.outline = ''; x.disabled = !on; }); };
     // Keep the overlay over the preview while the page scrolls or resizes (the UI only reports on render).
     addEventListener('scroll', () => { const p = document.getElementById('scanPreview'); if (p && el && el.style.display !== 'none') { const r = p.getBoundingClientRect(); el.style.left = r.left + 'px'; el.style.top = r.top + 'px'; } }, true);
+    api.video = () => (stream ? video : null);
     return api;
   })();
 
@@ -1198,6 +1258,10 @@
     },
     'face.begin': () => faceBegin(),
     'face.cancel': () => { if (gate.busy) stop('Scan cancelled. Access stays locked.'); },
+    'face.recognize': () => recognize(),
+    'face.recognizeStop': () => recognizeStop(),
+    // dev only: the next face.recognize reports this guest, as if the camera had recognized them
+    'dev.recognizeAs': ({ reference }) => { recognizer.as = reference; },
     'face.preview': ({ rect }) => { camera.place(rect && Number.isFinite(rect.x) ? rect : null); },
     'arrival.lookup': async ({ reference }) => {
       const found = lookup(reference);
