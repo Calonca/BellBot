@@ -38,6 +38,8 @@ The [BellBot challenge brief](https://github.com/Calonca/BellBot/blob/main/chall
 
 ## Run on an iPad
 
+Colleagues on the build Mac’s Wi-Fi can request and download signed builds from a browser. [Shared iPad builds](tools/ipad-build-server/README.md)
+
 Use a Mac with full Xcode 16.3 or later, an installed iOS SDK, an Apple development signing team and a paired TrueDepth iPad running iPadOS 17 or later with Developer Mode enabled. For newer iPadOS versions, use a compatible Xcode. Keep the iPad connected and unlocked during installation.
 
 ```sh
@@ -74,6 +76,8 @@ The matcher uses ARKit face geometry, depth frames and a guided head turn. Its t
 The model switch starts on local **Apertus v1.5 8B** when its verified weights are installed and on bundled **Apertus Mini 1.5B** otherwise. Keera choices include Apertus v1.5 8B and 70B, each in standard and Thinking versions. **Send to Keera** shares the current message with the gateway. Voice starts locally. Open the **Guest services** menu (•••) for speech settings. [Optional speech service](src/speech/README.md) · [BellBot decision map](https://github.com/Calonca/BellBot/issues/1)
 
 Open **Operator setup → Choose a model to test** before guest verification, or **Test selected model** from the guest’s model menu. Choose a model and run the fixed Basel question to see its reply and elapsed time. **Refresh Keera models** loads the catalog for the saved API key. **Send test prompt to Keera** runs a hosted test. To install local 8B, import the 5.06 GB Q4_K_M GGUF through Operator setup. BellBot checks the SHA-256 before making the model available. [Pinned 8B weights](https://huggingface.co/Colby/apertus-v1.5-8b-text-Q4_K_M-GGUF/tree/248ec68a63e219e3f061e4c946fc8a20d63b9975)
+
+To compare on-device text-to-speech models, open the guest’s model menu and choose **Voice models**. [Voice model setup and testing](src/voice-bench/INTEGRATION.md)
 
 If the 8B test app already has the model on a paired development iPad, install both apps under the same development team. With `tidevice==0.12.11` in a Python environment, run `python scripts/copy-ipad-8b.py "$IPAD_UDID" "$DEVELOPMENT_TEAM"`. The helper streams the existing weights over USB and verifies BellBot’s copy before publishing it.
 
