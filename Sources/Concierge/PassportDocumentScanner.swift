@@ -1,4 +1,5 @@
 import Foundation
+import CoreImage
 import ImageIO
 import Vision
 
@@ -35,7 +36,57 @@ enum SpecimenPassportOCR {
             row.sorted { $0.boundingBox.minX < $1.boundingBox.minX }
                 .compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ")
         }
+        if let header = observations.first(where: {
+            $0.topCandidates(1).first?.string.uppercased().split(whereSeparator: \.isWhitespace)
+                == ["SCHWEIZ", "SUISSE", "SVIZZERA", "SVIZRA", "SWITZERLAND"]
+        }) {
+            return try readEventCard(image, orientation: orientation, header: header.boundingBox)
+        }
         return try PassportMRZ.parse(lines: lines)
+    }
+    // VNDocumentCamera deskews the page. The multilingual masthead supplies both scale and
+    // origin so a margin around the scanned card doesn't shift the field rectangles.
+    private static func readEventCard(_ image: CGImage, orientation: CGImagePropertyOrientation,
+                                      header: CGRect) throws -> PassportMRZ {
+        let upright = CIImage(cgImage: image).oriented(orientation)
+        guard let page = CIContext().createCGImage(upright, from: upright.extent) else { throw PassportMRZ.ReadError.unreadable }
+        let pageWidth = CGFloat(page.width), pageHeight = CGFloat(page.height)
+        let width = header.width * pageWidth / 0.91
+        let height = width * 644 / 1017
+        let x = header.minX * pageWidth - 0.045 * width
+        let y = (1 - header.maxY) * pageHeight - 0.037 * height
+        func field(_ left: CGFloat, _ top: CGFloat, _ right: CGFloat, _ bottom: CGFloat, cutoff: UInt8) throws -> String {
+            let rect = CGRect(x: x + left * width, y: y + top * height, width: (right-left) * width, height: (bottom-top) * height).integral
+            guard CGRect(x: 0, y: 0, width: pageWidth, height: pageHeight).contains(rect),
+                  let crop = page.cropping(to: rect) else { throw PassportMRZ.ReadError.unreadable }
+            // Dark print on the fine security pattern benefits from grayscale thresholding.
+            // Add a white margin around the individual line to stabilize Vision's segmentation.
+            let w = crop.width + 16, h = crop.height + 16
+            guard let context = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+                                          space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue),
+                  let data = context.data?.assumingMemoryBound(to: UInt8.self) else { throw PassportMRZ.ReadError.unreadable }
+            context.setFillColor(gray: 1, alpha: 1)
+            context.fill(CGRect(x: 0, y: 0, width: w, height: h))
+            context.draw(crop, in: CGRect(x: 8, y: 8, width: crop.width, height: crop.height))
+            for i in 0..<(w*h) { data[i] = data[i] > cutoff ? 255 : 0 }
+            guard let binary = context.makeImage() else { throw PassportMRZ.ReadError.unreadable }
+            let request = VNRecognizeTextRequest()
+            request.recognitionLevel = .fast
+            request.usesLanguageCorrection = false
+            try VNImageRequestHandler(cgImage: binary).perform([request])
+            let words = (request.results ?? []).sorted { $0.boundingBox.minX < $1.boundingBox.minX }
+            guard !words.isEmpty else { throw PassportMRZ.ReadError.unreadable }
+            return try words.map {
+                guard let text = $0.topCandidates(1).first, text.confidence >= 0.5 else { throw PassportMRZ.ReadError.unreadable }
+                return text.string
+            }.joined(separator: " ")
+        }
+        return try HelblingSpecimen.parse(watermark: field(0.025, 0.904, 0.342, 0.968, cutoff: 150),
+                                          surname: field(0.37, 0.495, 0.77, 0.56, cutoff: 105),
+                                          givenName: field(0.37, 0.623, 0.77, 0.685, cutoff: 105),
+                                          number: field(0.755, 0.12, 0.96, 0.182, cutoff: 105),
+                                          birth: field(0.37, 0.898, 0.66, 0.97, cutoff: 110),
+                                          expiry: field(0.685, 0.898, 0.94, 0.97, cutoff: 150))
     }
 }
 
