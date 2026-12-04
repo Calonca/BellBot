@@ -1095,8 +1095,9 @@
       <span class="bottom-balance" aria-hidden="true"></span>
       <span class="grow"></span>${recording ? '<button data-act="cancel" aria-label="Discard recording">Discard</button>' : ''}<span class="grow"></span>
       <span class="bottom-balance" aria-hidden="true"></span></div>`;
-    return `<div class="chat-ui ${w < 600 ? 'narrow' : ''}">${header}<div class="stage-spacer"></div>
-      <div class="stage-controls ${short ? 'short' : ''}">${top}${zone}${bottom}</div></div>`;
+    // BellBot's reply (or a notice) sits at the top, under the header, above the face; the mic stays at the bottom.
+    return `<div class="chat-ui ${w < 600 ? 'narrow' : ''}">${header}${top ? `<div class="stage-top">${top}</div>` : ''}<div class="stage-spacer"></div>
+      <div class="stage-controls ${short ? 'short' : ''}">${zone}${bottom}</div></div>`;
   }
 
   function respond(action) {

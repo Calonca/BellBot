@@ -271,6 +271,8 @@ p { margin: 0; }
 .model-progress { font: 600 11px/1 var(--sans); font-variant-numeric: tabular-nums; opacity: .72; }
 .model-progress:empty { display: none; }
 .stage-spacer { flex: 1; min-height: 8px; }
+.stage-top { display: flex; flex-direction: column; align-items: stretch; margin-top: 10px; }
+.stage-top .reply-bar { padding-bottom: 2px; }
 .stage-controls { display: flex; flex-direction: column; align-items: stretch; gap: 12px; }
 .stage-controls.short { gap: 4px; }
 .notice { display: flex; align-items: center; gap: 4px; padding-left: 14px; align-self: center; max-width: 100%; }
