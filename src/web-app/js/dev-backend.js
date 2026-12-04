@@ -698,7 +698,9 @@
      the welcome screen and the row in Operator setup can be reviewed here. */
   // The default set, named once, mirroring DefaultModels in the app.
   const DEFAULT_MODEL = { id: 'apertus-v1.5-8b-text', title: 'Apertus v1.5 8B', short: '8B', repo: 'Colby/apertus-v1.5-8b-text-Q4_K_M-GGUF', total: 5059027136 };
-  const downloads = { ready: false, done: 0, total: DEFAULT_MODEL.total, timer: null };
+  // The guest voice downloads through the same machinery on the iPad, so it gets a row of its own.
+  const VOICE_MODEL = { id: 'kokoro-guest-voice', title: 'Kokoro guest voice', short: 'Voice', repo: 'hexgrad/Kokoro-82M', total: 167772160, detail: 'Reads replies aloud on this iPad.' };
+  const downloads = { ready: false, voiceReady: false, done: 0, voiceDone: 0, total: DEFAULT_MODEL.total, timer: null };
   // One place decides the twin's default model, mirroring DefaultModels.selection in the app:
   // the 8B is the declared default, and the browser runs it only once the simulated download lands.
   // A configured Keera model stands in for it only because a browser cannot run an on-device one.
@@ -709,13 +711,17 @@
     // A browser runs Apertus on Keera and fetches nothing; the progress is only replayed on request (dev controls).
     if (!ctl.fakeDownload) return { models: [] };
     const state = downloads.ready ? 'ready' : downloads.timer ? 'downloading' : 'waiting';
+    const voiceState = downloads.voiceReady ? 'ready' : downloads.timer ? 'downloading' : 'waiting';
     return { models: [{ ...DEFAULT_MODEL, detail: 'Reads the ID at check-in on this iPad.',
-      done: downloads.ready ? downloads.total : downloads.done, state }] };
+      done: downloads.ready ? downloads.total : downloads.done, state },
+      { ...VOICE_MODEL, done: downloads.voiceReady ? VOICE_MODEL.total : downloads.voiceDone, state: voiceState }] };
   }
   function startDefaultDownload() {
     if (downloads.ready || downloads.timer) return;
     downloads.timer = setInterval(() => {
       downloads.done = Math.min(downloads.total, downloads.done + downloads.total / 40);
+      downloads.voiceDone = Math.min(VOICE_MODEL.total, downloads.voiceDone + VOICE_MODEL.total / 8);
+      if (downloads.voiceDone >= VOICE_MODEL.total) downloads.voiceReady = true;
       if (downloads.done >= downloads.total) {
         downloads.ready = true;
         clearInterval(downloads.timer);
@@ -832,6 +838,8 @@
     if (voice.state !== 'idle') setVoice('idle');
   }
   async function voiceStart() {
+    // Talk in standby asks for the same turn back: the recorder never stopped, so nothing new opens.
+    if (voice.state === 'standby' && rec) { setVoice('recording'); return; }
     voiceStop();
     if (voice.useHotelSpeech && ctl.offline) fail('This session is running in offline-only mode.');
     const current = voiceAttempt;
@@ -919,6 +927,7 @@
           // Whisper gets the audio from 300 ms before the speech began, not the silence before it.
           if (!r.spoke) r.from = Math.max(0, runFrom - 0.3 * 16000);
           r.spoke = true;
+          if (voice.state === 'standby') setVoice('recording'); // the guest took the turn back
           if (endedAt && now - endedAt < 1600) { endedAt = 0; emit('voice.resumed', {}); }
         }
       } else if (!spoke) run = 0;
@@ -943,11 +952,25 @@
       const level = Math.max(0, Math.min(1, (db + 55) / 40));
       emit('voice.level', { level: r.vad && !spoke ? Math.min(level, 0.3) : level });
       if (!r.vad) gate(level > 0.5, level < 0.2, 50, r.capture.samples());
+      // Silence is not a turn: a guest who has not said a word after 5 s (mic noise, a chair, a
+      // passing trolley) has nothing to answer yet, so the turn stands by instead of ending: the
+      // recorder stays open, the partial is cleared, and nothing is transcribed until the guest
+      // speaks. Only a minute of standby abandons the turn; a turn that did contain speech belongs
+      // to the endpoint gate above, and the 30 s cap in voiceStart.
+      const now = performance.now();
+      // A new posture starts the silence clock again: the count that stands a turn by belongs to the
+      // spell of listening, not to the recording object.
+      if (voice.state !== seenState) { seenState = voice.state; quietSince = now; }
+      if (!r.spoke && attempt === voiceAttempt && now - quietSince > 5000) {
+        if (voice.state === 'recording') { emit('voice.partial', { text: '' }); setVoice('standby'); }
+        else if (voice.state === 'standby' && now - quietSince > 60000) voiceStop();
+      }
     }, 50);
+    let quietSince = performance.now(), seenState = voice.state;
     return () => { clearInterval(timer); r.capture.stop(); ac.close().catch(() => {}); };
   }
   async function voiceFinish() {
-    if (!rec || !['recording', 'recorded'].includes(voice.state)) fail('The microphone couldn’t record. Try again or type your message.');
+    if (!rec || !['recording', 'recorded', 'standby'].includes(voice.state)) fail('The microphone couldn’t record. Try again or type your message.');
     const r = rec;
     const current = voiceAttempt;
     clearTimeout(r.timer);
@@ -1040,6 +1063,9 @@
   }
   const KOKORO_LANGS = new Set(['en', 'fr', 'it']);
   const BCP47 = { en: 'en-US', de: 'de-CH', fr: 'fr-CH', it: 'it-CH', es: 'es-ES', pt: 'pt-PT' };
+  // A machine with no voices at all (no Kokoro behind /api/tts, no system voices): the utterance fails
+  // in milliseconds and playing nothing is not an answer, so the guest is told once, in their words.
+  const NO_VOICE = 'This browser has no voice installed, so BellBot cannot read replies aloud. Its replies are on screen.';
   const renderTts = (sentence) => fetch('/api/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: sentence, lang: guestLang }) })
     .then((r) => (r.ok ? r.blob() : null)).then((b) => (b ? URL.createObjectURL(b) : null)).catch(() => null);
   // A voice that takes sentences as they arrive: each is rendered at once and played in order.
@@ -1132,12 +1158,14 @@
           u.voice = localVoice;
         }
         u.lang = BCP47[guestLang] || guestLang;
+        let spoke = false; // did any sound actually leave the speaker?
         playback = { id: current, stop: () => finish() };
-        u.onstart = () => { if (current === voiceAttempt) setVoice('speaking'); };
+        u.onstart = () => { spoke = true; if (current === voiceAttempt) setVoice('speaking'); };
         u.onend = () => finish();
-        u.onerror = () => finish();
+        // Nothing played and nothing failed: no voice is installed, so say so instead of going quiet.
+        u.onerror = () => finish(spoke ? undefined : new Error(NO_VOICE));
         speechSynthesis.speak(u);
-        setTimeout(() => { if (voice.state === 'preparingSpeech' && current === voiceAttempt) finish(); }, 4000); // headless: no voices
+        setTimeout(() => { if (!spoke && voice.state === 'preparingSpeech' && current === voiceAttempt) finish(new Error(NO_VOICE)); }, 4000); // headless: no voices
       } else finish(new Error('No system voice is installed for English.'));
     });
   }
@@ -1461,7 +1489,7 @@
       if (t.id === 'dcFakeDownload') {
         ctl.fakeDownload = t.checked;
         if (ctl.fakeDownload) startDefaultDownload();
-        else { clearInterval(downloads.timer); Object.assign(downloads, { ready: false, done: 0, timer: null }); }
+        else { clearInterval(downloads.timer); Object.assign(downloads, { ready: false, voiceReady: false, done: 0, voiceDone: 0, timer: null }); }
         emit('models.downloads', downloadsState());
       }
       if (t.id === 'dcOffline') { ctl.offline = t.checked; emit('models.state', modelsState()); emit('voice.state', voiceStatus()); }

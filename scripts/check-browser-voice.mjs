@@ -13,12 +13,15 @@
 //       node scripts/check-browser-voice.mjs --port 8791 --wav question.wav
 //   - a mono 16 kHz WAV of the guest's line. "And so my fellow Americans…" is a convenient fixture:
 //       curl -sSLo jfk.wav https://raw.githubusercontent.com/ggerganov/whisper.cpp/master/samples/jfk.wav
+//     --phase silence needs a WAV of silence instead: the fake device still plays it, so a spoke
+//     fixture would end the turn normally and the phase would rightly fail.
 //
 // Phases (--phase, default e2e)
 //   permission  the page starts in the "prompt" state and asks for nothing until Talk is pressed
 //   refusal     a refused microphone is reported, not silently replaced by typing
 //   capture     Talk records real input: the level meter follows the audio
 //   resume      the guest only drew breath: a resume event must put the page back to listening
+//   silence     a turn that never contained speech stands by after 5 s: no transcript, no error, Talk again
 //   e2e         capture, then let 400 ms of silence end the turn, and print what the app did with the words
 //
 // Exit code 0 when the chosen phase's expectations hold, 1 otherwise. --json prints the report only.
@@ -36,8 +39,8 @@ if (!wav) {
   console.error('check-browser-voice: pass --wav <mono 16 kHz wav>; see the header for a fixture.');
   process.exit(2);
 }
-if (!['permission', 'refusal', 'capture', 'resume', 'e2e'].includes(phase)) {
-  console.error('check-browser-voice: --phase must be permission, refusal, capture, resume or e2e.');
+if (!['permission', 'refusal', 'capture', 'resume', 'silence', 'e2e'].includes(phase)) {
+  console.error('check-browser-voice: --phase must be permission, refusal, capture, resume, silence or e2e.');
   process.exit(2);
 }
 
@@ -171,7 +174,12 @@ if (phase === 'permission') {
   report.peakLevel = await page.evaluate(() => Math.max(0, ...(window.__levels || [0])));
   check(report.getUserMedia > 0, 'Talk never asked for the microphone');
   check(report.states.includes('recording'), 'the app did not reach the recording state');
-  check(report.peakLevel > 0.05, 'the recorded audio never reached the level meter (peak ' + report.peakLevel.toFixed(3) + ')');
+  // A silent turn legitimately never moves the meter; every other phase records a spoken line.
+  if (phase !== 'silence') {
+    check(report.peakLevel > 0.05, 'the recorded audio never reached the level meter (peak ' + report.peakLevel.toFixed(3) + ')');
+  } else {
+    check(report.levelEvents > 0, 'the level meter never ran during the silent turn');
+  }
   if (phase === 'resume') {
     // The plane withdraws an endpoint when the guest speaks again inside the grace window. Drive the
     // page's side directly: it must go back to listening without complaining and without submitting.
@@ -182,6 +190,59 @@ if (phase === 'permission') {
     check(/Listening|Finish recording/.test(report.screen), 'a resume did not put the page back to listening');
     check(!/couldn.t be completed|No speech was recognized/i.test(report.screen), 'a resume left an error on screen');
     check(!/^\s*You\b/m.test(report.screen), 'a resume submitted a turn that the guest was still speaking');
+  } else if (phase === 'silence') {
+    // A turn that never contained speech does not end at 5 s: it stands by with the recorder still
+    // open, and nothing is transcribed (a noise-only turn read as the word "You" is what this phase
+    // forbids). The fake device still plays the fixture, so this holds only for a WAV of silence.
+    // The minute-long abandon is out of scope here: waiting it out would slow the check and say
+    // nothing this one does not.
+    report.fixture = wav;
+    const stoodBy = await waitFor(async () => (await call('voice.status')).state === 'standby', 5);
+    report.states = await page.evaluate(() => window.__states || []);
+    report.endpoints = await page.evaluate(() => (window.__endpoints || []).length);
+    report.screen = (await page.evaluate(() => document.body.innerText)).slice(0, 900);
+    check(stoodBy, 'a turn with no speech did not stand by (' + report.states.join(' → ') + ')');
+    check(!report.states.includes('recorded'), 'a turn with no speech was ended instead of standing by');
+    check(report.endpoints === 0, 'a turn with no speech emitted an endpoint (' + report.endpoints + ')');
+    check(!/^\s*You\b/m.test(report.screen), 'a turn with no speech was transcribed and shown as the guest’s line');
+    check(!/No speech|couldn.t be completed|couldn’t be completed/i.test(report.screen), 'a turn with no speech left an error notice');
+    check(/Take your time — speak whenever you are ready\./.test(report.screen), 'standby did not show its hint');
+    // Talk in standby takes the same turn back: the microphone is not opened again and the page never
+    // passes through idle, so no new turn is created.
+    report.getUserMediaBefore = await page.evaluate(() => window.__gum);
+    check(await pressTalk(), 'the Talk control was not on screen in standby');
+    const backToRecording = await waitFor(async () => (await call('voice.status')).state === 'recording', 5);
+    report.states = await page.evaluate(() => window.__states || []);
+    report.getUserMediaAfter = await page.evaluate(() => window.__gum);
+    check(backToRecording, 'Talk in standby did not go back to recording (' + report.states.join(' → ') + ')');
+    check(!report.states.slice(report.states.lastIndexOf('standby')).includes('idle'), 'Talk in standby ended the turn instead of continuing it');
+    check(report.getUserMediaAfter === report.getUserMediaBefore, 'Talk in standby opened a new recording (the microphone was asked again)');
+    // A typed line out of standby ends it: the microphone is closed behind the submit, and the
+    // recording let go that way never ends a turn of its own (no endpoint from it).
+    const backToStandby = await waitFor(async () => (await call('voice.status')).state === 'standby', 10);
+    check(backToStandby, 'the resumed turn did not stand by again');
+    await page.evaluate(() => {
+      const b = document.createElement('button');       // the app's own compose action; it has no button of its own
+      b.dataset.act = 'compose';
+      document.getElementById('app').appendChild(b);
+      b.click();
+      b.remove();
+    });
+    await page.waitForTimeout(300);
+    await page.evaluate(() => {
+      const t = document.getElementById('guestDraft');
+      t.value = 'Is breakfast included?';
+      t.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const sent = await page.evaluate(() => { const b = document.getElementById('guestSend'); if (!b) return false; b.click(); return true; });
+    await page.waitForTimeout(800);
+    const afterTyped = await call('voice.status');
+    report.states = await page.evaluate(() => window.__states || []);
+    report.endpoints = await page.evaluate(() => (window.__endpoints || []).length);
+    check(sent, 'the composer could not be sent in standby');
+    check(afterTyped.state !== 'standby', 'a typed submit left the voice in standby');
+    check(!report.states.includes('recorded'), 'the abandoned standby microphone ended a turn');
+    check(report.endpoints === 0, 'a typed submit from standby fired an endpoint (' + report.endpoints + ')');
   } else if (phase === 'e2e') {
     // The turn ends by itself, 400 ms after the guest's last word, so the audio must not be cut by a
     // second press: that would start a new recording of silence. Only finish explicitly if silence
@@ -215,10 +276,12 @@ if (args.json) console.log(JSON.stringify(report, null, 1));
 else {
   console.log('check-browser-voice: ' + report.result + ' · ' + phase + ' · ' + origin + ' · ' + executablePath);
   console.log('  microphone before Talk: ' + report.permissionBefore + ' · getUserMedia on Talk: ' + report.getUserMedia);
-  if (phase === 'capture' || phase === 'e2e') {
+  if (phase === 'capture' || phase === 'silence' || phase === 'e2e') {
     console.log('  states: ' + report.states.join(' → ') + ' · level events: ' + report.levelEvents +
       ' · peak: ' + report.peakLevel.toFixed(2) + ' · endpoints: ' + report.endpoints + ' · resumes: ' + report.resumes);
   }
+  // Said plainly: the fake microphone still plays this file, so a fixture with speech cannot be silent.
+  if (phase === 'silence') console.log('  fixture: ' + report.fixture + ' (the turn only stands by if it carries no speech)');
   if (report.typedNote) console.log('  no transcriber: ' + report.typedNote.replace(/\s+/g, ' ').trim());
   // The top of the screen is where a listening agent reads the guest's line and BellBot's reply.
   if (report.screen) console.log('  screen:\n    ' + report.screen.split('\n').filter(Boolean).slice(0, 10).join('\n    '));

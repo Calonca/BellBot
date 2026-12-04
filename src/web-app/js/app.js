@@ -618,12 +618,10 @@
   function syncDownloads() {
     const line = downloadLine();
     for (const slot of document.querySelectorAll('[data-download-line]')) slot.innerHTML = line;
-    // The default set's first row is the one Operator setup shows; the page names no model id.
-    const row = (S.downloads.models || [])[0] || null;
-    for (const slot of document.querySelectorAll('[data-download-row]')) {
-      slot.innerHTML = row ? downloadRow(row) : '';
-      slot.style.display = row ? '' : 'none';
-    }
+    // Every row of the default set, not just the first: the guest voice downloads through the same
+    // machinery, so its row is shown in the same style with the same states.
+    const rows = (S.downloads.models || []).map((row) => `<div class="row" data-download-row>${downloadRow(row)}</div>`).join('');
+    for (const slot of document.querySelectorAll('[data-download-rows]')) slot.innerHTML = rows;
     const percent = modelProgressText();
     for (const badge of document.querySelectorAll('[data-model-progress]')) badge.textContent = percent;
   }
@@ -1065,10 +1063,11 @@
   }
   function voiceStatus() {
     const c = S.chat;
-    return { recording: 'Listening', recorded: 'Recording ready', transcribing: 'Transcribing', preparingSpeech: 'Preparing voice', speaking: 'Speaking' }[c.voice.state]
+    return { recording: 'Listening', standby: 'Standing by', recorded: 'Recording ready', transcribing: 'Transcribing', preparingSpeech: 'Preparing voice', speaking: 'Speaking' }[c.voice.state]
       || (c.working ? 'Thinking' : 'Ready to help');
   }
-  const canSubmit = () => !S.chat.working && S.chat.voice.state === 'idle' && !S.chat.audio;
+  // Standby counts as free: the guest may type and send while the microphone waits for them.
+  const canSubmit = () => !S.chat.working && ['idle', 'standby'].includes(S.chat.voice.state) && !S.chat.audio;
   const isPlayback = () => ['preparingSpeech', 'speaking'].includes(S.chat.voice.state);
 
   function selectedModel() {
@@ -1127,8 +1126,10 @@
     const suggestions = showSuggestions ? `<div class="suggestions">${suggestion('Directions to Basel SBB', 'tram-front', 'guestStation', 'navigate', 'Basel SBB')}<span class="spacer"></span>${suggestion('Find a nearby café', 'coffee', 'guestCafe', 'nearby', 'café')}</div>` : '';
 
     const st = c.voice.state;
-    const symbol = st === 'idle' && !c.working ? 'mic' : st === 'recorded' ? 'audio-waveform' : 'square';
-    const vtitle = { idle: c.working ? 'Cancel response' : 'Talk to BellBot', preparingSpeech: 'Stop playback', speaking: 'Stop playback', recording: 'Finish recording', recorded: 'Transcribe recording', transcribing: 'Cancel transcription' }[st];
+    // Standby is a waiting posture, not a second idle: the microphone is open and the guest may take
+    // their time, so the button still invites speech instead of offering to stop a recording.
+    const symbol = (st === 'idle' || st === 'standby') && !c.working ? 'mic' : st === 'recorded' ? 'audio-waveform' : 'square';
+    const vtitle = { idle: c.working ? 'Cancel response' : 'Talk to BellBot', standby: 'Talk to BellBot', preparingSpeech: 'Stop playback', speaking: 'Stop playback', recording: 'Finish recording', recorded: 'Transcribe recording', transcribing: 'Cancel transcription' }[st];
     const round = portrait && !compact;
     const voiceBtn = round
       ? `<button class="voice-btn round" data-act="voice" id="guestVoice" ${c.audio && st === 'idle' ? 'disabled' : ''}><span class="disc">${icon(symbol, symbol === 'square' ? 'fill' : '')}</span><span class="headline">${vtitle}</span></button>`
@@ -1138,7 +1139,12 @@
     const capturing = st === 'recording' || st === 'recorded' || st === 'transcribing';
     const caption = capturing ? c.partial : (guestTurn?.spoken ? guestTurn.text : '');
     const live = caption ? `<div class="live-caption" aria-live="polite">${esc(caption)}</div>` : '';
-    const voice = `<div class="voice">${live}${voiceBtn}${stateLine}</div>`;
+    // Nothing is transcribed while the turn stands by, so the guest is told the microphone is still
+    // theirs rather than being asked to say it again (the iPad draws the same line).
+    const hint = st === 'standby'
+      ? `<div class="voice-hint caption" id="guestStandby" style="color:var(--muted);text-align:center">Take your time — speak whenever you are ready.</div>`
+      : '';
+    const voice = `<div class="voice">${live}${voiceBtn}${stateLine}${hint}</div>`;
     let zone;
     if (round) zone = `<div class="voice-zone portrait">${showSuggestions ? `<div style="width:100%;padding-bottom:18px">${suggestions}</div>` : ''}${voice}</div>`;
     else if (!compact && !short) zone = `<div class="voice-zone">${suggestions}${voice}</div>`;
@@ -1182,6 +1188,14 @@
     chatActiveAt = Date.now();
     const c = S.chat;
     if (!canSubmit()) return;
+    // A turn sent out of standby ends it: the microphone must not stay open behind a typed line, and
+    // the stop takes the nudge that would follow with it. A guest who speaks instead goes back to
+    // recording first, which canSubmit then refuses, so their words still get a spoken turn.
+    if (c.voice.state === 'standby') {
+      c.voice.state = 'idle';
+      c.partial = '';
+      call('voice.stop').catch(() => {});
+    }
     c.notice = '';
     c.showingEditor = false;
     c.working = true;
@@ -1807,7 +1821,7 @@
     const c = S.chat;
     const m = selectedModel();
     const sendLabel = c.working ? 'Cancel' : (m && m.cloud ? 'Send to Keera' : 'Send');
-    const disabled = !c.working && (!c.draft.trim() || c.voice.state !== 'idle');
+    const disabled = !c.working && (!c.draft.trim() || !['idle', 'standby'].includes(c.voice.state));
     return `<div class="overlay" style="align-items:flex-end"><div class="sheet paper" role="dialog" aria-label="${c.voiceDraft ? 'Review transcript' : 'Type a message'}" style="margin-bottom:24px">
       <div class="sheet-head"><button class="btn btn-plain left" data-act="closeEditor">Close</button><span class="sheet-title">${c.voiceDraft ? 'Review transcript' : 'Type a message'}</span><span></span></div>
       <div class="sheet-body" style="display:flex;flex-direction:column;gap:16px;align-items:flex-start;padding-top:12px">
@@ -1946,7 +1960,7 @@
       + rowEl(`<span class="footnote">${esc(s.issuerStatus || (st.issuerInstalled ? 'Hotel public key installed. Replacing it invalidates existing stays.' : "Import the public.bellbotkey file from the hotel's issuer."))}</span>`));
     const eightB = group('Offline Apertus 8B',
       rowEl(`${icon(st.eightBInstalled ? 'circle-check' : 'hard-drive')}<span>${st.eightBInstalled ? 'Installed on this iPad' : st.eightBNote ? esc(st.eightBNote) : 'Not installed · 5.06 GB'}</span>`)
-      + '<div class="row" data-download-row></div>'
+      + '<div data-download-rows></div>'
       + (s.importing ? rowEl(`<div style="flex:1;display:flex;flex-direction:column;gap:6px"><span>Importing and verifying · ${s.importProgress || 0}%</span><div class="bar"><i style="width:${s.importProgress || 0}%"></i></div></div>`) + rowEl('<button class="btn-plain" data-act="cancelImport">Cancel import</button>')
         : rowEl(`<button class="btn-plain" data-act="importEightB" ${busy ? 'disabled' : ''}>${st.eightBInstalled ? 'Replace GGUF from Files' : 'Import GGUF from Files'}</button>`))
       + (s.importError ? rowEl(`<span>${esc(s.importError)}</span>`) : ''),
@@ -2169,7 +2183,7 @@
     } else if (t.id === 'guestDraft') {
       S.chat.draft = t.value;
       const b = document.getElementById('guestSend');
-      if (b && !S.chat.working) b.disabled = !S.chat.draft.trim() || S.chat.voice.state !== 'idle';
+      if (b && !S.chat.working) b.disabled = !S.chat.draft.trim() || !['idle', 'standby'].includes(S.chat.voice.state);
     } else if (t.id === 'dashMessage') {
       S.dash.message = t.value;
       const b = document.getElementById('dashAsk');
