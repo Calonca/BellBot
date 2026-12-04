@@ -282,6 +282,20 @@ p { margin: 0; }
   display: flex; flex-direction: column; align-items: center; gap: 3px;
 }
 .reply-bar .reply-text { font: 400 17px/22px var(--sans); text-align: center; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+/* Room key status: the reception encoder writing a card (the hotel's lock system issues it). */
+.key-status {
+  align-self: center; max-width: 100%; display: flex; align-items: center; gap: 10px; padding: 6px 6px 6px 8px; min-height: 44px;
+  font: 500 15px/20px var(--sans);
+}
+.key-status.printing { padding-right: 14px; }
+.key-status .key-card { width: 34px; height: 22px; border-radius: 5px; display: grid; place-items: center; flex: none;
+  background: linear-gradient(135deg, #0fb5a8, #0b5f7a); color: #fff; }
+.key-status .key-card svg { width: 14px; height: 14px; }
+.key-status .key-bar { width: 56px; height: 4px; border-radius: 2px; background: rgba(255, 255, 255, .18); overflow: hidden; flex: none; }
+.key-status .key-bar i { display: block; height: 100%; width: 100%; background: var(--mint); transform-origin: left; animation: key-write 4.4s linear both; }
+.key-status button { width: 44px; height: 44px; display: grid; place-items: center; }
+@keyframes key-write { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+@media (prefers-reduced-motion: reduce) { .key-status .key-bar i { animation: none; } }
 .reply-actions { display: flex; gap: 18px; color: var(--mint); font: 600 15px/20px var(--sans); }
 .reply-actions button { min-height: 44px; min-width: 44px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
 .voice-zone { position: relative; display: flex; align-items: center; justify-content: center; min-height: 96px; }

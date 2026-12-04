@@ -156,6 +156,7 @@ AttemptRecord = {
 | `stay.snapshot` | – | `Snapshot` | `ReservationStore.snapshot` |
 | `stay.propose` | `{ kind: "checkout", date }` \| `{ kind: "car", pickup, destination }` \| `{ kind: "cancelCar" }` | `{ id, title, detail }` | `proposeCheckout` / `proposeCar` / `proposeCarCancellation`; keep the proposal by `id`. Reject with `ReservationError` text. `date` is noon UTC of the chosen Zurich day. |
 | `stay.confirm` | `{ id }` | `Snapshot` | `ReservationStore.confirm(proposal)` |
+| `keys.issue` | `{ reference, room, reason: "checkIn" \| "lost" \| "notWorking" }` | `{ keyId, room, issuedAt, invalidated }` | Asks the hotel's lock system for a new key card for the open stay, written by the reception encoder. Only for a stay opened by a face match (check-in, verification or recognition), never the sample chat. Voids the stay's previous key (`invalidated`: its id or `null`). At most 3 per stay per hour, then rejects with a text sending the guest to the front desk. `room` is a hint: the backend answers with the stay's room. Dev: simulated (in memory). Native: TODO (the page then still shows the chat line and the encoder). |
 | `models.list` | – | `Models` | `BellBotModel`, `BellBotCatalog.shared`, default `BellBotModel.localDefault` |
 | `models.select` | `{ id }` | – | Remembered for the session |
 | `models.refresh` | – | `Models` | `BellBotCatalog.shared.refresh()` |
@@ -182,7 +183,7 @@ AttemptRecord = {
 | `operator.saveSpeech` | `{ address, token }` | `{ message }` | Device-owner auth, `HotelSpeechService.save()` |
 | `operator.setWebUI` | `{ on }` | – | Writes the `BellBotWebUI` user default; `false` returns to the native SwiftUI root |
 | `lobby.document` | – | string | Reads the bundled robot-sim HTML for the same-origin lobby frame. |
-| `lobby.call` | `{ fn, args: [] }` | – | Native only: runs `window.bellbot[fn](...args)` in the robot-sim frame when the page cannot reach it directly (`fn` from a fixed allow-list: focusTablet, leaveTablet, pause, resume, face, say, listen, goTo) |
+| `lobby.call` | `{ fn, args: [] }` | – | Native only: runs `window.bellbot[fn](...args)` in the robot-sim frame when the page cannot reach it directly (`fn` from a fixed allow-list: focusTablet, leaveTablet, pause, resume, face, say, listen, goTo; TODO: add printKey, collectKey) |
 
 ## Events
 
@@ -227,7 +228,11 @@ On iPad, `lobby.document` supplies its HTML when the guest first selects Third p
 - Views: "Robot screen" (`?view=2d`, what the guest sees) and "Third person view" (`?view=3d`, the lobby seen by an observer,
   with the live screen mapped onto BellBot's screen). The iPad starts on "Robot screen" and returns there for live face capture.
 - Scene functions used by the page: `focusTablet`, `leaveTablet`, `pause`, `resume`, `face`, `listen`, `goTo`,
-  `observe`, `dolly`, `escort`, `followRobot`.
+  `observe`, `dolly`, `escort`, `followRobot`, `printKey`, `collectKey`.
+  - `printKey({ room })`: the key-card encoder on the reception desk writes a card (LED blinks, a blank card goes in,
+    writing glow and progress, the card comes out into the tray). In Third person view the camera frames the desk meanwhile,
+    then returns. Emits `keyPrinting` `{ room }`, then `keyPrinted` `{ room }`; resolves `true` when done.
+    `collectKey()` hides the card in the tray.
   - `escort(place)`: BellBot walks the waypoint graph to `place`, the guest figure follows a step behind.
   - `followRobot(on)`: the guest figure follows BellBot or stops.
   - Same-origin frame methods: `screenCorners()`, `onFrame(fn)`, `pose()`.
@@ -236,6 +241,11 @@ On iPad, `lobby.document` supplies its HTML when the guest first selects Third p
   - `pose` `{ x, z, yaw, gx, gz, place, moving }`: about 10 times a second while BellBot moves, then once when it stops.
     `x, z` in metres on the floor; `yaw` in radians (heading `sin(yaw), cos(yaw)`); `gx, gz` the guest.
   - `departed` `{ place, path }` (path: `[[x, z], …]` actually driven, around the guest), `arrived` `{ place }`.
+- Room keys: after a check-in by face, BellBot says the key is ready at reception and calls `printKey` with the stay's room.
+  In the chat, "I lost my key" / "my card doesn't work" (and basic DE/FR/IT) is caught on the page before `concierge.route`:
+  a face-authenticated session calls `keys.issue` with `lost` / `notWorking`, then `printKey`; otherwise the reply offers a
+  quick face check (the returning-guest check-in for that booking) and prints after it passes. The chat shows a small
+  "Hotel lock system · writing a key" status. BellBot holds no key itself.
 - Places: `breakfast`, `gym`, `lifts`, `reception`, `lounge`, `entrance`, `hall`, `room214`, `corridor`, `dock`
   (robot-sim `NODES` / `ALIASES`; the page's copy is `js/floorplan.js`).
 - Flow: a `concierge.route` action `navigate` / `map` / `nearby` (or a "where is / take me to" text) naming an indoor place

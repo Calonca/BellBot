@@ -461,6 +461,111 @@ function makeCard(kind) {
 }
 const cards = { key: makeCard('key'), id: makeCard('id') };
 
+/* key-card encoder on the reception desk: the hotel's lock system writes a new key card; BellBot only asks for it */
+const encoder = (() => {
+  const g = new THREE.Group(); g.position.set(1.55, 1.1, -3.42); scene.add(g);
+  const body = rbox(.22, .12, .17, .025, .008, M.dark); body.position.set(0, .06, 0); g.add(body);
+  const lid = rbox(.2, .012, .15, .02, .004, M.steel); lid.position.set(0, .124, -.002); g.add(lid);
+  const slotMat = new THREE.MeshBasicMaterial({ color: 0x020203 });
+  box(.11, .008, .02, slotMat, 0, .131, -.03, g);                       // top slot: blank cards go in
+  box(.11, .008, .004, slotMat, 0, .035, .086, g);                      // front slot: the written card comes out
+  const tray = rbox(.13, .012, .1, .01, .003, M.brass); tray.position.set(0, .006, .14); g.add(tray);
+  box(.13, .02, .006, M.brass, 0, .016, .19, g).castShadow = true;
+  const led = new THREE.Mesh(new THREE.CircleGeometry(.008, 16), new THREE.MeshBasicMaterial({ color: 0x40ffa0, transparent: true, toneMapped: false }));
+  led.position.set(.085, .095, .0862); g.add(led);
+  const ledGlow = glowSprite(0x40ffa0, .06); ledGlow.position.set(.085, .095, .095); g.add(ledGlow);
+  // a small progress bar beside the LED, lit while the card is written
+  const barBg = new THREE.Mesh(new THREE.PlaneGeometry(.1, .008), new THREE.MeshBasicMaterial({ color: 0x0a2030, toneMapped: false }));
+  barBg.position.set(-.02, .095, .0862); g.add(barBg);
+  const bar = new THREE.Mesh(new THREE.PlaneGeometry(.1, .008), new THREE.MeshBasicMaterial({ color: 0x40d8ff, toneMapped: false }));
+  bar.position.set(-.02, .095, .0865); bar.scale.x = .001; g.add(bar);
+  const writeGlow = glowSprite(0x40d8ff, .35); writeGlow.position.set(0, .14, 0); writeGlow.material.opacity = 0; g.add(writeGlow);
+  const tag = label('KEY CARDS', .09, .016, { bg: '#14171c', fg: '#c9a050', size: .6 }); tag.position.set(-.02, .065, .0862); g.add(tag);
+  // the card: blank while it goes in, the room's key face when it comes out
+  const canvas = document.createElement('canvas'); canvas.width = 344; canvas.height = 216;
+  const tex = new THREE.CanvasTexture(canvas); tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = 4;
+  function drawCard(room) {
+    const c = canvas.getContext('2d'), w = canvas.width, h = canvas.height;
+    c.clearRect(0, 0, w, h); c.save(); c.beginPath(); if (c.roundRect) c.roundRect(0, 0, w, h, 18); else c.rect(0, 0, w, h); c.clip();
+    if (room === null) { c.fillStyle = '#f2efe8'; c.fillRect(0, 0, w, h); c.fillStyle = '#d8d2c6'; c.fillRect(0, h - 46, w, 14); }
+    else {
+      const gr = c.createLinearGradient(0, 0, w, h); gr.addColorStop(0, '#0fb5a8'); gr.addColorStop(1, '#0b5f7a');
+      c.fillStyle = gr; c.fillRect(0, 0, w, h);
+      c.fillStyle = 'rgba(255,255,255,.95)'; c.font = `700 34px ${FONT}`; c.fillText(room ? 'Room ' + room : 'Room key', 24, 56);
+      c.font = `600 20px ${FONT}`; c.fillStyle = '#f0d9a8'; c.fillText('MAISON DU RHIN', 24, 190);
+      c.strokeStyle = 'rgba(255,255,255,.9)'; c.lineWidth = 8;
+      c.beginPath(); c.arc(250, 110, 22, 0, Math.PI * 2); c.stroke();
+      c.beginPath(); c.moveTo(272, 110); c.lineTo(322, 110); c.moveTo(310, 110); c.lineTo(310, 128); c.stroke();
+    }
+    c.restore(); tex.needsUpdate = true;
+  }
+  const faceMat = new THREE.MeshStandardMaterial({ map: tex, roughness: .35, transparent: true });
+  const card = new THREE.Mesh(new THREE.BoxGeometry(.086, .054, .0015), [M.white, M.white, M.white, M.white, faceMat, M.white]);
+  card.castShadow = true; card.visible = false; g.add(card);
+  drawCard(null);
+  return { card, led, ledGlow, bar, writeGlow, drawCard, job: null, resting: false };
+})();
+const ENCODER_FOCUS = new V3(1.55, 1.15, -3.3);
+function printKey(opts) {
+  const room = opts && opts.room != null ? String(opts.room).replace(/[^\w -]/g, '').slice(0, 8) : '';
+  if (encoder.job) { finishEncoderShot(encoder.job); if (!encoder.job.done) encoder.job.resolve(false); }
+  encoder.drawCard(null);
+  encoder.resting = false;
+  let resolve; const done = new Promise((r) => { resolve = r; });
+  encoder.job = { room, t0: performance.now(), ms: REDUCED ? 600 : 4200, written: false, resolve, shot: null, done: false };
+  // Third person: frame the desk while the card is written, then go back to the previous shot.
+  if (!fly && !tabletView) {
+    encoder.job.shot = { want: { ...cam.want }, hold: cam.hold };
+    cam.hold = ENCODER_FOCUS.clone(); cam.userUntil = 0;
+    shot(.35, .38, 1.5);
+  }
+  emit('keyPrinting', { room });
+  return done;
+}
+function finishEncoderShot(job) {
+  if (!job.shot) return;
+  if (cam.hold && cam.hold.equals(ENCODER_FOCUS)) { cam.hold = job.shot.hold; cam.want = job.shot.want; }
+  job.shot = null;
+}
+function collectKey() { encoder.resting = false; encoder.card.visible = false; }
+function updateEncoder(t) {
+  const e = encoder, j = e.job, card = e.card;
+  const ease = (k) => 1 - Math.pow(1 - clamp(k, 0, 1), 3);
+  let ledColor = 0x40ffa0, ledOn = 1, glow = 0, bar = 0;
+  if (j) {
+    const k = (performance.now() - j.t0) / j.ms;   // 0..1 over the print; the camera stays a little longer
+    card.visible = true;
+    if (k < .35) {                                   // LED blinks; the blank card appears and slides into the top slot
+      ledColor = 0xffb030; ledOn = Math.sin(t * 22) > 0 ? 1 : .15;
+      card.rotation.set(0, 0, 0);
+      card.scale.setScalar(Math.max(.001, Math.min(1, k / .12)));
+      card.position.set(0, .21 - ease((k - .15) / .2) * .2, -.03);
+    } else if (k < .72) {                            // writing: blue pulse and progress
+      card.visible = false;
+      ledColor = 0x40d8ff; ledOn = .6 + .4 * Math.sin(t * 9);
+      glow = .35 + .25 * Math.sin(t * 9); bar = (k - .35) / .37;
+    } else {                                         // the written card pops out of the front slot into the tray
+      if (!j.written) { j.written = true; e.drawCard(j.room); }
+      const q = ease((k - .72) / .2);
+      bar = 1;
+      card.scale.setScalar(1);
+      card.position.set(0, .035 + Math.sin(q * Math.PI) * .03 - q * .016, .05 + q * .09);
+      card.rotation.set(-Math.PI / 2 + .12 * (1 - q), 0, 0);
+      if (k >= 1 && !j.done) {
+        j.done = true; e.resting = true;
+        emit('keyPrinted', { room: j.room });
+        j.resolve(true);
+      }
+      if (k >= 1.6) { finishEncoderShot(j); e.job = null; }
+    }
+  } else if (!e.resting) card.visible = false;
+  e.led.material.color.setHex(ledColor); e.ledGlow.material.color.setHex(ledColor);
+  e.led.material.opacity = ledOn; e.ledGlow.material.opacity = .9 * ledOn;
+  e.writeGlow.material.opacity = glow;
+  const b = Math.max(.001, bar);
+  e.bar.scale.x = b; e.bar.position.x = -.02 - .05 * (1 - b);
+}
+
 /* ------------------------------------------------------------------ guest: a simple figure */
 const guest = new THREE.Group(); scene.add(guest);
 {
@@ -1383,6 +1488,7 @@ function frame() {
   beam.material.opacity = beamLevel * (.1 + .05 * Math.sin(t * 9));
   beam.visible = beamLevel > .01;
   props.scanGlow.material.opacity = S.card === 'id' && face.mode === 'scan' ? .5 + .4 * Math.sin(t * 9) : .15;
+  updateEncoder(t);
 
   // cards float between the robot and the guest
   for (const name of ['key', 'id']) {
@@ -1490,6 +1596,11 @@ window.bellbot = {
   onFrame: (fn) => { frameHook = typeof fn === 'function' ? fn : null; },
   /** Dolly the camera like the mouse wheel; `deltaY` as in a wheel event. */
   dolly: (deltaY) => { if (tabletView) return; cam.dist = cam.want.dist = clamp(cam.dist * Math.exp(deltaY * .001), 1.4, 12); cam.userUntil = simTime + 6; },
+  /** The reception desk's key-card encoder writes a key for `room` (LED, blank card in, writing, card out into the tray).
+      In the lobby view the camera frames the desk meanwhile. Emits `keyPrinting`, then `keyPrinted`; resolves true when done. */
+  printKey: (opts) => printKey(opts),
+  /** The guest took the card from the tray: hide it. */
+  collectKey: () => collectKey(),
   state: () => ({ place: R.place, moving: R.path.length > 0, x: R.pos.x, z: R.pos.z, face: face.mode, listening: S.listening, drawCalls: renderer.info.render.calls }),
 };
 rafId = requestAnimationFrame(frame);

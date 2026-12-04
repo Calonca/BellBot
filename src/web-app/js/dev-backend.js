@@ -95,8 +95,8 @@
 
   /* ------------------------------------------------------------ fixtures (HotelCore) */
   const DIRECTORY = [ // src/robot-sim/GuestDirectory.json, as AppGuestDirectory loads it
-    { reference: 'ML-2048', guestName: 'Alex Morgan', documentEnding: '2048', room: 'River View King', nights: 3, nightlyRateCHF: 260 },
-    { reference: 'ML-3176', guestName: 'Noa Keller', documentEnding: '7316', room: 'Garden Twin', nights: 2, nightlyRateCHF: 210 },
+    { reference: 'ML-2048', guestName: 'Alex Morgan', documentEnding: '2048', room: 'River View King', roomNumber: '214', nights: 3, nightlyRateCHF: 260 },
+    { reference: 'ML-3176', guestName: 'Noa Keller', documentEnding: '7316', room: 'Garden Twin', roomNumber: '212', nights: 2, nightlyRateCHF: 210 },
   ];
   const HOTEL = 'Maison du Rhin';
   // Demo guests the operator added in this browser under their real names: js/demo-guests.js keeps them (localStorage).
@@ -640,6 +640,7 @@
   let visitEpoch = 0;
   async function openSession(ref, sampleChat = false) {
     if (ledger) return;
+    sessionFaceVerified = !sampleChat; // every other caller opens after a face match (check-in, verify, recognition)
     const r = lookup(ref);
     if (!ledgers.has(ref)) ledgers.set(ref, freshLedger(r));
     ledger = ledgers.get(ref);
@@ -661,6 +662,7 @@
     voiceStop();
     voice.useHotelSpeech = false;
     proposals.clear();
+    sessionFaceVerified = !sampleChat; // the selfie demo's simulated face match
     emit('session.opened', { snapshot: snapshot(), guest: binding(r), localOnly, sampleChat });
   }
 
@@ -1182,6 +1184,33 @@
     return api;
   })();
 
+  /* ------------------------------------------------------------ room keys (simulated hotel lock system)
+     The hotel's lock system issues key cards; BellBot only asks it to, for the open stay after a face match.
+     A new key voids the stay's previous one. At most KEY_LIMIT keys per stay per hour. */
+  const KEY_LIMIT = 3, KEY_WINDOW = 60 * 60 * 1000;
+  const issuedKeys = new Map(); // by booking reference: [{ keyId, room, reason, issuedAt, valid }]
+  let sessionFaceVerified = false;
+  const roomNumberOf = (r) => (r && (r.roomNumber || (String(r.room || '').match(/\b\d{2,4}\b/) || [])[0])) || '214';
+  function issueKey({ reference, reason }) {
+    const ref = String(reference || '').trim().toUpperCase();
+    if (!ledger || ledger.stay.confirmationCode !== ref) fail('Open your stay first.');
+    if (!sessionFaceVerified) fail('I need a quick face check before I can ask for a new key.');
+    if (!['checkIn', 'lost', 'notWorking'].includes(reason)) fail('Choose why you need a new key.');
+    const r = lookup(ref);
+    const room = roomNumberOf(r || { room: ledger.stay.roomName });
+    const list = issuedKeys.get(ref) || [];
+    const now = Date.now();
+    if (list.filter((k) => now - k.issuedAt < KEY_WINDOW).length >= KEY_LIMIT) {
+      fail('I’ve already printed three keys for this stay in the last hour. Please see the front desk for another one.');
+    }
+    const previous = list.find((k) => k.valid) || null;
+    for (const k of list) k.valid = false;
+    const key = { keyId: 'K-' + Math.random().toString(36).slice(2, 8).toUpperCase(), room, reason, issuedAt: now, valid: true };
+    list.unshift(key);
+    issuedKeys.set(ref, list);
+    return { keyId: key.keyId, room, issuedAt: new Date(now).toISOString(), invalidated: previous ? previous.keyId : null };
+  }
+
   function clearVisit() {
     const closing = stayIsDurable() ? durableCall('session.end', {
       reference: ledger.stay.confirmationCode,
@@ -1192,7 +1221,7 @@
     recognizer.as = null;
     if (pendingChooser) pendingChooser(null);
     if (gate.busy || gate.resetting) stop('Scan ended.');
-    cancelConcierge(); voiceStop(); ledger = null; localOnly = false; proposals.clear(); sessionModel = null; choseModel = false;
+    cancelConcierge(); voiceStop(); ledger = null; localOnly = false; sessionFaceVerified = false; proposals.clear(); sessionModel = null; choseModel = false;
     voice.useHotelSpeech = false;
     emit('dev.sheet', null);
     startArrival();
@@ -1443,6 +1472,7 @@
       refreshPanel();
     },
     'stay.snapshot': () => staySnapshot(),
+    'keys.issue': (args) => issueKey(args),
     'stay.propose': (args) => proposeStay(args),
     'stay.confirm': (args) => confirmStay(args),
     'models.list': async () => { await ready; return modelsState(); },

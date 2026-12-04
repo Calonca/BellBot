@@ -320,6 +320,7 @@
     }
     if (msg.type === 'openCheckIn' && !S.tabletOpen) openTablet();
     if (msg.type === 'pose') indoorPose(msg);
+    if (msg.type === 'keyPrinted') keyReady();
     if (msg.type === 'arrived') indoorArrived(msg.place);
     // the path BellBot actually drives (around the guest), for the floor map
     if (msg.type === 'departed' && Array.isArray(msg.path) && S.chat && S.chat.indoor && S.chat.indoor.state === 'walking' && msg.place === S.chat.indoor.place) {
@@ -956,7 +957,7 @@
   }
 
   function buttonTitle(a) {
-    return { checkin: 'Check in', indoor: 'Show the way', map: 'Open map', nearby: 'See nearby places', navigate: 'View directions', ride: 'Review ride', stay: 'View stay' }[a.kind] || 'Reply';
+    return { checkin: 'Check in', keyFaceCheck: 'Quick face check', indoor: 'Show the way', map: 'Open map', nearby: 'See nearby places', navigate: 'View directions', ride: 'Review ride', stay: 'View stay' }[a.kind] || 'Reply';
   }
 
   function chatUI(w, h) {
@@ -982,6 +983,7 @@
           <button data-act="dismissReply" aria-label="Dismiss reply">${icon('x')}</button>
         </div></div>`;
     }
+    top = keyStatus() + top;
     const suggestion = (title, ic, id, kind, value) => `<button class="suggestion capsule" data-act="suggest" data-text="${esc(title)}" data-kind="${kind}" data-value="${esc(value)}" id="${id}">
       <span class="lead">${icon(ic)}</span>${esc(title)}${icon('arrow-up-right', 'trail')}</button>`;
     const suggestions = showSuggestions ? `<div class="suggestions">${suggestion('Directions to Basel SBB', 'tram-front', 'guestStation', 'navigate', 'Basel SBB')}<span class="spacer"></span>${suggestion('Find a nearby café', 'coffee', 'guestCafe', 'nearby', 'café')}</div>` : '';
@@ -1043,6 +1045,11 @@
     c.lines.push({ ...line(true, text), spoken });
     const token = ++c.token;
     render();
+    const lost = lostKeyIntent(text);
+    if (lost) {
+      c.working = false;
+      return lostKey(lost, readAloud);
+    }
     try {
       // Apertus writes a free answer (streamed) while it also picks an action; open questions get the answer.
       // The iPad's router supplies its final reply. The browser backend also streams a separate answer.
@@ -1086,6 +1093,91 @@
     c.draft = '';
     c.voiceDraft = false;
     submit(text, speak, true);
+  }
+
+  /* ------------------------------------------------------------ room keys: the reception desk's encoder
+     The hotel's lock system issues the card (`keys.issue`); BellBot asks for it only for a stay opened by a face
+     match in this visit, then the lobby scene plays the encoder (`printKey`). A new key voids the previous one. */
+  const KEY_PRINT_MS = 4400;
+  let pendingFaceAuth = null; // 'checkIn' | 'verify' while a face scan or selfie check runs; read when the stay opens
+  let keyAfterFaceCheck = null; // { reference, reason, until }: a lost key waits for the face check it asked for
+  const LOST_KEY = [
+    // (no \b next to accented letters: JavaScript's \b only knows ASCII word characters)
+    /\b(lost|lose|losing|misplaced|can'?t find|cannot find|couldn'?t find|forgot|left)\b.*\b(room ?key|key ?card|room ?card|key)s?\b/,
+    /\blocked (myself )?out\b/,
+    /\b(new|another|replacement|spare|second) (room ?key|key ?card|room ?card|key)\b/,
+    /\b(verloren|verlegt|finde|vergessen)\b.*(schl(ü|ue)ssel|zimmerkarte)|(schl(ü|ue)ssel|zimmerkarte).*\b(verloren|verlegt|finde|vergessen)\b/,
+    /\b(perdu|égaré|egare|oublié|oublie|trouve (plus|pas))\b.*\b(cl[ée]|clef|carte)|\b(cl[ée]|clef|carte)\b.*\b(perdu|perdue|égaré|egare)/,
+    /\b(perso|persa|smarrit[oa]|dimenticat[oa]|trovo)\b.*\b(chiave|chiavi|tessera)\b|\b(chiave|tessera)\b.*\b(perso|persa|smarrit[oa])\b/,
+  ];
+  const BROKEN_KEY = [
+    /\b(key|card|key ?card)\b.*\b(doesn'?t|does not|won'?t|isn'?t|not|stopped) (work|working|open|opening)/,
+    /(karte|schl(ü|ue)ssel).*(funktioniert|geht|öffnet|oeffnet) (nicht|nichts)\b/,
+    /\b(cl[ée]|clef|carte).*\b(marche|fonctionne|ouvre) (pas|plus)\b/,
+    /\b(chiave|tessera)\b.*\bnon (funziona|apre)\b/,
+  ];
+  function lostKeyIntent(text) {
+    const t = String(text || '').toLowerCase().replace(/[’‘`]/g, "'");
+    if (BROKEN_KEY.some((r) => r.test(t))) return 'notWorking';
+    if (LOST_KEY.some((r) => r.test(t))) return 'lost';
+    return null;
+  }
+  // The stay's room number: the backend's, else the one in the room name, else the lobby scene's guest room.
+  function stayRoom(session) {
+    const st = session?.snapshot?.stay || {};
+    return String(st.roomNumber || (String(st.roomName || '').match(/\b\d{2,4}\b/) || [])[0] || '214');
+  }
+  function keyStatus() {
+    const k = S.chat && S.chat.key;
+    if (!k) return '';
+    const printing = k.state === 'printing';
+    const text = printing ? `Hotel lock system · writing a key for room ${k.room}` : `Key for room ${k.room} · ready at reception`;
+    return `<div class="key-status capsule ${printing ? 'printing' : 'ready'}" id="keyStatus" role="status">
+      <span class="key-card" aria-hidden="true">${icon('key-round')}</span><span class="key-text">${esc(text)}</span>
+      ${printing ? `<span class="key-bar" aria-hidden="true"><i style="animation-delay:-${Math.min(KEY_PRINT_MS, Date.now() - k.at)}ms"></i></span>` : `<button data-act="dismissKey" aria-label="Dismiss key status">${icon('x')}</button>`}</div>`;
+  }
+  function keyReady() {
+    const k = S.chat && S.chat.key;
+    if (!k || k.state !== 'printing') return;
+    k.state = 'ready';
+    render();
+  }
+  async function printRoomKey(reason, readAloud = true) {
+    const c = S.chat, session = S.session;
+    if (!c || !session?.guest) return;
+    let room = stayRoom(session);
+    try {
+      const r = await call('keys.issue', { reference: session.guest.bookingReference, room, reason });
+      if (r && r.room) room = String(r.room);
+    } catch (e) {
+      const msg = errorText(e);
+      if (!/^Unknown method/.test(msg)) { // the native side has no keys.issue yet: the demo still shows the card
+        if (S.session !== session) return;
+        c.lines.push(line(false, msg));
+        render();
+        if (readAloud) play(msg);
+        return;
+      }
+    }
+    if (S.session !== session || S.chat !== c) return;
+    const text = reason === 'checkIn'
+      ? `Your room key is ready at reception: I’ve just printed it for room ${room}.`
+      : `No problem, I’m printing a new key for room ${room} at reception. Your old key no longer works.`;
+    c.lines.push(line(false, text));
+    const k = c.key = { room, state: 'printing', at: Date.now() };
+    sceneCall('printKey', { room });
+    setTimeout(() => { if (S.chat === c && c.key === k) keyReady(); }, KEY_PRINT_MS);
+    render();
+    if (readAloud) play(text);
+  }
+  function lostKey(reason, readAloud) {
+    const c = S.chat, session = S.session;
+    if (session?.faceAuth) return printRoomKey(reason, readAloud && c.readVoiceReplies);
+    const text = 'I can print a new key at reception, but first I need a quick face check to make sure it’s you.';
+    const ref = session?.guest?.bookingReference;
+    c.lines.push(line(false, text, ref ? { kind: 'keyFaceCheck', value: ref, reason } : null));
+    render();
+    if (readAloud && c.readVoiceReplies) play(text);
   }
 
   /* ------------------------------------------------------------ indoor wayfinding: floor plan + escort */
@@ -1192,6 +1284,10 @@
     const c = S.chat;
     if (a.kind === 'indoor') return offerIndoor(a.value, false, true);
     if (a.kind === 'checkin') return startCheckIn(a.value);
+    if (a.kind === 'keyFaceCheck') {
+      keyAfterFaceCheck = { reference: a.value, reason: a.reason || 'lost', until: Date.now() + 10 * 60 * 1000 };
+      return startCheckIn(a.value);
+    }
     if (a.kind === 'ride') openSheet({ kind: 'carEditor', place: a.value || '' });
     else if (a.kind === 'stay') openSheet({ kind: 'stay' });
     else if (['map', 'nearby', 'navigate'].includes(a.kind)) { c.map = { action: a, selection: null, walking: false }; render(); }
@@ -1745,13 +1841,23 @@
     S.recognize.invite = '';
     const greeting = S.recognize.greeting;
     S.recognize.greeting = null;
+    // Face-authenticated: opened by face recognition (it leaves a greeting) or after a face scan in this visit.
+    const faceKind = payload.sampleChat ? null : greeting ? 'recognized' : pendingFaceAuth;
+    payload.faceAuth = faceKind;
+    pendingFaceAuth = null;
+    const keyWait = keyAfterFaceCheck;
+    keyAfterFaceCheck = null;
+    const keyReason = !faceKind ? null
+      : keyWait && keyWait.until > Date.now() && keyWait.reference === payload.guest?.bookingReference ? keyWait.reason
+        : faceKind === 'checkIn' ? 'checkIn' : null;
     if (greeting) S.chat.lines.push(line(false, greeting.text, greeting.action));
     const [models, voice] = await Promise.all([call('models.list').catch(() => null), call('voice.status').catch(() => null)]);
     if (S.session !== payload) return;
     S.models = models;
     Object.assign(S.chat.voice, voice);
     render();
-    if (greeting) play(greeting.text);
+    if (keyReason) printRoomKey(keyReason);
+    else if (greeting) play(greeting.text);
   }
   function clearGuestUI() {
     visitVersion++;
@@ -1770,6 +1876,7 @@
     S.recognize.quietUntil = Date.now() + 20000; // the guest who just left is still standing there
     Object.assign(S.recognize, { invite: '', invitedAt: 0, greeting: null, greeted: {} });
     S.reference = ''; S.note = ''; S.enterReference = false; S.showingOptions = false; S.arrivalPending = null;
+    pendingFaceAuth = null;
     window.CheckInVoice.stop();
   }
   function endSession(close = S.session?.sampleChat) {
@@ -1793,6 +1900,7 @@
   });
   N.on('gate.state', (g) => {
     S.gate = g;
+    if (g && g.busy) pendingFaceAuth = g.enrolled ? 'verify' : 'checkIn';
     renderViewBar();
     if (S.screen === 'home' && g && g.busy) S.screen = 'gate'; // a scan started (e.g. from the native UI)
     if (S.screen === 'gate') render();
@@ -1907,7 +2015,7 @@
         if (input) input.blur();
         return runArrival('arrival.lookup', { reference: name === 'sampleBooking' ? 'ML-2048' : S.reference.trim() });
       }
-      case 'startSelfie': return runArrival('arrival.startSelfie');
+      case 'startSelfie': pendingFaceAuth = 'checkIn'; return runArrival('arrival.startSelfie');
       case 'scanID': return runArrival('arrival.scanID', { spokenGuidance: window.CheckInVoice.enabled });
       case 'chooseID': return runArrival('arrival.chooseSignedID');
       case 'stagedID': return runArrival('arrival.presentStagedID');
@@ -2000,6 +2108,7 @@
       }
       case 'endSession': S.menu = null; return endSession();
       case 'dismissNotice': c.notice = ''; return render();
+      case 'dismissKey': c.key = null; sceneCall('collectKey'); return render();
       case 'dismissReply': c.dismissedReply = c.lines[c.lines.length - 1].id; return render();
       case 'readReply': return play(c.lines[c.lines.length - 1].text);
       case 'openReplyAction': return openAction(c.lines[c.lines.length - 1].action);
