@@ -1,0 +1,84 @@
+#!/bin/bash
+# Build from this Mac's prepared checkout using its Xcode signing credentials.
+set -euo pipefail
+# The enclosing state directory is private. Use normal iOS bundle file modes.
+umask 022
+
+fail() { echo "$*" >&2; exit 1; }
+if [[ $# != 1 || -z ${1:-} ]]; then
+  echo "Usage: scripts/build-shared-ipad.sh DERIVED_DATA_DIRECTORY" >&2
+  exit 2
+fi
+mkdir -p -- "$1"
+derived=$(cd -- "$1" && pwd -P)
+cd "$(dirname "$0")/.."
+
+if [[ -z ${DEVELOPER_DIR:-} && -d /Applications/Xcode.app/Contents/Developer ]]; then
+  export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+fi
+xcrun --sdk iphoneos --show-sdk-path >/dev/null || fail "Complete the iOS platform setup in Xcode."
+
+[[ -s Models/ApertusMini.gguf ]] || fail "Prepare the language model with scripts/prepare-model.sh."
+[[ -s Vendor/llama.xcframework/Info.plist ]] || fail "Prepare the runtime with scripts/prepare-runtime.sh."
+[[ -s Models/ggml-tiny.en-q5_1.bin && -s Vendor/whisper.xcframework/Info.plist ]] ||
+  fail "Prepare speech support with scripts/prepare-speech.sh."
+
+team=${DEVELOPMENT_TEAM:-}
+if [[ -z "$team" ]]; then
+  team=$(security find-certificate -c 'Apple Development' -p |
+    openssl x509 -noout -subject -nameopt sep_multiline |
+    awk -F= '/^[[:space:]]*OU=/{print $2; exit}') || team=""
+fi
+[[ "$team" =~ ^[A-Z0-9]{10}$ ]] || fail "Configure an Apple Development signing identity or set DEVELOPMENT_TEAM."
+bundle_id=${CONCIERGE_BUNDLE_ID:-ch.maisonlimmat.concierge.demo.$(printf '%s' "$team" | tr '[:upper:]' '[:lower:]')}
+app="$derived/Build/Products/Release-iphoneos/Concierge.app"
+
+# Xcode's resource copier writes a second full copy of the 935 MiB model.
+# Stage it in the bundle before signing, sharing APFS blocks with the prepared model.
+mkdir -p "$app"
+if ! cmp -s Models/ApertusMini.gguf "$app/ApertusMini.gguf"; then
+  /bin/cp -c Models/ApertusMini.gguf "$app/ApertusMini.gguf"
+  # The model is staged outside Xcode's dependency graph. Invalidate an older seal.
+  rm -f "$app/_CodeSignature/CodeResources"
+fi
+
+xcrun xcodebuild -quiet -project Concierge.xcodeproj -scheme Concierge -configuration Release \
+  -destination 'generic/platform=iOS' -derivedDataPath "$derived" -allowProvisioningUpdates \
+  DEVELOPMENT_TEAM="$team" PRODUCT_BUNDLE_IDENTIFIER="$bundle_id" \
+  EXCLUDED_SOURCE_FILE_NAMES=ApertusMini.gguf COMPILER_INDEX_STORE_ENABLE=NO build
+
+for resource in Concierge ApertusMini.gguf ggml-tiny.en-q5_1.bin \
+  Frameworks/llama.framework/llama Frameworks/whisper.framework/whisper embedded.mobileprovision; do
+  [[ -s "$app/$resource" ]] || fail "The built app is missing $resource."
+done
+codesign --verify --deep --strict "$app"
+
+python3 - "$app" "$team" "$bundle_id" <<'PY'
+import datetime
+import fnmatch
+import pathlib
+import plistlib
+import subprocess
+import sys
+
+app = pathlib.Path(sys.argv[1])
+team, bundle = sys.argv[2:]
+def read_output(command):
+    return plistlib.loads(subprocess.check_output(command))
+
+profile = read_output(["security", "cms", "-D", "-i", str(app / "embedded.mobileprovision")])
+with (app / "Info.plist").open("rb") as stream:
+    actual_bundle = plistlib.load(stream)["CFBundleIdentifier"]
+if actual_bundle != bundle or team not in profile.get("TeamIdentifier", []):
+    sys.exit("Unexpected bundle identifier or provisioning team.")
+if profile["ExpirationDate"] <= datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None):
+    sys.exit("The embedded provisioning profile has expired.")
+if not profile.get("ProvisionedDevices"):
+    sys.exit("The embedded provisioning profile does not cover any registered devices.")
+prefixes = profile.get("ApplicationIdentifierPrefix", [])
+allowed = profile.get("Entitlements", {}).get("application-identifier", "")
+identifiers = [f"{prefix}.{bundle}" for prefix in prefixes]
+if not any(fnmatch.fnmatchcase(identifier, allowed) for identifier in identifiers):
+    sys.exit("The provisioning profile does not cover the built app identifier.")
+PY
+echo "Verified signed iPad app at $app"
