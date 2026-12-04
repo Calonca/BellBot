@@ -40,8 +40,8 @@ private struct GuestSessionView: View {
     @State private var store: ReservationStore?
     @State private var error: String?
     @State private var gateMode = GuestGateMode.enrolledGuest
+    @State private var demoDirectory: URL?
     #if BELLBOT_TEST_GUEST
-    @State private var testDirectory: URL?
     @State private var journey: GuestJourneyEvidence?
     #endif
 
@@ -88,8 +88,8 @@ private struct GuestSessionView: View {
                     .accessibilityIdentifier("sampleChatGuest")
             }
         }
+        .environment(\.localGuestServicesOnly, gateMode != .enrolledGuest || sampleDirectory != nil)
         #if BELLBOT_TEST_GUEST
-        .environment(\.localGuestServicesOnly, gateMode == .testGuest || sampleDirectory != nil)
         .safeAreaInset(edge: .top, spacing: 0) {
             if gateMode == .testGuest {
                 HStack {
@@ -106,8 +106,6 @@ private struct GuestSessionView: View {
                 .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
             }
         }
-        #else
-        .environment(\.localGuestServicesOnly, sampleDirectory != nil)
         #endif
         .onDisappear { endSession() }
         .onAppear { if !opensSampleChat, let bootstrapError { error = bootstrapError } }
@@ -148,26 +146,28 @@ private struct GuestSessionView: View {
         store = nil
         #if BELLBOT_TEST_GUEST
         journey = nil
-        gateMode = .enrolledGuest
-        if let testDirectory {
-            try? FileManager.default.removeItem(at: testDirectory)
-            self.testDirectory = nil
-        }
         #endif
+        gateMode = .enrolledGuest
+        if let demoDirectory {
+            try? FileManager.default.removeItem(at: demoDirectory)
+            self.demoDirectory = nil
+        }
     }
 
     private var gate: some View {
         let mode = gateMode
-        return DepthGateView(engine: engine, mode: mode) { guest in
+        return DepthGateView(engine: engine, mode: mode, onStartSelfie: { gateMode = .selfieDemo },
+                             onCancelSelfie: endSession) { guest in
             guard mode == gateMode, !showingSetup, scenePhase == .active,
                   UIApplication.shared.applicationState == .active else { return }
             do {
-                let directory = try reservationDirectory(for: mode)
-                guard let booking = try AppGuestDirectory.load().lookup(reference: guest.bookingReference),
-                      booking.binding == guest else {
+                let booking = mode == .selfieDemo ? SelfieDemoStay.reservation
+                    : try AppGuestDirectory.load().lookup(reference: guest.bookingReference)
+                guard let booking, booking.binding == guest else {
                     error = "The checked-in guest does not match this reservation."
                     return
                 }
+                let directory = try reservationDirectory(for: mode)
                 // Preserve the original demo guest's saved ledger across upgrades.
                 let filename = guest == .sample ? "basel-stay.json" : booking.reference + ".json"
                 store = try ReservationStore(fileURL: directory.appendingPathComponent(filename), reservation: booking)
@@ -186,14 +186,12 @@ private struct GuestSessionView: View {
     }
 
     private func reservationDirectory(for mode: GuestGateMode) throws -> URL {
-        #if BELLBOT_TEST_GUEST
-        if mode == .testGuest {
-            let directory = testDirectory ?? FileManager.default.temporaryDirectory
-                .appendingPathComponent("BellBot-test-" + UUID().uuidString, isDirectory: true)
-            testDirectory = directory
+        if mode != .enrolledGuest {
+            let directory = demoDirectory ?? FileManager.default.temporaryDirectory
+                .appendingPathComponent("BellBot-demo-" + UUID().uuidString, isDirectory: true)
+            demoDirectory = directory
             return directory
         }
-        #endif
         let support = try FileManager.default.url(for: .applicationSupportDirectory,
             in: .userDomainMask, appropriateFor: nil, create: true)
         var directory = support.appendingPathComponent("LocalGuestDemo", isDirectory: true)

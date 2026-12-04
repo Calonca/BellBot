@@ -1,6 +1,6 @@
 root ::= "verdict: " verdict "\nissues: " issues "\nquestion: " question
 verdict ::= "consistent" | "needsReview" | "inconsistent"
 issues ::= "none" | reason (", " reason){0,3}
-reason ::= "mrzCheckDigit" | "nameMismatch" | "dobMismatch" | "expired" | "docNumberMismatch" | "bookingMismatch" | "sexMismatch" | "nationalityMismatch" | "mrzVizMismatch"
+reason ::= "mrzCheckDigit" | "nameMismatch" | "dobMismatch" | "expired" | "docNumberMismatch" | "bookingMismatch" | "sexMismatch" | "nationalityMismatch" | "mrzVizMismatch" | "portraitMismatch"
 question ::= question-char*
 question-char ::= [^\n]

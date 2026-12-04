@@ -7,9 +7,10 @@ private let arrivalPaper = Color(red: 0.98, green: 0.97, blue: 0.94)
 
 struct PassportCheckInView: View {
     let engine: ApertusEngine
-    let onConfirm: (DemoGuestBinding, VerifiedHotelID?) -> Void
+    let onConfirm: (DemoGuestBinding, VerifiedHotelID?, Data?) -> Void
     let onReturn: (DemoGuestBinding) throws -> Bool
     var testFixturesAllowed = false
+    var onStartSelfie: () -> Void = {}
 
     private struct Capture: Identifiable {
         let id = UUID()
@@ -21,6 +22,7 @@ struct PassportCheckInView: View {
     @State private var reservation: GuestReservation?
     @State private var capture: Capture?
     @State private var signedID: VerifiedHotelID?
+    @State private var scannedDocument: (passport: DemoPassport, portrait: Data)?
     @State private var importingID = false
     @State private var importingBooking: DemoGuestBinding?
     @State private var note = ""
@@ -57,31 +59,51 @@ struct PassportCheckInView: View {
         .tint(arrivalPine)
         .fileImporter(isPresented: $importingID, allowedContentTypes: [.data], onCompletion: importID)
         .sheet(item: $capture) { attempt in
-            PassportDocumentScanner(onRead: { result in
-                guard capture?.id == attempt.id else { return }
-                capture = nil
-                guard phase == .active else { return }
-                readScannedPassport(DemoPassport(mrz: result), attempt: attempt.id)
-            }, onCancel: {
-                guard capture?.id == attempt.id else { return }
-                capture = nil
-            }, onFailure: { message in
-                guard capture?.id == attempt.id else { return }
-                capture = nil
+            if !testFixturesAllowed {
+                FrontDocumentCamera(onRead: { record, portrait in
+                    guard capture?.id == attempt.id, phase == .active else { return }
+                    capture = nil
+                    readScannedPassport(DemoPassport(mrz: record), attempt: attempt.id, portrait: portrait)
+                }, onCancel: {
+                    if capture?.id == attempt.id { capture = nil }
+                }, onFailure: { message, qualityFailure in
+                    guard capture?.id == attempt.id, phase == .active else { return }
+                    capture = nil
+                    guard qualityFailure, let stay = reservation else { announce(message); return }
+                    do {
+                        let result = try SignedStayStore.record(for: stay.binding, attempt: attempt.id, outcome: .quality(message))
+                        if result.blocked, try onReturn(stay.binding) { return }
+                        announce(result.guestText)
+                    } catch { announce("The scan result could not be saved. Please visit reception.") }
+                })
+                .interactiveDismissDisabled()
+            } else {
+                PassportDocumentScanner(onRead: { result in
+                    guard capture?.id == attempt.id else { return }
+                    capture = nil
+                    guard phase == .active else { return }
+                    readScannedPassport(DemoPassport(mrz: result), attempt: attempt.id)
+                }, onCancel: {
+                    guard capture?.id == attempt.id else { return }
+                    capture = nil
+                }, onFailure: { message in
+                    guard capture?.id == attempt.id else { return }
+                    capture = nil
+                    #if BELLBOT_TEST_GUEST
+                    recordCameraAttempt(attempt.id, bookingMatch: nil, failureReason: CameraFailureReason(message))
+                    #endif
+                    announce(message)
+                })
                 #if BELLBOT_TEST_GUEST
-                recordCameraAttempt(attempt.id, bookingMatch: nil, failureReason: CameraFailureReason(message))
+                .diagnosticCapture(enabled: attempt.saveDiagnosticPage) { saved in
+                    guard capture?.id == attempt.id else { return }
+                    diagnosticCaptureNotice = saved
+                        ? "The fictional card image was saved locally on this iPad for the operator."
+                        : "The iPad could not save the diagnostic image."
+                }
                 #endif
-                announce(message)
-            })
-            #if BELLBOT_TEST_GUEST
-            .diagnosticCapture(enabled: attempt.saveDiagnosticPage) { saved in
-                guard capture?.id == attempt.id else { return }
-                diagnosticCaptureNotice = saved
-                    ? "The fictional card image was saved locally on this iPad for the operator."
-                    : "The iPad could not save the diagnostic image."
+                .interactiveDismissDisabled()
             }
-            #endif
-            .interactiveDismissDisabled()
         }
         .alert("Front desk assistance", isPresented: $showingHelp) {
             Button("Return to check-in", role: .cancel) { }
@@ -142,7 +164,12 @@ struct PassportCheckInView: View {
                 }
             } else {
                 title("Welcome to Basel.")
-                Text("Enter your booking reference or continue with the sample booking.")
+                if !testFixturesAllowed {
+                    Text("Take a selfie to create your specimen ID on this iPad.")
+                    primary("Take a selfie", icon: "camera", id: "startSelfieID", action: onStartSelfie)
+                    Divider()
+                }
+                Text("For an existing booking, enter your reference or scan your ID to find your stay.")
                 VStack(alignment: .leading, spacing: 7) {
                     Text("Booking reference").font(.headline)
                     TextField("e.g. ML-2048", text: $reference)
@@ -155,13 +182,20 @@ struct PassportCheckInView: View {
                 }
                 primary("Find my booking", icon: "arrow.right", id: "bookingLookup") { lookup(reference) }
                     .disabled(reference.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Button("Scan ID to find my booking") {
+                    typing = false
+                    rescan()
+                    capture = Capture()
+                }
+                .frame(minHeight: 44)
+                .accessibilityIdentifier("scanToFindBooking")
                 Button("Skip typing and use \(DemoGuestBinding.sample.bookingReference)") {
                     lookup(DemoGuestBinding.sample.bookingReference)
                 }
                 .frame(minHeight: 44)
                 .accessibilityIdentifier("skipBookingNumber")
                 #if BELLBOT_TEST_GUEST
-                diagnosticCamera
+                if testFixturesAllowed { diagnosticCamera }
                 #endif
             }
             #if BELLBOT_TEST_GUEST
@@ -189,14 +223,21 @@ struct PassportCheckInView: View {
                 primary("Choose signed demo ID", icon: "person.text.rectangle", id: "signedIDImport") { chooseID(stay) }
                 stagedID(stay)
             }
-            Text("Frame the whole Helbling specimen ID or demo passport, including the SPECIMEN marking. Capture one page, then tap Save.")
+            Text(testFixturesAllowed ? "Frame the whole specimen, capture one page and tap Save." : "Hold the specimen up to the front camera. Capture the front, then the back. For a passport, show the photo page and the facing page.")
             primary("Open camera", icon: "viewfinder", id: "passportScan") {
                 rescan()
-                capture = Capture()
+                let next = Capture()
+                do {
+                    if !testFixturesAllowed {
+                        if try onReturn(stay.binding) { return }
+                        try SignedStayStore.beginAttempt(for: stay.binding, attempt: next.id)
+                    }
+                    capture = next
+                } catch { announce("The iPad could not open this stay. Please visit reception.") }
             }
             #if BELLBOT_TEST_GUEST
-            diagnosticCamera
             if testFixturesAllowed {
+                diagnosticCamera
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Device test fixtures").font(.caption.weight(.semibold))
                     Picker("Specimen", selection: $matchingSpecimen) {
@@ -251,11 +292,11 @@ struct PassportCheckInView: View {
         }
         Text(modelSummary(assessment)).font(.callout)
             .accessibilityValue(assessment.verdict.rawValue).accessibilityIdentifier("passportModelVerdict")
-        if binding != nil && (testFixturesAllowed || signedID?.binding == stay.binding) {
+        if binding != nil && (testFixturesAllowed || (signedID?.passport == passport && signedID?.binding == stay.binding)) {
             primary("Confirm and continue", icon: "checkmark", id: "passportConfirm") {
                 guard phase == .active, UIApplication.shared.applicationState == .active,
                       let confirmed = session.confirm(passport) else { return }
-                onConfirm(confirmed, signedID)
+                onConfirm(confirmed, signedID, scannedDocument?.portrait)
             }
         } else if binding != nil {
             Text("Add your hotel-signed portrait to continue to face verification.")
@@ -334,11 +375,11 @@ struct PassportCheckInView: View {
         } catch { announce("Your booking or enrollment could not be opened. Please ask reception for help.") }
     }
 
-    private func readScannedPassport(_ passport: DemoPassport, attempt: UUID) {
+    private func readScannedPassport(_ passport: DemoPassport, attempt: UUID, portrait: Data? = nil) {
         do {
             let stay = try reservation ?? AppGuestDirectory.load().uniqueReservation(matching: passport)
             #if BELLBOT_TEST_GUEST
-            recordCameraAttempt(attempt, bookingMatch: stay?.matches(passport) ?? false)
+            if testFixturesAllowed { recordCameraAttempt(attempt, bookingMatch: stay?.matches(passport) ?? false) }
             journey?.scanned(attempt, matching: stay.flatMap { $0.matches(passport) ? $0.binding : nil })
             #endif
             guard let stay else {
@@ -346,8 +387,18 @@ struct PassportCheckInView: View {
                 return
             }
             if reservation == nil {
-                if !testFixturesAllowed, try onReturn(stay.binding) { return }
+                if !testFixturesAllowed {
+                    if try onReturn(stay.binding) { return }
+                    try SignedStayStore.beginAttempt(for: stay.binding, attempt: attempt)
+                }
                 reservation = stay
+            }
+            if let portrait {
+                scannedDocument = (passport, portrait)
+                let staged = DemoIDImport.staged("bellbot-demo-guest.bellbotid")
+                if let credential = try? verifiedID(at: staged, for: stay), credential.passport == passport {
+                    signedID = credential
+                }
             }
             session.read(passport, reservation: stay, engine: engine)
         } catch {
@@ -375,10 +426,11 @@ struct PassportCheckInView: View {
         guard case let .success(url) = selection, let stay = reservation, stay.binding == importingBooking else { return }
         signedID = nil
         do {
-            let key = try SignedStayStore.issuer()
-            let verified = try SignedHotelID.verify(DemoIDImport.read(url, maximumBytes: SignedHotelID.maximumFileBytes),
-                                                    issuerPublicKey: key, directory: AppGuestDirectory.load())
-            guard verified.binding == stay.binding else { throw SignedArrivalError.invalidCredential }
+            let verified = try verifiedID(at: url, for: stay)
+            guard scannedDocument == nil || scannedDocument?.passport == verified.passport else {
+                announce("The scanned document details differ from the signed ID. Please visit reception.")
+                return
+            }
             signedID = verified
             note = ""
             if case let .assessed(passport, _) = session.state, passport == verified.passport { return }
@@ -393,6 +445,13 @@ struct PassportCheckInView: View {
             session.read(verified.passport, reservation: stay, engine: engine)
         } catch let error as SignedStayStore.Failure { announce(error.localizedDescription) }
         catch { announce("This ID could not be verified for this booking. Choose a current hotel-signed ID or ask reception.") }
+    }
+
+    private func verifiedID(at url: URL, for stay: GuestReservation) throws -> VerifiedHotelID {
+        let verified = try SignedHotelID.verify(DemoIDImport.read(url, maximumBytes: SignedHotelID.maximumFileBytes),
+                                                issuerPublicKey: SignedStayStore.issuer(), directory: AppGuestDirectory.load())
+        guard verified.binding == stay.binding else { throw SignedArrivalError.invalidCredential }
+        return verified
     }
 
     private func announce(_ message: String) {
@@ -497,6 +556,7 @@ struct PassportCheckInView: View {
         #endif
         capture = nil
         signedID = nil
+        scannedDocument = nil
         importingID = false
         importingBooking = nil
         diagnostics = false

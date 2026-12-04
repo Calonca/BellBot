@@ -1,0 +1,2 @@
+# Local paths for the twin (may point at a private .env). Never commit.
+twin.local.json

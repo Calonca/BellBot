@@ -1,0 +1,8 @@
+{
+  "LLM_ENV_FILE": "~/path/to/.env with LLM_API_KEY (or set LLM_API_KEY in the environment)",
+  "KOKORO_PYTHON": "~/path/to/venv-with-kokoro-onnx/bin/python",
+  "KOKORO_MODEL": "~/path/to/kokoro-v1.0.int8.onnx",
+  "KOKORO_VOICES": "~/path/to/voices-v1.0.bin",
+  "WHISPER_SERVER": "~/path/to/whisper.cpp/build/bin/whisper-server",
+  "WHISPER_MODEL": "~/path/to/ggml-large-v3-turbo-q5_0.bin"
+}

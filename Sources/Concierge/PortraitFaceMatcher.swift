@@ -11,21 +11,36 @@ import Vision
 final class PortraitFaceMatcher {
     struct Result {
         let cosineSimilarity: Double
-        // Demo operating point. Calibrate on representative document/camera pairs before deployment.
+        // Operating points for the bundled demo embedder and its synthetic fixtures.
         static let threshold = 0.65
+        static let rejectThreshold = 0.30
         var isMatch: Bool { cosineSimilarity >= Self.threshold }
+        var isMismatch: Bool { cosineSimilarity <= Self.rejectThreshold }
     }
 
     enum Failure: LocalizedError {
         case modelUnavailable, unreadablePortrait, faceCount, missingLandmarks, invalidEmbedding
+        case smallFace, pose, lowLight, glare, blur
 
         var errorDescription: String? {
             switch self {
             case .modelUnavailable: return "The on-device face model is unavailable."
             case .unreadablePortrait: return "The passport portrait could not be decoded."
             case .faceCount: return "Both the passport portrait and camera frame must show exactly one face."
-            case .missingLandmarks: return "The eyes, nose and mouth must be clearly visible."
+            case .missingLandmarks: return "Keep your eyes, nose and mouth visible. Move glasses that cause reflections."
             case .invalidEmbedding: return "The face comparison could not be completed."
+            case .smallFace: return "Move closer so the face fills more of the frame."
+            case .pose: return "Face the camera straight on and hold the document flat."
+            case .lowLight: return "Move into better light and light the face evenly."
+            case .glare: return "Angle the ID away from glare and use even lighting."
+            case .blur: return "Hold still and keep the face and ID photo in focus."
+            }
+        }
+
+        var isQualityFailure: Bool {
+            switch self {
+            case .modelUnavailable, .invalidEmbedding: return false
+            default: return true
             }
         }
     }
@@ -44,7 +59,8 @@ final class PortraitFaceMatcher {
     }
 
     func compare(portraitData: Data, livePixelBuffer: CVPixelBuffer,
-                 orientation: CGImagePropertyOrientation, expectedRawFaceCenter: CGPoint? = nil) throws -> Result {
+                 orientation: CGImagePropertyOrientation, expectedRawFaceCenter: CGPoint? = nil,
+                 documentPortrait: Data? = nil) throws -> Result {
         let raw = CIImage(cvPixelBuffer: livePixelBuffer)
         let frame = raw.oriented(orientation)
         let center = try expectedRawFaceCenter.map { point -> CGPoint in
@@ -56,7 +72,8 @@ final class PortraitFaceMatcher {
             return CGPoint(x: (oriented.x - frame.extent.minX) / frame.extent.width,
                            y: (oriented.y - frame.extent.minY) / frame.extent.height)
         }
-        return try compare(portraitData: portraitData, frame: frame, expectedFaceCenter: center)
+        return try compare(portraitData: portraitData, frame: frame, expectedFaceCenter: center,
+                           documentPortrait: documentPortrait)
     }
 
     /// Accepts an upright, unmirrored CGImage. The AR capture entry point accepts EXIF orientation.
@@ -64,7 +81,7 @@ final class PortraitFaceMatcher {
         try compare(portraitData: portraitData, frame: CIImage(cgImage: liveImage))
     }
 
-    private func compare(portraitData: Data, frame: CIImage, expectedFaceCenter: CGPoint? = nil) throws -> Result {
+    private func portraitEmbedding(_ portraitData: Data) throws -> [Double] {
         // ImageIO applies the signed portrait's own EXIF rotation and bounds its decoded size.
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -76,9 +93,19 @@ final class PortraitFaceMatcher {
               let portrait = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
             throw Failure.unreadablePortrait
         }
-        let reference = try embedding(from: CIImage(cgImage: portrait))
+        return try embedding(from: CIImage(cgImage: portrait))
+    }
+
+    private func compare(portraitData: Data, frame: CIImage, expectedFaceCenter: CGPoint? = nil,
+                         documentPortrait: Data? = nil) throws -> Result {
+        let reference = try portraitEmbedding(portraitData)
+        let scanned = try documentPortrait.map(portraitEmbedding)
         let presenter = try embedding(from: frame, expectedFaceCenter: expectedFaceCenter)
-        let cosine = zip(reference, presenter).reduce(0.0) { $0 + $1.0 * $1.1 }
+        // Finish all quality checks before a comparison can return a negative.
+        func similarity(_ other: [Double]) -> Double {
+            zip(other, presenter).reduce(0.0) { $0 + $1.0 * $1.1 }
+        }
+        let cosine = min(similarity(reference), scanned.map(similarity) ?? 1)
         guard cosine.isFinite else { throw Failure.invalidEmbedding }
         return Result(cosineSimilarity: min(1, max(-1, cosine)))
     }
@@ -92,6 +119,7 @@ final class PortraitFaceMatcher {
         try VNImageRequestHandler(cgImage: visibleImage, orientation: .up).perform([request])
         guard let faces = request.results, faces.count == 1 else { throw Failure.faceCount }
         if let center = expectedFaceCenter, !faces[0].boundingBox.contains(center) { throw Failure.faceCount }
+        try checkQuality(upright, face: faces[0])
         let points = try Self.landmarks(of: faces[0], in: upright.extent.size)
         let aligned = upright.transformed(by: try Self.alignment(from: points))
 
@@ -117,6 +145,36 @@ final class PortraitFaceMatcher {
         let norm = sqrt(values.reduce(0.0) { $0 + $1 * $1 })
         guard norm.isFinite, norm > 0 else { throw Failure.invalidEmbedding }
         return values.map { $0 / norm }
+    }
+
+    private func checkQuality(_ image: CIImage, face: VNFaceObservation) throws {
+        let rect = VNImageRectForNormalizedRect(face.boundingBox, Int(image.extent.width), Int(image.extent.height))
+        guard min(rect.width, rect.height) >= 64 else { throw Failure.smallFace }
+        let angles = [face.yaw, face.pitch, face.roll].compactMap { $0?.doubleValue }
+        guard angles.allSatisfy({ abs($0) <= .pi / 6 }) else { throw Failure.pose }
+        let side = 64
+        let sample = image.cropped(to: rect)
+            .transformed(by: .init(translationX: -rect.minX, y: -rect.minY))
+            .transformed(by: .init(scaleX: CGFloat(side) / rect.width, y: CGFloat(side) / rect.height))
+        var pixels = [UInt8](repeating: 0, count: side * side)
+        pixels.withUnsafeMutableBytes { bytes in
+            context.render(sample, toBitmap: bytes.baseAddress!, rowBytes: side,
+                           bounds: CGRect(x: 0, y: 0, width: side, height: side), format: .L8,
+                           colorSpace: CGColorSpaceCreateDeviceGray())
+        }
+        let mean = Double(pixels.reduce(0) { $0 + Int($1) }) / Double(pixels.count)
+        guard mean >= 35 else { throw Failure.lowLight }
+        guard mean <= 235 else { throw Failure.glare }
+        var edgeEnergy = 0
+        for y in 1..<(side - 1) {
+            for x in 1..<(side - 1) {
+                let i = y * side + x
+                let laplacian = 4 * Int(pixels[i]) - Int(pixels[i-1]) - Int(pixels[i+1])
+                    - Int(pixels[i-side]) - Int(pixels[i+side])
+                edgeEnergy += laplacian * laplacian
+            }
+        }
+        guard edgeEnergy > 12 * (side - 2) * (side - 2) else { throw Failure.blur }
     }
 
     private static func landmarks(of face: VNFaceObservation, in size: CGSize) throws -> [CGPoint] {
