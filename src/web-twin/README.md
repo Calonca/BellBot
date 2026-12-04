@@ -23,18 +23,19 @@ Then open <http://localhost:8790/> (`--port` to change it).
 
 - The Keera key: `LLM_API_KEY` in the environment, or in the git-ignored `.env` at the repo root,
   or in the `.env` named by `LLM_ENV_FILE`. It stays in the server process: never sent to the browser, never logged.
-- Push-to-talk (whisper.cpp + ffmpeg) and the Kokoro voice (CPU). Neither needs configuration when
-  this server is reached through `src/web-app/dev_server.py`, which provisions both — see "Whisper"
-  and "Kokoro" below. Run on its own, this server still takes their paths from the environment or
-  `twin.local.json`; `twin.example.json` lists the overrides. Without Kokoro: text only.
+- Optional voice (Kokoro, CPU) and push-to-talk (whisper.cpp + ffmpeg). Kokoro still needs paths
+  (`twin.example.json` copied to the git-ignored `twin.local.json`); whisper does not, when this server
+  is reached through the demo server (`src/server`) — see "Whisper" below. Without Kokoro: text only.
 - Chrome or Firefox; the lobby needs WebGL.
 - Tests: `python3 -m unittest discover src/web-twin` (standard library, no key needed).
 - Kokoro has no German voice: German lines are shown as text.
 
 ## Whisper
 
-The web app's dev server provisions whisper.cpp by itself on first use, so a fresh clone transcribes
-with no configuration file and no environment variables:
+The web app's demo server (`src/server`) no longer provisions whisper: it proxies `POST /api/stt`
+to `BELLBOT_STT_URL`, and expects that transcriber to be there. Provisioning whisper.cpp for it by
+hand, which is what this server's own `--voice` path always did, is `voice_setup.py`. The
+provisioning itself is unchanged:
 
 - downloads whisper.cpp v1.8.2 (sha256-pinned) and builds only `whisper-server` with cmake,
 - fetches the app's own pinned `ggml-tiny.en-q5_1.bin` into `Models/` — the same file and place as
@@ -44,10 +45,10 @@ with no configuration file and no environment variables:
 The whole first run is bounded at 30 minutes (`.build-voice` holds the source, the tarball and the
 binary, so later runs only check the cache). On a slow link it is the model download that takes the time.
 
-The download and build run in the background, so the server is usable immediately: `/api/dev/status`
-says `"stt": "preparing"` until it is done, then `true`, and `POST /api/stt` answers 503 with a human
-sentence while it is still preparing. To warm the cache without starting the server, run
-`python3 src/web-twin/voice_setup.py`.
+Run it once with `python3 src/web-twin/voice_setup.py`; it downloads, builds and caches under
+`.build-voice/` and prints the paths. The `"preparing"` state, and the progress it reported, went with
+the deleted `src/web-app/dev_server.py`: the demo server answers `"stt": false` with the reason until
+`BELLBOT_STT_URL` names a running `whisper-server`.
 
 The one prerequisite set is honest: a C/C++ toolchain and `cmake` (`ffmpeg` is already needed to
 convert the browser's recording). Without them `/api/dev/status` reports `"stt": false` with the reason
@@ -55,34 +56,8 @@ in `"sttDetail"` — `cmake is not installed`, `no C/C++ compiler is installed`,
 `the compiler failed, see .build-voice/build.log` — and the page takes the guest's words by typing.
 
 `WHISPER_SERVER` and `WHISPER_MODEL` (environment or `twin.local.json`) are used as they are when both
-are set, and skip the provisioning. Running this server on its own, without the dev server, still needs
-them: `twin.example.json` stays valid but is no longer required for the web app.
-
-## Kokoro
-
-The hotel voice is provisioned by the dev server too, so a fresh clone speaks with no configuration:
-
-- creates a venv at `.build-voice/kokoro-venv` and installs `kokoro-onnx` 0.4.7 with its whole
-  dependency set pinned by version in `voice_setup.py` (31 pins: `onnxruntime==1.32.0`,
-  `numpy==2.5.5`, `espeakng-loader==0.2.4`, `phonemizer-fork==3.3.1`, and the rest of the closure),
-- downloads the two Kokoro v1.0 int8 weights into `Models/`: `kokoro-v1.0.int8.onnx` (92,361,271 bytes,
-  sha256 `6e742170…`) and `voices-v1.0.bin` (28,214,398 bytes, sha256 `bca610b8…`), each written
-  `.part` then renamed and refused if either value differs,
-- caches the interpreter in `.build-voice/` and the weights in `Models/` (both git-ignored), recording the
-  pin digest last so a second start is a no-op.
-
-Those are the kokoro-onnx release assets its own README points at — the pair `kokoro_worker.py` loads —
-and they are not byte-identical to the sherpa-onnx export the iPad pins in
-`Sources/Concierge/VoiceBench/VoiceModelFiles.swift` (that `voices.bin` is 28,200,960 bytes with another
-hash), so the hashes here are of what this repo downloads.
-
-The venv is built in the background: `/api/dev/status` says `"tts": "preparing"` until it is ready, then
-`true`, and `POST /api/tts` answers 503 with a human sentence meanwhile. The one prerequisite set is
-`python3 -m venv` and a network; nothing is compiled. Without them the reason is in `"ttsDetail"`.
-
-`KOKORO_PYTHON`, `KOKORO_MODEL` and `KOKORO_VOICES` (environment or `twin.local.json`) are optional
-overrides: all three when set, none otherwise. Running this server on its own, without the dev server,
-needs them — as before.
+are set, and skip the provisioning. Running this server on its own needs them: `twin.example.json`
+stays valid, and the demo server reaches the same transcriber through `BELLBOT_STT_URL`.
 
 ## Use
 

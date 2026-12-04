@@ -339,7 +339,7 @@
 
   /* ------------------------------------------------------------ lobby scene (src/robot-sim in a frame) */
   // ../render_lobby.png: the app bundle copies src/robot-model/render_lobby.png to its root, next to web-app/;
-  // dev_server.py serves the same file at /render_lobby.png.
+  // the server in src/server serves the same file at /render_lobby.png.
   const lobby = document.createElement('div');
   lobby.className = 'lobby';
   lobby.innerHTML = `<img class="lobby-image" src="../render_lobby.png" alt="" aria-hidden="true">

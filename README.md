@@ -13,6 +13,20 @@ python3 -m http.server 8765 --bind 127.0.0.1
 
 Open [the local lobby](http://127.0.0.1:8765/), tap the robot’s tablet or **Open tablet**, then enter `ML-2048` for Alex Morgan or `ML-3176` for Noa Keller. Choose the matching specimen to review and confirm the stay. Choose Sam River to see how a mismatch is handled. This fixture-only rehearsal uses a local directory and a scripted comparison. Camera capture, OCR, model inference and depth scans run in the iPad app.
 
+## Run the guest web UI
+
+The iPad screens also run in a desktop browser, served by the one TypeScript server that owns the
+durable visit state and runs the concierge as a pi-durable Harness:
+
+```sh
+cd src/server && pnpm install && node src/index.ts     # http://127.0.0.1:8791
+```
+
+Open <http://127.0.0.1:8791/>, add `?tablet=1` to start on the guest tablet. Camera, TrueDepth,
+passport scanning and local Apertus stay on the iPad; the browser fakes the sensors and uses the
+model endpoint named by `LLM_BASE_URL`. [Server layout, routes and tests](src/server/README.md) ·
+[Web UI](src/web-app/README.md)
+
 ## Try the local concierge on a Mac
 
 On an Apple silicon Mac with the Swift 6 compiler, prepare the pinned runtime and model once. These commands download the assets on the first run.

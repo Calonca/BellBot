@@ -1,43 +1,31 @@
 /**
  * BellBot's server: TypeScript, one process, no Python.
  *
- *   node src/server/src/index.ts          # http://127.0.0.1:8791
+ *   cd src/server && pnpm install && node src/index.ts     # http://127.0.0.1:8791
  *
  * Serves the portable web UI (`src/web-app`), answers the bridge method table, owns the visit's
- * durable state on pi-durable, and hosts the model routes until the concierge agent layer takes
- * `route`/`classify` over.
+ * durable state on pi-durable, and runs the concierge as a pi-durable Harness over the same SQLite
+ * file. This is the only way the demo runs: `src/web-app/dev_server.py` and `src/web-durable/` are
+ * gone.
  */
-import { config, roots } from "./config.ts";
-import { openState } from "./durable/store.ts";
-import { start } from "./http/server.ts";
+import { createApp } from "./app.ts";
 import { log } from "./log.ts";
-import { createGateway } from "./model/gateway.ts";
-import { modelRoutes } from "./model/routes.ts";
 
-const store = await openState(config.storePath);
-const gateway = createGateway(config);
-const server = await start(modelRoutes({ gateway, store, cfg: config, roots }), { context: {} });
+const app = await createApp();
+const server = await app.start();
 
-log(`bellbot-server on ${server.url}  web root ${config.webRoot}`);
-log(`  durable store  ${config.storePath}  pi-durable ${store.status().piDurable}  owns ${store.status().owns.join(", ")}`);
-log(`  model endpoint ${config.modelBaseUrl}  key ${config.modelApiKey ? "set" : "MISSING (keyless allowed)"}`);
-log(`  models         ${gateway.list().join(", ")}`);
+log(`bellbot-server on ${server.url}  web root ${app.cfg.webRoot}`);
+log(`  durable store  ${app.cfg.storePath}  pi-durable ${app.store.status().piDurable}  owns ${app.store.status().owns.join(", ")}`);
+log(`  concierge      Harness over the same session: route/classify/answer`);
+log(`  model endpoint ${app.cfg.modelBaseUrl}  key ${app.cfg.modelApiKey ? "set" : "MISSING (keyless allowed)"}`);
+log(`  models         ${app.gateway.list().join(", ")}`);
 
 let closing = false;
 const shutdown = async (signal: string): Promise<void> => {
   if (closing) return;
   closing = true;
   log(`${signal}: closing`);
-  try {
-    await server.close();
-  } catch (error) {
-    log("server close failed:", error instanceof Error ? error.message : String(error));
-  }
-  try {
-    await store.close();
-  } catch (error) {
-    log("store close failed:", error instanceof Error ? error.message : String(error));
-  }
+  await app.close();
   process.exit(0);
 };
 

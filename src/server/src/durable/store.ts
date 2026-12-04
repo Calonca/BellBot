@@ -301,17 +301,28 @@ export interface DurableState {
 export class DurableStore implements DurableState {
   readonly #session: Session;
   readonly #path: string;
+  readonly #owns: boolean;
   readonly #ctx: Context = BACKGROUND_CONTEXT;
 
-  private constructor(session: Session, storePath: string) {
+  private constructor(session: Session, storePath: string, owns: boolean) {
     this.#session = session;
     this.#path = storePath;
+    this.#owns = owns;
   }
 
   /** Open (or create) the SQLite file and a pi-durable Session over it. */
   static async open(storePath: string): Promise<DurableStore> {
     const storage = await openNodeSqliteStorage(storePath);
-    return new DurableStore(createSession(storage), storePath);
+    return new DurableStore(createSession(storage), storePath, true);
+  }
+
+  /**
+   * The visit state over a Session this process already runs — the concierge's Harness, on the same
+   * SQLite file. One Session and not two: two would each cache the documents they read and neither
+   * would see the other's commits. The owner closes the Session; `close()` here does nothing.
+   */
+  static over(session: Session, storePath: string): DurableStore {
+    return new DurableStore(session, storePath, false);
   }
 
   get path(): string {
@@ -323,6 +334,7 @@ export class DurableStore implements DurableState {
   }
 
   async close(): Promise<void> {
+    if (!this.#owns) return; // the owner of the shared Session (the concierge's Harness) closes it
     await this.#session.close(this.#ctx);
   }
 
