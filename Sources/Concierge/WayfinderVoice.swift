@@ -84,7 +84,8 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
     private let plane = ConversationAudioPlane()
     private var planeConfigured = false
     /// The turn's finish, kept across a reply so an interruption is read like any other turn.
-    private var turnHandler: (() -> Void)?
+    /// A screen sets this once, so an interruption works before the guest ever presses Talk.
+    var turnHandler: (() -> Void)?
     /// Speech level, about twenty times a second, while the guest talks.
     var onLevel: ((Float) -> Void)?
     /// The guest spoke again inside the grace window: their turn is not over.
@@ -277,9 +278,10 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
             handler()
         }
         plane.onResumed = { [weak self] in
-            guard let self, self.state == .transcribing else { return }
-            // The guest only paused, so the read in flight is abandoned and the turn goes on.
-            self.attempt = UUID()
+            guard let self, self.state == .transcribing || self.state == .recorded else { return }
+            // The guest only paused. A transcribing read is already in flight and is abandoned;
+            // a recorded turn has not started, so there is nothing to withdraw.
+            if self.state == .transcribing { self.attempt = UUID() }
             self.state = .recording
             self.onResume?()
         }

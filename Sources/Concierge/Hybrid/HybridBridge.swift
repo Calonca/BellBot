@@ -360,8 +360,10 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             try await voice.speak(string(args["text"]))
             // Resolves when the reply stops. A guest who interrupts is already in their own turn, and
             // that turn ends with its own `voice.endpoint`, so this call does not wait for it.
-            while voice.state == .preparingSpeech || voice.state == .speaking {
+            var waited = 0
+            while (voice.state == .preparingSpeech || voice.state == .speaking) && waited < 800 {
                 try? await Task.sleep(for: .milliseconds(150))
+                waited += 1
             }
             return nil
         case "voice.stop": voice?.stop(); return nil
@@ -535,7 +537,6 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         cancelSelfie?()
         cancelInference()
         voice?.shutdown()
-        voice?.stop()
         voice = nil
         voiceObserver = nil
         store = nil
@@ -794,7 +795,9 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             guard let self, self.voice?.state == .recording else { return }
             self.emit("voice.level", ["level": Double(level)])
         }
-        created.onResume = { [weak self] in self?.emit("voice.resumed", [:]) }
+        created.onResume = { [weak self] in self?.emit("voice.resumed", [String: Any]()) }
+        // A guest can interrupt a reply before ever pressing Talk, and that turn ends like any other.
+        created.turnHandler = { [weak self] in self?.emit("voice.endpoint", ["state": "recorded"]) }
         return created
     }
 

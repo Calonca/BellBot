@@ -1264,13 +1264,25 @@
         if (!text) throw new Error('No speech was recognized. Try again or type your message.');
         c.partial = '';
         c.audio = false;
+        c.resumed = false;
+        // BellBot may still be working on the previous turn: a submit now would drop the words,
+        // so they go to the composer for the guest to send when the reply lands.
+        if (!canSubmit()) {
+          if (c.draft) c.draft += ' ';
+          c.draft += text;
+          c.voiceDraft = true;
+          render();
+          return;
+        }
         return submit(text, c.readVoiceReplies, true, true);
       }
       c.partial = '';
       await call('voice.start');
     } catch (e) {
       if (S.chat !== c || c.token !== token) return;
-      c.notice = errorText(e);
+      // A finish the resume window abandoned rejects by design: still talking, not failing.
+      if (c.resumed) c.resumed = false;
+      else c.notice = errorText(e);
     }
     if (S.chat !== c || c.token !== token) return;
     c.audio = false;
@@ -1866,7 +1878,10 @@
     const c = S.chat;
     if (!c) return;
     c.voice.state = 'recording';
-    c.audio = false;
+    // c.audio stays with the finish in flight: clearing it here would free the flag for a second
+    // finish, whose ownership the abandoned finish's epilogue would then clear from under it.
+    // Mark the resume instead, so that finish's rejection reads as the guest talking, not failing.
+    c.resumed = true;
     c.partial = '';
     render();
   });

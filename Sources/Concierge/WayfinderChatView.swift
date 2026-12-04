@@ -129,10 +129,16 @@ struct WayfinderChatView<ModelControl: View>: View {
             }
             .tint(pine)
         }
-        #if BELLBOT_TEST_GUEST
-        .onAppear { voice.journey = journey }
-        #endif
+        .onAppear {
+            #if BELLBOT_TEST_GUEST
+            voice.journey = journey
+            #endif
+            // A guest can interrupt a reply without ever pressing Talk, so that turn is theirs too.
+            voice.turnHandler = { Task { @MainActor in await self.answerVoiceTurn() } }
+        }
         .onDisappear {
+            // The handler holds the screen, so the voice must not outlive it.
+            voice.turnHandler = nil
             cancel()
             voice.shutdown()
         }
@@ -548,9 +554,15 @@ struct WayfinderChatView<ModelControl: View>: View {
         do {
             let text = try await voice.finishRecording()
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-            voiceDraft = true
-            submit(text, readAloud: true)
-            voiceDraft = false
+            if canSubmit {
+                voiceDraft = true
+                submit(text, readAloud: true)
+                voiceDraft = false
+            } else {
+                // A request already running must not swallow the guest's words.
+                draft += (draft.isEmpty || draft.last?.isWhitespace == true ? "" : " ") + text
+                voiceDraft = true
+            }
         } catch is CancellationError {
             return
         } catch {
