@@ -7,6 +7,8 @@ A browser twin of the iPad app for testing the **night identity check conversati
   or result → sorry → ID card at the desk.
 - Apertus runs the C2 assessment from `docs/c2-identity-assessment.md`: same system prompt, same grammar
   (`docs/identity-assessment.gbnf`), strict parser, `mayCheckIn` gate in code, three strikes, sticky `noMatch`.
+- The three-strike counter is **durable**: it belongs to the booking reference, is written to disk
+  (atomically) and survives a page reload and a server restart. See "Strike counter" below.
 - Face match and liveness are **mocked** with buttons. The document read (C1a) is a fixed fictional fixture.
 
 ## Run
@@ -24,6 +26,7 @@ Then open <http://localhost:8790/> (`--port` to change it).
 - Optional voice (Kokoro, CPU) and push-to-talk (whisper.cpp + ffmpeg): copy `twin.example.json`
   to `twin.local.json` (git-ignored) and fill in the paths. Without them: text only, typing only.
 - Chrome or Firefox; the lobby needs WebGL.
+- Tests: `python3 -m unittest discover src/web-twin` (standard library, no key needed).
 - Kokoro has no German voice: German lines are shown as text.
 
 ## Use
@@ -32,6 +35,31 @@ Then open <http://localhost:8790/> (`--port` to change it).
 - **Manual**: "Guest walks up", then type (Enter) or **Talk**, then press the mock sensor buttons.
 - **Debug** shows the step log, every Apertus request and raw reply with latency, the verdict,
   C1 reason codes (authoritative) next to the model's (advisory), and the strike counter.
+- **New visit** (header) is the operator action that clears the strike counter for the stay.
+  **Reset** only restarts the flow on screen: it never touches the counter.
+
+## Strike counter
+
+The counter is keyed by booking reference and stored on disk, not in the page and not in the
+server process. `ATTEMPTS_FILE` (in `twin.local.json`, or the environment) chooses the file;
+the default is `src/web-twin/attempts.store.json`, which is git-ignored.
+
+What clears it:
+
+- **New visit** for that stay — the explicit operator action (`op: "newVisit"`, or the legacy
+  `op: "reset"`), for example before showing the demo to the next colleague.
+- Opening a **different booking reference**. The twin serves one guest at a time, so any
+  operation naming another reference drops the stale counters.
+
+What does **not** clear it: reloading the page, restarting the server, pressing **Reset**,
+a successful check-in, a retry, or a duplicate request. Sticky `noMatch` stays sticky across
+all of those; only the two actions above clear it.
+
+Every mutation (`record`, `newVisit`) carries a `requestId` and is exactly-once: the applied
+ids and the response each produced are persisted (bounded to the last 200), so a retried POST
+or a duplicated tap returns the same result instead of counting a second strike. `record`
+stops counting at three; `blocked` is true once the stay is at three strikes or has a sticky
+`noMatch`. `get` never clears anything.
 
 ## What differs from the contract
 

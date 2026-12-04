@@ -10,6 +10,7 @@ Serves the twin page, the 3D lobby (src/robot-sim) and a small JSON API:
   POST /api/tts      Kokoro speech as WAV (optional)
   POST /api/stt      whisper.cpp transcription of a recorded clip (optional)
   POST /api/attempts read, record or reset the three-strike counter kept with the stay
+                     (on disk, idempotent per requestId; reset = an explicit new visit)
 
 Settings come from environment variables, or from twin.local.json next to this file
 (git-ignored; see twin.example.json). The API key is read at start from LLM_API_KEY or from
@@ -36,6 +37,11 @@ import urllib.request
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:  # so "import attempts" works however the server is started
+    sys.path.insert(0, HERE)
+
+from attempts import AttemptStore  # noqa: E402  (needs HERE on sys.path first)
+
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 STATIC = os.path.join(HERE, "static")
 ROBOT_SIM = os.path.join(REPO, "src", "robot-sim")
@@ -101,8 +107,8 @@ def load_config():
     if os.path.exists(local):
         with open(local) as f:
             cfg = json.load(f)
-    for k in ("LLM_ENV_FILE", "LLM_BASE_URL", "KOKORO_PYTHON", "KOKORO_MODEL", "KOKORO_VOICES",
-              "WHISPER_SERVER", "WHISPER_MODEL"):
+    for k in ("LLM_ENV_FILE", "LLM_BASE_URL", "ATTEMPTS_FILE", "KOKORO_PYTHON", "KOKORO_MODEL",
+              "KOKORO_VOICES", "WHISPER_SERVER", "WHISPER_MODEL"):
         if os.environ.get(k):
             cfg[k] = os.environ[k]
     return {k: (os.path.expanduser(v) if isinstance(v, str) else v) for k, v in cfg.items()}
@@ -425,12 +431,11 @@ class Twin:
         self.keera = Keera(self.secrets)
         self.tts = KokoroTTS(self.cfg)
         self.stt = WhisperSTT(self.cfg)
-        # Three-strike counter, kept with the stay (by booking reference), not with the page.
-        self.attempts = {}
-        self.lock = threading.Lock()
-
-    def stay_attempts(self, ref):
-        return self.attempts.setdefault(ref, {"count": 0, "sticky": False, "history": []})
+        # Three-strike counter, keyed by booking reference and written to disk: it outlives
+        # both the page and this process. Default location is git-ignored; ATTEMPTS_FILE
+        # (twin.local.json or the environment) can point somewhere else.
+        self.attempts = AttemptStore(self.cfg.get("ATTEMPTS_FILE")
+                                     or os.path.join(HERE, "attempts.store.json"))
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -572,26 +577,21 @@ class Handler(SimpleHTTPRequestHandler):
         return out
 
     def attempts(self, req):
-        t = self.twin
+        """The three-strike counter, durable per stay and exactly-once per requestId.
+
+        op: get (default), record, reset (explicit new visit; operator only)."""
         ref = fixture()["booking"]["reference"]
-        with t.lock:
-            a = t.stay_attempts(ref)
-            op = req.get("op")
-            if op == "reset":
-                t.attempts.pop(ref, None)
-                a = t.stay_attempts(ref)
-            elif op == "record":
-                result = req.get("result")
-                if result not in ("livenessFailed", "inconclusive", "noMatch", "match"):
-                    raise ValueError("unknown attempt result")
-                if a["sticky"]:
-                    return {**a, "blocked": True}
-                if result != "match":
-                    a["count"] += 1
-                if result == "noMatch":
-                    a["sticky"] = True
-                a["history"].append({"result": result, "cause": req.get("cause"), "at": time.strftime("%H:%M:%S")})
-            return dict(a)
+        op = req.get("op") or "get"
+        request_id = req.get("requestId")
+        if request_id is not None and (not isinstance(request_id, str) or not 0 < len(request_id) <= 200):
+            raise ValueError("requestId must be a string of 1..200 characters")
+        if op == "get":
+            return self.twin.attempts.get(ref)
+        if op == "record":
+            return self.twin.attempts.record(ref, req.get("result"), req.get("cause"), request_id)
+        if op in ("reset", "newVisit"):  # reset keeps the old HTTP shape; both mean "a new visit"
+            return self.twin.attempts.new_visit(ref, request_id)
+        raise ValueError("unknown attempts op")
 
     def tts(self, req):
         t = self.twin
