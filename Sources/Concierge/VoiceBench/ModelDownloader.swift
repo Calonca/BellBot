@@ -181,8 +181,9 @@ final class ModelDownloader: ObservableObject {
     }
 }
 
-/// Streams one file into `<target>.part`, continuing from its current length.
-private final class FileFetcher: NSObject, URLSessionDataDelegate {
+/// Streams one file into `<target>.part`, continuing from its current length. Also used by
+/// `DefaultModelDownloads`, which fetches the default models without the operator importing them.
+final class FileFetcher: NSObject, URLSessionDataDelegate {
     private static let session: URLSession = {
         let configuration = URLSessionConfiguration.default
         configuration.timeoutIntervalForRequest = 60

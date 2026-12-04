@@ -205,6 +205,8 @@ struct PassportCheckInView: View {
                 Label(note, systemImage: "exclamationmark.circle")
                     .font(.callout).accessibilityIdentifier("checkInNotice")
             }
+            // The default models arrive while the guest registers, so the concierge opens ready.
+            DefaultModelProgressLine()
             Divider().padding(.top, 4)
             Button { showingHelp = true } label: {
                 Label("Front desk assistance", systemImage: "bell")
