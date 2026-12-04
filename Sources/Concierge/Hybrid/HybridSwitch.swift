@@ -1,13 +1,17 @@
 #if canImport(UIKit) && canImport(WebKit)
 import SwiftUI
 
-/// Web UI on/off. Launch with `-BellBotWebUI YES` or set the `BellBotWebUI` user default. Off by default.
+/// Operator preferences and launch arguments take priority over the build's initial UI.
 final class HybridUISetting: ObservableObject {
     static let shared = HybridUISetting()
     static let key = "BellBotWebUI"
     @Published private(set) var enabled: Bool
 
-    private init() { enabled = UserDefaults.standard.bool(forKey: Self.key) }
+    private init() {
+        let defaultUI = Bundle.main.object(forInfoDictionaryKey: "BellBotWebUIDefault") as? String
+        UserDefaults.standard.register(defaults: [Self.key: defaultUI == "YES"])
+        enabled = UserDefaults.standard.bool(forKey: Self.key)
+    }
 
     func set(_ on: Bool) {
         UserDefaults.standard.set(on, forKey: Self.key)

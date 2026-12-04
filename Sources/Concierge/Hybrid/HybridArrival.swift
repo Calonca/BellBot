@@ -189,7 +189,7 @@ enum HybridDocumentCamera {
         await withCheckedContinuation { (continuation: CheckedContinuation<Outcome, Never>) in
             var done = false
             weak var host: UIViewController?
-            func finish(_ outcome: Outcome) {
+            @MainActor func finish(_ outcome: Outcome) {
                 guard !done else { return }
                 done = true
                 host?.dismiss(animated: true)

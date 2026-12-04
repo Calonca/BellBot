@@ -118,6 +118,7 @@
     }
   }
   function closeTablet() {
+    if (tablet && tablet.avatar) tablet.avatar.destroy();
     S.tabletOpen = false;
     S.expanded = false;
     if (!REDUCED) { sceneCall('leaveTablet'); sceneCall('resume'); }
@@ -159,6 +160,7 @@
       <h1 class="large-title" id="checkInLobby">Maison du Rhin</h1>
       <p class="body">${live ? 'Explore the lobby. Tap BellBot’s tablet to check in.' : 'Welcome to Basel. Open the guest tablet to check in.'}</p>
       <button class="btn-prominent" data-act="openTablet" id="openGuestTablet">${icon('tablet')}<span class="headline">Open guest tablet</span></button>
+      <button class="btn" data-act="openSample" id="chatAsAlexMorgan">${icon('messages-square')}Chat as Alex Morgan</button>
     </div></div>`;
   }
 
@@ -170,7 +172,7 @@
     const roomy = S.expanded || REDUCED || !S.sceneReady || H < 500;
     const full = faceVisible();
     if (!tablet) {
-      lobbyUI.innerHTML = '<div class="tablet-dim"></div><div class="tablet"><div class="tablet-header"></div><div class="tablet-content"></div></div>';
+      lobbyUI.innerHTML = '<div class="tablet-dim"></div><div class="tablet"><div class="tablet-header"></div><div class="caption semibold" id="sampleChatGuest" style="text-align:center;padding:3px" hidden>Demo guest · Alex Morgan</div><div class="tablet-content"></div></div>';
       tablet = { root: lobbyUI.querySelector('.tablet'), dim: lobbyUI.querySelector('.tablet-dim'), header: lobbyUI.querySelector('.tablet-header'), content: lobbyUI.querySelector('.tablet-content'), kind: null, avatar: null };
     }
     tablet.dim.classList.toggle('roomy', roomy);
@@ -181,13 +183,15 @@
     tablet.root.style.width = w + 'px';
     tablet.root.style.height = h + 'px';
     tablet.header.hidden = full;
+    const badge = tablet.root.querySelector('#sampleChatGuest');
+    badge.hidden = !S.session?.sampleChat;
     if (!full) {
       const canExpand = !REDUCED && S.sceneReady;
       tablet.header.innerHTML = `<span class="headline" style="display:inline-flex;gap:8px;align-items:center">${icon('tablet')}Guest tablet</span><span class="grow"></span>
         ${canExpand ? `<button class="btn icon-btn" data-act="toggleExpand" aria-label="${S.expanded ? 'Fit tablet to robot' : 'Expand tablet'}">${icon(S.expanded ? 'minimize-2' : 'maximize-2')}</button>` : ''}
         <button class="btn" data-act="closeTablet" id="returnToLobby">${icon('undo-2')}<span>Return to lobby</span></button>`;
     }
-    renderContent(w, full ? h : h - 44);
+    renderContent(w, h - (full ? 0 : 44) - badge.offsetHeight);
   }
 
   function setKind(kind, skeleton) {
@@ -214,8 +218,8 @@
         tablet.content.querySelector('.dashboard').innerHTML = dashboard(w);
       }
     } else {
-      setKind('gate', '<div class="session"><div class="gate"></div><button class="operator-link body" data-act="openSetup" id="operatorSetup">Operator setup</button></div>');
-      tablet.content.querySelector('.gate').innerHTML = gateView(w, h - 60);
+      setKind('gate', '<div class="session"><div class="gate"></div><button class="btn btn-plain body" data-act="openSample" id="chatAsAlexMorgan">Chat as Alex Morgan</button><button class="operator-link body" data-act="openSetup" id="operatorSetup">Operator setup</button></div>');
+      tablet.content.querySelector('.gate').innerHTML = gateView(w, h - 104);
     }
     // Overlays: menus, sheets, dialogs, browser-only dev sheets.
     let layer = tablet.content.querySelector(':scope > .layers');
@@ -356,17 +360,21 @@
         body = `<div class="stack">${title('Present your hotel demo ID')}
           <p class="body">Choose the signed ID for booking ${esc(r.reference)}. The iPad will compare its photo with your face.</p>
           ${primary('Choose signed demo ID', 'id-card', 'signedIDImport', 'chooseID')}${stagedID}
-          <p class="body">Frame the whole Helbling specimen ID or demo passport, including the SPECIMEN marking. Capture one page, then tap Save.</p>
+          <p class="body">Hold the specimen up to the front camera. Capture the front, then the back. For a passport, show the photo page and the facing page.</p>
           ${primary('Open camera', 'scan', 'passportScan', 'scanID')}${restart}</div>`;
       }
     } else {
       const empty = !S.reference.trim();
       body = `${title('Welcome to Basel.')}
-        <p class="body">Enter your booking reference or scan your ID to find your stay.</p>
+        <p class="body">${N.backend === 'dev' ? 'Try a simulated selfie with Mira Rhein’s specimen ID.' : 'Take a selfie to create your specimen ID on this iPad.'}</p>
+        ${primary('Take a selfie', 'scan-face', 'startSelfieID', 'startSelfie')}
+        <hr class="hr">
+        <p class="body">For an existing booking, enter your reference or scan your ID to find your stay.</p>
         <label class="field"><span class="headline">Booking reference</span>
           <input class="text-input mono" id="bookingReference" placeholder="e.g. ML-2048" autocomplete="off" autocapitalize="characters" spellcheck="false" enterkeyhint="go" value="${esc(S.reference)}" aria-label="Booking reference"></label>
         ${primary('Find my booking', 'arrow-right', 'bookingLookup', 'lookup', empty)}
-        <button class="btn btn-plain plain-row" data-act="scanID" id="skipBookingNumber">Skip booking number and scan ID</button>`;
+        <button class="btn btn-plain plain-row" data-act="scanID" id="scanToFindBooking">Scan ID to find my booking</button>
+        <button class="btn btn-plain plain-row" data-act="sampleBooking" id="skipBookingNumber">Skip typing and use ML-2048</button>`;
     }
     const note = S.note ? `<p class="note callout" id="checkInNotice">${icon('circle-alert')}<span>${esc(S.note)}</span></p>` : '';
     return `<div class="arrival scroll" data-keep-scroll="arrival"><div class="frame"><div class="form">
@@ -814,7 +822,7 @@
   /* ------------------------------------------------------------ menus */
   function modelPickerItems() {
     const m = S.models;
-    return m.models.filter((x) => !x.cloud || !S.info.localOnly).map((x) => `<button data-act="pickModel" data-id="${esc(x.id)}" ${x.available ? '' : 'disabled'}>
+    return m.models.filter((x) => !x.cloud || !localOnly()).map((x) => `<button data-act="pickModel" data-id="${esc(x.id)}" ${x.available ? '' : 'disabled'}>
       <span class="check">${x.id === m.selected ? icon('check') : ''}</span><span class="grow">${esc(x.pickerLabel)}</span></button>`).join('');
   }
 
@@ -826,7 +834,7 @@
       if (kind === 'model') {
         const m = S.models;
         items += '<div class="sep"></div>';
-        if (!S.info.localOnly) {
+        if (!localOnly()) {
           items += `<button data-act="refreshModels" ${m.refreshing || m.forcedOffline ? 'disabled' : ''}><span class="check"></span><span class="grow">${m.refreshing ? 'Refreshing Keera models…' : 'Refresh Keera models'}</span></button>`;
           if (m.error) items += `<div class="menu-note">${esc(m.error)}</div>`;
         }
@@ -845,7 +853,7 @@
         + item('viewStay', 'bed-double', 'View stay', dis)
         + '<div class="sep"></div>'
         + `<button data-act="toggleRead"><span class="grow">Read voice replies aloud</span><span class="switch ${c.readVoiceReplies ? 'on' : ''}"></span></button>`
-        + (S.info.localOnly || S.info.forcedOffline ? '' : `<button data-act="toggleHotelSpeech" ${dis}><span class="grow">Send audio and reply text to hotel speech service</span><span class="switch ${c.voice.useHotelSpeech ? 'on' : ''}"></span></button>`)
+        + (localOnly() || S.info.forcedOffline ? '' : `<button data-act="toggleHotelSpeech" ${dis}><span class="grow">Send audio and reply text to hotel speech service</span><span class="switch ${c.voice.useHotelSpeech ? 'on' : ''}"></span></button>`)
         + '<div class="sep"></div>'
         + item('endSession', 'lock', 'End session');
     }
@@ -930,12 +938,13 @@
   }
 
   async function loadSetup() {
-    S.setup = S.setup || { speechAddress: '' };
+    const setup = S.setup;
+    if (!setup) return;
     try {
-      S.setup.status = await call('operator.status');
-      if (S.setup.status.speechAddress) S.setup.speechAddress = S.setup.status.speechAddress;
-    } catch (e) { S.setup.status = {}; S.setup.message = errorText(e); }
-    render();
+      setup.status = await call('operator.status');
+      if (setup.status.speechAddress) setup.speechAddress = setup.status.speechAddress;
+    } catch (e) { setup.status = {}; setup.message = errorText(e); }
+    if (S.setup === setup) render();
   }
   async function setupAction(method, args, done) {
     const s = S.setup;
@@ -949,23 +958,30 @@
   }
 
   /* ------------------------------------------------------------ session */
+  const localOnly = () => S.info.localOnly || S.session?.localOnly;
   async function openConcierge(payload) {
-    S.session = { snapshot: payload.snapshot };
+    if (!S.tabletOpen) { call('session.end').catch(() => {}); return; }
+    S.session = payload;
     S.chat = newChat();
     S.dash = { message: '', result: '', thinking: false, token: 0 };
     S.sheet = null;
     S.menu = null;
     S.screen = 'concierge';
-    try { S.models = await call('models.list'); } catch (e) { S.models = null; }
-    try { Object.assign(S.chat.voice, await call('voice.status')); } catch (e) { /* defaults */ }
+    const [models, voice] = await Promise.all([call('models.list').catch(() => null), call('voice.status').catch(() => null)]);
+    if (S.session !== payload) return;
+    S.models = models;
+    Object.assign(S.chat.voice, voice);
     render();
   }
-  function endSession() {
+  function endSession(close = S.session?.sampleChat) {
+    if (S.chat) S.chat.token++;
+    if (S.dash) S.dash.token++;
     call('session.end').catch(() => {});
-    S.session = null; S.chat = null; S.dash = null; S.sheet = null; S.menu = null;
+    S.session = null; S.chat = null; S.dash = null; S.sheet = null; S.menu = null; S.dialog = null; S.devSheet = null;
+    S.models = null; S.setup = null; S.showingHelp = false; S.confirmingReset = false;
     S.screen = 'gate';
     S.reference = ''; S.note = '';
-    render();
+    if (close) closeTablet(); else render();
   }
 
   /* ------------------------------------------------------------ events from the backend */
@@ -983,9 +999,7 @@
   });
   N.on('app.phase', ({ phase }) => {
     if (phase === 'background') {
-      if (S.session) endSession();
-      if (S.screen === 'setup') S.screen = 'gate';
-      if (S.tabletOpen) closeTablet();
+      if (S.tabletOpen) endSession(true);
     } else if (phase === 'inactive' && S.session && !(S.chat && S.chat.voice.state === 'requestingPermission')) {
       endSession();
     }
@@ -1029,15 +1043,22 @@
     switch (name) {
       // lobby
       case 'openTablet': return openTablet();
-      case 'closeTablet': return closeTablet();
+      case 'openSample':
+        if (!S.tabletOpen) openTablet();
+        return guard(() => call('session.openSample'));
+      case 'closeTablet': return endSession(true);
       case 'toggleExpand': S.expanded = !S.expanded; return render();
       // gate
-      case 'openSetup': S.screen = 'setup'; S.setup = null; render(); return loadSetup();
+      case 'openSetup':
+        if (N.backend === 'native') return guard(() => call('native.present', { screen: 'operatorSetup' }));
+        S.screen = 'setup'; S.setup = { speechAddress: '' }; render(); return loadSetup();
+      case 'sampleBooking':
       case 'lookup': {
         const input = document.getElementById('bookingReference');
         if (input) input.blur();
-        return guard(async () => { await call('arrival.lookup', { reference: S.reference }); S.note = ''; render(); });
+        return guard(async () => { await call('arrival.lookup', { reference: name === 'sampleBooking' ? 'ML-2048' : S.reference }); S.note = ''; render(); });
       }
+      case 'startSelfie': S.note = ''; return guard(() => call('arrival.startSelfie'));
       case 'scanID': S.note = ''; return guard(async () => { await call('arrival.scanID'); });
       case 'chooseID': return guard(async () => { const r = await call('arrival.chooseSignedID'); if (r && r.status === 'accepted') { S.note = ''; render(); } });
       case 'stagedID': return guard(async () => { await call('arrival.presentStagedID'); S.note = ''; render(); });

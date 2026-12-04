@@ -32,6 +32,8 @@ fi
 [[ "$team" =~ ^[A-Z0-9]{10}$ ]] || fail "Configure an Apple Development signing identity or set DEVELOPMENT_TEAM."
 bundle_id=${CONCIERGE_BUNDLE_ID:-ch.maisonlimmat.concierge.demo.$(printf '%s' "$team" | tr '[:upper:]' '[:lower:]')}
 app="$derived/Build/Products/Release-iphoneos/Concierge.app"
+web_ui=${BELLBOT_WEB_UI_DEFAULT:-NO}
+[[ "$web_ui" == YES || "$web_ui" == NO ]] || fail "BELLBOT_WEB_UI_DEFAULT must be YES or NO."
 
 # Xcode's resource copier writes a second full copy of the 935 MiB model.
 # Stage it in the bundle before signing, sharing APFS blocks with the prepared model.
@@ -45,15 +47,17 @@ fi
 xcrun xcodebuild -quiet -project Concierge.xcodeproj -scheme Concierge -configuration Release \
   -destination 'generic/platform=iOS' -derivedDataPath "$derived" -allowProvisioningUpdates \
   DEVELOPMENT_TEAM="$team" PRODUCT_BUNDLE_IDENTIFIER="$bundle_id" \
+  BELLBOT_WEB_UI_DEFAULT="$web_ui" \
   EXCLUDED_SOURCE_FILE_NAMES=ApertusMini.gguf COMPILER_INDEX_STORE_ENABLE=NO build
 
-for resource in Concierge ApertusMini.gguf ggml-tiny.en-q5_1.bin \
+for resource in Concierge ApertusMini.gguf ggml-tiny.en-q5_1.bin web-app/index.html web-app/js/app.js \
+  robot-sim/index.html render_lobby.png \
   Frameworks/llama.framework/llama Frameworks/whisper.framework/whisper embedded.mobileprovision; do
   [[ -s "$app/$resource" ]] || fail "The built app is missing $resource."
 done
 codesign --verify --deep --strict "$app"
 
-python3 - "$app" "$team" "$bundle_id" <<'PY'
+python3 - "$app" "$team" "$bundle_id" "$web_ui" <<'PY'
 import datetime
 import fnmatch
 import pathlib
@@ -62,13 +66,16 @@ import subprocess
 import sys
 
 app = pathlib.Path(sys.argv[1])
-team, bundle = sys.argv[2:]
+team, bundle, web_ui = sys.argv[2:]
 def read_output(command):
     return plistlib.loads(subprocess.check_output(command))
 
 profile = read_output(["security", "cms", "-D", "-i", str(app / "embedded.mobileprovision")])
 with (app / "Info.plist").open("rb") as stream:
-    actual_bundle = plistlib.load(stream)["CFBundleIdentifier"]
+    info = plistlib.load(stream)
+    actual_bundle = info["CFBundleIdentifier"]
+if info.get("BellBotWebUIDefault") != web_ui:
+    sys.exit("Unexpected guest interface in the built app.")
 if actual_bundle != bundle or team not in profile.get("TeamIdentifier", []):
     sys.exit("Unexpected bundle identifier or provisioning team.")
 if profile["ExpirationDate"] <= datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None):
