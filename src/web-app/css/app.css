@@ -499,3 +499,12 @@ body:has(.dev-bar .dev-pill) .camera-debug { bottom: max(52px, calc(env(safe-are
 /* Third person view: the screen on the robot is not interactive; a click flies into the Robot screen view. */
 .lobby.view-3d .tablet { cursor: zoom-in; }
 .lobby.view-3d .tablet * { pointer-events: none; }
+
+/* Privacy footer: a quiet line along the bottom of every guest screen. */
+.privacy-footer {
+  flex: none; display: flex; align-items: center; justify-content: center; gap: 10px; height: 28px; padding: 0 16px;
+  background: #0f1c1a; border-top: 1px solid rgba(255, 255, 255, .08); color: rgba(226, 238, 234, .72);
+  font: 500 11px/1 var(--sans); letter-spacing: .08em; text-transform: uppercase; white-space: nowrap; overflow: hidden;
+}
+.privacy-mark { width: 7px; height: 7px; border-radius: 50%; background: var(--mint, #8ff5e6); box-shadow: 0 0 6px rgba(143, 245, 230, .6); }
+.privacy-sep { width: 1px; height: 11px; background: rgba(255, 255, 255, .22); }

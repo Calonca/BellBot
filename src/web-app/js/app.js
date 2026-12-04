@@ -481,7 +481,7 @@
     const roomy = S.expanded || REDUCED || !S.sceneReady || H < 500;
     const full = faceVisible();
     if (!tablet) {
-      lobbyUI.innerHTML = '<div class="tablet-dim"></div><div class="tablet"><div class="tablet-header"></div><div id="kioskStatus" class="kiosk-status" role="status" hidden></div><div class="tablet-content"></div></div>';
+      lobbyUI.innerHTML = '<div class="tablet-dim"></div><div class="tablet"><div class="tablet-header"></div><div id="kioskStatus" class="kiosk-status" role="status" hidden></div><div class="tablet-content"></div><div class="privacy-footer" role="note"><span class="privacy-mark" aria-hidden="true"></span>Voice processed on this device<span class="privacy-sep" aria-hidden="true"></span>Images processed on this device</div></div>';
       tablet = { root: lobbyUI.querySelector('.tablet'), dim: lobbyUI.querySelector('.tablet-dim'), header: lobbyUI.querySelector('.tablet-header'), content: lobbyUI.querySelector('.tablet-content'), kind: null, avatar: null };
     }
     const in3d = S.view === '3d';
