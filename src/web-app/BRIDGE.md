@@ -49,6 +49,7 @@ ArrivalState = {
     guestName?: string               // binding.guestName when eligible
   },
   signedID: bool,                    // a verified signed ID for this reservation's binding is held
+  photoSideRead?: bool,              // native camera read both the printed fields and the portrait
   stagedIDAvailable: bool            // Documents/bellbot-demo-guest.bellbotid exists (native only)
   demoGuest: { guestName } | null    // the stay is a demo guest added in Operator setup (see "Demo guests")
 }
@@ -128,6 +129,7 @@ AttemptRecord = {
 | `face.begin` | – | – | `DepthScanner.begin { guest in … }`; on success opens the stay and emits `session.opened` |
 | `face.cancel` | – | – | `DepthScanner.stop("Scan cancelled. Access stays locked.")`; a pending call for that scan rejects with `Cancelled.` |
 | `face.preview` | `{ rect: { x, y, width, height, radius } \| null }` | – | Positions the native camera preview (`ScanPreview`) over the page, in CSS px = points of the web view. `null` hides it. Dev: positions the mock camera. |
+| `face.debugPreview` (native) | Same rect as `face.preview` | `{ status, faces }` | Places the arrival camera and its face boxes over the debug panel. A null rect detaches the view. The kiosk watcher owns the camera session. |
 | `face.recognize` | `{ rect }` (preview placement, as `face.preview`) | `{ status: 'recognized', reference, guestName, checkedIn, recognized: [{ reference, guestName, checkedIn }], unknown } \| { status: 'unknown' \| 'noFace', recognized: [], unknown } \| { status: 'paused' } \| { status: 'unavailable' \| 'noCamera', message }` | One look at every face in view (several at once), each matched on its own; `unknown` counts faces that match nobody. The page calls it about every 0.4 s while BellBot's face shows and holds no lock: a guest counts when matched in 2 of the last 5 looks, an unknown visitor likewise. Compares the face only with guests who enrolled for a stay; nothing is stored for a face that matches nobody. `checkedIn`: the stay is already open on this device. Native: TODO, returns `unavailable`. Dev: YuNet + SFace in the browser when `face-models/` is installed (`scripts/get-face-models.sh`), against embeddings saved with this browser's enrollments; else `unavailable` ("Recognition model not configured."). |
 | `face.recognizeStop` | – | – | Stops the recognition camera. |
 | `face.openRecognized` | `{ reference }` | – | Opens the session (emits `session.opened`) of the guest the last `face.recognize` reported, within 30 s; any other reference is refused. Native: TODO, rejects. |
@@ -258,6 +260,7 @@ On iPad, `lobby.document` supplies its HTML when the guest first selects Third p
 The page calls `kiosk.watch` with `{ enabled: boolean, checkIn: boolean }` as the screen changes. The foreground iPad watches for visitors on BellBot’s home and concierge screens. On check-in screens it can still detect a departure while the guest enters a booking code or reviews a stay. Document capture and explicit face verification have exclusive use of the camera.
 
 - `kiosk.status` carries `{ state: "starting" | "watching" | "paused" | "unavailable" }`. Guests can still start check-in manually when the arrival camera is unavailable.
+- `face.debugState` carries `{ status, faces }` for the arrival camera. When the status is `live`, `faces` is the number of detections. Other states are `starting`, `paused`, `unavailable`, and browser-only `noModel`, where the webcam is available but detection is unavailable. The iPad renders frames and boxes natively.
 - `kiosk.arrival` carries `{ known: boolean }`. The native bridge ends the previous visit before publishing the new gate and arrival state. An unfamiliar visitor opens the Maison du Rhin booking-code screen automatically. The screen slides in from the right when motion is enabled. A recognized visitor sees the returning verification invitation. Recognizing the current guest keeps their session open.
 - `kiosk.departure` carries `{}` after the native bridge has ended the visit and reset its temporary guest state. The page clears its guest data and returns to full-screen BellBot. The iPad waits for approximately eight seconds of reliable, empty-scene observations. Camera interruptions suspend that decision. Leaving ends the visit while preserving the booking, enrollment and verification-attempt history.
 

@@ -10,6 +10,8 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
         case returning(DemoGuestBinding)
     }
 
+    let preview = ScanPreviewFeed()
+    private let onFrameCount: (Int) -> Void
     private let onDecision: (DemoGuestBinding?) -> Void
     private let onDeparture: () -> Void
     private let onStatus: (String) -> Void
@@ -28,7 +30,8 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
     private var lastFrameTime: TimeInterval?
     private var emptyCheckID: UUID?
 
-    init(onDecision: @escaping (DemoGuestBinding?) -> Void, onDeparture: @escaping () -> Void, onStatus: @escaping (String) -> Void) {
+    init(onFrameCount: @escaping (Int) -> Void, onDecision: @escaping (DemoGuestBinding?) -> Void, onDeparture: @escaping () -> Void, onStatus: @escaping (String) -> Void) {
+        self.onFrameCount = onFrameCount
         self.onDeparture = onDeparture
         self.onDecision = onDecision
         self.onStatus = onStatus
@@ -69,6 +72,7 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
         capture?.delegate = nil
         capture?.pause()
         capture = nil
+        preview.clear()
         interrupted = false
         resetEmptyEvidence()
         resetFace()
@@ -170,6 +174,8 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         guard capture === session, !interrupted else { return }
         let faces = frame.anchors.compactMap { $0 as? ARFaceAnchor }.filter(\.isTracked)
+        preview.update(frame: frame, faces: faces)
+        onFrameCount(faces.count)
         if faces.isEmpty {
             checkForDeparture(frame)
         } else {
@@ -250,6 +256,7 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
     func sessionWasInterrupted(_ session: ARSession) {
         guard capture === session else { return }
         interrupted = true
+        preview.clear()
         resetEmptyEvidence()
         resetFace()
         onStatus("paused")

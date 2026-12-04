@@ -1080,7 +1080,30 @@
     } catch (e) { return null; }
   }
   let cameraVersion = 0;
-  async function recognizeCamera() {
+  function debugCamera(status, faces = []) {
+    const video = document.getElementById('cameraDebugVideo');
+    const stream = ['live', 'noModel', 'starting'].includes(status) ? recognizer.stream : null;
+    if (video && video.srcObject !== stream) {
+      video.srcObject = stream;
+      if (stream) video.play().catch(() => {});
+    }
+    const overlay = document.getElementById('cameraDebugBoxes');
+    if (overlay) {
+      overlay.replaceChildren();
+      if (faces.length) {
+        overlay.setAttribute('viewBox', `0 0 ${recognizer.video.videoWidth} ${recognizer.video.videoHeight}`);
+        overlay.setAttribute('preserveAspectRatio', 'xMidYMid slice');
+        for (const { box: [x, y, width, height] } of faces) {
+          const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+          for (const [name, value] of Object.entries({ x, y, width, height })) rect.setAttribute(name, value);
+          rect.setAttribute('vector-effect', 'non-scaling-stroke');
+          overlay.appendChild(rect);
+        }
+      }
+    }
+    emit('face.debugState', { status, faces: faces.length });
+  }
+  async function recognizeCamera(generation) {
     if (!recognizer.video) {
       recognizer.video = document.createElement('video');
       recognizer.video.muted = true; recognizer.video.playsInline = true;
@@ -1098,21 +1121,32 @@
     }
     if (recognizer.stream) { recognizer.stream.getTracks().forEach((t) => t.stop()); recognizer.stream = null; }
     if (!navigator.mediaDevices || ctl.webcam === false) return false;
+    debugCamera('starting');
     try {
-      const version = cameraVersion;
       const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480, facingMode: 'user' } });
-      if (version !== cameraVersion) { stream.getTracks().forEach((track) => track.stop()); return false; }
+      if (generation !== cameraVersion) {
+        stream.getTracks().forEach((track) => track.stop());
+        return false;
+      }
       recognizer.stream = stream;
+      stream.getVideoTracks()[0].addEventListener('ended', () => {
+        if (recognizer.stream === stream) recognizeStop('unavailable');
+      }, { once: true });
       recognizer.video.srcObject = stream;
+      debugCamera('starting');
       await recognizer.video.play();
       return true;
-    } catch (e) { recognizer.stream = null; return false; }
+    } catch (e) {
+      if (generation === cameraVersion && recognizer.stream) recognizeStop('unavailable');
+      return false;
+    }
   }
-  function recognizeStop() {
+  function recognizeStop(status = 'paused') {
     cameraVersion++;
     if (recognizer.stream) recognizer.stream.getTracks().forEach((t) => t.stop());
     recognizer.stream = null;
     if (recognizer.video) recognizer.video.srcObject = null;
+    debugCamera(status);
   }
   function recognized(ref) {
     const r = lookup(ref);
@@ -1121,18 +1155,42 @@
   }
   // One look at the camera: every face in view, each matched on its own (people move; nothing is held).
   async function recognize() {
-    if (gate.busy) return { status: 'paused' }; // the face scan has the camera; a session does not pause it
-    if (performance.now() < recognizer.absentUntil) return { status: 'noFace', recognized: [], unknown: 0 };
+    if (gate.busy) {
+      recognizeStop();
+      return { status: 'paused' };
+    }
+    if (performance.now() < recognizer.absentUntil) {
+      debugCamera('paused');
+      return { status: 'noFace', recognized: [], unknown: 0 };
+    }
+    const generation = cameraVersion;
     if (recognizer.as) { // dev: report this guest for a few looks, as a real face in view would be
+      debugCamera('paused');
       const ref = recognizer.as.ref;
       if (--recognizer.as.looks <= 0) recognizer.as = null;
       const r = recognized(ref);
       return { ...r, recognized: [{ reference: r.reference, guestName: r.guestName, checkedIn: r.checkedIn }], unknown: 0 };
     }
-    if (!(await recognizeCamera())) return { status: 'noCamera', message: 'The camera is not available.' };
+    if (!(await recognizeCamera(generation))) {
+      if (generation === cameraVersion) debugCamera('unavailable');
+      return { status: 'noCamera', message: 'The camera is not available.' };
+    }
     const F = window.bellbotFace;
-    if (!F || !(await F.load())) return { status: 'unavailable', message: 'Recognition model not configured.' };
-    const faces = F.detectAll ? await F.detectAll(recognizer.video) : [await F.detect(recognizer.video)].filter(Boolean);
+    const loaded = F && await F.load();
+    if (generation !== cameraVersion) return { status: 'paused' };
+    if (!loaded) {
+      debugCamera('noModel');
+      return { status: 'unavailable', message: 'Recognition model not configured.' };
+    }
+    let faces;
+    try {
+      faces = F.detectAll ? await F.detectAll(recognizer.video) : [await F.detect(recognizer.video)].filter(Boolean);
+    } catch (error) {
+      if (generation === cameraVersion) debugCamera('noModel');
+      throw error;
+    }
+    if (generation !== cameraVersion) return { status: 'paused' };
+    debugCamera('live', faces);
     if (!faces.length) return { status: 'noFace', recognized: [], unknown: 0 };
     const enrolled = Object.entries(records()).filter(([, r]) => r && r.embedding && r.expiresAt > Date.now());
     const seen = new Map();
@@ -1146,6 +1204,7 @@
       }
       if (best && bestScore >= MATCH) { if (!seen.has(best)) seen.set(best, recognized(best)); } else unknown++;
     }
+    if (generation !== cameraVersion) return { status: 'paused' };
     const list = [...seen.values()].map((r) => ({ reference: r.reference, guestName: r.guestName, checkedIn: r.checkedIn }));
     const first = list[0];
     return first ? { status: 'recognized', ...first, recognized: list, unknown } : { status: 'unknown', recognized: [], unknown };
@@ -1542,7 +1601,10 @@
     },
   });
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) emit('app.phase', { phase: 'background' });
+    if (document.hidden) {
+      recognizeStop();
+      emit('app.phase', { phase: 'background' });
+    }
   });
   resetArrival(true);
 })();

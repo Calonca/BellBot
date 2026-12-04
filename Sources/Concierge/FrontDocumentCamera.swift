@@ -61,6 +61,13 @@ struct DocumentFrame {
             "inputBottomRight": points[2], "inputBottomLeft": points[3]
         ])
     }
+
+    func isSteady(relativeTo anchor: DocumentFrame) -> Bool {
+        zip(corners, anchor.corners).allSatisfy { current, previous in
+            abs(current.x - previous.x) <= anchor.bounds.width * 0.06 &&
+            abs(current.y - previous.y) <= anchor.bounds.height * 0.06
+        }
+    }
 }
 
 enum DocumentPageReader {
@@ -215,7 +222,11 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
         private var lastFit: DocumentFrame.Fit?
         private var lastPrintVisible: Bool?
         private var consistentFrames = 0
+        private var steadyAnchor: DocumentFrame?
+        private var steadyFrames = 0
+        private var readyToCapture: Bool { steadyFrames >= 3 }
         private var lastAnnouncement = -Double.infinity
+        private var pendingAnnouncement: Task<Void, Never>?
         private var started = false
 
         override func viewDidLoad() {
@@ -376,7 +387,7 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
                 }
                 path.close()
                 guide.path = path.cgPath
-                guide.strokeColor = (outline.fit == .ready && lastPrintVisible != false ? UIColor.systemMint : .systemYellow).cgColor
+                guide.strokeColor = (readyToCapture ? UIColor.systemMint : .systemYellow).cgColor
                 return
             }
             guide.strokeColor = UIColor.white.cgColor
@@ -403,6 +414,20 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
 
         private func updateFraming(_ frame: DocumentFrame?, size: CGSize, printVisible: Bool?) {
             guard !closed, !reading, rotation != nil else { return }
+            if let frame, frame.fit == .ready, printVisible == true {
+                if let anchor = steadyAnchor, frame.isSteady(relativeTo: anchor) {
+                    steadyFrames = min(steadyFrames + 1, 3)
+                } else {
+                    steadyAnchor = frame
+                    steadyFrames = 1
+                }
+            } else {
+                steadyAnchor = nil
+                steadyFrames = 0
+            }
+            outline = frame
+            frameSize = size
+            drawGuide()
             if frame?.fit == lastFit && printVisible == lastPrintVisible { consistentFrames += 1 }
             else {
                 lastFit = frame?.fit
@@ -410,22 +435,22 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
                 consistentFrames = 1
             }
             guard consistentFrames >= 2 else { return }
-            outline = frame
-            frameSize = size
-            drawGuide()
             switch frame?.fit {
             case .none:
-                showPrompt("Looking for the ID…", detail: "Hold the photo side against a plain background with all four corners visible.")
+                showPrompt("Show all four corners.", detail: "Hold the photo side against a plain background inside the guide.", speak: true)
             case .small:
                 showPrompt("Move the ID closer.", detail: "Fill more of the frame so I can read the print.", speak: true)
             case .clipped:
                 showPrompt("Move the ID back a little.", detail: "Leave a little space around all four edges.", speak: true)
             case .ready:
                 if printVisible == false {
-                    showPrompt("Edges found. Looking for print…", detail: "Show the photo side and tilt it slightly to reduce glare.")
+                    showPrompt("Tilt the ID so the print is clear.", detail: "I found the edges. Face the photo side toward the camera and angle it away from glare.", speak: true)
+                } else if readyToCapture {
+                    showPrompt("Ready. Tap Capture photo side.", detail: "I can see the edges and the print. Keep the ID here until you tap.", speak: true)
+                } else if printVisible == true {
+                    showPrompt("Hold the ID still.", detail: "I can see the print. Keep the corners in the same place for a moment.", speak: true)
                 } else {
-                    let text = printVisible == true ? "Print found. Hold steady." : "Edges found. Hold steady."
-                    showPrompt(text, detail: "If the photo and print are clear, tap Capture photo side.", speak: true)
+                    showPrompt("Edges found. Check the print.", detail: "If the portrait and print look clear, tap Capture photo side.", speak: true)
                 }
             }
         }
@@ -434,12 +459,21 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
             guard prompt.text != text else { return }
             prompt.text = text
             detail.text = explanation
-            let now = ProcessInfo.processInfo.systemUptime
-            if UIAccessibility.isVoiceOverRunning {
-                UIAccessibility.post(notification: .announcement, argument: text)
-            } else if speak && now - lastAnnouncement > 3 {
-                lastAnnouncement = now
-                callbacks?.onPrompt?(text)
+            pendingAnnouncement?.cancel()
+            guard speak || UIAccessibility.isVoiceOverRunning else { return }
+            // A cue that stabilizes during the quiet interval still gets spoken. Superseded cues never queue up.
+            let delay = max(0, 3 - (ProcessInfo.processInfo.systemUptime - lastAnnouncement))
+            pendingAnnouncement = Task { @MainActor [weak self] in
+                if delay > 0 {
+                    do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+                }
+                guard let self, !Task.isCancelled, !closed else { return }
+                lastAnnouncement = ProcessInfo.processInfo.systemUptime
+                if UIAccessibility.isVoiceOverRunning {
+                    UIAccessibility.post(notification: .announcement, argument: text)
+                } else if speak {
+                    callbacks?.onPrompt?(text)
+                }
             }
         }
 
@@ -448,6 +482,8 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
             orient(preview.connection, angle: angle)
             orient(guideOutput.connection(with: .video), angle: angle)
             outline = nil
+            steadyAnchor = nil
+            steadyFrames = 0
             consistentFrames = 0
             drawGuide()
         }
@@ -482,7 +518,7 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
             }
             DispatchQueue.main.async {
                 guard !self.closed else { return }
-                self.showPrompt("Finding the ID in your photo…", detail: "You can lower your ID now.")
+                self.showPrompt("Photo taken. You can lower your ID.", detail: "Looking for the four edges in your photo.", speak: true)
             }
             DispatchQueue.global(qos: .userInitiated).async {
                 let result = Result {
@@ -491,9 +527,9 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
                             guard !self.closed else { return }
                             switch progress {
                             case .readingText:
-                                self.showPrompt("Reading the printed details…", detail: "Apple Vision is reading the photo on this iPad.")
+                                self.showPrompt("Reading the print. You can lower your ID.", detail: "Apple Vision is reading the captured photo on this iPad.", speak: true)
                             case .checkingPortrait:
-                                self.showPrompt("Text read. Checking the printed photo…", detail: "Keep this screen open.")
+                                self.showPrompt("Text read. Checking the portrait.", detail: "You can put your ID down.", speak: true)
                             }
                         }
                     }
@@ -536,6 +572,7 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
         fileprivate func finish(_ deliver: @escaping (FrontDocumentCamera) -> Void) {
             guard !closed else { return }
             closed = true
+            pendingAnnouncement?.cancel()
             NotificationCenter.default.removeObserver(self)
             let callback = callbacks, session = session
             callbacks = nil
