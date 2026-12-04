@@ -119,6 +119,19 @@ export const start = async <Ctx>(
   const address = server.address() as AddressInfo;
   return {
     url: `http://${address.address}:${address.port}`,
-    close: () => new Promise<void>((resolve) => server.close(() => resolve()))
+    // An idle keep-alive socket holds `close` open for the whole keep-alive timeout (5 s), so every
+    // test that closed the server waited on a connection nobody was using. Dropping idle sockets
+    // only affects connections between requests: a request in flight is untouched. The socket of the
+    // response that just finished is not yet counted idle when we get here, hence the sweep.
+    close: () =>
+      new Promise<void>((resolve) => {
+        const sweep = setInterval(() => server.closeIdleConnections(), 25);
+        sweep.unref();
+        server.close(() => {
+          clearInterval(sweep);
+          resolve();
+        });
+        server.closeIdleConnections();
+      })
   };
 };
