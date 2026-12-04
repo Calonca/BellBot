@@ -238,6 +238,39 @@
     return S.screen === 'home' || S.screen === 'gate' || S.screen === 'concierge';
   }
 
+  const debugPanel = document.getElementById('cameraDebug');
+  const debugViewport = document.getElementById('cameraDebugViewport');
+  const debugStatus = document.getElementById('cameraDebugStatus');
+  const debugLabels = { starting: 'Starting camera…', paused: 'Camera paused',
+    unavailable: 'Camera unavailable', noModel: 'Face model unavailable' };
+  let lastDebugRect;
+  function placeDebugPreview() {
+    if (N.backend !== 'native') return;
+    const r = debugViewport.getBoundingClientRect();
+    const visible = !document.hidden && !debugPanel.hidden && debugPanel.open && r.width > 0 && r.height > 0;
+    const rect = visible ? { x: r.x, y: r.y, width: r.width, height: r.height, radius: 0 } : null;
+    const key = JSON.stringify(rect);
+    if (key === lastDebugRect) return;
+    lastDebugRect = key;
+    call('face.debugPreview', { rect }).catch(() => {
+      if (lastDebugRect === key) lastDebugRect = undefined;
+    });
+  }
+  N.on('face.debugState', ({ status, faces }) => {
+    const label = status === 'live'
+      ? (faces === 0 ? 'No faces detected' : faces + (faces === 1 ? ' face detected' : ' faces detected'))
+      : debugLabels[status];
+    if (!label) return;
+    debugPanel.dataset.state = status;
+    if (debugStatus.textContent !== label) debugStatus.textContent = label;
+  });
+  debugPanel.addEventListener('toggle', placeDebugPreview);
+  const debugLayout = new ResizeObserver(placeDebugPreview);
+  debugLayout.observe(debugViewport);
+  debugLayout.observe(debugPanel);
+  window.addEventListener('resize', placeDebugPreview);
+  window.visualViewport?.addEventListener('resize', placeDebugPreview);
+
   // In the browser the arrival camera is the real webcam of the recognition loop: one status (S.camera) drives
   // this line and the Camera on dot, so they never disagree. The iPad reports its own (kiosk.status).
   const CAMERA_TEXT = { active: 'Arrival camera active', noModel: 'Arrival camera · no face model', unavailable: 'Arrival camera unavailable' };
@@ -257,6 +290,9 @@
 
   function syncKioskWatch() {
     const enabled = kioskEligible();
+    debugPanel.hidden = !enabled || !!(S.sheet || S.menu || S.dialog || S.devSheet ||
+      S.showingOptions || S.showingHelp || S.confirmingReset || S.chat?.showingEditor || S.chat?.showingHistory);
+    placeDebugPreview();
     const checkIn = S.screen === 'gate';
     if (enabled === kioskWanted && checkIn === kioskCheckIn) return;
     watchVersion++;

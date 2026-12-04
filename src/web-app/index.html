@@ -12,6 +12,18 @@
 </head>
 <body>
 <div id="app"></div>
+<details id="cameraDebug" class="camera-debug" data-state="starting" open hidden>
+  <summary>
+    <span class="camera-debug-light" aria-hidden="true"></span>
+    Camera debug
+    <span class="camera-debug-chevron" aria-hidden="true"></span>
+  </summary>
+  <div id="cameraDebugViewport" class="camera-debug-viewport" aria-hidden="true">
+    <video id="cameraDebugVideo" muted autoplay playsinline></video>
+    <svg id="cameraDebugBoxes" focusable="false"></svg>
+  </div>
+  <p id="cameraDebugStatus" role="status">Starting camera…</p>
+</details>
 <script src="js/icons.js"></script>
 <script src="js/bridge.js"></script>
 <script src="js/attempts.js"></script>
