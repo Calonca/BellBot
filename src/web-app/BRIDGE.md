@@ -157,6 +157,7 @@ AttemptRecord = {
 | `arrival.state` | `ArrivalState` | Any change of reservation, assessment or signed ID |
 | `session.opened` | `{ snapshot: Snapshot, guest: { guestName, bookingReference }, localOnly, sampleChat }` | A verified stay, selfie stay or Alex Morgan sample chat opened. Sample chat displays the demo guest banner and returns to the lobby when locked. |
 | `voice.state` | `VoiceStatus` | Voice state changes |
+| `voice.level` | `{ level: 0...1 }` | While recording, about 20 times a second: mic volume (the ears' colour follows it). Native: not sent yet (from the recorder's average power); without it the ears stay fully lit. |
 | `models.state` | `Models` | Catalog refreshed |
 | `operator.import` | `{ progress: 0...100, done: bool, error?: string }` | 8B import progress |
 | `app.phase` | `{ phase: "active" \| "inactive" \| "background" }` | Scene phase (native). Background ends the session and closes the tablet. |

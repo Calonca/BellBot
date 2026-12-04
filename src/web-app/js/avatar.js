@@ -6,6 +6,15 @@
   const TEAL = (a) => `rgba(30,235,205,${a})`;
   const PINK = (a) => `rgba(255,90,128,${a})`;
   const REDUCED = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  // Latest microphone level (0–1), smoothed; `at` is in the same seconds as the draw clock.
+  const voiceLevel = { value: 0, at: -1 };
+  if (window.bellbotNative) {
+    window.bellbotNative.on('voice.level', (p) => {
+      const v = Math.max(0, Math.min(1, Number(p && p.level) || 0));
+      voiceLevel.value = v > voiceLevel.value ? v : voiceLevel.value * 0.7 + v * 0.3;
+      voiceLevel.at = performance.now() / 1000;
+    });
+  }
 
   function oval(ctx, x, y, rx, ry) {
     ctx.beginPath();
@@ -40,8 +49,10 @@
       const listening = mood === 'listening';
       ctx.save();
       ctx.translate(side * (w / (2 * scale) - 16), -41);
-      glow(listening, TEAL(0.85), 22);
-      ctx.fillStyle = TEAL(listening ? 1 : 0.14);
+      // While listening, the ears' colour follows the guest's voice volume (voice.level events).
+      const heard = !listening ? 0.14 : t - voiceLevel.at < 0.5 ? 0.3 + 0.7 * voiceLevel.value : 1;
+      glow(listening, TEAL(0.85 * heard), 22);
+      ctx.fillStyle = TEAL(heard);
       oval(ctx, 0, 0, 40, 92);
       ctx.fill();
       glow(false);

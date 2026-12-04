@@ -610,7 +610,7 @@
   function voiceStop() {
     voiceAttempt++;
     if (rec?.cancelTranscript) rec.cancelTranscript();
-    if (rec) { try { rec.recorder && rec.recorder.state !== 'inactive' && rec.recorder.stop(); } catch (e) { /* stopped */ } rec.stream && rec.stream.getTracks().forEach((t) => t.stop()); clearTimeout(rec.timer); rec = null; }
+    if (rec) { if (rec.meter) rec.meter(); try { rec.recorder && rec.recorder.state !== 'inactive' && rec.recorder.stop(); } catch (e) { /* stopped */ } rec.stream && rec.stream.getTracks().forEach((t) => t.stop()); clearTimeout(rec.timer); rec = null; }
     if (playback) { playback.stop(); playback = null; }
     try { speechSynthesis.cancel(); } catch (e) { /* none */ }
     if (voice.state !== 'idle') setVoice('idle');
@@ -635,10 +635,27 @@
         rec.recorder = new MediaRecorder(stream);
         rec.recorder.ondataavailable = (e) => e.data.size && rec && rec.chunks.push(e.data);
         rec.recorder.start();
+        rec.meter = meterLevel(stream);
         rec.timer = setTimeout(() => { if (rec && voice.state === 'recording') { rec.recorder.stop(); setVoice('recorded'); } }, 30000);
       } else rec.typed = true;
     }
     setVoice('recording');
+  }
+  // Sends the mic volume (0–1) as voice.level about 20 times a second, like the iPad's recorder meter.
+  function meterLevel(stream) {
+    const ac = new AudioContext();
+    const an = ac.createAnalyser();
+    an.fftSize = 1024;
+    ac.createMediaStreamSource(stream).connect(an);
+    const buf = new Float32Array(an.fftSize);
+    const timer = setInterval(() => {
+      an.getFloatTimeDomainData(buf);
+      let sum = 0;
+      for (const x of buf) sum += x * x;
+      const db = 20 * Math.log10(Math.sqrt(sum / buf.length) + 1e-6);
+      emit('voice.level', { level: Math.max(0, Math.min(1, (db + 55) / 40)) });
+    }, 50);
+    return () => { clearInterval(timer); ac.close().catch(() => {}); };
   }
   async function voiceFinish() {
     if (!rec || !['recording', 'recorded'].includes(voice.state)) fail('The microphone couldn’t record. Try again or type your message.');
@@ -658,6 +675,7 @@
         r.recorder.stop();
         await done;
       }
+      if (r.meter) r.meter();
       r.stream.getTracks().forEach((t) => t.stop());
       if (current !== voiceAttempt) fail('Cancelled.');
       setVoice('transcribing');
