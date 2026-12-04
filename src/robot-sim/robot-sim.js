@@ -551,72 +551,373 @@ function findPath(fromPos, goal) {
   return pts;
 }
 
+/* ------------------------------------------------------------------ navigation
+   The floor as a grid of 10 cm cells, built from the scene itself: every mesh between the floor and
+   head height leaves its footprint, an oriented box in x/z. Furniture may move: the footprints are
+   checked every second and the grid is rebuilt when one changes. Each cell keeps its clearance (the
+   distance to the nearest footprint), so one grid serves BellBot and the guest, each with its own
+   radius. Both plan with A* (8-connected, octile heuristic) and string pulling. The other one is a
+   moving disc of extra cost, evaluated at each cell centre from its exact position, so the space it
+   occupies slides along with it. BellBot's waypoint routes are cheaper lanes for its own plans. */
+const ROBOT_BODY = .3, GUEST_BODY = .25;           // footprints that never overlap anything
+const ROBOT_PLAN_R = .42, GUEST_PLAN_R = .34;      // planning radius: the body plus a margin
+const BODY_GAP = ROBOT_BODY + GUEST_BODY + .05;    // the closest BellBot and the guest come
+const NAV = { cell: .1, x0: -6.4, z0: -5.4, nx: 248, nz: 128, clr: null, lane: null, boxes: [], sig: 0, checkAt: 0 };
+const NAV_CAP = 1.2;                               // clearances are capped here
+const NAV_OPENINGS = [[-4.4, 4.7, -2.6, 5.3]];      // the glass entrance: a gap in the front wall
+const navSkip = new Set([robot, guest, cards.key, cards.id]);   // not obstacles
+for (const p of props.entrance) p.userData.navSkip = true;       // the sliding panes open for whoever comes
+
+function navFootprints() {
+  scene.updateMatrixWorld(true);
+  const out = [], c = new V3();
+  const walk = (o) => {
+    if (navSkip.has(o)) return;
+    if (o.isMesh && o.geometry && !o.userData.navSkip) {
+      const g = o.geometry; if (!g.boundingBox) g.computeBoundingBox();
+      const bb = g.boundingBox, e = o.matrixWorld.elements;
+      let ux = e[0], uz = e[2], L = Math.hypot(ux, uz);
+      if (L < 1e-6) { ux = 1; uz = 0; L = 1; }
+      ux /= L; uz /= L;
+      let y0 = 1e9, y1 = -1e9, u0 = 1e9, u1 = -1e9, v0 = 1e9, v1 = -1e9;
+      for (let i = 0; i < 8; i++) {
+        c.set(i & 1 ? bb.max.x : bb.min.x, i & 2 ? bb.max.y : bb.min.y, i & 4 ? bb.max.z : bb.min.z).applyMatrix4(o.matrixWorld);
+        const u = c.x * ux + c.z * uz, v = c.z * ux - c.x * uz;
+        y0 = Math.min(y0, c.y); y1 = Math.max(y1, c.y);
+        u0 = Math.min(u0, u); u1 = Math.max(u1, u); v0 = Math.min(v0, v); v1 = Math.max(v1, v);
+      }
+      if (y1 > .05 && y0 < 1.9) navCut(out, { ux, uz, u0, u1, v0, v1 });   // not floor marks, not lamps overhead
+    }
+    for (const ch of o.children) walk(ch);
+  };
+  walk(scene);
+  return out;
+}
+// A wall (thin, long along u) that crosses an opening is split in two around it.
+function navCut(out, b) {
+  if (b.v1 - b.v0 < .15) {
+    for (const [x0, z0, x1, z1] of NAV_OPENINGS) {
+      const us = [], vs = [];
+      for (const [x, z] of [[x0, z0], [x1, z0], [x0, z1], [x1, z1]]) { us.push(x * b.ux + z * b.uz); vs.push(z * b.ux - x * b.uz); }
+      const ua = Math.min(...us), ub = Math.max(...us), va = Math.min(...vs), vb = Math.max(...vs);
+      if (b.v1 <= va || b.v0 >= vb || b.u1 <= ua || b.u0 >= ub) continue;
+      if (b.u0 < ua) navCut(out, Object.assign({}, b, { u1: ua }));
+      if (b.u1 > ub) navCut(out, Object.assign({}, b, { u0: ub }));
+      return;
+    }
+  }
+  out.push({ ux: b.ux, uz: b.uz, cu: (b.u0 + b.u1) / 2, cv: (b.v0 + b.v1) / 2, hu: (b.u1 - b.u0) / 2, hv: (b.v1 - b.v0) / 2 });
+}
+function boxDist(b, x, z) {
+  const du = Math.abs(x * b.ux + z * b.uz - b.cu) - b.hu, dv = Math.abs(z * b.ux - x * b.uz - b.cv) - b.hv;
+  return Math.hypot(Math.max(du, 0), Math.max(dv, 0));
+}
+/** Exact distance from a floor point to the nearest footprint (capped at NAV_CAP). */
+function navClearance(x, z) {
+  let d = NAV_CAP;
+  for (const b of NAV.boxes) { const e = boxDist(b, x, z); if (e < d) d = e; }
+  return d;
+}
+function navSig(boxes) {
+  let s = boxes.length;
+  for (const b of boxes) s += b.cu * 1.1 + b.cv * 1.3 + b.hu * 1.7 + b.hv * 1.9 + b.ux * .7;
+  return s;
+}
+const navX = (k) => NAV.x0 + (k % NAV.nx + .5) * NAV.cell;
+const navZ = (k) => NAV.z0 + (Math.floor(k / NAV.nx) + .5) * NAV.cell;
+function navCell(x, z) {
+  const i = Math.floor((x - NAV.x0) / NAV.cell), j = Math.floor((z - NAV.z0) / NAV.cell);
+  return i < 0 || j < 0 || i >= NAV.nx || j >= NAV.nz ? -1 : j * NAV.nx + i;
+}
+function navBuild(boxes) {
+  const { nx, nz, cell, x0, z0 } = NAV;
+  const clr = new Float32Array(nx * nz).fill(NAV_CAP);
+  for (const b of boxes) {
+    const ex = Math.abs(b.ux) * b.hu + Math.abs(b.uz) * b.hv + NAV_CAP, ez = Math.abs(b.uz) * b.hu + Math.abs(b.ux) * b.hv + NAV_CAP;
+    const cx = b.cu * b.ux - b.cv * b.uz, cz = b.cu * b.uz + b.cv * b.ux;
+    const i0 = Math.max(0, Math.floor((cx - ex - x0) / cell)), i1 = Math.min(nx - 1, Math.ceil((cx + ex - x0) / cell));
+    const j0 = Math.max(0, Math.floor((cz - ez - z0) / cell)), j1 = Math.min(nz - 1, Math.ceil((cz + ez - z0) / cell));
+    for (let j = j0; j <= j1; j++) {
+      const pz = z0 + (j + .5) * cell;
+      for (let i = i0; i <= i1; i++) { const k = j * nx + i, d = boxDist(b, x0 + (i + .5) * cell, pz); if (d < clr[k]) clr[k] = d; }
+    }
+  }
+  if (!NAV.lane) {
+    // 0 on BellBot's waypoint routes, rising to 1 at 0.8 m from them
+    NAV.lane = new Float32Array(nx * nz);
+    for (let k = 0; k < nx * nz; k++) {
+      const p = { x: navX(k), z: navZ(k) };
+      let d = 1e9;
+      for (const [a, b] of EDGES) d = Math.min(d, segmentDistance(p, nodePos(a), nodePos(b)).d);
+      NAV.lane[k] = Math.min(1, d / .8);
+    }
+  }
+  NAV.clr = clr; NAV.boxes = boxes; NAV.sig = navSig(boxes);
+  if (navDbg) navDbg.dirty = true;
+}
+function navRefresh() {
+  if (simTime < NAV.checkAt) return;
+  NAV.checkAt = simTime + 1;
+  const boxes = navFootprints();
+  if (Math.abs(navSig(boxes) - NAV.sig) > 1e-4) navBuild(boxes);
+}
+
+// Moving agents: a capsule from where they stand to a little ahead of them, with a hard core
+// (the two bodies would touch) and a soft rim. The cost is smooth in the distance.
+function navDisc(p, yaw, ahead) {
+  return { ax: p.x, az: p.z, bx: p.x + Math.sin(yaw) * ahead, bz: p.z + Math.cos(yaw) * ahead, hard: BODY_GAP + .05, soft: .5 };
+}
+function navDyn(x, z, discs) {
+  let w = 0;
+  for (const o of discs) {
+    const abx = o.bx - o.ax, abz = o.bz - o.az, l2 = abx * abx + abz * abz;
+    const t = l2 > 1e-9 ? clamp(((x - o.ax) * abx + (z - o.az) * abz) / l2, 0, 1) : 0;
+    const f = (o.hard + o.soft - Math.hypot(o.ax + abx * t - x, o.az + abz * t - z)) / o.soft;
+    if (f > 0) w += 30 * Math.min(f, 2.5) ** 2;
+  }
+  return w;
+}
+function navStep(k, spec) {
+  const c = NAV.clr[k];
+  if (c < spec.r) return Infinity;
+  let w = 1;
+  if (c < spec.r + .4) { const t = (spec.r + .4 - c) / .4; w += 2 * t * t; }   // keep off walls and furniture
+  if (spec.lane) w += .5 * NAV.lane[k];
+  if (spec.discs.length) w += navDyn(navX(k), navZ(k), spec.discs);
+  return w;
+}
+
+const NAVN = NAV.nx * NAV.nz;
+const aG = new Float32Array(NAVN), aFrom = new Int32Array(NAVN), aSeen = new Uint32Array(NAVN), aShut = new Uint32Array(NAVN);
+const aCost = new Float32Array(NAVN), aCostAt = new Uint32Array(NAVN);
+const heapK = new Int32Array(NAVN * 8), heapF = new Float32Array(NAVN * 8);
+let aRun = 0, heapN = 0;
+function heapPush(k, f) {
+  let i = heapN++;
+  while (i > 0) { const p = (i - 1) >> 1; if (heapF[p] <= f) break; heapK[i] = heapK[p]; heapF[i] = heapF[p]; i = p; }
+  heapK[i] = k; heapF[i] = f;
+}
+function heapPop() {
+  const top = heapK[0], k = heapK[--heapN], f = heapF[heapN];
+  let i = 0;
+  for (;;) {
+    let c = 2 * i + 1; if (c >= heapN) break;
+    if (c + 1 < heapN && heapF[c + 1] < heapF[c]) c++;
+    if (heapF[c] >= f) break;
+    heapK[i] = heapK[c]; heapF[i] = heapF[c]; i = c;
+  }
+  heapK[i] = k; heapF[i] = f;
+  return top;
+}
+function navCost(k, spec) {
+  if (aCostAt[k] !== aRun) { aCostAt[k] = aRun; aCost[k] = navStep(k, spec); }
+  return aCost[k];
+}
+function navNearestFree(k, r) {
+  const nx = NAV.nx, ci = k % nx, cj = (k / nx) | 0;
+  for (let rad = 0; rad < 40; rad++) {
+    let best = -1, bd = 1e9;
+    for (let j = cj - rad; j <= cj + rad; j++) for (let i = ci - rad; i <= ci + rad; i++) {
+      if (Math.max(Math.abs(i - ci), Math.abs(j - cj)) !== rad || i < 0 || j < 0 || i >= nx || j >= NAV.nz) continue;
+      const q = j * nx + i, d = (i - ci) ** 2 + (j - cj) ** 2;
+      if (NAV.clr[q] >= r && d < bd) { bd = d; best = q; }
+    }
+    if (best >= 0) return best;
+  }
+  return -1;
+}
+const DI = [1, -1, 0, 0, 1, 1, -1, -1], DJ = [0, 0, 1, -1, 1, -1, 1, -1];
+// Straight walk from a to b stays clear: off the furniture (by the planning radius, or by what the
+// ends have when they are tighter) and outside the hard core of the other agent.
+function navLine(a, b, spec) {
+  const ka = navCell(a.x, a.z), kb = navCell(b.x, b.z);
+  if (ka < 0 || kb < 0) return false;
+  const need = Math.max(spec.r, Math.min(spec.r + .08, NAV.clr[ka], NAV.clr[kb]));
+  const n = Math.ceil(a.distanceTo(b) / .05);
+  for (let i = 1; i <= n; i++) {
+    const x = a.x + (b.x - a.x) * i / n, z = a.z + (b.z - a.z) * i / n, k = navCell(x, z);
+    if (k < 0 || NAV.clr[k] < need) return false;
+    if (spec.discs.length && navDyn(x, z, spec.discs) > 30) return false;
+  }
+  return true;
+}
+/** A* from `from` to `to` for an agent `spec` = { r, lane, discs }. Returns the smoothed points after
+    `from` (the last one is `to` when it is reachable: `reached`), or null when there is no way. */
+function navPlan(from, to, spec) {
+  if (!NAV.clr) return null;
+  let s = navCell(from.x, from.z), t = navCell(to.x, to.z);
+  if (s < 0 || t < 0) return null;
+  const startFree = NAV.clr[s] >= spec.r, goalFree = NAV.clr[t] >= spec.r;
+  if (!startFree) s = navNearestFree(s, spec.r);
+  if (!goalFree) t = navNearestFree(t, spec.r);
+  if (s < 0 || t < 0) return null;
+  aRun++; heapN = 0;
+  const nx = NAV.nx, tx = t % nx, tz = (t / nx) | 0;
+  const h = (k) => { const dx = Math.abs(k % nx - tx), dz = Math.abs(((k / nx) | 0) - tz); return dx + dz + (Math.SQRT2 - 2) * Math.min(dx, dz); };
+  aG[s] = 0; aSeen[s] = aRun; aFrom[s] = -1; heapPush(s, h(s));
+  let found = false, n = 0;
+  while (heapN) {
+    const k = heapPop();
+    if (aShut[k] === aRun) continue;
+    aShut[k] = aRun;
+    if (k === t) { found = true; break; }
+    if (++n > 40000) break;
+    const i = k % nx, j = (k / nx) | 0, ck = navCost(k, spec);
+    for (let d = 0; d < 8; d++) {
+      const di = DI[d], dj = DJ[d], ii = i + di, jj = j + dj;
+      if (ii < 0 || jj < 0 || ii >= nx || jj >= NAV.nz) continue;
+      const q = jj * nx + ii;
+      if (aShut[q] === aRun) continue;
+      const cq = navCost(q, spec);
+      if (cq === Infinity) continue;
+      if (di && dj && (navCost(j * nx + ii, spec) === Infinity || navCost(jj * nx + i, spec) === Infinity)) continue;   // no corner cutting
+      const g = aG[k] + (di && dj ? Math.SQRT2 : 1) * ((ck === Infinity ? cq : ck) + cq) / 2;
+      if (aSeen[q] !== aRun || g < aG[q]) { aSeen[q] = aRun; aG[q] = g; aFrom[q] = k; heapPush(q, g + h(q)); }
+    }
+  }
+  if (!found) return null;
+  const pts = [];
+  for (let k = t; k !== -1; k = aFrom[k]) pts.push(new V3(navX(k), 0, navZ(k)));
+  pts.reverse();
+  if (startFree) pts[0] = from.clone(); else pts.unshift(from.clone());
+  if (goalFree) pts[pts.length - 1] = to.clone();
+  // string pulling: from each corner, the farthest point still in straight sight
+  const out = [];
+  for (let a = 0; a < pts.length - 1;) {
+    let b = a + 1;
+    while (b + 1 < pts.length && navLine(pts[a], pts[b + 1], spec)) b++;
+    out.push(pts[b]); a = b;
+  }
+  out.reached = goalFree;
+  return out;
+}
+/** Can an agent of radius `body` step from p to (x, z)? Never into furniture or the other agent;
+    a step that leaves a tight spot (more room than before) is always allowed. */
+function navFits(p, x, z, body, other) {
+  if (body > 0) {
+    const c1 = navClearance(x, z);
+    if (c1 < body + .02 && c1 < navClearance(p.x, p.z)) return false;
+  }
+  if (other) {
+    const d1 = Math.hypot(x - other.x, z - other.z);
+    if (d1 < BODY_GAP && d1 < Math.hypot(p.x - other.x, p.z - other.z)) return false;
+  }
+  return true;
+}
+
+// ?navdebug=1 draws the grid (red: furniture, orange: too tight for the guest, magenta: BellBot's
+// moving cost for the guest) and both planned paths.
+const NAV_DEBUG = params.get('navdebug') === '1';
+let navDbg = null;
+function navDebugInit() {
+  const { nx, nz, cell } = NAV, data = new Uint8Array(nx * nz * 4);
+  const tex = new THREE.DataTexture(data, nx, nz); tex.magFilter = THREE.NearestFilter;
+  const grp = new THREE.Group(); navSkip.add(grp); scene.add(grp);
+  const plane = new THREE.Mesh(new THREE.PlaneGeometry(nx * cell, nz * cell), new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false, toneMapped: false }));
+  plane.rotation.x = -Math.PI / 2; plane.position.set(NAV.x0 + nx * cell / 2, .012, NAV.z0 + nz * cell / 2); plane.renderOrder = 2; grp.add(plane);
+  const line = (color) => {
+    const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(256 * 3), 3));
+    const l = new THREE.Line(g, new THREE.LineBasicMaterial({ color, depthTest: false, toneMapped: false })); l.renderOrder = 3; grp.add(l); return l;
+  };
+  navDbg = { data, tex, robotLine: line(0x40f0ff), guestLine: line(0xffa040), at: 0, dirty: true };
+}
+function navDebugDraw() {
+  if (!navDbg) return;
+  if (navDbg.dirty || simTime > navDbg.at) {
+    navDbg.at = simTime + .2; navDbg.dirty = false;
+    const { nx, nz } = NAV, d = navDbg.data, discs = [navDisc(R.pos, R.yaw, .2 + R.v * .8)];
+    for (let k = 0; k < nx * nz; k++) {
+      const c = NAV.clr[k], o = ((nz - 1 - ((k / nx) | 0)) * nx + k % nx) * 4;
+      let rgba = [0, 0, 0, 0];
+      if (c < .02) rgba = [255, 40, 40, 170];
+      else if (c < GUEST_PLAN_R) rgba = [255, 150, 40, 90];
+      else { const w = navDyn(navX(k), navZ(k), discs); if (w > 0) rgba = [255, 60, 220, Math.min(160, w * 4)]; }
+      d[o] = rgba[0]; d[o + 1] = rgba[1]; d[o + 2] = rgba[2]; d[o + 3] = rgba[3];
+    }
+    navDbg.tex.needsUpdate = true;
+  }
+  const put = (l, pts) => {
+    const a = l.geometry.attributes.position, n = Math.min(256, pts.length);
+    for (let i = 0; i < n; i++) a.setXYZ(i, pts[i].x, .05, pts[i].z);
+    a.needsUpdate = true; l.geometry.setDrawRange(0, n); l.geometry.computeBoundingSphere();
+  };
+  put(navDbg.robotLine, R.path.length ? [R.pos, ...R.path] : []);
+  put(navDbg.guestLine, G.route.length ? [G.pos, ...G.route] : []);
+}
+
 /* ------------------------------------------------------------------ robot motion
-   Differential drive: turns in place when the heading error is large, eases speed in
-   and out, and slows before the last waypoint. */
+   Differential drive: turns in place when the heading error is large, eases speed in and out, and
+   slows before the last waypoint. It drives the grid plan, around the guest, and plans again when
+   the guest steps onto the way ahead or it has been blocked for a moment. */
 const VMAX = .8, ACC = .6, DEC = .7, WMAX = 1.9;
-const R = { pos: new V3(), yaw: 0, v: 0, w: 0, path: [], place: null, faceYaw: null, onArrive: null, trail: [], lookGuest: false, tiltOverride: null, tilt: 0, wait: false };
+const R = { pos: new V3(), yaw: 0, v: 0, w: 0, path: [], place: null, faceYaw: null, onArrive: null, trail: [], lookGuest: false, tiltOverride: null, tilt: 0, wait: false, blocked: 0, replanAt: 0 };
 function setRobot(x, z, yaw) { R.pos.set(x, 0, z); R.yaw = yaw; R.v = R.w = 0; R.path = []; R.trail = [R.pos.clone()]; R.faceYaw = null; }
+function emitDeparted() {
+  emit('departed', { place: R.place, path: [R.pos, ...R.path].map((p) => [+p.x.toFixed(3), +p.z.toFixed(3)]) });
+}
 function robotGoTo(placeId) {
   const id = resolvePlace(placeId);
   if (!id) { emit('error', { message: 'unknown place', place: placeId }); return Promise.resolve(false); }
   if (R.onArrive) R.onArrive(false);
-  R.path = planPath(id); R.place = id; R.faceYaw = null; R.lookGuest = false;
-  emit('departed', { place: id, path: [R.pos, ...R.path].map((p) => [+p.x.toFixed(3), +p.z.toFixed(3)]) });
+  R.path = planPath(id); R.place = id; R.faceYaw = null; R.lookGuest = false; R.blocked = 0; R.replanAt = simTime + .4;
+  emitDeparted();
   return new Promise((res) => { R.onArrive = res; });
 }
-/* BellBot never drives through the guest: a leg that passes closer than CLEAR to them gets a waypoint
-   beside them, on the side the leg already leans to. */
-const GUEST_R = .45, ROBOT_R = .3, CLEAR = GUEST_R + ROBOT_R;
 function segmentDistance(p, a, b) {
   const abx = b.x - a.x, abz = b.z - a.z, l2 = abx * abx + abz * abz || 1e-9;
   const t = clamp(((p.x - a.x) * abx + (p.z - a.z) * abz) / l2, 0, 1);
   return { d: Math.hypot(a.x + abx * t - p.x, a.z + abz * t - p.z), t };
 }
-function avoidGuest(start, pts) {
-  if (!guest.visible) return pts;
-  const out = pts.slice();
-  for (let pass = 0; pass < 3; pass++) {
-    let a = start, hit = -1;
-    for (let i = 0; i < out.length; i++) {
-      const { d, t } = segmentDistance(G.pos, a, out[i]);
-      if (d < CLEAR && t > 0 && t < 1) { hit = i; break; }
-      a = out[i];
-    }
-    if (hit < 0) break;
-    const prev = hit ? out[hit - 1] : start, next = out[hit];
-    const dx = next.x - prev.x, dz = next.z - prev.z, L = Math.hypot(dx, dz) || 1;
-    let px = -dz / L, pz = dx / L;   // perpendicular to the leg
-    const side = (G.pos.x - prev.x) * px + (G.pos.z - prev.z) * pz;
-    if (side > 0 || (side === 0 && out[hit + 1] && (out[hit + 1].x - G.pos.x) * px + (out[hit + 1].z - G.pos.z) * pz < 0)) { px = -px; pz = -pz; }
-    const r = CLEAR + .2;
-    // two waypoints: abreast of the guest, slightly before and after, so the robot passes beside them
-    const ux = dx / L, uz = dz / L;
-    out.splice(hit, 0, new V3(G.pos.x + px * r - ux * .35, 0, G.pos.z + pz * r - uz * .35),
-      new V3(G.pos.x + px * r + ux * .35, 0, G.pos.z + pz * r + uz * .35));
-  }
-  return out;
+function robotSpec() {
+  return { r: ROBOT_PLAN_R, lane: true, discs: guest.visible ? [navDisc(G.pos, G.yaw, G.v * .6)] : [] };
 }
-function planPath(id) { return avoidGuest(R.pos, findPath(R.pos, id)); }
+/** BellBot's way to a place: the grid plan around furniture and the guest (the waypoint graph if
+    the grid has none). */
+function planPath(id) {
+  const goal = nodePos(id), pts = navPlan(R.pos, goal, robotSpec());
+  if (pts && pts.length) { if (!pts.reached) pts.push(goal); return pts; }
+  return findPath(R.pos, id);
+}
+// The guest stands on the next 2.5 m of BellBot's way.
+function guestOnPath() {
+  if (!guest.visible) return false;
+  let a = R.pos, L = 0;
+  for (const b of R.path) {
+    if (segmentDistance(G.pos, a, b).d < BODY_GAP + .1) return true;
+    L += a.distanceTo(b); a = b;
+    if (L > 2.5) break;
+  }
+  return false;
+}
 function remainingLength() {
   let L = 0, p = R.pos;
   for (const q of R.path) { L += p.distanceTo(q); p = q; }
   return L;
 }
+function robotArrived() {
+  R.path = []; R.v = 0; R.blocked = 0;
+  const n = NODES[R.place];
+  if (n && n[2] !== null) R.faceYaw = n[2];
+  emit('arrived', { place: R.place });
+  const cb = R.onArrive; R.onArrive = null; if (cb) cb(true);
+}
 function updateRobot(dt) {
   let wantW = 0, wantV = 0;
+  if (R.path.length && simTime > R.replanAt) {
+    R.replanAt = simTime + .4;
+    if ((R.blocked > .3 || guestOnPath()) && R.place) {
+      R.path = planPath(R.place); R.blocked = 0;
+      emitDeparted();
+    }
+  }
   if (R.path.length) {
     const tgt = R.path[0], last = R.path.length === 1;
     const dx = tgt.x - R.pos.x, dz = tgt.z - R.pos.z, dist = Math.hypot(dx, dz);
-    if (!last && dist < .35) { R.path.shift(); return updateRobot(dt); }
+    if (!last && dist < .15) { R.path.shift(); return updateRobot(dt); }
     const err = wrapAngle(Math.atan2(dx, dz) - R.yaw);
-    if (last && (dist < .05 || (dist < .3 && Math.abs(err) > 1.4))) {
-      R.path = []; R.v = 0;
-      const n = NODES[R.place];
-      if (n && n[2] !== null) R.faceYaw = n[2];
-      emit('arrived', { place: R.place });
-      const cb = R.onArrive; R.onArrive = null; if (cb) cb(true);
-    } else {
+    // arrived, or held up by the guest standing at the goal
+    if (last && (dist < .05 || (dist < .3 && Math.abs(err) > 1.4) || (R.blocked > 1.2 && dist < .9))) robotArrived();
+    else {
       wantW = clamp(err * 3, -WMAX, WMAX);
       const aligned = 1 - Math.min(1, Math.abs(err) / .55);
       wantV = VMAX * aligned * aligned;
@@ -633,17 +934,25 @@ function updateRobot(dt) {
   R.yaw = wrapAngle(R.yaw + R.w * dt);
   R.v += clamp(wantV - R.v, -DEC * dt * 1.5, ACC * dt);
   if (R.v < 0) R.v = 0;
-  R.pos.x += Math.sin(R.yaw) * R.v * dt; R.pos.z += Math.cos(R.yaw) * R.v * dt;
+  const nx = R.pos.x + Math.sin(R.yaw) * R.v * dt, nz = R.pos.z + Math.cos(R.yaw) * R.v * dt;
+  if (R.v > 0 && !navFits(R.pos, nx, nz, ROBOT_BODY, guest.visible ? G.pos : null)) { R.v = 0; R.blocked += dt; }
+  else { R.pos.x = nx; R.pos.z = nz; if (R.v > 0) R.blocked = 0; }
   const lastT = R.trail[R.trail.length - 1];
   if (!lastT || lastT.distanceTo(R.pos) > .05) { R.trail.push(R.pos.clone()); if (R.trail.length > 400) R.trail.shift(); }
   robot.position.copy(R.pos); robot.rotation.y = R.yaw;
 }
 
-/* ------------------------------------------------------------------ guest motion */
-const G = { pos: new V3(), yaw: 0, v: 0, path: [], follow: false, onArrive: null, phase: 0, lookRobot: false };
-function setGuest(x, z, yaw) { G.pos.set(x, 0, z); G.yaw = yaw; G.v = 0; G.path = []; G.follow = false; guest.visible = true; }
+/* ------------------------------------------------------------------ guest motion
+   The guest walks a grid plan too, planned again four times a second (BellBot moves): to the
+   scripted points, or when following, to a point 1.2 m behind BellBot on the way it drove. Steering
+   turns at a limited rate and slows on arrival; a step into furniture or BellBot is never taken
+   (the guest waits). A scripted point beyond reach (through a door) ends with a straight walk. */
+const GUEST_VMAX = 1.15, GUEST_ACC = 1.4, GUEST_TURN = 4;
+const G = { pos: new V3(), yaw: 0, v: 0, path: [], yieldTo: null, route: [], routeGoal: null, routeAt: 0, ghost: false, follow: false, onArrive: null, phase: 0, lookRobot: false };
+function setGuest(x, z, yaw) { G.pos.set(x, 0, z); G.yaw = yaw; G.v = 0; G.path = []; G.yieldTo = null; G.route = []; G.routeGoal = null; G.follow = false; guest.visible = true; }
 function guestWalk(points) {
   G.follow = false; G.path = points.map((p) => (p.isVector3 ? p.clone() : new V3(p[0], 0, p[1])));
+  G.routeGoal = null;
   return new Promise((res) => { G.onArrive = res; });
 }
 function trailPointBehind(d) {
@@ -655,45 +964,73 @@ function trailPointBehind(d) {
   }
   return p.clone();
 }
-function updateGuest(dt) {
-  let target = null, stopAt = .05;
-  if (G.follow) {
-    // keep about a metre behind the robot, on its trail
-    if (G.pos.distanceTo(R.pos) > 1.3) { target = trailPointBehind(1.2); stopAt = .12; }
+// The nearest free spot as far off BellBot's next 3 m as the floor allows (at least 0.9 m when it can).
+function yieldSpot() {
+  const way = [R.pos];
+  let L = 0;
+  for (const b of R.path) { L += way[way.length - 1].distanceTo(b); way.push(b); if (L > 3) break; }
+  const off = (p) => { let d = 9; for (let i = 1; i < way.length; i++) d = Math.min(d, segmentDistance(p, way[i - 1], way[i]).d); return d; };
+  let best = null, bs = 1e9;
+  const p = new V3();
+  for (let r = 0; r <= 1.6; r += .1) for (let a = 0; a < 16; a++) {
+    p.set(G.pos.x + Math.cos(a * Math.PI / 8) * r, 0, G.pos.z + Math.sin(a * Math.PI / 8) * r);
+    if (navClearance(p.x, p.z) < GUEST_PLAN_R) continue;
+    const s = r - 2 * Math.min(off(p), .9);
+    if (s < bs) { bs = s; best = p.clone(); }
   }
-  else if (G.path.length) {
-    target = G.path[0];
-    if (G.path.length > 1 && G.pos.distanceTo(target) < .3) { G.path.shift(); target = G.path[0]; }
+  return best;
+}
+function guestSpec() { return { r: GUEST_PLAN_R, lane: false, discs: [navDisc(R.pos, R.yaw, .2 + R.v * .8)] }; }
+function updateGuest(dt) {
+  // make way when BellBot's next metres pass through the guest (it turns back past them, e.g. in
+  // the corridor); wait there until it has gone by
+  if (G.yieldTo && (!R.path.length || (!guestOnPath() && Math.sin(R.yaw) * (G.pos.x - R.pos.x) + Math.cos(R.yaw) * (G.pos.z - R.pos.z) < 0))) G.yieldTo = null;
+  if (!G.yieldTo && (G.follow || !G.path.length) && R.path.length && guest.visible && G.pos.distanceTo(R.pos) < 2.5 && guestOnPath()) G.yieldTo = yieldSpot();
+  let goal = null, stopAt = .05;
+  if (G.yieldTo) goal = G.yieldTo;
+  else if (G.follow) {
+    // keep about a metre behind the robot, on its trail
+    if (G.pos.distanceTo(R.pos) > 1.3) { goal = trailPointBehind(1.2); stopAt = .12; }
+  } else if (G.path.length) {
+    if (G.path.length > 1 && G.pos.distanceTo(G.path[0]) < .3) { G.path.shift(); G.routeGoal = null; }
+    goal = G.path[0];
+  }
+  if (!goal) { G.route = []; G.routeGoal = null; G.ghost = false; }
+  else if (!G.routeGoal || G.routeGoal.distanceTo(goal) > .25 || simTime > G.routeAt) {
+    G.routeAt = simTime + .25; G.routeGoal = goal.clone();
+    const pts = navPlan(G.pos, goal, guestSpec());
+    G.route = pts || [];
+    G.ghost = !!pts && !pts.reached && !G.follow;
+    if (G.ghost) G.route.push(goal.clone());
   }
   let wantV = 0;
-  if (target) {
-    const dx = target.x - G.pos.x, dz = target.z - G.pos.z, dist = Math.hypot(dx, dz);
-    if (dist > stopAt) {
-      const want = Math.atan2(dx, dz);
-      G.yaw += wrapAngle(want - G.yaw) * damp(8, dt);
-      wantV = Math.min(1.15, dist * 1.6 + .1);
-    } else if (!G.follow && G.path.length) {
-      G.path = []; const cb = G.onArrive; G.onArrive = null; if (cb) cb(true);
+  if (goal) {
+    while (G.route.length > 1 && G.pos.distanceTo(G.route[0]) < .2) G.route.shift();
+    if (G.pos.distanceTo(goal) <= stopAt) {
+      if (!G.follow && !G.yieldTo && G.path.length === 1) { G.path = []; G.route = []; const cb = G.onArrive; G.onArrive = null; if (cb) cb(true); }
+    } else if (G.route.length) {
+      const tgt = G.route[0], err = wrapAngle(Math.atan2(tgt.x - G.pos.x, tgt.z - G.pos.z) - G.yaw);
+      G.yaw = wrapAngle(G.yaw + clamp(err * 8, -GUEST_TURN, GUEST_TURN) * dt);
+      let rem = G.pos.distanceTo(tgt);
+      for (let i = 1; i < G.route.length; i++) rem += G.route[i - 1].distanceTo(G.route[i]);
+      wantV = Math.min(GUEST_VMAX, Math.sqrt(2 * GUEST_ACC * Math.max(0, rem - stopAt)) + .08) * Math.max(0, Math.cos(err));
     }
   }
   if (!wantV && G.lookRobot) G.yaw += wrapAngle(Math.atan2(R.pos.x - G.pos.x, R.pos.z - G.pos.z) - G.yaw) * damp(5, dt);
-  // never walk into BellBot: no step that brings the guest closer than the clearance
-  if (wantV && G.pos.distanceTo(R.pos) < CLEAR + .1) {
-    const toward = Math.sin(G.yaw) * (R.pos.x - G.pos.x) + Math.cos(G.yaw) * (R.pos.z - G.pos.z);
-    if (toward > 0) wantV = 0;
-  }
-  // step aside when BellBot's next leg would pass through the guest (e.g. it turns back to the dock)
-  if (!G.follow && !G.path.length && R.path.length && guest.visible) {
-    const { d } = segmentDistance(G.pos, R.pos, R.path[0]);
-    if (d < CLEAR * .8 && G.pos.distanceTo(R.pos) < 2) {
-      const dx = R.path[0].x - R.pos.x, dz = R.path[0].z - R.pos.z, L = Math.hypot(dx, dz) || 1;
-      let px = -dz / L, pz = dx / L;
-      if ((G.pos.x - R.pos.x) * px + (G.pos.z - R.pos.z) * pz < 0) { px = -px; pz = -pz; }
-      G.path = [new V3(G.pos.x + px * (CLEAR - d + .15), 0, G.pos.z + pz * (CLEAR - d + .15))];
-    }
-  }
+  // short-range separation: slow down when walking toward BellBot close by
+  const dR = G.pos.distanceTo(R.pos);
+  if (wantV && dR < BODY_GAP + .35 && Math.sin(G.yaw) * (R.pos.x - G.pos.x) + Math.cos(G.yaw) * (R.pos.z - G.pos.z) > 0) wantV *= clamp((dR - BODY_GAP) / .35, 0, 1);
   G.v += (wantV - G.v) * damp(6, dt);
-  G.pos.x += Math.sin(G.yaw) * G.v * dt; G.pos.z += Math.cos(G.yaw) * G.v * dt;
+  if (G.v > .001) {
+    const body = G.ghost && G.route.length === 1 ? -1 : GUEST_BODY;
+    let moved = false;
+    for (const turn of [0, .5, -.5, 1, -1]) {
+      const sp = turn ? G.v * .6 : G.v, a = G.yaw + turn;
+      const x = G.pos.x + Math.sin(a) * sp * dt, z = G.pos.z + Math.cos(a) * sp * dt;
+      if (navFits(G.pos, x, z, body, R.pos)) { G.pos.x = x; G.pos.z = z; moved = true; break; }
+    }
+    if (!moved) { G.v = 0; G.routeAt = 0; }   // blocked: wait, and plan again
+  }
   G.phase += G.v * dt * 5.5;
   const swing = Math.sin(G.phase) * Math.min(1, G.v * 1.2) * .5;
   guest.userData.legs[0].rotation.x = swing; guest.userData.legs[1].rotation.x = -swing;
@@ -703,6 +1040,8 @@ function updateGuest(dt) {
   // the robot waits when the escorted guest falls behind
   R.wait = G.follow && G.pos.distanceTo(R.pos) > 2.2;
 }
+navBuild(navFootprints());
+if (NAV_DEBUG) navDebugInit();
 
 /* ------------------------------------------------------------------ face drawing (from the pitch, 2/3 scale canvas) */
 function drawFace(t) {
@@ -1332,8 +1671,10 @@ function frame() {
   const dt = Math.min(clock.getDelta(), .2);
   simTime += dt; const t = simTime;
 
+  navRefresh();
   updateRobot(dt);
   updateGuest(dt);
+  navDebugDraw();
 
   // screen tilt: toward the guest's head when engaged, else a resting angle
   let wantTilt = 8;
@@ -1482,6 +1823,8 @@ window.bellbot = {
   escort: (place) => escortTo(place),
   /** The path BellBot would drive to `place` now (around the guest), as [[x, z], ...] from its position. */
   plan: (place) => { const id = resolvePlace(place); return id ? [R.pos, ...planPath(id)].map((p) => [p.x, p.z]) : null; },
+  /** Distance (m) from a floor point to the nearest furniture or wall footprint, capped at 1.2 (for checks). */
+  clearance: (x, z) => navClearance(x, z),
   /** The guest figure follows BellBot a step behind (true) or stops (false). */
   followRobot: (on) => { G.follow = on !== false; G.lookRobot = !G.follow; },
   /** BellBot's and the guest's position and heading on the floor (x, z in metres; yaw in radians). */
