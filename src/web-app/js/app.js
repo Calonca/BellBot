@@ -62,6 +62,8 @@
   }
 
   /* ------------------------------------------------------------ lobby scene (src/robot-sim in a frame) */
+  // ../render_lobby.png: the app bundle copies src/robot-model/render_lobby.png to its root, next to web-app/;
+  // dev_server.py serves the same file at /render_lobby.png.
   const lobby = document.createElement('div');
   lobby.className = 'lobby';
   lobby.innerHTML = `<img class="lobby-image" src="../render_lobby.png" alt="" aria-hidden="true">
@@ -80,7 +82,12 @@
   }
   function onSceneEvent(msg) {
     if (!msg || typeof msg.type !== 'string') return;
-    if (msg.type === 'ready') { S.sceneReady = true; scene.classList.add('ready'); render(); }
+    if (msg.type === 'ready') {
+      S.sceneReady = true;
+      scene.classList.add('ready');
+      if (S.tabletOpen) { sceneCall('focusTablet'); setTimeout(() => { if (S.tabletOpen) sceneCall('pause'); }, 350); }
+      render();
+    }
     if (msg.type === 'openCheckIn' && !S.tabletOpen) openTablet();
   }
   async function loadScene() {
@@ -94,7 +101,8 @@
     // Browser: same-origin srcdoc so the page can set the host flags before the scene script runs.
     try {
       const html = await (await fetch('../robot-sim/index.html')).text();
-      const head = '<head><base href="../robot-sim/"><script>window.bellbotEmbed=true;window.bellbotCheckInHost=true;' +
+      const base = new URL('../robot-sim/', location.href).href;
+      const head = '<head><base href="' + base + '"><script>window.bellbotEmbed=true;window.bellbotCheckInHost=true;' +
         'addEventListener("bellbot",function(e){parent.postMessage({bellbotScene:e.detail},"*")});<\/script>';
       window.addEventListener('message', (e) => { if (e.source === scene.contentWindow && e.data) onSceneEvent(e.data.bellbotScene); });
       scene.srcdoc = html.replace('<head>', head);
@@ -226,10 +234,10 @@
 
   function welcomeView() {
     const g = S.gate;
-    const title = g.recordUnavailable ? 'Guest record unavailable' : (g.enrolled ? 'Verify your stay' : 'Guest enrollment');
+    const title = g.deskRequired ? 'Please visit reception' : g.recordUnavailable ? 'Guest record unavailable' : (g.enrolled ? 'Verify your stay' : 'Guest enrollment');
     const guest = g.checkedInGuest;
     let controls = '';
-    if (!g.recordUnavailable && guest) {
+    if (!g.recordUnavailable && !g.deskRequired && guest) {
       controls += `<p class="body">${g.enrolled ? 'Verify your face to open the hotel concierge.'
         : `Enroll your face for ${esc(guest.guestName)}’s demo stay, booking ${esc(guest.bookingReference)}.`}</p>`;
     }
@@ -237,11 +245,11 @@
     controls += `<p class="headline" id="depthStatus" aria-live="polite">${esc(g.message)}</p>`;
     if (g.resetting) controls += '<div class="progress-label left"><span class="spinner"></span><span class="body">Verifying device owner</span></div>';
     else if (g.recordUnavailable) controls += '<button class="btn btn-plain" data-act="gateRetry">Retry guest record</button>';
-    else controls += `<button class="btn-prominent" data-act="faceBegin" id="faceEnrollmentAction">${icon('scan-face')}<span>${g.enrolled ? 'Verify guest' : 'Agree and enroll'}</span></button>`;
+    else if (!g.deskRequired) controls += `<button class="btn-prominent" data-act="faceBegin" id="faceEnrollmentAction">${icon('scan-face')}<span>${g.enrolled ? 'Verify guest' : 'Agree and enroll'}</span></button>`;
     controls += `<p class="footnote">The first scan matches your face to the signed ID photo. For return visits, the iPad checks a face-shape template in its Keychain. Access expires with the ID. Camera images stay in memory. The device owner can clear the enrollment.</p>
       <p class="footnote">Demo matching can accept another person or reject the guest. It opens a sample stay on this device.</p>
       <button class="btn-bordered" data-act="newArrival" ${g.busy || g.resetting ? 'disabled' : ''}>Check in another guest</button>`;
-    if (g.enrolled || g.recordUnavailable) {
+    if (g.enrolled || g.recordUnavailable || g.deskRequired) {
       controls += `<button class="btn btn-danger footnote" data-act="askReset" ${g.busy || g.resetting ? 'disabled' : ''}>Clear demo enrollment</button>`;
     }
     return `<div class="welcome">${icon('scan-face', 'face-icon')}<h1 class="large-title">${title}</h1>${controls}</div>`;
@@ -1038,7 +1046,7 @@
       case 'confirm': return guard(() => call('arrival.confirm'));
       case 'help': S.showingHelp = true; return render();
       case 'closeHelp': S.showingHelp = false; return render();
-      case 'faceBegin': return call('face.begin').catch((e) => { S.gate.message = errorText(e); render(); });
+      case 'faceBegin': return call('face.begin').catch((e) => { if (errorText(e) !== 'Cancelled.') { S.gate.message = errorText(e); render(); } });
       case 'faceCancel': return call('face.cancel').catch(() => {});
       case 'newArrival': S.reference = ''; S.note = ''; return call('gate.startNewArrival').catch(() => {});
       case 'gateRetry': return call('gate.retry').catch(() => {});

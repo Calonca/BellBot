@@ -16,8 +16,13 @@ The contract between the web UI (`js/app.js`) and its two backends:
   - Dev: `impl.attach(emit)` gives the backend `emit(name, payload)`.
 - Error messages are shown to the guest as they are: write them like the SwiftUI app's texts.
 - Unknown method: reject with `Unknown method <name>.`
+- Cancelled work (`face.cancel`, `concierge.cancel`, `voice.stop`) rejects the pending call with exactly `Cancelled.`; the UI ignores it.
 - Native accepts messages only from the main frame of the bundled `file://` page (`message.frameInfo.isMainFrame`, `securityOrigin.protocol == "file"`).
 - Never send to the web layer: face templates, depth data, camera frames, portraits, API keys, speech tokens.
+
+## Assets
+
+- The page loads `../render_lobby.png`: in the app bundle it sits at the root next to `web-app/`; `dev_server.py` maps `/render_lobby.png` to `src/robot-model/render_lobby.png`.
 
 ## Types
 
@@ -25,6 +30,7 @@ The contract between the web UI (`js/app.js`) and its two backends:
 GateState = {
   loaded: bool, busy: bool,          // busy = a scan is running (DepthScanner.busy)
   enrolled: bool, resetting: bool, recordUnavailable: bool,
+  deskRequired: bool,                // DepthScanner.deskRequired: the guest must see reception; no scan button
   checkedInGuest: { guestName, bookingReference } | null,
   message: string,                   // DepthScanner.message, shown as-is
   stage: "center" | "turn" | "returnToCenter" | "complete",
@@ -73,10 +79,10 @@ VoiceStatus = { state: "idle" | "recording" | "recorded" | "transcribing" | "pre
 | `gate.retry` | – | – | `DepthScanner.load()` |
 | `gate.erase` | – | – | `DepthScanner.erase()` (device-owner authentication) |
 | `face.begin` | – | – | `DepthScanner.begin { guest in … }`; on success opens the stay and emits `session.opened` |
-| `face.cancel` | – | – | `DepthScanner.stop("Scan cancelled. Access stays locked.")` |
+| `face.cancel` | – | – | `DepthScanner.stop("Scan cancelled. Access stays locked.")`; a pending call for that scan rejects with `Cancelled.` |
 | `face.preview` | `{ rect: { x, y, width, height, radius } \| null }` | – | Positions the native camera preview (`ScanPreview`) over the page, in CSS px = points of the web view. `null` hides it. Dev: positions the mock camera. |
 | `arrival.lookup` | `{ reference }` | `{ returning: bool }` | `PassportCheckInView.lookup()`: `AppGuestDirectory.lookup`, then `DepthScanner.returning`. Not found → reject "We couldn’t find that reference. Check your confirmation and try again." |
-| `arrival.scanID` | – | `{ status: "read" \| "returning" \| "cancelled" }` | Presents `PassportDocumentScanner` natively; then `readScannedPassport` logic. Failure → reject with the scanner's or the lookup's message. |
+| `arrival.scanID` | – | `{ status: "read" \| "returning" \| "cancelled" }` | Presents `FrontDocumentCamera` natively; then `readScannedPassport` logic. Failure → reject with the scanner's or the lookup's message. |
 | `arrival.chooseSignedID` | – | `{ status: "accepted" \| "cancelled" }` | Document picker + `importID` logic (`SignedHotelID.verify`); starts the assessment. Reject "This ID could not be verified for this booking. Choose a current hotel-signed ID or ask reception." |
 | `arrival.presentStagedID` | – | `{ status: "accepted" }` | `importID(DemoIDImport.staged("bellbot-demo-guest.bellbotid"))` |
 | `arrival.rescan` | – | – | `rescan()`: reset the assessment and the signed ID |
@@ -91,7 +97,7 @@ VoiceStatus = { state: "idle" | "recording" | "recorded" | "transcribing" | "pre
 | `models.refresh` | – | `Models` | `BellBotCatalog.shared.refresh()` |
 | `concierge.route` | `{ text, history: [{ guest, text }], model }` | `Action` | `WayfinderRouter().route(text, model:, engine:, history:, localModel:)` |
 | `concierge.classify` | `{ text, model }` | `{ action: "list" \| "changeCheckout" \| "bookCar" \| "showCar" \| "cancelCar" \| null }` | `KeeraClient().classify` or `ApertusEngine.classify` |
-| `concierge.cancel` | – | – | Cancel the running route/classify task |
+| `concierge.cancel` | – | – | Cancel the running route/classify task; that call rejects with `Cancelled.` |
 | `voice.status` | – | `VoiceStatus` | `WayfinderVoice` |
 | `voice.start` | – | – | `WayfinderVoice.startRecording()` |
 | `voice.finish` | – | `{ text }` | `WayfinderVoice.finishRecording()` |
