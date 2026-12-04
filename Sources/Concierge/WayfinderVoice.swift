@@ -197,6 +197,7 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
                     kokoroPlayer = playback
                     try playback.play(output.samples, sampleRate: output.sampleRate) { [weak self] in
                         guard let self, self.attempt == current else { return }
+                        NSLog("BellBot Kokoro playback completed")
                         #if BELLBOT_TEST_GUEST
                         if self.playingTranscriptReply { self.journey?.record(.replyPlaybackFinished) }
                         #endif

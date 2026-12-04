@@ -221,10 +221,10 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         case "face.cancel": scanner.stop("Scan cancelled. Access stays locked."); return nil
         case "arrival.promptAvailable": return VoiceBenchWorker.hasInstalledGuestVoice || (try? OfflineSpeech.utterance(for: "Welcome.")) != nil
         case "arrival.speakPrompt":
-            guard store == nil, !scanner.busy, UIApplication.shared.applicationState == .active else { return nil }
+            guard store == nil, !scanner.busy, UIApplication.shared.applicationState == .active else { return false }
             stopArrivalPrompt()
             try await arrivalSpeech.speak(string(args["text"]))
-            return nil
+            return true
         case "arrival.stopPrompt": stopArrivalPrompt(); return nil
         case "face.preview":
             if let r = args["rect"] as? [String: Any], let x = number(r["x"]), let y = number(r["y"]),

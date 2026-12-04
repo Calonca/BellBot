@@ -132,8 +132,8 @@ AttemptRecord = {
 | `arrival.scanID` | `{ spokenGuidance?: bool }` | `{ status: "read" \| "returning" \| "cancelled" }` | Presents `FrontDocumentCamera` natively; then `readScannedPassport` logic. Failure → reject with the scanner's or the lookup's message. |
 | `arrival.chooseSignedID` | – | `{ status: "accepted" \| "cancelled" }` | Document picker + `importID` logic (`SignedHotelID.verify`); starts the assessment. Reject "This ID could not be verified for this booking. Choose a current hotel-signed ID or ask reception." |
 | `arrival.presentStagedID` | – | `{ status: "accepted" }` | `importID(DemoIDImport.staged("bellbot-demo-guest.bellbotid"))` |
-| `arrival.promptAvailable` | – | `bool` | Checks for an installed English system voice. |
-| `arrival.speakPrompt` | `{ text }` | – | Speaks a fixed check-in instruction using the local system voice. |
+| `arrival.promptAvailable` | – | `bool` | Checks for an installed Kokoro model or English system voice. |
+| `arrival.speakPrompt` | `{ text }` | `bool` | Starts a fixed check-in instruction with the local guest voice. Returns false when the check-in screen cannot speak. |
 | `arrival.stopPrompt` | – | – | Stops the current check-in instruction. |
 | `arrival.rescan` | – | – | `rescan()`: reset the assessment and the signed ID |
 | `arrival.startOver` | – | – | `startOver()`: also clears the reservation |

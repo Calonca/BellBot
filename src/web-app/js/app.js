@@ -259,7 +259,8 @@
   function newChat() {
     return {
       showingChat: true, lines: [], draft: '', working: false, notice: '', showingHistory: false, showingEditor: false,
-      voiceDraft: false, dismissedReply: null, readVoiceReplies: true, map: null, audio: false, token: 0,
+      voiceDraft: false, dismissedReply: null, readVoiceReplies: N.backend !== 'native' || !window.CheckInVoice?.muted,
+      map: null, audio: false, playback: null, token: 0,
       voice: { state: 'idle', useHotelSpeech: false, hotelSpeechAvailable: false },
     };
   }
@@ -841,7 +842,7 @@
       const indoor = indoorTarget(action, text);
       if (indoor) {
         if (answer) call('concierge.dropAnswer').catch(() => {});
-        offerIndoor(indoor, readAloud);
+        offerIndoor(indoor, readAloud && c.readVoiceReplies);
       } else if (answer && action.kind === 'clarify' && !(await Promise.race([answer, Promise.resolve(null)]))?.error) {
         const ln = line(false, '');
         c.lines.push(ln);
@@ -856,7 +857,7 @@
       } else {
         if (answer) call('concierge.dropAnswer').catch(() => {});
         respond(action);
-        if (readAloud) play(c.lines[c.lines.length - 1].text);
+        if (readAloud && c.readVoiceReplies) play(c.lines[c.lines.length - 1].text);
       }
     } catch (e) {
       if (token !== c.token) return;
@@ -947,7 +948,7 @@
     c.lines.push(line(false, capital(text)));
     sceneCall('face', 'happy');
     render();
-    play(capital(text));
+    if (N.backend !== 'native' || c.readVoiceReplies) play(capital(text));
   }
   function indoorGo() {
     const ind = S.chat.indoor;
@@ -1019,12 +1020,16 @@
 
   async function play(text) {
     const c = S.chat;
-    if (c.voice.state === 'speaking') { c.audio = false; call('voice.stop'); return; }
-    if (c.audio) return;
+    if (c.audio && !c.playback) return;
+    const playback = Symbol();
+    c.playback = playback;
     c.notice = '';
     c.audio = true;
     render();
-    try { await call('voice.speak', { text }); } catch (e) { if (c.audio) c.notice = errorText(e); }
+    try { await call('voice.speak', { text }); }
+    catch (e) { if (c.playback === playback) c.notice = errorText(e); }
+    if (S.chat !== c || c.playback !== playback) return;
+    c.playback = null;
     c.audio = false;
     render();
   }
@@ -1032,6 +1037,7 @@
   function cancelChat() {
     const c = S.chat;
     c.token++;
+    c.playback = null;
     c.working = false;
     c.audio = false;
     call('concierge.cancel').catch(() => {});
@@ -1047,6 +1053,7 @@
     c.showingEditor = true;
     S.menu = null;
     render();
+    if (N.backend === 'native' && c.readVoiceReplies) play(question);
   }
 
   /* ------------------------------------------------------------ dashboard: ConciergeView */
@@ -1094,8 +1101,10 @@
     try {
       const { action } = await call('concierge.classify', { text: d.message, model: m.id });
       if (token !== d.token) return;
-      if (!action) d.result = 'Try asking about your checkout or a car pickup. You can also use the buttons above.';
-      else {
+      if (!action) {
+        d.result = 'Try asking about your checkout or a car pickup. You can also use the buttons above.';
+        if (N.backend === 'native' && S.chat.readVoiceReplies) play(d.result);
+      } else {
         const kind = { list: 'stay', changeCheckout: 'checkout', bookCar: 'carEditor', showCar: 'car', cancelCar: 'cancelCar' }[action];
         d.message = '';
         d.result = '';
@@ -1498,7 +1507,6 @@
     S.screen = 'gate';
     S.reference = ''; S.note = ''; S.enterReference = false; S.showingOptions = false; S.arrivalPending = null;
     window.CheckInVoice.stop();
-    if (window.CheckInVoice.enabled) window.CheckInVoice.toggle();
   }
   function endSession(close = S.session?.sampleChat) {
     call('session.end').catch(() => {});
@@ -1694,7 +1702,15 @@
         return prepare('Arrange a ride', 'Where would you like the ride to take you?', 'Arrange a ride to ');
       }
       case 'viewStay': return openSheet({ kind: 'stay' });
-      case 'toggleRead': c.readVoiceReplies = !c.readVoiceReplies; return render();
+      case 'toggleRead':
+        c.readVoiceReplies = !c.readVoiceReplies;
+        if (N.backend === 'native') window.CheckInVoice.setMuted(!c.readVoiceReplies);
+        if (N.backend === 'native' && !c.readVoiceReplies && c.playback) {
+          c.playback = null;
+          c.audio = false;
+          call('voice.stop').catch(() => {});
+        }
+        return render();
       case 'toggleHotelSpeech': {
         const on = !c.voice.useHotelSpeech;
         return call('voice.setHotelSpeech', { on }).then((v) => { Object.assign(c.voice, v || { useHotelSpeech: on }); render(); }).catch((e) => { c.notice = errorText(e); S.menu = null; render(); });
