@@ -131,6 +131,14 @@
     applyView(true);
     render();
   }
+  // Third person view: BellBot's screen is for looking at, not using. A click on it is not passed to the app;
+  // it flies the camera into the screen (Robot screen view), where the guest UI is usable.
+  document.addEventListener('click', (e) => {
+    if (S.view !== '3d' || !tablet || !tablet.root.contains(e.target)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setView('2d');
+  }, true);
   function applyView(quiet) {
     lobby.classList.toggle('view-2d', S.view === '2d');
     lobby.classList.toggle('view-3d', S.view === '3d');
@@ -242,18 +250,27 @@
   const debugViewport = document.getElementById('cameraDebugViewport');
   const debugStatus = document.getElementById('cameraDebugStatus');
   const debugLabels = { starting: 'Starting camera…', paused: 'Camera paused',
+    noImage: 'Front camera is sending a blank image',
     unavailable: 'Camera unavailable', noModel: 'Face model unavailable' };
   let lastDebugRect;
+  let sendingDebugRect = false;
   function placeDebugPreview() {
-    if (N.backend !== 'native') return;
+    if (N.backend !== 'native' || sendingDebugRect) return;
     const r = debugViewport.getBoundingClientRect();
     const visible = !document.hidden && !debugPanel.hidden && debugPanel.open && r.width > 0 && r.height > 0;
     const rect = visible ? { x: r.x, y: r.y, width: r.width, height: r.height, radius: 0 } : null;
     const key = JSON.stringify(rect);
     if (key === lastDebugRect) return;
-    lastDebugRect = key;
-    call('face.debugPreview', { rect }).catch(() => {
-      if (lastDebugRect === key) lastDebugRect = undefined;
+    // A watcher restart can hide and reopen the panel while WebKit awaits the reply.
+    // Deliver one rectangle at a time and remeasure the current layout after it lands.
+    sendingDebugRect = true;
+    call('face.debugPreview', { rect }).then(() => {
+      lastDebugRect = key;
+      sendingDebugRect = false;
+      requestAnimationFrame(placeDebugPreview);
+    }, () => {
+      sendingDebugRect = false;
+      lastDebugRect = undefined;
     });
   }
   N.on('face.debugState', ({ status, faces }) => {
@@ -261,7 +278,12 @@
       ? (faces === 0 ? 'No faces detected' : faces + (faces === 1 ? ' face detected' : ' faces detected'))
       : debugLabels[status];
     if (!label) return;
-    debugPanel.dataset.state = status;
+    if (debugPanel.dataset.state !== status) {
+      debugPanel.dataset.state = status;
+      // The paused state collapses the viewport. Restore native placement after layout.
+      lastDebugRect = undefined;
+      requestAnimationFrame(placeDebugPreview);
+    }
     if (debugStatus.textContent !== label) debugStatus.textContent = label;
   });
   debugPanel.addEventListener('toggle', placeDebugPreview);
@@ -280,8 +302,9 @@
     let label;
     if (N.backend === 'dev') label = recognizeRunning && S.camera ? CAMERA_TEXT[S.camera] : '';
     else label = kioskState === 'unavailable' ? 'Arrival camera unavailable' : kioskState === 'watching' ? 'Arrival camera active' : '';
+    // No status strip across the top of the guest screen (user decision): the camera state stays in the debug camera panel.
     el.textContent = label;
-    el.hidden = N.backend === 'dev' ? !label : (!kioskWanted || !label);
+    el.hidden = true;
     if (N.backend === 'dev' && S.screen === 'home' && tablet && tablet.content.querySelector('.home-ui')) {
       const dot = document.getElementById('cameraOn'), html = homeUI();
       if (dot && !html.includes(dot.outerHTML)) tablet.content.querySelector('.home-ui').innerHTML = html;
@@ -356,6 +379,7 @@
     }
     if (msg.type === 'openCheckIn' && !S.tabletOpen) openTablet();
     if (msg.type === 'pose') indoorPose(msg);
+    if (msg.type === 'keyPrinted') keyReady();
     if (msg.type === 'arrived') indoorArrived(msg.place);
     // the path BellBot actually drives (around the guest), for the floor map
     if (msg.type === 'departed' && Array.isArray(msg.path) && S.chat && S.chat.indoor && S.chat.indoor.state === 'walking' && msg.place === S.chat.indoor.place) {
@@ -457,7 +481,7 @@
     const roomy = S.expanded || REDUCED || !S.sceneReady || H < 500;
     const full = faceVisible();
     if (!tablet) {
-      lobbyUI.innerHTML = '<div class="tablet-dim"></div><div class="tablet"><div class="tablet-header"></div><div id="kioskStatus" class="kiosk-status" role="status" hidden></div><div class="tablet-content"></div></div>';
+      lobbyUI.innerHTML = '<div class="tablet-dim"></div><div class="tablet"><div class="tablet-header"></div><div id="kioskStatus" class="kiosk-status" role="status" hidden></div><div class="tablet-content"></div><div class="privacy-footer" role="note"><span class="privacy-mark" aria-hidden="true"></span>Voice processed on this device<span class="privacy-sep" aria-hidden="true"></span>Images processed on this device</div></div>';
       tablet = { root: lobbyUI.querySelector('.tablet'), dim: lobbyUI.querySelector('.tablet-dim'), header: lobbyUI.querySelector('.tablet-header'), content: lobbyUI.querySelector('.tablet-content'), kind: null, avatar: null };
     }
     const in3d = S.view === '3d';
@@ -607,9 +631,12 @@
   function welcomeView() {
     const g = S.gate;
     if (g.recordUnavailable || g.deskRequired || g.resetting) {
-      return guidedScreen({ key: 'reception', title: g.resetting ? 'One moment.' : g.deskRequired ? 'Let’s get you some help.' : 'Your stay is unavailable.',
+      const retry = g.missingIssuer
+        ? guideAction('Open hotel key setup', 'settings', 'openHotelKeySetup', 'hotelKeySetup') + guideLink('Retry guest record', 'gateRetry', 'gateRetry')
+        : guideAction('Retry guest record', 'rotate-cw', 'gateRetry', 'gateRetry');
+      return guidedScreen({ key: 'reception', title: g.resetting ? 'One moment.' : g.deskRequired ? 'Let’s get you some help.' : g.missingIssuer ? 'This iPad needs the hotel key.' : 'Your stay is unavailable.',
         speech: 'Please follow the instructions on screen.', body: `<p class="guide-caption" id="depthStatus" role="status">${esc(g.message)}</p>`,
-        actions: g.resetting ? '' : g.recordUnavailable ? guideAction('Retry guest record', 'rotate-cw', 'gateRetry', 'gateRetry') : guideAction('Ask the front desk', 'messages-square', 'askDesk', 'help') });
+        actions: g.resetting ? '' : g.recordUnavailable ? retry : guideAction('Call the hotel', 'phone', 'askDesk', 'help') });
     }
     const title = g.enrolled ? 'Welcome back.' : 'Ready for a face check?';
     const caption = g.enrolled ? 'Look at the iPad so I can open your stay.' : 'With your permission, I’ll match your face to the photo on your signed ID.';
@@ -667,6 +694,8 @@
 
   /* ------------------------------------------------------------ arrival: PassportCheckInView */
 
+  // BellBot works when nobody is at the front desk, so help means a phone call, not "ask the front desk" (demo number).
+  const HOTEL_PHONE = '+41 61 000 00 00';
   function guideAction(label, glyph, id, act, disabled = false) {
     return `<button type="button" class="guide-primary" data-act="${act}" id="${id}" ${disabled || S.arrivalPending ? 'disabled' : ''}>
       ${icon(glyph)}<span>${esc(label)}</span>${icon('arrow-right', 'guide-arrow')}</button>`;
@@ -746,7 +775,7 @@
     if (check.state === 'failed') {
       return guidedScreen({ key: 'unavailable', step: 3, title: photoSideRead ? 'Photo read. Booking check incomplete.' : 'I couldn’t finish the check.',
         speech: photoSideRead ? 'I read your photo. Please ask the operator for help with the booking check.' : 'I couldn’t finish the check. Please follow the instructions on screen.',
-        caption: check.message, actions: guideAction('Try again', 'rotate-cw', 'passportRetry', 'rescan') + guideLink('Ask the front desk', 'help') });
+        caption: check.message, actions: guideAction('Try again', 'rotate-cw', 'passportRetry', 'rescan') + guideLink('Call the hotel', 'help') });
     }
     if (check.state === 'assessed' && !check.eligible) {
       return guidedScreen({ key: 'mismatch', step: 3, title: 'Let’s try that again.', headingId: 'passportVerdict',
@@ -775,8 +804,8 @@
         caption: 'Use the demo ID saved on this iPad for your booking.', body: opening, actions: scan + change });
     }
     if (demoGuest) {
-      return guidedScreen({ key: 'identify', step: 3, title: 'Scan your demo ID.', speech: 'Please scan the demo ID the front desk gave you.',
-        caption: `Booking ${room.reference} is a demo stay. Scan the demo ID the front desk gave you; BellBot then compares it with your face.`,
+      return guidedScreen({ key: 'identify', step: 3, title: 'Scan your demo ID.', speech: 'Please scan the demo ID the hotel gave you.',
+        caption: `Booking ${room.reference} is a demo stay. Scan the demo ID the hotel gave you; BellBot then compares it with your face.`,
         body: opening, actions: scan + change });
     }
     return guidedScreen({ key: 'identify', step: 3, title: 'Scan your ID.', speech: 'Show the photo side of your ID or the photo page of your passport.',
@@ -815,12 +844,19 @@
   // Only consecutive valid camera observations can establish absence.
   const DEPARTURE_MS = 8000;
   const LOOKS = 5, HITS = 2;
+  // The current guest is never reset while they are talking with BellBot (recording, transcribing, a reply in
+  // progress or being spoken) or for 20 s after the last exchange, and seeing them again never reopens their
+  // session. Only once they have been out of view for 8 s and the chat is idle can someone else take over.
+  let chatActiveAt = 0;
+  const chatBusy = () => !!S.chat && (S.chat.voice.state !== 'idle' || S.chat.working || S.chat.audio ||
+    Date.now() - chatActiveAt < 20000);
   async function recognizeLoop() {
     recognizeRunning = true;
     const looks = [];
     let absentSince = null;
     let generation;
     let visit;
+    let seenAt = Date.now(), seenRef = null;
     try {
       while (watching()) {
         if (generation !== watchVersion || visit !== visitVersion) {
@@ -845,19 +881,25 @@
           if (looks.length > 2 * LOOKS) looks.shift();
           const recent = looks.slice(-LOOKS);
           const current = S.session && S.session.guest && S.session.guest.bookingReference;
-          const currentGone = (n) => !current || !looks.slice(-n).some((l) => l.refs.has(current));
-          for (const g of guests) {
-            if (S.screen === 'gate' || S.recognize.invite) break;
-            if (g.reference === current || recent.filter((l) => l.refs.has(g.reference)).length < HITS) continue;
-            if (current && (looks.length < LOOKS || !currentGone(LOOKS))) continue;
-            if (await onRecognized(g)) { looks.length = 0; break; }
+          if (current !== seenRef) { seenRef = current; seenAt = Date.now(); }
+          if (current && guests.some((g) => g.reference === current)) seenAt = Date.now();
+          const currentGone = () => !current || (Date.now() - seenAt > 8000 && !chatBusy());
+          // Known guests seen steadily (2 of the last 5 looks) who are not the current guest.
+          const ready = S.screen === 'gate' || S.recognize.invite ? [] : guests.filter((g) => g.reference !== current &&
+            recent.filter((l) => l.refs.has(g.reference)).length >= HITS);
+          if (current && !currentGone()) {
+            // Someone joins the guest who is talking: greet them in the same chat, once per session.
+            for (const g of ready) if (!S.recognize.greeted[g.reference]) onJoined(g);
+          } else if (ready.length) {
+            // Two or more at once: one session (the first guest's), greeted together.
+            if (await onRecognized(ready[0], ready.slice(1))) looks.length = 0;
           }
           if (S.screen !== 'gate' && unknown && recent.filter((l) => l.unknown > 0).length >= HITS && !guests.length) {
             if (!current && Date.now() > S.recognize.quietUntil) {
               if (S.gate.checkedInGuest) call('session.end').catch(() => {});
               onUnknown();
             }
-            else if (current && looks.length >= 2 * LOOKS && currentGone(2 * LOOKS)) {
+            else if (current && currentGone()) {
               call('session.end').catch(() => {});
               onUnknown();
               looks.length = 0;
@@ -865,7 +907,7 @@
           }
           if (r.status === 'noFace' && (S.screen !== 'home' || S.recognize.invite)) {
             absentSince ??= performance.now();
-            if (performance.now() - absentSince >= DEPARTURE_MS) {
+            if (performance.now() - absentSince >= DEPARTURE_MS && !chatBusy()) {
               call('session.end').catch(() => {});
               kioskDeparture();
             }
@@ -883,13 +925,27 @@
       else syncRecognize();
     }
   }
-  async function onRecognized(r) {
+  const firstName = (g) => String(g.guestName || '').split(' ')[0] || 'there';
+  function onJoined(g) {
+    S.recognize.greeted[g.reference] = Date.now();
+    const c = S.chat;
+    if (!c) return;
+    const text = g.checkedIn
+      ? `Oh, ${firstName(g)}! I see you’ve also joined. How was your stay?`
+      : `Oh, ${firstName(g)}! I see you’ve also joined. Welcome!`;
+    c.lines.push(line(false, text));
+    render();
+    if (c.voice.state === 'idle' && !c.working && !c.audio) play(text); // never talks over the guest or a reply
+  }
+  async function onRecognized(r, others = []) {
     const last = S.recognize.greeted[r.reference] || 0;
     if (Date.now() - last < 10000) return false;
-    S.recognize.greeted[r.reference] = Date.now();
-    const first = String(r.guestName || '').split(' ')[0] || 'there';
-    const greeting = r.checkedIn
-      ? { text: `Hi ${first}!` }
+    S.recognize.greeted[r.reference] = Date.now(); // a failed open is retried after 10 s, not every look
+    const first = firstName(r);
+    const names = [first, ...others.map(firstName)];
+    const together = names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}` : first;
+    const greeting = r.checkedIn || others.length
+      ? { text: `Hi ${together}!` }
       : { text: `Welcome, ${r.guestName}, shall we check you in?`, action: { kind: 'checkin', value: r.reference } };
     try {
       if (S.session) {
@@ -898,31 +954,17 @@
       }
       S.recognize.greeting = greeting;
       await call('face.openRecognized', { reference: r.reference });
+      // after clearGuestUI: everyone greeted here is not greeted again as "also joined"
+      for (const g of [r, ...others]) S.recognize.greeted[g.reference] = Date.now();
       return true;
     } catch (e) { S.recognize.greeting = null; return false; }
   }
+  // An unfamiliar face never opens check-in by itself: BellBot's face stays, with a line and a Check in button.
   function onUnknown() {
     if (S.screen === 'gate') return;
-    const avatar = !REDUCED && tablet?.content.querySelector('.avatar-host .avatar-canvas');
-    let backdrop;
-    if (avatar?.width && avatar.height) {
-      backdrop = document.createElement('canvas');
-      backdrop.className = 'guest-arrival-face';
-      backdrop.setAttribute('aria-hidden', 'true');
-      backdrop.width = avatar.width;
-      backdrop.height = avatar.height;
-      backdrop.getContext('2d').drawImage(avatar, 0, 0);
-    }
-    clearGuestUI();
-    S.gate = { loaded: true };
-    S.automaticArrival = true;
-    S.screen = 'gate';
-    setView('2d', true);
+    if (S.screen !== 'home' || S.session) { clearGuestUI(); S.screen = 'home'; }
+    invite('Hello! I don’t think we’ve met. Tap Check in to start.');
     render();
-    if (backdrop) {
-      tablet.content.prepend(backdrop);
-      setTimeout(() => backdrop.remove(), 420);
-    }
   }
   function kioskDeparture() {
     clearGuestUI();
@@ -1003,7 +1045,7 @@
   }
 
   function buttonTitle(a) {
-    return { checkin: 'Check in', indoor: 'Show the way', map: 'Open map', nearby: 'See nearby places', navigate: 'View directions', ride: 'Review ride', stay: 'View stay' }[a.kind] || 'Reply';
+    return { checkin: 'Check in', keyFaceCheck: 'Quick face check', indoor: 'Show the way', map: 'Open map', nearby: 'See nearby places', navigate: 'View directions', ride: 'Review ride', stay: 'View stay' }[a.kind] || 'Reply';
   }
 
   function chatUI(w, h) {
@@ -1015,7 +1057,7 @@
     const showSuggestions = (!reply || ['map', 'nearby', 'navigate'].includes(reply.action?.kind)) && !c.notice && canSubmit();
     const brand = `<div class="stage-brand"><span class="bell-badge">${icon('bell')}</span>
       <div><div class="brand-name">BellBot</div>${compact ? '' : `<div class="brand-sub">${G.hotelName} · Basel</div>`}</div></div>`;
-    const header = `<div class="stage-header">${brand}${modelControl(compact)}
+    const header = `<div class="stage-header">${brand}<div class="status-area" role="status" aria-live="polite">${keyStatus()}</div>${modelControl(compact)}
       <button class="capsule icon-capsule" data-act="guestMenu" aria-label="Guest services">${icon('ellipsis')}</button></div>`;
 
     let top = '';
@@ -1055,9 +1097,10 @@
     const bottom = `<div class="bottom-row">
       <span class="bottom-balance" aria-hidden="true"></span>
       <span class="grow"></span>${recording ? '<button data-act="cancel" aria-label="Discard recording">Discard</button>' : ''}<span class="grow"></span>
-      <button data-act="history" id="guestHistory" aria-label="Conversation history" ${st === 'recording' || st === 'transcribing' ? 'disabled' : ''}>${icon('history')}History</button></div>`;
-    return `<div class="chat-ui ${w < 600 ? 'narrow' : ''}">${header}<div class="stage-spacer"></div>
-      <div class="stage-controls ${short ? 'short' : ''}">${top}${zone}${bottom}</div></div>`;
+      <span class="bottom-balance" aria-hidden="true"></span></div>`;
+    // BellBot's reply (or a notice) sits at the top, under the header, above the face; the mic stays at the bottom.
+    return `<div class="chat-ui ${w < 600 ? 'narrow' : ''}">${header}${top ? `<div class="stage-top">${top}</div>` : ''}<div class="stage-spacer"></div>
+      <div class="stage-controls ${short ? 'short' : ''}">${zone}${bottom}</div></div>`;
   }
 
   function respond(action) {
@@ -1081,6 +1124,7 @@
   const line = (guest, text, action) => ({ id: ++lineSeq, guest, text, action: action || null });
 
   async function submit(text, readAloud, restoreDraft, spoken = false) {
+    chatActiveAt = Date.now();
     const c = S.chat;
     if (!canSubmit()) return;
     c.notice = '';
@@ -1090,6 +1134,11 @@
     c.lines.push({ ...line(true, text), spoken });
     const token = ++c.token;
     render();
+    const lost = lostKeyIntent(text);
+    if (lost) {
+      c.working = false;
+      return lostKey(lost, readAloud);
+    }
     try {
       // Apertus writes a free answer (streamed) while it also picks an action; open questions get the answer.
       // The iPad's router supplies its final reply. The browser backend also streams a separate answer.
@@ -1135,6 +1184,124 @@
     submit(text, speak, true);
   }
 
+  /* ------------------------------------------------------------ room keys: the reception desk's encoder
+     The hotel's lock system issues the card (`keys.issue`); BellBot asks for it only for a stay opened by a face
+     match in this visit, then the lobby scene plays the encoder (`printKey`). A new key voids the previous one. */
+  const KEY_PRINT_MS = 4400;
+  const KEY_READY_MS = 8000;
+  let pendingFaceAuth = null; // 'checkIn' | 'verify' while a face scan or selfie check runs; read when the stay opens
+  let keyAfterFaceCheck = null; // { reference, reason, until }: a lost key waits for the face check it asked for
+  const LOST_KEY = [
+    // (no \b next to accented letters: JavaScript's \b only knows ASCII word characters)
+    /\b(lost|lose|losing|misplaced|can'?t find|cannot find|couldn'?t find|forgot|left)\b.*\b(room ?key|key ?card|room ?card|key)s?\b/,
+    /\blocked (myself )?out\b/,
+    /\b(new|another|replacement|spare|second) (room ?key|key ?card|room ?card|key)\b/,
+    /\b(verloren|verlegt|finde|vergessen)\b.*(schl(ü|ue)ssel|zimmerkarte)|(schl(ü|ue)ssel|zimmerkarte).*\b(verloren|verlegt|finde|vergessen)\b/,
+    /\b(perdu|égaré|egare|oublié|oublie|trouve (plus|pas))\b.*\b(cl[ée]|clef|carte)|\b(cl[ée]|clef|carte)\b.*\b(perdu|perdue|égaré|egare)/,
+    /\b(perso|persa|smarrit[oa]|dimenticat[oa]|trovo)\b.*\b(chiave|chiavi|tessera)\b|\b(chiave|tessera)\b.*\b(perso|persa|smarrit[oa])\b/,
+  ];
+  const BROKEN_KEY = [
+    /\b(key|card|key ?card)\b.*\b(doesn'?t|does not|won'?t|isn'?t|not|stopped) (work|working|open|opening)/,
+    /(karte|schl(ü|ue)ssel).*(funktioniert|geht|öffnet|oeffnet) (nicht|nichts)\b/,
+    /\b(cl[ée]|clef|carte).*\b(marche|fonctionne|ouvre) (pas|plus)\b/,
+    /\b(chiave|tessera)\b.*\bnon (funziona|apre)\b/,
+  ];
+  function lostKeyIntent(text) {
+    const t = String(text || '').toLowerCase().replace(/[’‘`]/g, "'");
+    if (BROKEN_KEY.some((r) => r.test(t))) return 'notWorking';
+    if (LOST_KEY.some((r) => r.test(t))) return 'lost';
+    return null;
+  }
+  // The stay's room number: the backend's, else the one in the room name, else the lobby scene's guest room.
+  function stayRoom(session) {
+    const st = session?.snapshot?.stay || {};
+    return String(st.roomNumber || (String(st.roomName || '').match(/\b\d{2,4}\b/) || [])[0] || '214');
+  }
+  // The key's progress lives in the header's status area (top right), not in the conversation: the reply already
+  // says it in words. Once written it reads "Key ready at reception" for KEY_READY_MS, then fades away.
+  function keyStatus() {
+    const k = S.chat && S.chat.key;
+    if (!k) return '';
+    const card = `<span class="key-card" aria-hidden="true">${icon('key-round')}</span>`;
+    if (k.state === 'printing') {
+      return `<span class="status-item key printing" id="keyStatus">${card}<span class="status-text">Writing key · room ${esc(k.room)}</span>
+        <span class="key-bar" aria-hidden="true"><i style="animation-delay:-${Math.min(KEY_PRINT_MS, Date.now() - k.at)}ms"></i></span></span>`;
+    }
+    return `<button class="status-item key ready" id="keyStatus" data-act="dismissKey" aria-label="Key ready at reception for room ${esc(k.room)}. Dismiss"
+      style="animation-delay:-${Math.min(KEY_READY_MS, Date.now() - k.readyAt)}ms">${card}<span class="status-text">Key ready at reception · room ${esc(k.room)}</span></button>`;
+  }
+  function keyReady() {
+    const c = S.chat, k = c && c.key;
+    if (!k || k.state !== 'printing') return;
+    k.state = 'ready';
+    k.readyAt = Date.now();
+    setTimeout(() => { if (S.chat === c && c.key === k) { c.key = null; render(); } }, KEY_READY_MS);
+    render();
+  }
+  async function printRoomKey(reason, readAloud = true) {
+    const c = S.chat, session = S.session;
+    if (!c || !session?.guest) return;
+    let room = stayRoom(session);
+    try {
+      const r = await call('keys.issue', { reference: session.guest.bookingReference, room, reason });
+      if (r && r.room) room = String(r.room);
+    } catch (e) {
+      const msg = errorText(e);
+      if (!/^Unknown method/.test(msg)) { // the native side has no keys.issue yet: the demo still shows the card
+        if (S.session !== session) return;
+        c.lines.push(line(false, msg));
+        render();
+        if (readAloud) play(msg);
+        return;
+      }
+    }
+    if (S.session !== session || S.chat !== c) return;
+    const text = reason === 'checkIn'
+      ? `Your room key is ready at reception: I’ve just printed it for room ${room}.`
+      : `No problem, I’m printing a new key for room ${room} at reception. Your old key no longer works.`;
+    const k = c.key = { room, state: 'printing', at: Date.now() };
+    sceneCall('printKey', { room });
+    setTimeout(() => { if (S.chat === c && c.key === k) keyReady(); }, KEY_PRINT_MS);
+    // BellBot leads the guest to the encoder while it prints (the usual escort), unless they are already there.
+    const robot = currentPose(), [rx, rz] = FP.NODES.reception;
+    if (Math.hypot(robot.x - rx, robot.z - rz) > 0.8) {
+      const follow = 'Follow me to reception, your key is printing there.';
+      c.lines.push(line(false, text), line(false, follow));
+      offerIndoor('reception', false, true);
+      c.indoor.key = room;
+      indoorGo();
+      if (readAloud) play(text + ' ' + follow);
+      return;
+    }
+    c.lines.push(line(false, text));
+    render();
+    if (readAloud) play(text);
+    keyHandover(c, k, readAloud);
+  }
+  // At the encoder: once the card is in the tray, BellBot hands it over and the guest takes it.
+  function keyHandover(c, k, readAloud = true) {
+    const give = () => {
+      if (S.chat !== c || c.key !== k) return;
+      const text = `Here’s your key for room ${k.room}.`;
+      c.lines.push(line(false, text));
+      sceneCall('face', 'happy');
+      render();
+      if (readAloud) play(text);
+      setTimeout(() => { if (S.chat === c && c.key === k) sceneCall('collectKey'); }, 1500);
+    };
+    const left = KEY_PRINT_MS - (Date.now() - k.at);
+    setTimeout(give, Math.max(0, left));
+  }
+  function lostKey(reason, readAloud) {
+    const c = S.chat, session = S.session;
+    if (session?.faceAuth) return printRoomKey(reason, readAloud && c.readVoiceReplies);
+    const text = 'I can print a new key at reception, but first I need a quick face check to make sure it’s you.';
+    const ref = session?.guest?.bookingReference;
+    c.lines.push(line(false, text, ref ? { kind: 'keyFaceCheck', value: ref, reason } : null));
+    render();
+    if (readAloud && c.readVoiceReplies) play(text);
+  }
+
   /* ------------------------------------------------------------ indoor wayfinding: floor plan + escort */
   const FP = window.FloorPlan;
   let lastPose = null;
@@ -1170,10 +1337,11 @@
       actions = `<button class="btn-prominent indoor-go center" data-act="indoorGo" id="indoorGo">${icon('footprints')}<span>Take me there</span></button>
         <button class="btn btn-plain" data-act="indoorClose">Not now</button>`;
     } else if (ind.state === 'walking') {
-      head = `<h1 class="large-title">Walking to ${esc(name)}</h1><p class="body">Follow BellBot. The arrow shows where it is.</p>`;
+      head = `<h1 class="large-title">Walking to ${esc(name)}</h1><p class="body">${ind.key ? `Follow BellBot. Your key for room ${esc(ind.key)} is printing there.` : 'Follow BellBot. The arrow shows where it is.'}</p>`;
       actions = `<p class="callout secondary indoor-status"><span class="spinner small"></span>On the way…</p>`;
     } else {
-      head = `<h1 class="large-title">Here is ${esc(name)}.</h1><p class="body">BellBot goes back to the lobby when you are ready.</p>`;
+      head = ind.key ? `<h1 class="large-title">Here’s your key for room ${esc(ind.key)}.</h1><p class="body">Take it from the tray. BellBot waits here or goes back to the lobby.</p>`
+        : `<h1 class="large-title">Here is ${esc(name)}.</h1><p class="body">BellBot goes back to the lobby when you are ready.</p>`;
       actions = `<button class="btn-prominent indoor-go center" data-act="indoorBack" id="indoorBack">${icon('undo-2')}<span>Back to the lobby</span></button>
         <button class="btn btn-plain" data-act="indoorClose">Stay here</button>`;
     }
@@ -1201,6 +1369,7 @@
     if (!ind || ind.state !== 'walking' || place !== ind.place) return;
     cancelAnimationFrame(simulated);
     ind.state = 'arrived';
+    if (ind.key && c.key) { render(); return keyHandover(c, c.key, N.backend !== 'native' || c.readVoiceReplies); }
     const text = `Here is ${FP.NAMES[place]}.`;
     c.lines.push(line(false, capital(text)));
     sceneCall('face', 'happy');
@@ -1239,6 +1408,10 @@
     const c = S.chat;
     if (a.kind === 'indoor') return offerIndoor(a.value, false, true);
     if (a.kind === 'checkin') return startCheckIn(a.value);
+    if (a.kind === 'keyFaceCheck') {
+      keyAfterFaceCheck = { reference: a.value, reason: a.reason || 'lost', until: Date.now() + 10 * 60 * 1000 };
+      return startCheckIn(a.value);
+    }
     if (a.kind === 'ride') openSheet({ kind: 'carEditor', place: a.value || '' });
     else if (a.kind === 'stay') openSheet({ kind: 'stay' });
     else if (['map', 'nearby', 'navigate'].includes(a.kind)) { c.map = { action: a, selection: null, walking: false }; render(); }
@@ -1260,16 +1433,29 @@
         // The recorder is idle when finish resolves, even if WebKit delivers the state event later.
         c.voice.state = 'idle';
         const text = (result?.text || '').trim();
+        if (!text && result?.noSpeech) { c.partial = ''; c.audio = false; render(); return; } // silence: nothing sent
         if (!text) throw new Error('No speech was recognized. Try again or type your message.');
         c.partial = '';
         c.audio = false;
+        c.resumed = false;
+        // BellBot may still be working on the previous turn: a submit now would drop the words,
+        // so they go to the composer for the guest to send when the reply lands.
+        if (!canSubmit()) {
+          if (c.draft) c.draft += ' ';
+          c.draft += text;
+          c.voiceDraft = true;
+          render();
+          return;
+        }
         return submit(text, c.readVoiceReplies, true, true);
       }
       c.partial = '';
       await call('voice.start');
     } catch (e) {
       if (S.chat !== c || c.token !== token) return;
-      c.notice = errorText(e);
+      // A finish the resume window abandoned rejects by design: still talking, not failing.
+      if (c.resumed) c.resumed = false;
+      else c.notice = errorText(e);
     }
     if (S.chat !== c || c.token !== token) return;
     c.audio = false;
@@ -1663,7 +1849,7 @@
       out += dialog('Check-in options', '', choices);
     }
     if (S.screen === 'gate' && S.showingHelp) {
-      out += dialog('Front desk assistance', 'Please bring your booking reference and fictional specimen card to reception. A member of the hotel team can help you check in.',
+      out += dialog('Call the hotel', `BellBot looks after arrivals while nobody is at the front desk. Call the hotel team on ${HOTEL_PHONE} and have your booking reference ready; they can help you check in.`,
         '<button data-act="closeHelp">Return to check-in</button>');
     }
     if (S.screen === 'gate' && S.confirmingReset) {
@@ -1792,13 +1978,23 @@
     S.recognize.invite = '';
     const greeting = S.recognize.greeting;
     S.recognize.greeting = null;
+    // Face-authenticated: opened by face recognition (it leaves a greeting) or after a face scan in this visit.
+    const faceKind = payload.sampleChat ? null : greeting ? 'recognized' : pendingFaceAuth;
+    payload.faceAuth = faceKind;
+    pendingFaceAuth = null;
+    const keyWait = keyAfterFaceCheck;
+    keyAfterFaceCheck = null;
+    const keyReason = !faceKind ? null
+      : keyWait && keyWait.until > Date.now() && keyWait.reference === payload.guest?.bookingReference ? keyWait.reason
+        : faceKind === 'checkIn' ? 'checkIn' : null;
     if (greeting) S.chat.lines.push(line(false, greeting.text, greeting.action));
     const [models, voice] = await Promise.all([call('models.list').catch(() => null), call('voice.status').catch(() => null)]);
     if (S.session !== payload) return;
     S.models = models;
     Object.assign(S.chat.voice, voice);
     render();
-    if (greeting) play(greeting.text);
+    if (keyReason) printRoomKey(keyReason);
+    else if (greeting) play(greeting.text);
   }
   function clearGuestUI() {
     visitVersion++;
@@ -1817,6 +2013,7 @@
     S.recognize.quietUntil = Date.now() + 20000; // the guest who just left is still standing there
     Object.assign(S.recognize, { invite: '', invitedAt: 0, greeting: null, greeted: {} });
     S.reference = ''; S.note = ''; S.enterReference = false; S.showingOptions = false; S.arrivalPending = null;
+    pendingFaceAuth = null;
     window.CheckInVoice.stop();
   }
   function endSession(close = S.session?.sampleChat) {
@@ -1840,6 +2037,7 @@
   });
   N.on('gate.state', (g) => {
     S.gate = g;
+    if (g && g.busy) pendingFaceAuth = g.enrolled ? 'verify' : 'checkIn';
     renderViewBar();
     if (S.screen === 'home' && g && g.busy) S.screen = 'gate'; // a scan started (e.g. from the native UI)
     if (S.screen === 'gate') render();
@@ -1847,15 +2045,30 @@
   N.on('arrival.state', (a) => { S.arrival = a; if (a.reservation) S.enterReference = false; else S.stayConfirmed = null; if (S.screen === 'gate') render(); });
   window.addEventListener('checkinvoicechange', () => { if (S.screen === 'gate') render(); });
   N.on('session.opened', (p) => openConcierge(p));
-  N.on('voice.state', (v) => { if (S.chat) { Object.assign(S.chat.voice, v); render(); } });
+  N.on('voice.state', (v) => { if (S.chat) { Object.assign(S.chat.voice, v); chatActiveAt = Date.now(); render(); } });
   N.on('concierge.delta', (p) => { if (S.chat && S.chat.streamLine) { S.chat.streamLine.text = String(p && p.text || ''); render(); } });
   N.on('voice.partial', (p) => { if (S.chat && S.chat.voice.state === 'recording') { S.chat.partial = String(p && p.text || ''); render(); } });
   N.on('voice.endpoint', (event) => {
     const c = S.chat;
-    if (!c || c.audio) return;
+    if (!c) return;
+    // While a reply is playing, the guest took the floor: the interruption is this turn.
+    if (c.playback) { c.playback = null; c.audio = false; return toggleRecording(true); }
+    if (c.audio) return;
     if (c.voice.state === 'recording' || (event?.state === 'recorded' && c.voice.state === 'recorded')) {
       toggleRecording(true);
     }
+  });
+  // The guest only drew breath: the turn goes on, so the read the pause started is dropped.
+  N.on('voice.resumed', () => {
+    const c = S.chat;
+    if (!c) return;
+    c.voice.state = 'recording';
+    // c.audio stays with the finish in flight: clearing it here would free the flag for a second
+    // finish, whose ownership the abandoned finish's epilogue would then clear from under it.
+    // Mark the resume instead, so that finish's rejection reads as the guest talking, not failing.
+    c.resumed = true;
+    c.partial = '';
+    render();
   });
   N.on('models.state', (m) => { S.models = m; render(); });
   N.on('models.downloads', (d) => { S.downloads = d || { models: [] }; syncDownloads(); });
@@ -1899,6 +2112,14 @@
     if (e.key === 'Enter' && !e.shiftKey && e.target.id === 'dashMessage') { e.preventDefault(); if (S.dash.message.trim()) ask(); }
     if (e.key === 'Escape' && (S.showingOptions || S.showingHelp)) { S.showingOptions = false; S.showingHelp = false; render(); }
     if (e.key === 'Escape' && S.menu) { S.menu = null; render(); }
+  });
+  // Space starts voice mode in a guest's chat (and finishes the turn if pressed again), unless the guest is typing.
+  document.addEventListener('keydown', (e) => {
+    if (e.code !== 'Space' || e.repeat || e.ctrlKey || e.metaKey || e.altKey || !S.chat || S.screen !== 'concierge') return;
+    const t = e.target;
+    if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT|BUTTON)$/.test(t.tagName))) return;
+    e.preventDefault();
+    act('voice'); // the mic button's own action: start, finish, or stop a reply in progress
   });
   app.addEventListener('click', (e) => {
     const el = e.target.closest('[data-act]');
@@ -1954,7 +2175,7 @@
         if (input) input.blur();
         return runArrival('arrival.lookup', { reference: name === 'sampleBooking' ? 'ML-2048' : S.reference.trim() });
       }
-      case 'startSelfie': return runArrival('arrival.startSelfie');
+      case 'startSelfie': pendingFaceAuth = 'checkIn'; return runArrival('arrival.startSelfie');
       case 'scanID': return runArrival('arrival.scanID', { spokenGuidance: window.CheckInVoice.enabled });
       case 'chooseID': return runArrival('arrival.chooseSignedID');
       case 'stagedID': return runArrival('arrival.presentStagedID');
@@ -1972,6 +2193,7 @@
         return runArrival('face.begin');
       case 'faceCancel': return call('face.cancel').catch(() => {});
       case 'newArrival': S.reference = ''; S.note = ''; S.enterReference = false; return runArrival('gate.startNewArrival');
+      case 'hotelKeySetup': return runArrival('native.present', { screen: 'operatorSetup' });
       case 'gateRetry': return call('gate.retry').catch(() => {});
       case 'askReset': S.confirmingReset = true; return render();
       case 'cancelReset': S.confirmingReset = false; return render();
@@ -2047,6 +2269,7 @@
       }
       case 'endSession': S.menu = null; return endSession();
       case 'dismissNotice': c.notice = ''; return render();
+      case 'dismissKey': c.key = null; sceneCall('collectKey'); return render();
       case 'dismissReply': c.dismissedReply = c.lines[c.lines.length - 1].id; return render();
       case 'readReply': return play(c.lines[c.lines.length - 1].text);
       case 'openReplyAction': return openAction(c.lines[c.lines.length - 1].action);

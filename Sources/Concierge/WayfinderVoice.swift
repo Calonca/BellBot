@@ -80,8 +80,16 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
     private var onEndpoint: (() -> Void)?
     private var recordingURL: URL?
     private var player: AVAudioPlayer?
-    private var kokoroPlayer: VoiceBenchPlayer?
-    private var kokoroPreparation: Task<SynthesisOutput?, Error>?
+    /// The guest's conversation audio: one engine holds the microphone and the speaker open together.
+    private let plane = ConversationAudioPlane()
+    private var planeConfigured = false
+    /// The turn's finish, kept across a reply so an interruption is read like any other turn.
+    /// A screen sets this once, so an interruption works before the guest ever presses Talk.
+    var turnHandler: (() -> Void)?
+    /// Speech level, about twenty times a second, while the guest talks.
+    var onLevel: ((Float) -> Void)?
+    /// The guest spoke again inside the grace window: their turn is not over.
+    var onResume: (() -> Void)?
     private var requestSession: URLSession?
     private var attempt = UUID()
     private var audioIsActive = false
@@ -92,7 +100,7 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
         interruptionObserver = NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] notification in
-                guard let self, self.audioIsActive || self.state == .preparingSpeech || self.kokoroPlayer?.isPlaying == true,
+                guard let self, self.audioIsActive || self.state == .preparingSpeech || self.plane.isSpeaking,
                       let type = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                       type == AVAudioSession.InterruptionType.began.rawValue else { return }
                 if self.state == .recording {
@@ -121,6 +129,22 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
         }
         guard current == attempt, !Task.isCancelled else { throw CancellationError() }
         guard granted else { throw VoiceError.microphone }
+        // The screen's handler must survive a recording that did not bring its own.
+        if let onEndpoint { turnHandler = onEndpoint }
+        if !recordingUsesHotelSpeech {
+            do {
+                configurePlane()
+                try plane.beginTurn()
+            } catch {
+                stop()
+                throw error
+            }
+            state = .recording
+            #if BELLBOT_TEST_GUEST
+            journey?.record(.microphoneStarted)
+            #endif
+            return
+        }
         let audio = AVAudioSession.sharedInstance()
         do {
             try audio.setCategory(.record, mode: .default)
@@ -150,25 +174,34 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
     }
 
     func finishRecording() async throws -> String {
-        guard state == .recording || state == .recorded, let url = recordingURL else { throw VoiceError.recording }
-        endCapture()
-        state = .transcribing
+        guard state == .recording || state == .recorded else { throw VoiceError.recording }
         let current = attempt
-        defer { if current == attempt { stop() } }
-        let text: String
-        if recordingUsesHotelSpeech {
-            let data = try Data(contentsOf: url)
-            discardRecording()
-            guard data.count > 44 else { throw VoiceError.empty }
-            text = try await transcribe(data)
-        } else {
-            text = try await OfflineSpeech.transcribe(url)
+        do {
+            let text: String
+            if recordingUsesHotelSpeech {
+                guard let url = recordingURL else { throw VoiceError.recording }
+                endCapture()
+                state = .transcribing
+                let data = try Data(contentsOf: url)
+                discardRecording()
+                guard data.count > 44 else { throw VoiceError.empty }
+                text = try await transcribe(data)
+            } else {
+                state = .transcribing
+                guard let url = plane.endTurn() else { throw VoiceError.empty }
+                defer { try? FileManager.default.removeItem(at: url) }
+                text = try await OfflineSpeech.transcribe(url)
+            }
+            guard current == attempt, !Task.isCancelled else { throw CancellationError() }
+            #if BELLBOT_TEST_GUEST
+            if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { journey?.record(.transcriptReady) }
+            #endif
+            if current == attempt { stop() }
+            return text
+        } catch {
+            if current == attempt { stop() }
+            throw error
         }
-        guard current == attempt, !Task.isCancelled else { throw CancellationError() }
-        #if BELLBOT_TEST_GUEST
-        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { journey?.record(.transcriptReady) }
-        #endif
-        return text
     }
 
     func speak(_ text: String, replyID: UUID? = nil) async throws {
@@ -179,49 +212,32 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
         let current = attempt
         state = .preparingSpeech
         do {
-            let data: Data?
-            if useHotelSpeech {
-                data = try await synthesize(text)
-            } else {
-                let preparation = Task { try await VoiceBenchWorker.guestVoice.synthesizeGuestReply(text) }
-                kokoroPreparation = preparation
-                let output = try? await withTaskCancellationHandler {
-                    try await preparation.value
-                } onCancel: {
-                    preparation.cancel()
+            if !useHotelSpeech {
+                // Clause by clause: the first words leave while the rest is still being synthesized,
+                // and the microphone stays open so the guest can take the floor back.
+                configurePlane()
+                try plane.start()
+                state = .speaking
+                let interrupted = try await plane.speak(clauses: SpokenReply.clauses(text)) { clause in
+                    try await Self.synthesizeClause(clause)
                 }
-                guard current == attempt, !Task.isCancelled else { throw CancellationError() }
-                kokoroPreparation = nil
-                if let output {
-                    let playback = VoiceBenchPlayer()
-                    kokoroPlayer = playback
-                    try playback.play(output.samples, sampleRate: output.sampleRate) { [weak self] in
-                        guard let self, self.attempt == current else { return }
-                        NSLog("BellBot Kokoro playback completed")
-                        #if BELLBOT_TEST_GUEST
-                        if self.playingTranscriptReply { self.journey?.record(.replyPlaybackFinished) }
-                        #endif
-                        self.stop()
-                    }
-                    state = .speaking
+                guard current == attempt else { throw CancellationError() }
+                if interrupted {
+                    state = .recording
                     return
                 }
-                data = nil
+                #if BELLBOT_TEST_GUEST
+                if playingTranscriptReply { journey?.record(.replyPlaybackFinished) }
+                #endif
+                stop()
+                return
             }
+            let data = try await synthesize(text)
             guard current == attempt, !Task.isCancelled else { throw CancellationError() }
             let audio = AVAudioSession.sharedInstance()
             try audio.setCategory(.playback, mode: .spokenAudio)
             try audio.setActive(true)
             audioIsActive = true
-            guard let data else {
-                let utterance = try OfflineSpeech.utterance(for: text)
-                let synth = AVSpeechSynthesizer()
-                synth.usesApplicationAudioSession = true
-                synth.delegate = self
-                synthesizer = synth
-                synth.speak(utterance)
-                return
-            }
             let playback = try AVAudioPlayer(data: data)
             player = playback
             playback.delegate = self
@@ -231,6 +247,74 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
             if current == attempt { stop() }
             throw error
         }
+    }
+
+    /// Ends the conversation's audio completely: no microphone, no echo cancellation, no engine.
+    func shutdown() {
+        stop()
+        plane.stop()
+    }
+
+    private func configurePlane() {
+        guard !planeConfigured else { return }
+        planeConfigured = true
+        plane.onLevel = { [weak self] level in self?.onLevel?(level) }
+        plane.onSpeechStarted = { [weak self] _ in
+            guard let self else { return }
+            // The microphone can only open a turn that a screen asked for; anything else is discarded.
+            guard self.state == .recording || self.state == .speaking || self.state == .preparingSpeech else {
+                self.plane.cancelTurn()
+                return
+            }
+        }
+        plane.onEndpoint = { [weak self] in
+            guard let self, self.state == .recording else { return }
+            guard let handler = self.turnHandler else {
+                // Nothing is waiting for this turn: let the microphone go rather than hold the floor.
+                self.state = .idle
+                self.plane.suspend()
+                return
+            }
+            self.state = .recorded
+            handler()
+        }
+        plane.onResumed = { [weak self] in
+            guard let self, self.state == .transcribing || self.state == .recorded else { return }
+            // The guest only paused. A transcribing read is already in flight and is abandoned;
+            // a recorded turn has not started, so there is nothing to withdraw.
+            if self.state == .transcribing { self.attempt = UUID() }
+            self.state = .recording
+            self.onResume?()
+        }
+    }
+
+    /// One clause of the reply: the resident guest voice, else the iPad's own voice.
+    private static func synthesizeClause(_ text: String) async throws -> (samples: [Float], sampleRate: Int)? {
+        if let output = try? await VoiceBenchWorker.guestVoice.synthesizeGuestReply(text), !output.samples.isEmpty {
+            return (output.samples, output.sampleRate)
+        }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".caf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try await OfflineSpeech.render(try OfflineSpeech.utterance(for: text), to: url)
+        return try samples(at: url)
+    }
+
+    private static func samples(at url: URL) throws -> (samples: [Float], sampleRate: Int) {
+        let file = try AVAudioFile(forReading: url)
+        guard file.length > 0, let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat,
+                                                            frameCapacity: AVAudioFrameCount(file.length)) else {
+            throw VoiceError.invalidAudio
+        }
+        try file.read(into: buffer)
+        guard let channels = buffer.floatChannelData, buffer.frameLength > 0 else { throw VoiceError.invalidAudio }
+        let frames = Int(buffer.frameLength)
+        let channelCount = Int(buffer.format.channelCount)
+        var mix = [Float](repeating: 0, count: frames)
+        for channel in 0..<channelCount {
+            let data = channels[channel]
+            for index in 0..<frames { mix[index] += data[index] / Float(channelCount) }
+        }
+        return (mix, Int(buffer.format.sampleRate))
     }
 
     func audioRecorderDidFinishRecording(_ recorder: AVAudioRecorder, successfully flag: Bool) {
@@ -318,10 +402,8 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
     func stop() {
         clearEndpointMonitor()
         attempt = UUID()
-        kokoroPreparation?.cancel()
-        kokoroPreparation = nil
-        kokoroPlayer?.stop()
-        kokoroPlayer = nil
+        // The plane keeps its engine for a moment, so the next turn needs no session setup.
+        plane.suspend()
         requestSession?.invalidateAndCancel()
         requestSession = nil
         recorder?.delegate = nil

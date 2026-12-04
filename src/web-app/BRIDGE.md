@@ -158,6 +158,7 @@ AttemptRecord = {
 | `stay.snapshot` | – | `Snapshot` | `ReservationStore.snapshot` |
 | `stay.propose` | `{ kind: "checkout", date }` \| `{ kind: "car", pickup, destination }` \| `{ kind: "cancelCar" }` | `{ id, title, detail }` | `proposeCheckout` / `proposeCar` / `proposeCarCancellation`; keep the proposal by `id`. Reject with `ReservationError` text. `date` is noon UTC of the chosen Zurich day. |
 | `stay.confirm` | `{ id }` | `Snapshot` | `ReservationStore.confirm(proposal)` |
+| `keys.issue` | `{ reference, room, reason: "checkIn" \| "lost" \| "notWorking" }` | `{ keyId, room, issuedAt, invalidated }` | Asks the hotel's lock system for a new key card for the open stay, written by the reception encoder. Only for a stay opened by a face match (check-in, verification or recognition), never the sample chat. Voids the stay's previous key (`invalidated`: its id or `null`). At most 3 per stay per hour, then rejects with a text sending the guest to the front desk. `room` is a hint: the backend answers with the stay's room. Dev: simulated (in memory). Native: TODO (the page then still shows the chat line and the encoder). |
 | `models.list` | – | `Models` | `BellBotModel`, `BellBotCatalog.shared`, default `BellBotModel.localDefault` |
 | `models.select` | `{ id }` | – | Remembered for the session |
 | `models.refresh` | – | `Models` | `BellBotCatalog.shared.refresh()` |
@@ -169,9 +170,9 @@ AttemptRecord = {
 | `concierge.classify` | `{ text, model }` | `{ action: "list" \| "changeCheckout" \| "bookCar" \| "showCar" \| "cancelCar" \| null }` | `KeeraClient().classify` or `ApertusEngine.classify` |
 | `concierge.cancel` | – | – | Cancel the running route/classify task; that call rejects with `Cancelled.` |
 | `voice.status` | – | `VoiceStatus` | `WayfinderVoice` |
-| `voice.start` | – | – | `WayfinderVoice.startRecording()` |
+| `voice.start` | – | – | `WayfinderVoice.startRecording()`: opens the audio plane (microphone and speaker together, echo-subtracted); 400 ms after the guest stops speaking the turn ends by itself and the transcript follows |
 | `voice.finish` | – | `{ text }` | `WayfinderVoice.finishRecording()` |
-| `voice.speak` | `{ text }` | – (resolves when playback ends or stops) | `WayfinderVoice.speak(text)` (AVSpeech via OfflineSpeech, or the hotel speech service) |
+| `voice.speak` | `{ text }` | – (resolves when playback ends, the guest takes the floor, or playback stops) | `WayfinderVoice.speak(text)`: clause by clause through the audio plane (the resident Kokoro voice, else AVSpeech via OfflineSpeech). The microphone stays open while it talks, so an interruption is already being recorded when the call returns |
 | `voice.stop` | – | – | `WayfinderVoice.stop()` |
 | `voice.setHotelSpeech` | `{ on }` | `VoiceStatus` | `WayfinderVoice.useHotelSpeech` |
 | `native.present` | `{ screen: "operatorSetup" \| "modelTest" \| "voiceModels", model? }` | – | On iPad, presents the native operator form at arrival or the selected model test / voice bench during a guest session. The browser emulator uses its own operator form and test sheets. |
@@ -184,7 +185,7 @@ AttemptRecord = {
 | `operator.saveSpeech` | `{ address, token }` | `{ message }` | Device-owner auth, `HotelSpeechService.save()` |
 | `operator.setWebUI` | `{ on }` | – | Writes the `BellBotWebUI` user default; `false` returns to the native SwiftUI root |
 | `lobby.document` | – | string | Reads the bundled robot-sim HTML for the same-origin lobby frame. |
-| `lobby.call` | `{ fn, args: [] }` | – | Native only: runs `window.bellbot[fn](...args)` in the robot-sim frame when the page cannot reach it directly (`fn` from a fixed allow-list: focusTablet, leaveTablet, pause, resume, face, say, listen, goTo) |
+| `lobby.call` | `{ fn, args: [] }` | – | Native only: runs `window.bellbot[fn](...args)` in the robot-sim frame when the page cannot reach it directly (`fn` from a fixed allow-list: focusTablet, leaveTablet, pause, resume, face, say, listen, goTo; TODO: add printKey, collectKey) |
 
 ## Events
 
@@ -196,8 +197,9 @@ AttemptRecord = {
 | `voice.state` | `VoiceStatus` | Voice state changes |
 | `concierge.delta` | `{ text }` | While `concierge.answer` streams: the answer so far |
 | `voice.partial` | `{ text }` | While recording: the words heard so far (replaces the previous partial) |
-| `voice.endpoint` | iPad: `{ state: "recorded" }`, browser: `{}` | Ends a spoken turn after a pause. On iPad the recorder has already stopped and its audio is ready for `voice.finish`. |
-| `voice.level` | `{ level: 0...1 }` | While recording, about 20 times a second: mic volume (the ears' colour follows it). Native: not sent yet (from the recorder's average power); without it the ears stay fully lit. |
+| `voice.endpoint` | iPad: `{ state: "recorded" }`, browser: `{}` | Ends a spoken turn after 400 ms of silence. On iPad the audio so far is ready for `voice.finish`; capture goes on for the resume window, so a guest who only drew breath can take the turn back. The hotel speech service path still ends a turn on its own 1.2 s of silence and has no resume window. |
+| `voice.resumed` | `{}` | The guest spoke again inside the resume window: the turn is not over, and the `voice.finish` in flight is abandoned. Keep listening. |
+| `voice.level` | `{ level: 0...1 }` | While listening, about 20 times a second: mic volume, from the audio plane's own meter (the ears' colour follows it). |
 | `models.state` | `Models` | Catalog refreshed |
 | `models.downloads` | `Downloads` | A default model started, progressed, verified, failed or completed |
 | `operator.import` | `{ progress: 0...100, done: bool, error?: string }` | 8B import progress |
@@ -212,6 +214,16 @@ AttemptRecord = {
   in a camera overlay placed at the `face.preview` rect; controls for "the guest" and "another person".
 - The browser simulates one capture of the specimen’s photo side. The iPad shows live framing guidance, reads the printed fields and portrait from that side using Apple Vision, and assesses the fields using local Apertus.
 - Local models (`local:*`) are not available in a browser: `available: false`.
+- **Browser speech detection.** In the browser, Silero VAD v5 (`js/voice-activity.js`, model fetched by
+  `scripts/get-face-models.sh`) decides when the guest speaks, not loudness: speech starts after 250 ms
+  above 0.5, ends after 400 ms below 0.35; `voice.endpoint`/`voice.resumed` keep the iPad's semantics.
+  Only audio from 300 ms before speech starts goes to `/api/stt`, as a 16 kHz WAV. A transcript is dropped
+  quietly (`{ noSpeech: true }`) when every whisper segment has `no_speech_prob > 0.6` or
+  `avg_logprob < -1.0`, or when it is a known hallucination ("Thank you.", "you", "Thanks for watching",
+  "Subtitles by…") on less than 0.6 s of speech. Without the model, a stricter loudness gate decides and
+  the Voice models sheet says so (the phrase filter then applies at any length). The iPad path is unchanged; it could adopt the same three steps:
+  a VAD on the audio plane's frames instead of the level threshold in the TurnGate, trimming the
+  leading silence before whisper, and the same segment and phrase filter on its transcripts.
 - **Durable variant (optional, `src/web-durable/`).** The dev backend may delegate the attempts
   record and the stay ledger to a Node service that speaks this method table over HTTP
   (`POST /durable/call {method, args}`). Same names, same payloads, with two additions: every
@@ -229,7 +241,11 @@ On iPad, `lobby.document` supplies its HTML when the guest first selects Third p
 - Views: "Robot screen" (`?view=2d`, what the guest sees) and "Third person view" (`?view=3d`, the lobby seen by an observer,
   with the live screen mapped onto BellBot's screen). The iPad starts on "Robot screen" and returns there for live face capture.
 - Scene functions used by the page: `focusTablet`, `leaveTablet`, `pause`, `resume`, `face`, `listen`, `goTo`,
-  `observe`, `dolly`, `escort`, `followRobot`.
+  `observe`, `dolly`, `escort`, `followRobot`, `printKey`, `collectKey`.
+  - `printKey({ room })`: the key-card encoder on the reception desk writes a card (LED blinks, a blank card goes in,
+    writing glow and progress, the card comes out into the tray). In Third person view the camera frames the desk meanwhile,
+    then returns. Emits `keyPrinting` `{ room }`, then `keyPrinted` `{ room }`; resolves `true` when done.
+    `collectKey()` hides the card in the tray.
   - `escort(place)`: BellBot walks the waypoint graph to `place`, the guest figure follows a step behind.
   - `followRobot(on)`: the guest figure follows BellBot or stops.
   - Same-origin frame methods: `screenCorners()`, `onFrame(fn)`, `pose()`.
@@ -238,6 +254,11 @@ On iPad, `lobby.document` supplies its HTML when the guest first selects Third p
   - `pose` `{ x, z, yaw, gx, gz, place, moving }`: about 10 times a second while BellBot moves, then once when it stops.
     `x, z` in metres on the floor; `yaw` in radians (heading `sin(yaw), cos(yaw)`); `gx, gz` the guest.
   - `departed` `{ place, path }` (path: `[[x, z], …]` actually driven, around the guest), `arrived` `{ place }`.
+- Room keys: after a check-in by face, BellBot says the key is ready at reception and calls `printKey` with the stay's room.
+  In the chat, "I lost my key" / "my card doesn't work" (and basic DE/FR/IT) is caught on the page before `concierge.route`:
+  a face-authenticated session calls `keys.issue` with `lost` / `notWorking`, then `printKey`; otherwise the reply offers a
+  quick face check (the returning-guest check-in for that booking) and prints after it passes. The chat shows a small
+  "Hotel lock system · writing a key" status. BellBot holds no key itself.
 - Places: `breakfast`, `gym`, `lifts`, `reception`, `lounge`, `entrance`, `hall`, `room214`, `corridor`, `dock`
   (robot-sim `NODES` / `ALIASES`; the page's copy is `js/floorplan.js`).
 - Flow: a `concierge.route` action `navigate` / `map` / `nearby` (or a "where is / take me to" text) naming an indoor place
@@ -250,7 +271,7 @@ On iPad, `lobby.document` supplies its HTML when the guest first selects Third p
 The page calls `kiosk.watch` with `{ enabled: boolean, checkIn: boolean }` as the screen changes. The foreground iPad watches for visitors on BellBot’s home and concierge screens. On check-in screens it can still detect a departure while the guest enters a booking code or reviews a stay. Document capture and explicit face verification have exclusive use of the camera.
 
 - `kiosk.status` carries `{ state: "starting" | "watching" | "paused" | "unavailable" }`. Guests can still start check-in manually when the arrival camera is unavailable.
-- `face.debugState` carries `{ status, faces }` for the arrival camera. When the status is `live`, `faces` is the number of detections. Other states are `starting`, `paused`, `unavailable`, and browser-only `noModel`, where the webcam is available but detection is unavailable. The iPad renders frames and boxes natively.
+- `face.debugState` carries `{ status, faces }` for the arrival camera. When the status is `live`, `faces` is the number of detections. The iPad reports `noImage` when successive untracked frames have practically uniform near-black luma for one second. Blank frames cannot establish guest departure. The preview stays available and usable camera input restores `live`. Other states are `starting`, `paused`, `unavailable`, and browser-only `noModel`, where the webcam is available but detection is unavailable. The iPad renders frames and boxes natively.
 - `kiosk.arrival` carries `{ known: boolean }`. The native bridge ends the previous visit before publishing the new gate and arrival state. An unfamiliar visitor opens the Maison du Rhin booking-code screen automatically. The screen slides in from the right when motion is enabled. A recognized visitor sees the returning verification invitation. Recognizing the current guest keeps their session open.
 - `kiosk.departure` carries `{}` after the native bridge has ended the visit and reset its temporary guest state. The page clears its guest data and returns to full-screen BellBot. The iPad waits for approximately eight seconds of reliable, empty-scene observations. Camera interruptions suspend that decision. Leaving ends the visit while preserving the booking, enrollment and verification-attempt history.
 

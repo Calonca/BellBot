@@ -101,8 +101,8 @@
 
   /* ------------------------------------------------------------ fixtures (HotelCore) */
   const DIRECTORY = [ // src/robot-sim/GuestDirectory.json, as AppGuestDirectory loads it
-    { reference: 'ML-2048', guestName: 'Alex Morgan', documentEnding: '2048', room: 'River View King', nights: 3, nightlyRateCHF: 260 },
-    { reference: 'ML-3176', guestName: 'Noa Keller', documentEnding: '7316', room: 'Garden Twin', nights: 2, nightlyRateCHF: 210 },
+    { reference: 'ML-2048', guestName: 'Alex Morgan', documentEnding: '2048', room: 'River View King', roomNumber: '214', nights: 3, nightlyRateCHF: 260 },
+    { reference: 'ML-3176', guestName: 'Noa Keller', documentEnding: '7316', room: 'Garden Twin', roomNumber: '212', nights: 2, nightlyRateCHF: 210 },
   ];
   const HOTEL = 'Maison du Rhin';
   // Demo guests the operator added in this browser under their real names: js/demo-guests.js keeps them (localStorage).
@@ -141,12 +141,12 @@
     const a = arrival, own = a.reservation && a.reservation.reference;
     // this booking's card first, so the mock camera "sees" the guest's own ID unless another is picked
     const issued = Object.entries(demoIDs()).filter(([ref]) => lookup(ref)).sort(([x], [y]) => (y === own) - (x === own));
-    const key = await chooser('Mock ID camera', 'Hold up the demo ID card the front desk gave you.',
+    const key = await chooser('Mock ID camera', 'Hold up the demo ID card the hotel gave you.',
       issued.map(([ref]) => ['demo:' + ref, `Demo ID · ${lookup(ref).guestName} · ${ref}`]).concat([['specimen', 'Another ID (specimen card)']]));
     if (!key || a !== arrival) return { status: 'cancelled' };
     if (key === 'specimen') return null;
     const { stay, signedID } = await readDemoID(demoIDs()[key.slice(5)]);
-    if (a.reservation && a.reservation.reference !== stay.reference) fail('This demo ID belongs to another booking. Change the booking or ask the front desk.');
+    if (a.reservation && a.reservation.reference !== stay.reference) fail('This demo ID belongs to another booking. Change the booking or call the hotel on +41 61 000 00 00.');
     if (!a.reservation) {
       if (await returning(stay)) return { status: 'returning' };
       a.reservation = stay;
@@ -180,7 +180,7 @@
     expired: { label: 'Alex Morgan · ML-2048 · expired', reference: 'ML-2048', valid: false },
     forged: { label: 'Alex Morgan · ML-2048 · other issuer', reference: 'ML-2048', valid: false },
   };
-  const ID_REJECTED = 'This ID could not be verified for this booking. Choose a current hotel-signed ID or ask reception.';
+  const ID_REJECTED = 'This ID could not be verified for this booking. Choose a current hotel-signed ID or call the hotel on +41 61 000 00 00.';
 
   /* ------------------------------------------------------------ Keychain stand-in: enrollments and attempts
      Only flags and counters (no face data exists in the browser). */
@@ -493,7 +493,7 @@
     }
     const passport = SPECIMENS[key].passport;
     const stay = a.reservation || uniqueMatch(passport);
-    if (!stay) fail('We couldn’t identify a single booking from this ID. Enter your booking reference or ask the front desk.');
+    if (!stay) fail('We couldn’t identify a single booking from this ID. Enter your booking reference or call the hotel on +41 61 000 00 00.');
     if (!a.reservation) {
       if (await returning(stay)) return { status: 'returning' };
       a.reservation = stay;
@@ -646,6 +646,7 @@
   let visitEpoch = 0;
   async function openSession(ref, sampleChat = false) {
     if (ledger) return;
+    sessionFaceVerified = !sampleChat; // every other caller opens after a face match (check-in, verify, recognition)
     const r = lookup(ref);
     if (!ledgers.has(ref)) ledgers.set(ref, freshLedger(r));
     ledger = ledgers.get(ref);
@@ -667,6 +668,7 @@
     voiceStop();
     voice.useHotelSpeech = false;
     proposals.clear();
+    sessionFaceVerified = !sampleChat; // the selfie demo's simulated face match
     emit('session.opened', { snapshot: snapshot(), guest: binding(r), localOnly, sampleChat });
   }
 
@@ -822,7 +824,7 @@
   function voiceStop() {
     voiceAttempt++;
     if (rec?.cancelTranscript) rec.cancelTranscript();
-    if (rec) { if (rec.meter) rec.meter(); clearInterval(rec.partials); try { rec.recorder && rec.recorder.state !== 'inactive' && rec.recorder.stop(); } catch (e) { /* stopped */ } rec.stream && rec.stream.getTracks().forEach((t) => t.stop()); clearTimeout(rec.timer); rec = null; }
+    if (rec) { if (rec.meter) rec.meter(); clearInterval(rec.partials); rec.capture && rec.capture.stop(); rec.stream && rec.stream.getTracks().forEach((t) => t.stop()); clearTimeout(rec.timer); rec = null; }
     if (playback) { playback.stop(); playback = null; }
     try { speechSynthesis.cancel(); } catch (e) { /* none */ }
     if (voice.state !== 'idle') setVoice('idle');
@@ -837,9 +839,13 @@
     if (current !== voiceAttempt) fail('Cancelled.');
     // The real microphone is asked for even when this dev server cannot transcribe: the guest gets the
     // browser's permission prompt and the level meter either way, and a refusal is reported, not hidden.
-    const useMic = !localOnly && ctl.mic !== 'typed' && navigator.mediaDevices && window.MediaRecorder;
-    rec = { chunks: [], typed: !useMic, transcribe: server.stt };
+    const useMic = !localOnly && ctl.mic !== 'typed' && navigator.mediaDevices && window.AudioContext && window.BellBotVAD;
+    rec = { typed: !useMic, transcribe: server.stt };
     if (useMic) {
+      // Silero VAD decides when the guest speaks; without its model, a stricter loudness gate does.
+      const vad = await window.BellBotVAD.load();
+      if (current !== voiceAttempt) fail('Cancelled.');
+      rec.vad = vad;
       let stream;
       try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); } catch (e) {
         rec = null;
@@ -848,13 +854,12 @@
       if (current !== voiceAttempt) { stream && stream.getTracks().forEach((t) => t.stop()); fail('Cancelled.'); }
       if (stream) {
         rec.stream = stream;
-        rec.recorder = new MediaRecorder(stream);
-        rec.recorder.ondataavailable = (e) => e.data.size && rec && rec.chunks.push(e.data);
-        rec.recorder.start(400); // 400 ms slices so partial transcripts can be sent while the guest speaks
-        rec.meter = meterLevel(stream, current);
+        rec.meter = meterLevel(stream, current, rec); // also records the audio as 16 kHz PCM (rec.capture)
         // Partial transcripts need the transcriber; without one the recording is still taken.
         if (rec.transcribe) rec.partials = setInterval(() => partialTranscript(rec, current), 1300);
-        rec.timer = setTimeout(() => { if (rec && voice.state === 'recording') { rec.recorder.stop(); setVoice('recorded'); } }, 30000);
+        // 30 s cap on a turn, counted only once the guest has started speaking; silence just keeps listening.
+        const cap = () => { if (rec && voice.state === 'recording') { if (!rec.spoke) { rec.timer = setTimeout(cap, 30000); return; } rec.capture.stop(); setVoice('recorded'); } };
+        rec.timer = setTimeout(cap, 30000);
       } else rec.typed = true;
     }
     setVoice('recording');
@@ -862,39 +867,82 @@
   // Sends the mic volume (0–1) as voice.level about 20 times a second, like the iPad's recorder meter.
   // Streams words while the guest speaks: re-transcribes the audio so far, one request at a time.
   async function partialTranscript(r, attempt) {
-    if (!r || r.busy || attempt !== voiceAttempt || r.chunks.length === r.sent) return;
+    // Nothing is sent to the transcriber before the guest has started speaking: silence gives Whisper nothing
+    // to read and it invents words ("you", "Thank you.").
+    if (!r || !r.spoke || r.busy || attempt !== voiceAttempt || !r.capture || r.capture.samples() === r.sent) return;
     r.busy = true;
-    r.sent = r.chunks.length;
+    r.sent = r.capture.samples();
     try {
-      const blob = new Blob(r.chunks, { type: r.recorder.mimeType || 'audio/webm' });
-      const res = await (await fetch('/api/stt?lang=en', { method: 'POST', body: blob })).json();
-      if (attempt === voiceAttempt && voice.state === 'recording' && res.ok && res.text) emit('voice.partial', { text: res.text.trim() });
+      const res = await (await fetch('/api/stt?lang=en', { method: 'POST', body: r.capture.wav(r.from) })).json();
+      const words = res.ok ? heardWords(res, r) : '';
+      if (attempt === voiceAttempt && voice.state === 'recording' && words) emit('voice.partial', { text: words });
     } catch (e) { /* the final transcript still runs */ }
     r.busy = false;
   }
-  function meterLevel(stream, attempt) {
+  // Whisper's markers for silence or noise ("[BLANK_AUDIO]", "(silence)", "[Music]") are not words.
+  const spokenText = (t) => String(t || '').replace(/\[[^\]]*\]|\([^)]*\)|\*[^*]*\*/g, ' ').replace(/\s+/g, ' ').trim();
+  // Whisper invents these on a breath or a click: dropped on speech this short, or always behind the loudness gate.
+  const HALLUCINATIONS = /^(thank you( (so much|very much))?|thanks( for watching)?|thank you for watching|you|bye|okay|so|subtitles? by.*|.*amara\.org.*)$/i;
+  // The words of a transcript, or '' when Whisper itself says they are not speech: every segment has a
+  // high no-speech probability or a low average log probability, or a known hallucination on short audio.
+  function heardWords(res, r) {
+    const text = spokenText(res.text);
+    if (!text) return '';
+    const segs = Array.isArray(res.segments) ? res.segments : [];
+    if (segs.length && segs.every((g) => g.noSpeechProb > 0.6 || g.avgLogprob < -1.0)) return '';
+    if ((!r.vad || (r.speechMs || 0) < 600) && HALLUCINATIONS.test(text.replace(/[.!?,…\s]+$/g, '').trim())) return '';
+    return text;
+  }
+  // Sends the mic volume (0–1) as voice.level about 20 times a second, like the iPad's recorder meter.
+  // Whether the guest is speaking comes from Silero VAD (r.vad) on 32 ms frames: speech starts after 250 ms
+  // above 0.5 and ends after 400 ms below 0.35. Without the model, loudness decides, with a higher bar.
+  function meterLevel(stream, attempt, r) {
     const ac = new AudioContext();
     const an = ac.createAnalyser();
     an.fftSize = 1024;
     ac.createMediaStreamSource(stream).connect(an);
     const buf = new Float32Array(an.fftSize);
+    let spoke = false, endedAt = 0, run = 0, runFrom = 0, quiet = 0;
+    // One step of the turn gate: `on` is clear speech, `off` clear silence, `ms` the step, `at` its last sample.
+    const gate = (on, off, ms, at) => {
+      const now = performance.now();
+      if (on) {
+        if (!run) runFrom = at - Math.round(ms * 16);
+        run += ms;
+        quiet = 0;
+        if (spoke) r.speechMs += ms;
+        else if (run >= 250) {
+          spoke = true;
+          r.speechMs = (r.speechMs || 0) + run;
+          // Whisper gets the audio from 300 ms before the speech began, not the silence before it.
+          if (!r.spoke) r.from = Math.max(0, runFrom - 0.3 * 16000);
+          r.spoke = true;
+          if (endedAt && now - endedAt < 1600) { endedAt = 0; emit('voice.resumed', {}); }
+        }
+      } else if (!spoke) run = 0;
+      else if (!off) { quiet = 0; r.speechMs += ms; }
+      else if ((quiet += ms) > 400 && attempt === voiceAttempt && voice.state === 'recording') {
+        // End of speech: 400 ms of quiet ends the turn; speech that returns inside the grace window
+        // keeps the same turn, as it does on the iPad.
+        spoke = false;
+        run = 0;
+        endedAt = now;
+        emit('voice.endpoint', {});
+      }
+    };
+    r.capture = window.BellBotVAD.capture(stream, ({ prob, end }) => {
+      if (r.vad && prob !== null) gate(prob > 0.5, prob < 0.35, 32, end);
+    });
     const timer = setInterval(() => {
       an.getFloatTimeDomainData(buf);
       let sum = 0;
       for (const x of buf) sum += x * x;
       const db = 20 * Math.log10(Math.sqrt(sum / buf.length) + 1e-6);
       const level = Math.max(0, Math.min(1, (db + 55) / 40));
-      emit('voice.level', { level });
-      // End of speech: after the guest has spoken, 1.2 s of quiet finishes the turn.
-      const now = performance.now();
-      if (level > 0.35) { spoke = true; quietSince = now; }
-      else if (spoke && level < 0.2 && now - quietSince > 1200 && attempt === voiceAttempt && voice.state === 'recording') {
-        spoke = false;
-        emit('voice.endpoint', {});
-      }
+      emit('voice.level', { level: r.vad && !spoke ? Math.min(level, 0.3) : level });
+      if (!r.vad) gate(level > 0.5, level < 0.2, 50, r.capture.samples());
     }, 50);
-    let spoke = false, quietSince = performance.now();
-    return () => { clearInterval(timer); ac.close().catch(() => {}); };
+    return () => { clearInterval(timer); r.capture.stop(); ac.close().catch(() => {}); };
   }
   async function voiceFinish() {
     if (!rec || !['recording', 'recorded'].includes(voice.state)) fail('The microphone couldn’t record. Try again or type your message.');
@@ -909,15 +957,16 @@
       setVoice('transcribing');
       await sleep(300);
     } else {
-      if (r.recorder.state !== 'inactive') {
-        const done = new Promise((res) => { r.recorder.onstop = res; });
-        r.recorder.stop();
-        await done;
-      }
       if (r.meter) r.meter();
       clearInterval(r.partials);
       r.stream.getTracks().forEach((t) => t.stop());
       if (current !== voiceAttempt) fail('Cancelled.');
+      if (!r.spoke) {
+        // The microphone never heard speech: nothing is sent, and the turn ends quietly.
+        rec = null;
+        voiceStop();
+        return { text: '', noSpeech: true };
+      }
       setVoice('transcribing');
       if (!r.transcribe) {
         // Recorded through the real microphone, but whisper was not ready when Talk was pressed. The
@@ -936,13 +985,18 @@
           : `The dev server could not set up speech recognition${s.sttDetail ? ': ' + s.sttDetail : ''}, or type what you said.`);
         if (current !== voiceAttempt) fail('Cancelled.');
       } else {
-        const blob = new Blob(r.chunks, { type: r.recorder.mimeType || 'audio/webm' });
         let res;
-        try { res = await (await fetch('/api/stt?lang=en', { method: 'POST', body: blob })).json(); } catch (e) { res = { ok: false }; }
+        try { res = await (await fetch('/api/stt?lang=en', { method: 'POST', body: r.capture.wav(r.from) })).json(); } catch (e) { res = { ok: false }; }
         if (current !== voiceAttempt) fail('Cancelled.');
         // The dev server's own sentence (still preparing, or why whisper is missing) beats a guess.
         if (!res.ok) { voiceStop(); fail(res.error || 'The microphone couldn’t record. Try again or type your message.'); }
-        text = res.text;
+        text = heardWords(res, r);
+        if (!text && spokenText(res.text)) {
+          // Whisper heard noise and wrote words for it: the turn ends quietly, as for silence.
+          rec = null;
+          voiceStop();
+          return { text: '', noSpeech: true };
+        }
       }
     }
     if (current !== voiceAttempt) fail('Cancelled.');
@@ -1097,11 +1151,23 @@
       if (faces.length) {
         overlay.setAttribute('viewBox', `0 0 ${recognizer.video.videoWidth} ${recognizer.video.videoHeight}`);
         overlay.setAttribute('preserveAspectRatio', 'xMidYMid slice');
-        for (const { box: [x, y, width, height] } of faces) {
+        for (const { box: [x, y, width, height], label, known } of faces) {
           const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
           for (const [name, value] of Object.entries({ x, y, width, height })) rect.setAttribute(name, value);
           rect.setAttribute('vector-effect', 'non-scaling-stroke');
+          if (label && !known) rect.classList.add('unknown');
           overlay.appendChild(rect);
+          if (label) {
+            const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+            // The debug view is mirrored (scaleX(-1)): flip the text back so it reads normally, at the box's left edge.
+            text.setAttribute('x', -(x + width));
+            text.setAttribute('transform', 'scale(-1,1)');
+            text.setAttribute('y', Math.max(48, y - 10));
+            text.setAttribute('font-size', Math.max(28, recognizer.video.videoWidth / 14));
+            if (!known) text.classList.add('unknown');
+            text.textContent = label;
+            overlay.appendChild(text);
+          }
         }
       }
     }
@@ -1194,8 +1260,7 @@
       throw error;
     }
     if (generation !== cameraVersion) return { status: 'paused' };
-    debugCamera('live', faces);
-    if (!faces.length) return { status: 'noFace', recognized: [], unknown: 0 };
+    if (!faces.length) { debugCamera('live', faces); return { status: 'noFace', recognized: [], unknown: 0 }; }
     const enrolled = Object.entries(records()).filter(([, r]) => r && r.embedding && r.expiresAt > Date.now());
     const seen = new Map();
     let unknown = 0;
@@ -1207,8 +1272,13 @@
         if (score > bestScore) { best = ref; bestScore = score; }
       }
       if (best && bestScore >= MATCH) { if (!seen.has(best)) seen.set(best, recognized(best)); } else unknown++;
+      // Debug camera label: who this face matched (or the closest enrolled guest when below the threshold).
+      const who = best && (lookup(best)?.guestName || best);
+      face.label = best && bestScore >= MATCH ? `${who} · ${bestScore.toFixed(2)}` : `Unknown${who ? ` (closest ${who} · ${bestScore.toFixed(2)})` : ''}`;
+      face.known = !!best && bestScore >= MATCH;
     }
     if (generation !== cameraVersion) return { status: 'paused' };
+    debugCamera('live', faces);
     const list = [...seen.values()].map((r) => ({ reference: r.reference, guestName: r.guestName, checkedIn: r.checkedIn }));
     const first = list[0];
     return first ? { status: 'recognized', ...first, recognized: list, unknown } : { status: 'unknown', recognized: [], unknown };
@@ -1260,6 +1330,33 @@
     return api;
   })();
 
+  /* ------------------------------------------------------------ room keys (simulated hotel lock system)
+     The hotel's lock system issues key cards; BellBot only asks it to, for the open stay after a face match.
+     A new key voids the stay's previous one. At most KEY_LIMIT keys per stay per hour. */
+  const KEY_LIMIT = 3, KEY_WINDOW = 60 * 60 * 1000;
+  const issuedKeys = new Map(); // by booking reference: [{ keyId, room, reason, issuedAt, valid }]
+  let sessionFaceVerified = false;
+  const roomNumberOf = (r) => (r && (r.roomNumber || (String(r.room || '').match(/\b\d{2,4}\b/) || [])[0])) || '214';
+  function issueKey({ reference, reason }) {
+    const ref = String(reference || '').trim().toUpperCase();
+    if (!ledger || ledger.stay.confirmationCode !== ref) fail('Open your stay first.');
+    if (!sessionFaceVerified) fail('I need a quick face check before I can ask for a new key.');
+    if (!['checkIn', 'lost', 'notWorking'].includes(reason)) fail('Choose why you need a new key.');
+    const r = lookup(ref);
+    const room = roomNumberOf(r || { room: ledger.stay.roomName });
+    const list = issuedKeys.get(ref) || [];
+    const now = Date.now();
+    if (list.filter((k) => now - k.issuedAt < KEY_WINDOW).length >= KEY_LIMIT) {
+      fail('I’ve already printed three keys for this stay in the last hour. Please call the hotel on +41 61 000 00 00 for another one.');
+    }
+    const previous = list.find((k) => k.valid) || null;
+    for (const k of list) k.valid = false;
+    const key = { keyId: 'K-' + Math.random().toString(36).slice(2, 8).toUpperCase(), room, reason, issuedAt: now, valid: true };
+    list.unshift(key);
+    issuedKeys.set(ref, list);
+    return { keyId: key.keyId, room, issuedAt: new Date(now).toISOString(), invalidated: previous ? previous.keyId : null };
+  }
+
   function clearVisit() {
     const closing = stayIsDurable() ? durableCall('session.end', {
       reference: ledger.stay.confirmationCode,
@@ -1270,7 +1367,7 @@
     recognizer.as = null;
     if (pendingChooser) pendingChooser(null);
     if (gate.busy || gate.resetting) stop('Scan ended.');
-    cancelConcierge(); voiceStop(); ledger = null; localOnly = false; proposals.clear(); sessionModel = null; choseModel = false;
+    cancelConcierge(); voiceStop(); ledger = null; localOnly = false; sessionFaceVerified = false; proposals.clear(); sessionModel = null; choseModel = false;
     voice.useHotelSpeech = false;
     emit('dev.sheet', null);
     startArrival();
@@ -1396,6 +1493,7 @@
       if (visit !== visitEpoch) return;
       const html = `<div class="overlay"><div class="dev-sheet" role="dialog" aria-label="Voice models"><h3>Voice models (dev)</h3>
         <p>Kokoro on the dev server: ${server.tts ? 'ready' : 'not configured'}. whisper: ${server.stt ? 'ready' : 'not configured'}. Browser voice: ${'speechSynthesis' in window ? 'available' : 'none'}.</p>
+        <p>Speech detection: ${(await window.BellBotVAD.load()) ? 'Silero VAD in the browser.' : 'Silero VAD model missing (run scripts/get-face-models.sh), so a loudness gate decides; noise may pass it.'}</p>
         <p>The iPad's voice bench (Chatterbox, system voices) is native only.</p><button class="cancel" data-act="dev:close">Close</button></div></div>`;
       return emit('dev.sheet', html);
     }
@@ -1521,6 +1619,7 @@
       refreshPanel();
     },
     'stay.snapshot': () => staySnapshot(),
+    'keys.issue': (args) => issueKey(args),
     'stay.propose': (args) => proposeStay(args),
     'stay.confirm': (args) => confirmStay(args),
     'models.list': async () => { await ready; return modelsState(); },

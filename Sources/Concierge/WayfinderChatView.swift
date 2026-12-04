@@ -39,6 +39,9 @@ struct WayfinderChatView<ModelControl: View>: View {
     @State private var showingEditor = false
     @State private var voiceDraft = false
     @State private var dismissedReply: UUID?
+    @State private var filling: Task<Void, Never>?
+    @State private var finishing = false
+    @State private var warmedAt: Date?
     #if BELLBOT_TEST_GUEST
     @Environment(\.guestJourney) private var journey
     #endif
@@ -126,10 +129,19 @@ struct WayfinderChatView<ModelControl: View>: View {
             }
             .tint(pine)
         }
-        #if BELLBOT_TEST_GUEST
-        .onAppear { voice.journey = journey }
-        #endif
-        .onDisappear { cancel() }
+        .onAppear {
+            #if BELLBOT_TEST_GUEST
+            voice.journey = journey
+            #endif
+            // A guest can interrupt a reply without ever pressing Talk, so that turn is theirs too.
+            voice.turnHandler = { Task { @MainActor in await self.answerVoiceTurn() } }
+        }
+        .onDisappear {
+            // The handler holds the screen, so the voice must not outlive it.
+            voice.turnHandler = nil
+            cancel()
+            voice.shutdown()
+        }
         .onChange(of: model) { _, _ in cancel() }
         .onChange(of: localModel) { _, _ in cancel() }
     }
@@ -441,6 +453,7 @@ struct WayfinderChatView<ModelControl: View>: View {
         composing = false
         showingEditor = false
         working = true
+        if readAloud { hold(text) }
         #if BELLBOT_TEST_GUEST
         let submittedTranscript = restoreDraftOnFailure && voiceDraft
         #endif
@@ -504,17 +517,17 @@ struct WayfinderChatView<ModelControl: View>: View {
     private func toggleRecording() {
         let finish = voice.state == .recording || voice.state == .recorded
         notice = ""
+        if !finish { prewarmKeera() }
         audio = Task { @MainActor in
             defer { if !Task.isCancelled { audio = nil } }
             do {
                 if finish {
-                    let transcription = try await voice.finishRecording()
-                    try Task.checkCancellation()
-                    draft += (draft.isEmpty || draft.last?.isWhitespace == true ? "" : " ") + transcription
-                    voiceDraft = true
-                    showingEditor = true
+                    try await reviewTranscript()
                 } else {
-                    try await voice.startRecording()
+                    // The plane ends the turn on 400 ms of silence and answers it without a tap.
+                    try await voice.startRecording {
+                        Task { @MainActor in await answerVoiceTurn() }
+                    }
                 }
             } catch {
                 if !Task.isCancelled { notice = error.localizedDescription }
@@ -522,7 +535,70 @@ struct WayfinderChatView<ModelControl: View>: View {
         }
     }
 
+    private func reviewTranscript() async throws {
+        guard !finishing else { return }
+        finishing = true
+        defer { finishing = false }
+        let transcription = try await voice.finishRecording()
+        try Task.checkCancellation()
+        draft += (draft.isEmpty || draft.last?.isWhitespace == true ? "" : " ") + transcription
+        voiceDraft = true
+        showingEditor = true
+    }
+
+    /// The guest paused: read what they said and answer it.
+    private func answerVoiceTurn() async {
+        guard !finishing, voice.state == .recorded || voice.state == .recording, audio == nil else { return }
+        finishing = true
+        defer { finishing = false }
+        do {
+            let text = try await voice.finishRecording()
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            if canSubmit {
+                voiceDraft = true
+                submit(text, readAloud: true)
+                voiceDraft = false
+            } else {
+                // A request already running must not swallow the guest's words.
+                draft += (draft.isEmpty || draft.last?.isWhitespace == true ? "" : " ") + text
+                voiceDraft = true
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            if !Task.isCancelled { notice = error.localizedDescription }
+        }
+    }
+
+    /// Says something inside the guest's two seconds of patience while a slower model thinks.
+    /// The lines are fixed templates chosen by the request's shape, never generated, and they stop
+    /// the moment the answer arrives. Nothing here claims that anything has happened yet.
+    private func hold(_ request: String) {
+        filling?.cancel()
+        let lines = SpokenReply.holds(for: request)
+        filling = Task { @MainActor in
+            // A quick local answer needs no hold: give it the first quarter second to arrive.
+            try? await Task.sleep(for: .milliseconds(250))
+            for line in lines {
+                guard !Task.isCancelled, working, voice.state == .idle else { return }
+                try? await voice.speak(line)
+            }
+        }
+    }
+
+    /// Opens the Keera route and TLS session while the guest is still speaking, so the 70B is not
+    /// paying for a handshake when its answer is due.
+    private func prewarmKeera() {
+        guard model != nil, !localOnly, ProcessInfo.processInfo.environment["BELLBOT_FORCE_OFFLINE"] != "1",
+              warmedAt.map({ Date().timeIntervalSince($0) > 90 }) ?? true,
+              let key = try? KeeraKeyStore.read() else { return }
+        warmedAt = Date()
+        Task { await KeeraClient.prewarm(apiKey: key) }
+    }
+
     private func play(_ reply: ChatLine) {
+        filling?.cancel()
+        filling = nil
         if voice.state == .speaking { audio?.cancel(); audio = nil; voice.stop(); return }
         guard audio == nil else { return }
         notice = ""
@@ -536,6 +612,8 @@ struct WayfinderChatView<ModelControl: View>: View {
     private func cancel() {
         request?.cancel()
         request = nil
+        filling?.cancel()
+        filling = nil
         working = false
         audio?.cancel()
         audio = nil

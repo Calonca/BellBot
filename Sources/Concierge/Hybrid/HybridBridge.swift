@@ -46,8 +46,8 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     private var debugStatus = "paused"
     private var debugFaces = 0
     var debugFeed: ScanPreviewFeed { kioskWatcher.preview }
-    private lazy var kioskWatcher = KioskFaceWatcher(onFrameCount: { [weak self] count in
-        self?.updateDebugState("live", faces: count)
+    private lazy var kioskWatcher = KioskFaceWatcher(onFrameState: { [weak self] state, count in
+        self?.updateDebugState(state, faces: count)
     }, onDecision: { [weak self] guest in
         self?.handleVisitor(guest)
     }, onDeparture: { [weak self] in
@@ -132,7 +132,8 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         guard statusChanged || faces != debugFaces else { return }
         debugStatus = status
         debugFaces = faces
-        if debugPreviewLive != (status == "live") { debugPreviewLive = status == "live" }
+        let showPreview = status == "live" || status == "noImage"
+        if debugPreviewLive != showPreview { debugPreviewLive = showPreview }
         if kioskPageReady && (statusChanged || debugPreviewRect != nil) {
             emit("face.debugState", ["status": status, "faces": faces])
         }
@@ -245,7 +246,10 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
                     "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
                     "openTablet": ProcessInfo.processInfo.environment["CONCIERGE_FLOW_CHECK"] != nil] as [String: Any]
         case "gate.load": return gateState()
-        case "gate.retry": scanner.load(); return nil
+        case "gate.retry":
+            scanner.retryGuestRecord()
+            if scanner.checkedInGuest == nil { arrival.startOver() }
+            return nil
         case "gate.startNewArrival": scanner.startNewArrival(); arrival.startOver(); return nil
         case "gate.erase": scanner.erase(); return nil
         case "face.begin":
@@ -357,7 +361,13 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         case "voice.speak":
             let voice = currentVoice()
             try await voice.speak(string(args["text"]))
-            while voice.state != .idle { try? await Task.sleep(for: .milliseconds(150)) }
+            // Resolves when the reply stops. A guest who interrupts is already in their own turn, and
+            // that turn ends with its own `voice.endpoint`, so this call does not wait for it.
+            var waited = 0
+            while (voice.state == .preparingSpeech || voice.state == .speaking) && waited < 800 {
+                try? await Task.sleep(for: .milliseconds(150))
+                waited += 1
+            }
             return nil
         case "voice.stop": voice?.stop(); return nil
         case "voice.setHotelSpeech":
@@ -416,7 +426,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         }
         let guest: Any = scanner.checkedInGuest.map { ["guestName": $0.guestName, "bookingReference": $0.bookingReference] as Any } ?? NSNull()
         return ["loaded": scanner.loaded, "busy": scanner.busy, "enrolled": scanner.enrolled, "resetting": scanner.resetting,
-                "recordUnavailable": scanner.recordUnavailable, "deskRequired": scanner.deskRequired,
+                "recordUnavailable": scanner.recordUnavailable, "missingIssuer": scanner.missingIssuer, "deskRequired": scanner.deskRequired,
                 "checkedInGuest": guest, "message": scanner.message, "stage": stage,
                 "stepPercent": scanner.stepPercent, "progress": scanner.progress,
                 "tracking": scanner.tracking, "depthVisible": scanner.depthVisible]
@@ -529,7 +539,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         routeDestination = nil
         cancelSelfie?()
         cancelInference()
-        voice?.stop()
+        voice?.shutdown()
         voice = nil
         voiceObserver = nil
         store = nil
@@ -783,6 +793,14 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         voiceObserver = created.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async { if let self { self.emit("voice.state", self.voiceStatus()) } }
         }
+        // The page draws the ears from this, and re-opens the microphone when the guest only paused.
+        created.onLevel = { [weak self] level in
+            guard let self, self.voice?.state == .recording else { return }
+            self.emit("voice.level", ["level": Double(level)])
+        }
+        created.onResume = { [weak self] in self?.emit("voice.resumed", [String: Any]()) }
+        // A guest can interrupt a reply before ever pressing Talk, and that turn ends like any other.
+        created.turnHandler = { [weak self] in self?.emit("voice.endpoint", ["state": "recorded"]) }
         return created
     }
 

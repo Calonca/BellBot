@@ -65,8 +65,10 @@ HStack(spacing: 0) {
   The avatar's ready, listening, thinking, speaking work too.
 - `say(text, seconds?)`, `listen(on)`, `tilt(deg | null)`, `lookAtGuest()`, `showGuest(on)`.
 - `runDemo(name, arg?)`, `stopDemo()`, `pause()`, `resume()`, `places()`, `state()`.
+- `printKey({ room })`: the reception desk's key-card encoder writes a key card for `room` and drops it in its tray
+  (the camera frames the desk meanwhile); `collectKey()` hides the card. The hotel's lock system issues the key, not BellBot.
 - Events go to `window.webkit.messageHandlers.bellbot` when present, else to the console:
-  ready, departed, arrived, sayDone, demoStep, demoDone, error.
+  ready, departed, arrived, sayDone, demoStep, demoDone, keyPrinting, keyPrinted, error.
 
 ## Performance
 

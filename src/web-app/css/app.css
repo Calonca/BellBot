@@ -271,6 +271,8 @@ p { margin: 0; }
 .model-progress { font: 600 11px/1 var(--sans); font-variant-numeric: tabular-nums; opacity: .72; }
 .model-progress:empty { display: none; }
 .stage-spacer { flex: 1; min-height: 8px; }
+.stage-top { display: flex; flex-direction: column; align-items: stretch; margin-top: 10px; }
+.stage-top .reply-bar { padding-bottom: 2px; }
 .stage-controls { display: flex; flex-direction: column; align-items: stretch; gap: 12px; }
 .stage-controls.short { gap: 4px; }
 .notice { display: flex; align-items: center; gap: 4px; padding-left: 14px; align-self: center; max-width: 100%; }
@@ -282,6 +284,25 @@ p { margin: 0; }
   display: flex; flex-direction: column; align-items: center; gap: 3px;
 }
 .reply-bar .reply-text { font: 400 17px/22px var(--sans); text-align: center; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+/* Status area, top right of the guest screen header: short-lived system status (the reception encoder writing a
+   room key), beside the model capsule, never in the conversation. */
+.status-area { display: flex; align-items: center; justify-content: flex-end; gap: 8px; min-width: 0; }
+.status-area:empty { display: none; }
+.status-item {
+  display: inline-flex; align-items: center; gap: 8px; min-width: 0; min-height: 44px; padding: 0 14px 0 6px;
+  border-radius: 999px; background: var(--stage); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .18);
+  font: 500 13px/18px var(--sans); color: rgba(255, 255, 255, .86); white-space: nowrap;
+}
+.status-item .status-text { overflow: hidden; text-overflow: ellipsis; }
+.status-item.ready { color: #fff; box-shadow: inset 0 0 0 1px rgba(143, 245, 230, .45); animation: status-fade 8s linear both; }
+.status-item .key-card { width: 30px; height: 20px; border-radius: 5px; display: grid; place-items: center; flex: none;
+  background: linear-gradient(135deg, #0fb5a8, #0b5f7a); color: #fff; }
+.status-item .key-card svg { width: 13px; height: 13px; }
+.status-item .key-bar { width: 44px; height: 4px; border-radius: 2px; background: rgba(255, 255, 255, .18); overflow: hidden; flex: none; }
+.status-item .key-bar i { display: block; height: 100%; width: 100%; background: var(--mint); transform-origin: left; animation: key-write 4.4s linear both; }
+@keyframes key-write { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+@keyframes status-fade { 0%, 90% { opacity: 1; } 100% { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .status-item .key-bar i, .status-item.ready { animation: none; } }
 .reply-actions { display: flex; gap: 18px; color: var(--mint); font: 600 15px/20px var(--sans); }
 .reply-actions button { min-height: 44px; min-width: 44px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
 .voice-zone { position: relative; display: flex; align-items: center; justify-content: center; min-height: 96px; }
@@ -449,13 +470,16 @@ body:has(.dev-bar .dev-pill) .camera-debug { bottom: max(52px, calc(env(safe-are
 .camera-debug summary:focus-visible { outline: 2px solid #90edd7; outline-offset: -3px; }
 .camera-debug-light { width: 8px; height: 8px; border-radius: 50%; background: #92a5a1; }
 .camera-debug:is([data-state="live"], [data-state="noModel"]) .camera-debug-light { background: #79e4c3; }
-.camera-debug[data-state="unavailable"] .camera-debug-light { background: #ffc276; }
+.camera-debug:is([data-state="unavailable"], [data-state="noImage"]) .camera-debug-light { background: #ffc276; }
 .camera-debug-chevron { margin-left: auto; width: 7px; height: 7px; border: solid #b9cac4; border-width: 0 1.5px 1.5px 0; transform: rotate(225deg); }
 .camera-debug[open] .camera-debug-chevron { transform: rotate(45deg); }
 .camera-debug-viewport { position: relative; aspect-ratio: 4 / 3; background: #050909; }
 .camera-debug:is([data-state="unavailable"], [data-state="paused"]) .camera-debug-viewport { display: none; }
 .camera-debug-viewport :is(video, svg) { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); pointer-events: none; }
 #cameraDebugBoxes rect { fill: none; stroke: #79f5bc; stroke-width: 2; }
+#cameraDebugBoxes rect.unknown { stroke: #ffb35c; }
+#cameraDebugBoxes text { fill: #79f5bc; font-family: system-ui, sans-serif; font-weight: 700; paint-order: stroke; stroke: rgba(0,0,0,.8); stroke-width: 6px; }
+#cameraDebugBoxes text.unknown { fill: #ffb35c; }
 #cameraDebugStatus { margin: 0; padding: 8px 12px; color: #c6d9d2; font: 500 12px/1.4 var(--sans); }
 .dev-pill { font: 600 11px/1 var(--sans); color: #0b1220; background: #ffd166; padding: 5px 8px; border-radius: 999px; opacity: .9; pointer-events: none; }
 .demo-tag { display: inline-block; font: 600 11px/1 var(--sans); color: #0b1220; background: #ffd166; padding: 3px 6px; border-radius: 999px; vertical-align: 1px; }
@@ -471,3 +495,16 @@ body:has(.dev-bar .dev-pill) .camera-debug { bottom: max(52px, calc(env(safe-are
 }
 .bottom-balance { min-width: 96px; } /* voice is the input; this keeps History and Discard where they were */
 .guide-step-label { font: 600 13px/1 var(--sans); color: #2f6b4f; margin-bottom: 8px; }
+
+/* Third person view: the screen on the robot is not interactive; a click flies into the Robot screen view. */
+.lobby.view-3d .tablet { cursor: zoom-in; }
+.lobby.view-3d .tablet * { pointer-events: none; }
+
+/* Privacy footer: a quiet line along the bottom of every guest screen. */
+.privacy-footer {
+  flex: none; display: flex; align-items: center; justify-content: center; gap: 10px; height: 28px; padding: 0 16px;
+  background: #0f1c1a; border-top: 1px solid rgba(255, 255, 255, .08); color: rgba(226, 238, 234, .72);
+  font: 500 11px/1 var(--sans); letter-spacing: .08em; text-transform: uppercase; white-space: nowrap; overflow: hidden;
+}
+.privacy-mark { width: 7px; height: 7px; border-radius: 50%; background: var(--mint, #8ff5e6); box-shadow: 0 0 6px rgba(143, 245, 230, .6); }
+.privacy-sep { width: 1px; height: 11px; background: rgba(255, 255, 255, .22); }
