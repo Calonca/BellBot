@@ -189,7 +189,9 @@ final class ConversationAudioPlane {
     private var lastLevel: TimeInterval = 0
     private var heardEnd = false
     private var guestTookFloor = false
+    private var playID = 0
     private var playbackFinish: ((Bool) -> Void)?
+    private var routeObserver: Task<Void, Never>?
 
     static let sampleRate = 16_000
     private static let gateAfterPlayback = 0.6
@@ -200,7 +202,13 @@ final class ConversationAudioPlane {
     // MARK: Lifecycle
 
     func start() throws {
-        guard !isRunning else { return }
+        // A reply played before the guest allowed the microphone left no tap behind, and voice
+        // processing can only be switched on while the engine is stopped.
+        if isRunning, !tapped, AVAudioApplication.shared.recordPermission == .granted { stop() }
+        guard !isRunning else {
+            hold()
+            return
+        }
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playAndRecord, mode: .voiceChat,
                                 options: [.defaultToSpeaker, .allowBluetooth, .duckOthers])
@@ -214,29 +222,48 @@ final class ConversationAudioPlane {
         // format for the one the echo canceller uses. Without it the robot hears itself.
         if AVAudioApplication.shared.recordPermission == .granted, !tapped {
             let node = engine.inputNode
-            do {
-                try node.setVoiceProcessingEnabled(true)
-                let format = node.outputFormat(forBus: 0)
-                guard format.sampleRate > 0, format.channelCount > 0,
-                      let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: Double(Self.sampleRate),
-                                                 channels: 1, interleaved: false),
-                      let queue = MicrophoneQueue(from: format, to: target, limit: Self.sampleRate * 40) else {
-                    throw VoiceError.invalidAudio
-                }
-                self.queue = queue
-                node.installTap(onBus: 0, bufferSize: 1_024, format: format) { buffer, _ in queue.append(buffer) }
-                tapped = true
-            } catch {
-                // Playback still works without echo cancellation; only interruption needs it.
-                tapped = false
-                queue = nil
-            }
+            // Without echo cancellation the guest is still heard; only interruption suffers, because
+            // the robot's own voice comes back through the microphone.
+            tapped = installTap(on: node, voiceProcessing: true) || installTap(on: node, voiceProcessing: false)
         }
         engine.prepare()
         try engine.start()
         isRunning = true
         startDrain()
+        watchRouteChanges()
         hold()
+    }
+
+    private func installTap(on node: AVAudioInputNode, voiceProcessing: Bool) -> Bool {
+        do {
+            if voiceProcessing { try node.setVoiceProcessingEnabled(true) }
+            let format = node.outputFormat(forBus: 0)
+            guard format.sampleRate > 0, format.channelCount > 0,
+                  let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: Double(Self.sampleRate),
+                                             channels: 1, interleaved: false),
+                  let queue = MicrophoneQueue(from: format, to: target, limit: Self.sampleRate * 40) else {
+                return false
+            }
+            self.queue = queue
+            node.installTap(onBus: 0, bufferSize: 1_024, format: format) { buffer, _ in queue.append(buffer) }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// A route change stops and reconfigures the engine by itself; a playback waiting on a buffer that
+    /// will never play would hold the turn for ever.
+    private func watchRouteChanges() {
+        guard routeObserver == nil else { return }
+        let changes = NotificationCenter.default.notifications(named: .AVAudioEngineConfigurationChange, object: engine)
+        routeObserver = Task { [weak self] in
+            for await _ in changes {
+                guard let self else { return }
+                self.stopSpeaking()
+                if self.isRunning, !self.engine.isRunning { try? self.engine.start() }
+            }
+        }
     }
 
     func stop() {
@@ -245,6 +272,9 @@ final class ConversationAudioPlane {
         queue = nil
         drain?.cancel()
         drain = nil
+        routeObserver?.cancel()
+        routeObserver = nil
+        playID += 1
         player.stop()
         finishPlayback(false)
         if engine.isRunning { engine.stop() }
@@ -275,6 +305,7 @@ final class ConversationAudioPlane {
 
     func beginTurn() throws {
         try start()
+        guard tapped else { throw VoiceError.microphone }
         frames = []
         preRoll = []
         partial = []
@@ -314,6 +345,9 @@ final class ConversationAudioPlane {
     /// Returns true when the guest took the floor back, false when the reply finished or was stopped.
     func speak(clauses: [String], synthesize: @escaping Synthesizer) async throws -> Bool {
         guestTookFloor = false
+        // A cold voice can take longer to synthesize than the idle window: do not stop the engine
+        // under the first clause.
+        idleUntil = ProcessInfo.processInfo.systemUptime + Self.maximumTurn + Self.idleTimeout
         let spoken = clauses.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         guard !spoken.isEmpty else { return false }
         var next = Task { try await synthesize(spoken[0]) }
@@ -342,13 +376,16 @@ final class ConversationAudioPlane {
 
     func stopSpeaking() {
         guard isSpeaking || playbackFinish != nil else { return }
+        playID += 1
         player.stop()
         finishPlayback(false)
+        // The guest has the floor: their own voice must not be damped by the post-playback gate.
+        gateUntil = 0
     }
 
     private func play(_ samples: [Float], sampleRate: Int) async throws -> Bool {
-        guard isRunning,
-              let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: Double(sampleRate),
+        if !isRunning { try start() }
+        guard let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: Double(sampleRate),
                                          channels: 1, interleaved: false),
               let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)),
               let channel = buffer.floatChannelData?[0] else { return false }
@@ -365,18 +402,22 @@ final class ConversationAudioPlane {
         engine.connect(player, to: engine.mainMixerNode, format: format)
         if !engine.isRunning { try engine.start() }
         player.stop()
+        playID += 1
+        let id = playID
         isSpeaking = true
         idleUntil = ProcessInfo.processInfo.systemUptime + Self.idleTimeout + 30
         return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
             playbackFinish = { finished in continuation.resume(returning: finished) }
             player.scheduleBuffer(buffer, at: nil, options: [], completionCallbackType: .dataPlayedBack) { [weak self] _ in
-                Task { @MainActor in self?.finishPlayback(true) }
+                Task { @MainActor in self?.finishPlayback(true, id: id) }
             }
             player.play()
         }
     }
 
-    private func finishPlayback(_ finished: Bool) {
+    private func finishPlayback(_ finished: Bool, id: Int? = nil) {
+        // Stopping the player also calls the buffer's completion: only the current buffer may end it.
+        if let id, id != playID { return }
         isSpeaking = false
         gateUntil = ProcessInfo.processInfo.systemUptime + Self.gateAfterPlayback
         guard let resume = playbackFinish else { return }
