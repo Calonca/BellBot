@@ -74,6 +74,7 @@
     url.searchParams.set('view', v);
     history.replaceState(null, '', url);
     if (tablet) { tablet.root.style.transform = ''; tablet.root.style.visibility = ''; }
+    lastMatrix = ''; lastVisible = null;
     applyView();
     render();
   }
@@ -102,19 +103,37 @@
     const k = [a[0] * v[0] + a[1] * v[1] + a[2] * v[2], a[3] * v[0] + a[4] * v[1] + a[5] * v[2], a[6] * v[0] + a[7] * v[1] + a[8] * v[2]];
     return mul(m, [k[0], 0, 0, 0, k[1], 0, 0, 0, k[2]]);
   }
-  function projectScreen() {
-    requestAnimationFrame(projectScreen);
+  // Runs inside robot-sim's render loop, right after renderer.render, so the screen never lags the camera.
+  let lastMatrix = '', lastVisible = null;
+  function projectScreen(api) {
     if (S.view !== '3d' || !tablet) return;
-    let shot = null;
-    try { const api = scene.contentWindow && scene.contentWindow.bellbot; shot = api && api.screenCorners && api.screenCorners(); } catch (e) { /* not reachable */ }
-    if (!shot) { tablet.root.style.visibility = 'hidden'; return; }
+    const shot = api.screenCorners();
     const src = [[0, 0], [SCREEN_W, 0], [SCREEN_W, SCREEN_H], [0, SCREEN_H]];
     const t = mul(basis(shot.corners), adj(basis(src)));
     const n = t.map((x) => x / t[8]);
-    tablet.root.style.transform = `matrix3d(${n[0]},${n[3]},0,${n[6]},${n[1]},${n[4]},0,${n[7]},0,0,1,0,${n[2]},${n[5]},0,${n[8]})`;
-    tablet.root.style.visibility = shot.facing ? '' : 'hidden';
+    const matrix = `matrix3d(${n[0]},${n[3]},0,${n[6]},${n[1]},${n[4]},0,${n[7]},0,0,1,0,${n[2]},${n[5]},0,${n[8]})`;
+    if (matrix !== lastMatrix) { tablet.root.style.transform = matrix; lastMatrix = matrix; }
+    if (shot.facing !== lastVisible) { tablet.root.style.visibility = shot.facing ? '' : 'hidden'; lastVisible = shot.facing; }
   }
-  requestAnimationFrame(projectScreen);
+  function hookScene() {
+    try {
+      const api = scene.contentWindow && scene.contentWindow.bellbot;
+      if (api && api.onFrame) api.onFrame(() => projectScreen(api));
+    } catch (e) { /* frame not reachable: the screen stays 2D-only */ }
+  }
+  // Wheel and trackpad pinch (ctrl+wheel) over the 3D view dolly the camera, never the page.
+  window.addEventListener('wheel', (e) => {
+    if (S.view !== '3d') return;
+    e.preventDefault();
+    if (e.target.closest && e.target.closest('.tablet.in3d .scroll, .tablet.in3d .sheet-body, .tablet.in3d .page-body, .tablet.in3d .dash-body') && !e.ctrlKey) {
+      // let the app's own lists scroll, without page zoom
+      const box = e.target.closest('.scroll, .sheet-body, .page-body, .dash-body');
+      box.scrollTop += e.deltaY;
+      return;
+    }
+    sceneCall('dolly', e.ctrlKey ? e.deltaY * 4 : e.deltaY);
+  }, { passive: false });
+  for (const type of ['gesturestart', 'gesturechange']) document.addEventListener(type, (e) => { if (S.view === '3d') e.preventDefault(); }, { passive: false });
   // Mirror BellBot's mood on the robot in 3D (ears, mouth, scan beam).
   let sceneMood = null;
   function mirrorMood() {
@@ -167,6 +186,7 @@
   function onSceneEvent(msg) {
     if (!msg || typeof msg.type !== 'string') return;
     if (msg.type === 'ready') {
+      hookScene();
       S.sceneReady = true;
       scene.classList.add('ready');
       applyView();
@@ -186,7 +206,7 @@
     try {
       const html = await (await fetch('../robot-sim/index.html')).text();
       const base = new URL('../robot-sim/', location.href).href;
-      const head = '<head><base href="' + base + '"><style>#open-tablet{display:none!important}</style><script>window.bellbotEmbed=true;window.bellbotCheckInHost=true;' +
+      const head = '<head><base href="' + base + '"><style>#open-tablet,.bubble{display:none!important}#stage{touch-action:none}</style><script>window.bellbotEmbed=true;window.bellbotCheckInHost=true;' +
         'addEventListener("bellbot",function(e){parent.postMessage({bellbotScene:e.detail},"*")});<\/script>';
       window.addEventListener('message', (e) => { if (e.source === scene.contentWindow && e.data) onSceneEvent(e.data.bellbotScene); });
       scene.srcdoc = html.replace('<head>', head);

@@ -869,6 +869,7 @@ function placeTabletLauncher() {
   tabletLauncher.style.left = clamp((projectedTablet.x + 1) * w / 2, 65, w - 65) + 'px';
   tabletLauncher.style.top = clamp((1 - projectedTablet.y) * h / 2 + 22, 8, h - 52) + 'px';
 }
+let frameHook = null;
 const screenCorner = new V3(), toCamera = new V3();
 function screenCorners() {
   const { width, height } = tabletScreen.geometry.parameters, w = stage.clientWidth, h = stage.clientHeight;
@@ -1227,6 +1228,7 @@ function frame() {
   updateCamera(dt);
   updateWalls(camera.position, cam.focus);
   renderer.render(scene, camera);
+  if (frameHook) { try { frameHook(); } catch (e) { /* host error */ } }
   placeBubbles();
   placeTabletLauncher();
   rafId = requestAnimationFrame(frame);
@@ -1285,6 +1287,10 @@ window.bellbot = {
   },
   /** BellBot's screen in this page's CSS px: corners [top-left, top-right, bottom-right, bottom-left], and whether it faces the camera. */
   screenCorners: () => screenCorners(),
+  /** Called right after each rendered frame (one host callback; null removes it). */
+  onFrame: (fn) => { frameHook = typeof fn === 'function' ? fn : null; },
+  /** Dolly the camera like the mouse wheel; `deltaY` as in a wheel event. */
+  dolly: (deltaY) => { if (tabletView) return; cam.dist = cam.want.dist = clamp(cam.dist * Math.exp(deltaY * .001), 1.4, 12); cam.userUntil = simTime + 6; },
   state: () => ({ place: R.place, moving: R.path.length > 0, x: R.pos.x, z: R.pos.z, face: face.mode, listening: S.listening, drawCalls: renderer.info.render.calls }),
 };
 rafId = requestAnimationFrame(frame);
