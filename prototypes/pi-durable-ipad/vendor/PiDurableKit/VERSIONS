@@ -35,6 +35,6 @@ cd JS
 pnpm install                 # .npmrc + pnpm-workspace.yaml approve the three build scripts
 pnpm exec tsc --noEmit -p .  # clean
 node build.mjs               # writes ../Sources/PiDurableKit/Resources/pi-durable.js (3.40 MB) + notices
-node --test test/*.test.ts port/*.test.ts   # 5/5
 node verify/route-surface.mjs               # 4/4 against the genuine 1.8.0 in Node
+                                            # (the JS tests were deleted; tools/e2e.sh is the live check)
 ```

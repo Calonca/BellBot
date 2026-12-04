@@ -13,7 +13,8 @@ let package = Package(
         .package(url: "https://github.com/finnvoor/PiDurableKit.git", revision: "4e1120bb"),
     ],
     targets: [
+        // No test target: ProbeTests was deleted at hackathon pace. The live check is tools/e2e.sh
+        // at the repository root.
         .target(name: "ProbeCore", dependencies: [.product(name: "PiDurableKit", package: "PiDurableKit")]),
-        .testTarget(name: "ProbeTests", dependencies: ["ProbeCore"]),
     ]
 )

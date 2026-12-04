@@ -7,7 +7,7 @@
 		"typecheck": "tsc --noEmit -p .",
 		"build": "pnpm run typecheck && node build.mjs",
 		"update": "node scripts/update.mjs",
-		"test": "node --test test/*.test.ts port/*.test.ts",
+		"test": "bash ../../../../../tools/e2e.sh",
 		"verify": "node verify/route-surface.mjs"
 	},
 	"dependencies": {

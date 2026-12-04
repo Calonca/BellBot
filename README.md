@@ -24,7 +24,7 @@ cd src/server && pnpm install && node src/index.ts     # http://127.0.0.1:8791
 
 Open <http://127.0.0.1:8791/>, add `?tablet=1` to start on the guest tablet. Camera, TrueDepth,
 passport scanning and local Apertus stay on the iPad; the browser fakes the sensors and uses the
-model endpoint named by `LLM_BASE_URL`. [Server layout, routes and tests](src/server/README.md) ·
+model endpoint named by `LLM_BASE_URL`. [Server layout, routes and checks](src/server/README.md) ·
 [Web UI](src/web-app/README.md)
 
 ## Try the local concierge on a Mac

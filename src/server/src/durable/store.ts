@@ -217,8 +217,8 @@ const fmtDateTime = new Intl.DateTimeFormat("en-CH", { dateStyle: "medium", time
 const fmt = (ms: number, time = false): string => (time ? fmtDateTime : fmtDate).format(new Date(ms));
 
 /* ------------------------------------------------------------------ the attempt record
-   The rule is src/web-app/js/attempts.js (attempts.test.mjs is its executable spec); the derived
-   verdict and guest text live in ../bridge/contract.ts so every backend shares them.
+   The rule is src/web-app/js/attempts.js; the derived verdict and guest text live in
+   ../bridge/contract.ts so every backend shares them.
    blocked = three quality failures, or one noMatch on a usable frame. */
 
 const isQuality = (value: unknown): value is QualityResult => {

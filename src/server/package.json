@@ -9,7 +9,8 @@
   "scripts": {
     "start": "node src/index.ts",
     "typecheck": "tsc --noEmit -p .",
-    "test": "node --test test/"
+    "lint": "bash ../../tools/no-tests.sh",
+    "test": "bash ../../tools/e2e.sh"
   },
   "dependencies": {
     "@earendil-works/chord": "1.8.0",
