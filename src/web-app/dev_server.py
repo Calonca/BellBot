@@ -44,6 +44,7 @@ import re
 import signal
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -193,6 +194,17 @@ class VoiceSetup:
         threading.Thread(target=self._run, name="whisper-setup", daemon=True).start()
         if self.tts_state == "preparing":
             threading.Thread(target=self._run_tts, name="kokoro-setup", daemon=True).start()
+        else:
+            threading.Thread(target=self._warm, name="kokoro-warm", daemon=True).start()
+
+    def _warm(self):
+        """Load the voice now, so the first guest prompt does not pay a cold start (measured: 9.4 s)."""
+        try:
+            t0 = time.perf_counter()
+            self.twin.tts.synth("Welcome to the hotel.", "en")
+            print("  Kokoro: warm (%.1f s)" % (time.perf_counter() - t0), flush=True)
+        except Exception as e:  # a warm-up that fails is not a failure of the guest voice
+            print("  Kokoro: warm-up failed — %s" % e, flush=True)
 
     def _run_tts(self):
         python, site, model_dir, error = voice_setup.ensure_kokoro(self.tts_progress, cfg=self.twin.cfg)
@@ -206,6 +218,7 @@ class VoiceSetup:
             return
         self.tts_state, self.tts_detail = "ready", ""
         print("  Kokoro: ready (%s)" % os.path.relpath(model_dir, REPO), flush=True)
+        self._warm()
 
     def _run(self):
         server_bin, model, error = voice_setup.ensure_whisper(self.progress, cfg=self.twin.cfg)
