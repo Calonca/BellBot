@@ -70,16 +70,7 @@ show an on-premises data flow in the technical report. [Basel resources](https:/
 
 ## 3. Use of Apertus
 
-Today the iPad uses a model for concierge requests **after** authentication.
-The proposed core AI task is identity-evidence reconciliation **before**
-enrollment. On the hotel Mac, Apertus v1.5 8B receives only the specimen ID
-fields and the claimed booking's corresponding fields. It classifies the pair
-as consistent, conflicting or insufficient and cites the input fields behind
-its answer. For example, a reversed name order can still be consistent, while
-a different document identifier blocks enrollment. Code validates the output,
-enforces exact required identifiers and sends ambiguous or unavailable results
-to reception. The model has no key-system tools. An arrival date or fluent
-answer supplies context and cannot satisfy the identity check.
+During guest check-in, Apertus v1.5 8B Q4_K_M runs locally on the iPad and compares a fictional passport with an independent demo booking. Its inputs are the guest names and masked document endings. A constrained response gives a verdict, issue codes and a short question. BellBot validates that response. Only a consistent assessment, an exact local match and the guest’s explicit confirmation lead to the face-enrollment screen. Guests with an unresolved assessment can retry or seek assistance. This demo checks the agreement of two records. Confirming the identity of the person presenting the passport remains a separate step.
 
 The iPad demo currently consumes face anchors from ARKit. The Basel rules
 exclude closed runtime models. Before presenting this path as eligible, establish
@@ -99,7 +90,7 @@ how consent was obtained.
 The current sample allows anyone to select the matching passport and enroll.
 Its fixed head-turn guide and geometry thresholds have no measured physical
 false-accept or false-reject rates. Supervised enrollment, phone codes, randomized
-prompts, on-premises identity reconciliation and stay-based key authorization
+prompts, reconciliation of scanned documents and stay-based key authorization
 are proposed. The supervised first encounter is an explicit dependency.
 
 **Evaluation for the demo.** Set thresholds before testing with consenting

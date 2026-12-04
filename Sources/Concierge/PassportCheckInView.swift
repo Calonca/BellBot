@@ -54,24 +54,7 @@ struct PassportCheckInView: View {
             }
         }
         .onDisappear { session.reset() }
-        .sheet(isPresented: $showingDiagnostics) {
-            NavigationStack {
-                ScrollView {
-                    Text(session.diagnostics)
-                        .monospacedDigit()
-                        .textSelection(.enabled)
-                        .accessibilityIdentifier("passportMetrics")
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding()
-                }
-                .navigationTitle("Assessment diagnostics")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    Button("Done") { showingDiagnostics = false }
-                        .accessibilityIdentifier("passportDiagnosticsDone")
-                }
-            }
-        }
+
     }
 
     private var passportCard: some View {
@@ -203,10 +186,23 @@ struct PassportCheckInView: View {
     }
 
     private var diagnosticsButton: some View {
-        Button("Assessment diagnostics") { showingDiagnostics = true }
-            .font(.footnote)
-            .frame(minHeight: 44)
-            .accessibilityIdentifier("passportDiagnostics")
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                showingDiagnostics.toggle()
+            } label: {
+                Label(showingDiagnostics ? "Hide diagnostics" : "Assessment diagnostics",
+                      systemImage: showingDiagnostics ? "chevron.up" : "chevron.down")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
+            .accessibilityIdentifier(showingDiagnostics ? "passportDiagnosticsDone" : "passportDiagnostics")
+            if showingDiagnostics {
+                Text(session.diagnostics)
+                    .font(.footnote.monospacedDigit())
+                    .accessibilityIdentifier("passportMetrics")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
 
     private func read() {
@@ -215,6 +211,7 @@ struct PassportCheckInView: View {
     }
 
     private func reset() {
+        showingDiagnostics = false
         session.reset()
         focusedTarget = .instructions
     }

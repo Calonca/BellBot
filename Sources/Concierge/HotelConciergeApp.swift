@@ -27,29 +27,59 @@ private struct GuestSessionView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var store: ReservationStore?
     @State private var error: String?
+    @State private var gateMode = GuestGateMode.enrolledGuest
+    #if BELLBOT_TEST_GUEST
+    @State private var testDirectory: URL?
+    #endif
 
     var body: some View {
         Group {
             if let store {
-                ConciergeView(store: store, engine: engine, onLock: { self.store = nil })
+                ConciergeView(store: store, engine: engine, onLock: endSession)
                     .privacySensitive()
             } else if showingSetup {
                 ModelSelectionSetup(engine: engine) { showingSetup = false }
             } else {
                 VStack {
                     gate
-                    Button { showingSetup = true } label: {
-                        Text("Operator setup").frame(minHeight: 44)
+                    if gateMode == .enrolledGuest {
+                        #if BELLBOT_TEST_GUEST
+                        Button("Start test guest check-in") { gateMode = .testGuest }
+                            .buttonStyle(.bordered)
+                            .accessibilityIdentifier("startTestCheckIn")
+                        #endif
+                        Button { showingSetup = true } label: {
+                            Text("Operator setup").frame(minHeight: 44)
+                        }
+                        .accessibilityIdentifier("operatorSetup")
+                        .padding(.bottom)
                     }
-                    .accessibilityIdentifier("operatorSetup")
-                    .padding(.bottom)
                 }
             }
         }
+        #if BELLBOT_TEST_GUEST
+        .environment(\.localGuestServicesOnly, gateMode == .testGuest)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if gateMode == .testGuest {
+                HStack {
+                    Text("Test guest mode").font(.headline)
+                        .accessibilityIdentifier("testGuestMode")
+                    Spacer()
+                    Button("End test session", action: endSession)
+                        .frame(minHeight: 44)
+                        .accessibilityIdentifier("endTestSession")
+                }
+                .padding(.horizontal)
+                .background(.bar)
+                .onAppear { UIApplication.shared.isIdleTimerDisabled = true }
+                .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
+            }
+        }
+        #endif
         .onAppear { if let bootstrapError { error = bootstrapError } }
         .tint(colorScheme == .dark ? .accentColor : Color(red: 0.13, green: 0.37, blue: 0.31))
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background || (phase == .inactive && !WayfinderVoice.requestingMicrophonePermission) { store = nil }
+            if phase == .background || (phase == .inactive && store != nil && !WayfinderVoice.requestingMicrophonePermission) { endSession() }
             if phase == .background { showingSetup = false }
         }
         .alert("BellBot", isPresented: Binding(get: { error != nil },
@@ -58,19 +88,24 @@ private struct GuestSessionView: View {
         } message: { Text(error ?? "") }
     }
 
+    private func endSession() {
+        store = nil
+        #if BELLBOT_TEST_GUEST
+        gateMode = .enrolledGuest
+        if let testDirectory {
+            try? FileManager.default.removeItem(at: testDirectory)
+            self.testDirectory = nil
+        }
+        #endif
+    }
+
     private var gate: some View {
-        DepthGateView(engine: engine) { guest in
-            guard !showingSetup, scenePhase == .active, UIApplication.shared.applicationState == .active else { return }
+        let mode = gateMode
+        return DepthGateView(engine: engine, mode: mode) { guest in
+            guard mode == gateMode, !showingSetup, scenePhase == .active,
+                  UIApplication.shared.applicationState == .active else { return }
             do {
-                let support = try FileManager.default.url(for: .applicationSupportDirectory,
-                    in: .userDomainMask, appropriateFor: nil, create: true)
-                let directory = support.appendingPathComponent("LocalGuestDemo", isDirectory: true)
-                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-                    attributes: [.protectionKey: FileProtectionType.complete])
-                var localDirectory = directory
-                var properties = URLResourceValues()
-                properties.isExcludedFromBackup = true
-                try localDirectory.setResourceValues(properties)
+                let directory = try reservationDirectory(for: mode)
                 let reservation = try ReservationStore(fileURL: directory.appendingPathComponent("basel-stay.json"))
                 let stay = reservation.snapshot.stay
                 guard guest == .sample, guest.bookingReference == stay.confirmationCode,
@@ -80,11 +115,32 @@ private struct GuestSessionView: View {
                 }
                 store = reservation
                 if UIAccessibility.isVoiceOverRunning {
-                    AccessibilityNotification.Announcement("Guest verified. The hotel concierge is open.").post()
+                    AccessibilityNotification.Announcement("The hotel concierge is open.").post()
                 }
             } catch {
                 self.error = "The local reservation could not be opened. Unlock the iPad and try again."
             }
         }
+        .id(mode)
+    }
+
+    private func reservationDirectory(for mode: GuestGateMode) throws -> URL {
+        #if BELLBOT_TEST_GUEST
+        if mode == .testGuest {
+            let directory = testDirectory ?? FileManager.default.temporaryDirectory
+                .appendingPathComponent("BellBot-test-" + UUID().uuidString, isDirectory: true)
+            testDirectory = directory
+            return directory
+        }
+        #endif
+        let support = try FileManager.default.url(for: .applicationSupportDirectory,
+            in: .userDomainMask, appropriateFor: nil, create: true)
+        var directory = support.appendingPathComponent("LocalGuestDemo", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+            attributes: [.protectionKey: FileProtectionType.complete])
+        var properties = URLResourceValues()
+        properties.isExcludedFromBackup = true
+        try directory.setResourceValues(properties)
+        return directory
     }
 }

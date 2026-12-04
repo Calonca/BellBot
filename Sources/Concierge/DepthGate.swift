@@ -3,6 +3,13 @@ import AVFoundation
 import LocalAuthentication
 import SwiftUI
 
+enum GuestGateMode: Hashable {
+    case enrolledGuest
+    #if BELLBOT_TEST_GUEST
+    case testGuest
+    #endif
+}
+
 @MainActor
 private final class DepthScanner: NSObject, ObservableObject, @preconcurrency ARSessionDelegate {
     @Published private(set) var message = "Register the demo guest to begin."
@@ -30,8 +37,18 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
     private var faceID: UUID?
     private var lastTimestamp: TimeInterval = 0
 
-    func load() {
+    func load(_ mode: GuestGateMode = .enrolledGuest) {
         defer { loaded = true }
+        #if BELLBOT_TEST_GUEST
+        if mode == .testGuest {
+            checkedInGuest = nil
+            reference = nil
+            enrolled = false
+            recordUnavailable = false
+            message = "Register the test guest to begin."
+            return
+        }
+        #endif
         do {
             let record = try GuestTemplateStore.read()
             reference = record?.template
@@ -279,6 +296,7 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
 
 struct DepthGateView: View {
     let engine: ApertusEngine
+    var mode: GuestGateMode = .enrolledGuest
     let onAuthenticated: (DemoGuestBinding) -> Void
     @StateObject private var scanner = DepthScanner()
     @State private var confirmingReset = false
@@ -299,7 +317,7 @@ struct DepthGateView: View {
                 welcomeView
             }
         }
-        .onAppear { scanner.load() }
+        .onAppear { scanner.load(mode) }
         .onDisappear { scanner.stop("Scan ended.") }
         .task(id: scanner.message) {
             guard voiceOverEnabled, scenePhase == .active,
@@ -315,7 +333,7 @@ struct DepthGateView: View {
                 reloadOnReturn = true
             }
             if phase == .active && reloadOnReturn {
-                scanner.load()
+                scanner.load(mode)
                 reloadOnReturn = false
             }
             if phase == .inactive { scanner.pauseIfCapturing() }
@@ -336,49 +354,68 @@ struct DepthGateView: View {
                 Text(scanner.recordUnavailable ? "Guest record unavailable" : (scanner.enrolled ? "Verify your stay" : "Guest enrollment"))
                     .font(.system(.largeTitle, design: .serif))
                     .accessibilityAddTraits(.isHeader)
-                if !scanner.recordUnavailable, let guest = scanner.checkedInGuest {
-                    Text(scanner.enrolled
-                     ? "Verify your face to open the hotel concierge."
-                     : "Enroll your face for \(guest.guestName)’s demo stay, booking \(guest.bookingReference).")
-                        .font(.body)
-                }
-                Divider()
-                Text(scanner.message)
-                    .font(.headline)
-                    .accessibilityIdentifier("depthStatus")
-                if scanner.resetting {
-                    ProgressView("Verifying device owner")
-                } else if scanner.recordUnavailable {
-                    Button("Retry guest record") { scanner.load() }
-                } else {
-                    Button {
-                        scanner.begin(onAuthenticated: onAuthenticated)
-                    } label: {
-                        Label(scanner.enrolled ? "Verify guest" : "Agree and enroll", systemImage: "faceid")
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 5)
+                switch mode {
+                #if BELLBOT_TEST_GUEST
+                case .testGuest:
+                    if let guest = scanner.checkedInGuest {
+                        Text("Confirmed test stay for \(guest.guestName) · \(guest.bookingReference)")
+                        Text("Continue with a temporary reservation. Changes are discarded when this session ends.")
+                        Button("Skip face verification") { onAuthenticated(guest) }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.large)
+                            .accessibilityIdentifier("skipFaceVerification")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-                    .accessibilityIdentifier("faceEnrollmentAction")
-                }
-                Text("TrueDepth measures your face shape. The template and its link to your demo stay are saved in this device’s Keychain. Camera images stay in memory. The device owner can delete the enrollment.")
-                    .font(.footnote)
-                    .foregroundStyle(.primary)
-                Text("Demo matching can accept another person or reject the guest. It opens a sample stay on this device.")
-                    .font(.footnote)
-                    .foregroundStyle(.primary)
-                if scanner.enrolled || scanner.recordUnavailable {
-                    Button(role: .destructive) { confirmingReset = true } label: {
-                        Text("Clear demo enrollment").frame(minHeight: 44)
-                    }
-                        .font(.footnote)
-                        .disabled(scanner.busy || scanner.resetting)
+                #endif
+                case .enrolledGuest:
+                    enrollmentControls
                 }
             }
             .frame(maxWidth: typeSize.isAccessibilitySize ? 720 : 460, alignment: .leading)
             .padding(28)
             .frame(maxWidth: .infinity)
+        }
+    }
+
+    @ViewBuilder
+    private var enrollmentControls: some View {
+        if !scanner.recordUnavailable, let guest = scanner.checkedInGuest {
+            Text(scanner.enrolled
+             ? "Verify your face to open the hotel concierge."
+             : "Enroll your face for \(guest.guestName)’s demo stay, booking \(guest.bookingReference).")
+                .font(.body)
+        }
+        Divider()
+        Text(scanner.message)
+            .font(.headline)
+            .accessibilityIdentifier("depthStatus")
+        if scanner.resetting {
+            ProgressView("Verifying device owner")
+        } else if scanner.recordUnavailable {
+            Button("Retry guest record") { scanner.load() }
+        } else {
+            Button {
+                scanner.begin(onAuthenticated: onAuthenticated)
+            } label: {
+                Label(scanner.enrolled ? "Verify guest" : "Agree and enroll", systemImage: "faceid")
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 5)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .accessibilityIdentifier("faceEnrollmentAction")
+        }
+        Text("TrueDepth measures your face shape. The template and its link to your demo stay are saved in this device’s Keychain. Camera images stay in memory. The device owner can delete the enrollment.")
+            .font(.footnote)
+            .foregroundStyle(.primary)
+        Text("Demo matching can accept another person or reject the guest. It opens a sample stay on this device.")
+            .font(.footnote)
+            .foregroundStyle(.primary)
+        if scanner.enrolled || scanner.recordUnavailable {
+            Button(role: .destructive) { confirmingReset = true } label: {
+                Text("Clear demo enrollment").frame(minHeight: 44)
+            }
+                .font(.footnote)
+                .disabled(scanner.busy || scanner.resetting)
         }
     }
 

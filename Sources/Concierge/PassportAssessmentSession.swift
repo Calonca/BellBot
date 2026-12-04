@@ -113,9 +113,10 @@ final class PassportAssessmentSession: ObservableObject {
     }
 
     var diagnostics: String {
-        let model = "Apertus v1.5 8B · Q4_K_M"
-        guard let metrics else { return model + "\nAwaiting engine measurements." }
-        return model + "\n" + Self.summary(for: metrics)
+        var lines = ["Apertus v1.5 8B · Q4_K_M"]
+        if let attempt { lines.append("Attempt " + attempt.uuidString) }
+        lines.append(metrics.map(Self.summary(for:)) ?? "Awaiting engine measurements.")
+        return lines.joined(separator: "\n")
     }
 
     private static func summary(for metrics: CheckInInferenceMetrics) -> String {

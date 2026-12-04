@@ -38,6 +38,7 @@ struct WayfinderChatView: View {
     @State private var readVoiceReplies = true
     @FocusState private var composing: Bool
     @Environment(\.dynamicTypeSize) private var textSize
+    @Environment(\.localGuestServicesOnly) private var localOnly
 
     private var mood: BellBotAvatar.Mood {
         switch voice.state {
@@ -239,7 +240,7 @@ struct WayfinderChatView: View {
     private var voiceOptions: some View {
         Menu {
             Toggle("Read voice replies aloud", isOn: $readVoiceReplies)
-            if ProcessInfo.processInfo.environment["BELLBOT_FORCE_OFFLINE"] != "1" {
+            if !localOnly, ProcessInfo.processInfo.environment["BELLBOT_FORCE_OFFLINE"] != "1" {
                 Toggle("Send audio and reply text to hotel speech service", isOn: $voice.useHotelSpeech)
             }
         } label: {

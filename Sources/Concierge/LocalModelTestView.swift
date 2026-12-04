@@ -1,5 +1,9 @@
 import SwiftUI
 
+extension EnvironmentValues {
+    @Entry var localGuestServicesOnly = false
+}
+
 extension LocalApertusModel {
     var shortLabel: String { self == .eightB ? "8B" : "Mini" }
     var displayName: String { self == .eightB ? "Apertus v1.5 8B" : "Apertus Mini" }
@@ -48,6 +52,7 @@ final class BellBotCatalog {
 struct BellBotModelPicker: View {
     @Binding var selection: BellBotModel
     private let catalog = BellBotCatalog.shared
+    @Environment(\.localGuestServicesOnly) private var localOnly
 
     var body: some View {
         Picker("Model", selection: $selection) {
@@ -55,9 +60,11 @@ struct BellBotModelPicker: View {
                 .tag(BellBotModel.local(.mini)).disabled(!LocalApertusModel.mini.installed)
             Text(LocalEightBWeights.isInstalled ? "Apertus v1.5 8B · On this iPad" : "Apertus v1.5 8B · Import in Operator setup")
                 .tag(BellBotModel.local(.eightB)).disabled(!LocalEightBWeights.isInstalled)
-            ForEach(catalog.models) { model in
-                Text(model.label + (BellBotModel.forcedOffline ? " · Cloud offline" : " · Keera cloud"))
-                    .tag(BellBotModel.cloud(model)).disabled(BellBotModel.forcedOffline)
+            if !localOnly {
+                ForEach(catalog.models) { model in
+                    Text(model.label + (BellBotModel.forcedOffline ? " · Cloud offline" : " · Keera cloud"))
+                        .tag(BellBotModel.cloud(model)).disabled(BellBotModel.forcedOffline)
+                }
             }
         }
         .onChange(of: catalog.models) { _, models in
@@ -71,6 +78,7 @@ struct LocalModelTestView: View {
     let engine: ApertusEngine
     let receiptID: UUID?
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.localGuestServicesOnly) private var localOnly
     @State private var reply = ""
     @State private var elapsed: TimeInterval?
     @State private var error: String?
@@ -92,11 +100,13 @@ struct LocalModelTestView: View {
                         Text(LocalApertusModel.eightB.displayName)
                     } else {
                         BellBotModelPicker(selection: $selection)
-                        Button(catalog.refreshing ? "Refreshing Keera models…" : "Refresh Keera models") {
-                            Task { await catalog.refresh() }
+                        if !localOnly {
+                            Button(catalog.refreshing ? "Refreshing Keera models…" : "Refresh Keera models") {
+                                Task { await catalog.refresh() }
+                            }
+                            .disabled(catalog.refreshing || BellBotModel.forcedOffline)
+                            if let error = catalog.error { Text(error).foregroundStyle(.secondary) }
                         }
-                        .disabled(catalog.refreshing || BellBotModel.forcedOffline)
-                        if let error = catalog.error { Text(error).foregroundStyle(.secondary) }
                     }
                 }
                 .disabled(requestID != nil)
@@ -154,7 +164,7 @@ struct LocalModelTestView: View {
             case .local(let model):
                 answer = try await engine.reply(to: KeeraClient.testPrompt, localModel: model)
             case .cloud(let model):
-                guard receiptID == nil, !BellBotModel.forcedOffline else { return }
+                guard receiptID == nil, !localOnly, !BellBotModel.forcedOffline else { return }
                 answer = try await KeeraClient().testReply(model: model, apiKey: KeeraKeyStore.read())
             }
             try Task.checkCancellation()

@@ -17,6 +17,27 @@ enum LocalApertusModel: Hashable, Sendable {
         .appendingPathComponent("apertus-v1.5-8b-text-q4_k_m.gguf")
 }
 
+/// Safe to send to the progress UI or diagnostics. Contains no inputs or model output.
+struct CheckInInferenceMetrics: Sendable {
+    enum Stage: String, Sendable { case loading, prefill, generating, completed }
+
+    var stage = Stage.loading
+    var gpuLayers: Int?
+    var reusedWeights = false
+    var promptTokens = 0
+    var prefilledTokens = 0
+    var outputTokens = 0
+    var elapsedSeconds = 0.0
+    var loadSeconds = 0.0
+    var prefillSeconds = 0.0
+    var generationSeconds = 0.0
+    var samplingSeconds = 0.0
+    var samples = 0
+    var firstTokenSeconds: Double?
+    var tokensPerSecond: Double { generationSeconds > 0 ? Double(outputTokens) / generationSeconds : 0 }
+    var samplesPerSecond: Double { samplingSeconds > 0 ? Double(samples) / samplingSeconds : 0 }
+}
+
 /// Runs one independent turn at a time. Only the read-only weights survive across turns.
 actor ApertusEngine {
     private static let backend: Void = llama_backend_init()
@@ -40,12 +61,35 @@ actor ApertusEngine {
 
     func reply(to prompt: String, grammar: String? = nil, system: String = "", history: [WayfinderTurn] = [],
                localModel: LocalApertusModel = .mini) async throws -> String {
+        try await run(prompt: prompt, grammar: grammar, system: system, history: history,
+                      localModel: localModel, progress: nil).text
+    }
+
+    func assessCheckIn(passport: DemoPassport, booking: DemoCheckInBooking = .sample,
+                       progress: @escaping @Sendable (CheckInInferenceMetrics) -> Void = { _ in }) async throws -> CheckInAssessment {
+        let generated = try await run(prompt: CheckInAssessment.prompt(passport: passport, booking: booking),
+                                      grammar: CheckInAssessment.grammar(passport: passport, booking: booking),
+                                      system: CheckInAssessment.systemPrompt,
+                                      history: [], localModel: .eightB, progress: progress)
+        try Task.checkCancellation()
+        let assessment = try CheckInAssessment.parse(generated.text)
+        var metrics = generated.metrics
+        metrics.stage = .completed
+        progress(metrics)
+        return assessment
+    }
+
+    private typealias ProgressUpdate = @Sendable (CheckInInferenceMetrics) -> Void
+    private typealias Generation = (text: String, metrics: CheckInInferenceMetrics)
+
+    private func run(prompt: String, grammar: String?, system: String, history: [WayfinderTurn],
+                     localModel: LocalApertusModel, progress: ProgressUpdate?) async throws -> Generation {
         // llama.cpp can poll from a native worker that has no current Swift task.
         let cancellation = Progress(parent: nil)
         return try await withTaskCancellationHandler {
             try withExtendedLifetime(cancellation) {
                 try generate(prompt: prompt, grammar: grammar, system: system, history: history,
-                             localModel: localModel, cancellation: cancellation)
+                             localModel: localModel, cancellation: cancellation, progress: progress)
             }
         } onCancel: {
             cancellation.cancel()
@@ -53,9 +97,14 @@ actor ApertusEngine {
     }
 
     private func generate(prompt: String, grammar: String?, system: String, history: [WayfinderTurn],
-                          localModel: LocalApertusModel, cancellation: Progress) throws -> String {
+                          localModel: LocalApertusModel, cancellation: Progress, progress: ProgressUpdate?) throws -> Generation {
         try Task.checkCancellation()
         guard !prompt.isEmpty, prompt.utf8.count <= 24_576 else { throw Failure.inputSize }
+        let clock = ProcessInfo.processInfo
+        let started = clock.systemUptime
+        var metrics = CheckInInferenceMetrics()
+        metrics.reusedWeights = loadedModel?.kind == localModel
+        progress?(metrics)
         if loadedModel?.kind != localModel {
             loadedModel = nil
             let url = localModel == .eightB ? eightBModelURL : modelURL
@@ -68,6 +117,8 @@ actor ApertusEngine {
         guard let loadedModel, let vocab = llama_model_get_vocab(loadedModel.pointer) else {
             throw Failure.load
         }
+        metrics.loadSeconds = metrics.reusedWeights ? 0 : clock.systemUptime - started
+        metrics.gpuLayers = loadedModel.gpuLayers
         try Task.checkCancellation()
 
         let contextSize = localModel == .eightB ? 512 : 2048
@@ -158,21 +209,47 @@ actor ApertusEngine {
             try Task.checkCancellation()
             guard result == 0 else { throw Failure.inference }
         }
+        let prefillStart = clock.systemUptime
+        metrics.stage = .prefill
+        metrics.promptTokens = input.count
+        metrics.elapsedSeconds = prefillStart - started
+        progress?(metrics)
         for start in stride(from: 0, to: input.count, by: batchSize) {
             let end = min(start + batchSize, input.count)
             try decode(input[start..<end], requestLastLogits: end == input.count)
+            metrics.prefilledTokens = end
+            metrics.prefillSeconds = clock.systemUptime - prefillStart
+            metrics.elapsedSeconds = clock.systemUptime - started
+            progress?(metrics)
         }
 
+        if progress != nil { llama_synchronize(context) }
+        let generationStart = clock.systemUptime
+        metrics.prefillSeconds = generationStart - prefillStart
+        metrics.elapsedSeconds = generationStart - started
+        metrics.stage = .generating
+        progress?(metrics)
         var output = [llama_token]()
         for _ in 0..<outputLimit {
             try Task.checkCancellation()
+            let sampleStart = clock.systemUptime
             let token = llama_sampler_sample(sampler, context, -1)
+            let sampled = clock.systemUptime
+            metrics.samples += 1
+            metrics.samplingSeconds += sampled - sampleStart
+            metrics.generationSeconds = sampled - generationStart
+            metrics.elapsedSeconds = sampled - started
             if llama_vocab_is_eog(vocab, token) {
                 break
             }
             output.append(token)
+            metrics.outputTokens = output.count
+            if output.count == 1 { metrics.firstTokenSeconds = sampled - started }
+            progress?(metrics)
             if output.count == outputLimit { break }
             try decode([token][...], requestLastLogits: true)
+            // Without this barrier, sampling time includes outstanding GPU decode work.
+            if progress != nil { llama_synchronize(context) }
         }
         try Task.checkCancellation()
         if output.count == outputLimit, grammar != nil { throw Failure.outputSize }
@@ -181,13 +258,18 @@ actor ApertusEngine {
         let length = llama_detokenize(vocab, output, Int32(output.count), &buffer, Int32(buffer.count), false, false)
         guard length > 0 else { throw Failure.inference }
         let bytes = buffer.prefix(Int(length)).map { UInt8(bitPattern: $0) }
-        return String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        if progress != nil {
+            guard let text = String(bytes: bytes, encoding: .utf8) else { throw Failure.inference }
+            return (text, metrics)
+        }
+        return (String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines), metrics)
     }
 
     private final class LoadedModel {
         let pointer: OpaquePointer
         let kind: LocalApertusModel
         let usesMetal: Bool
+        let gpuLayers: Int?
 
         init(url: URL, kind: LocalApertusModel, cancellation: Progress) throws {
             var params = llama_model_default_params()
@@ -203,14 +285,14 @@ actor ApertusEngine {
                 params.load_mode = LLAMA_LOAD_MODE_MMAP
                 params.use_extra_bufts = false
             }
-            var model = llama_model_load_from_file(url.path, params)
-            if model == nil, metal {
+            var loaded = ModelLoader.shared.load(url.path, params)
+            if loaded.model == nil, metal {
                 try Task.checkCancellation()
                 metal = false
                 params.n_gpu_layers = 0
-                model = llama_model_load_from_file(url.path, params)
+                loaded = ModelLoader.shared.load(url.path, params)
             }
-            guard let pointer = model else {
+            guard let pointer = loaded.model else {
                 try Task.checkCancellation()
                 throw Failure.load
             }
@@ -226,13 +308,46 @@ actor ApertusEngine {
             }
             self.kind = kind
             self.usesMetal = metal
+            self.gpuLayers = metal ? loaded.gpuLayers : 0
             self.pointer = pointer
         }
 
         deinit { llama_model_free(pointer) }
     }
 
-    private enum Failure: LocalizedError {
+    // This runtime exposes actual placement only in its loader log. llama's log callback is
+    // process-wide, so install one long-lived observer and serialize loads across engine instances.
+    private final class ModelLoader: @unchecked Sendable {
+        static let shared = ModelLoader()
+        private let loadLock = NSLock()
+        private let placementLock = NSLock()
+        private var gpuLayers: Int?
+        private var priorLogger: ggml_log_callback?
+        private var priorData: UnsafeMutableRawPointer?
+
+        private init() {
+            llama_log_get(&priorLogger, &priorData)
+            llama_log_set({ level, message, data in
+                guard let data, let message else { return }
+                let loader = Unmanaged<ModelLoader>.fromOpaque(data).takeUnretainedValue()
+                loader.priorLogger?(level, message, loader.priorData)
+                guard let start = strstr(message, "offloaded "), strstr(start, " layers to GPU") != nil else { return }
+                let counts = String(cString: start).dropFirst("offloaded ".count)
+                guard let divider = counts.firstIndex(of: "/"), let actual = Int(counts[..<divider]) else { return }
+                loader.placementLock.withLock { loader.gpuLayers = actual }
+            }, Unmanaged.passUnretained(self).toOpaque())
+        }
+
+        func load(_ path: String, _ params: llama_model_params) -> (model: OpaquePointer?, gpuLayers: Int?) {
+            loadLock.withLock {
+                placementLock.withLock { gpuLayers = nil }
+                let model = llama_model_load_from_file(path, params)
+                return (model, placementLock.withLock { gpuLayers })
+            }
+        }
+    }
+
+    enum Failure: LocalizedError {
         case missingModel, missingEightB, wrongEightB, load, memory, inputSize, outputSize, inference
         var errorDescription: String? {
             switch self {

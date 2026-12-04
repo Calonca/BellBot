@@ -16,7 +16,8 @@ struct ConciergeView: View {
     private var localModel: LocalApertusModel { selection.local ?? .mini }
     @State private var requestID: UUID?
     private var isThinking: Bool { requestID != nil }
-    private var cloudModel: KeeraModel? { selection.cloud }
+    @Environment(\.localGuestServicesOnly) private var localOnly
+    private var cloudModel: KeeraModel? { localOnly ? nil : selection.cloud }
     @State private var inference: Task<Void, Never>?
     @State private var destination: HotelScreen?
     @State private var showingChat = true
@@ -60,11 +61,13 @@ struct ConciergeView: View {
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
                         modelPicker
-                        Button(catalog.refreshing ? "Refreshing Keera models…" : "Refresh Keera models") {
-                            Task { await catalog.refresh() }
+                        if !localOnly {
+                            Button(catalog.refreshing ? "Refreshing Keera models…" : "Refresh Keera models") {
+                                Task { await catalog.refresh() }
+                            }
+                            .disabled(catalog.refreshing || BellBotModel.forcedOffline)
+                            if let error = catalog.error { Text(error) }
                         }
-                        .disabled(catalog.refreshing || BellBotModel.forcedOffline)
-                        if let error = catalog.error { Text(error) }
                         Button("Test selected model", systemImage: "play.circle") { showingModelTest = true }
                     } label: {
                         Label(cloudModel?.label ?? localModel.shortLabel, systemImage: cloudModel == nil ? "cpu" : "cloud")
