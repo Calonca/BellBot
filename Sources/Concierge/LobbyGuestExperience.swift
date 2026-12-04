@@ -10,8 +10,9 @@ struct GuestFaceVisibleKey: PreferenceKey {
 
 /// The Three.js tablet opens the actual guest session inside a native panel.
 struct LobbyGuestExperience<Content: View>: View {
-    @ViewBuilder var content: () -> Content
+    @ViewBuilder var content: (Bool, @escaping () -> Void) -> Content
     @StateObject private var scene = RobotSceneController()
+    @State private var opensSampleChat = false
     @State private var guestFaceVisible = false
     @State private var expanded = false
     @State private var tabletOpen = ProcessInfo.processInfo.environment["CONCIERGE_FLOW_CHECK"] != nil
@@ -49,7 +50,7 @@ struct LobbyGuestExperience<Content: View>: View {
                                     }
                                     .accessibilityLabel(expanded ? "Fit tablet to robot" : "Expand tablet")
                                 }
-                                Button { tabletOpen = false } label: {
+                                Button(action: closeTablet) {
                                     Label("Return to lobby", systemImage: "arrow.uturn.backward")
                                         .frame(minHeight: 44)
                                 }
@@ -59,7 +60,7 @@ struct LobbyGuestExperience<Content: View>: View {
                             .foregroundStyle(.white)
                             .background(Color(white: 0.1))
                         }
-                        content()
+                        content(opensSampleChat, closeTablet)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .background(Color(uiColor: .systemBackground))
                     }
@@ -77,13 +78,18 @@ struct LobbyGuestExperience<Content: View>: View {
                                 .accessibilityValue(!reduceMotion && scene.ready ? "Live lobby" : "Lobby image")
                             Text(reduceMotion || !scene.ready ? "Welcome to Basel. Open the guest tablet to check in." :
                                     "Explore the lobby. Tap BellBot’s tablet to check in.")
-                            Button { tabletOpen = true } label: {
+                            Button { openTablet() } label: {
                                 Label("Open guest tablet", systemImage: "ipad")
                                     .font(.headline).padding(.vertical, 4)
                             }
                             .buttonStyle(.borderedProminent).controlSize(.large)
                             .tint(Color(red: 0.12, green: 0.37, blue: 0.3))
                             .accessibilityIdentifier("openGuestTablet")
+                            Button { openTablet(sampleChat: true) } label: {
+                                Label("Chat as Alex Morgan", systemImage: "bubble.left.and.bubble.right")
+                                    .frame(minHeight: 44)
+                            }
+                            .accessibilityIdentifier("chatAsAlexMorgan")
                         }
                         .padding(20)
                         .foregroundStyle(.white)
@@ -100,7 +106,7 @@ struct LobbyGuestExperience<Content: View>: View {
         .onAppear {
             scene.onEvent = { event in
                 if event["type"] as? String == "openCheckIn", UIApplication.shared.applicationState == .active {
-                    tabletOpen = true
+                    openTablet()
                 }
             }
         }
@@ -118,8 +124,19 @@ struct LobbyGuestExperience<Content: View>: View {
             }
         }
         .onChange(of: phase) { _, next in
-            if next == .background { tabletOpen = false; scene.pause() }
+            if next == .background { closeTablet(); scene.pause() }
             else if next == .active && !tabletOpen { scene.resume() }
         }
+    }
+
+    private func openTablet(sampleChat: Bool = false) {
+        guard !tabletOpen else { return }
+        opensSampleChat = sampleChat
+        tabletOpen = true
+    }
+
+    private func closeTablet() {
+        tabletOpen = false
+        opensSampleChat = false
     }
 }
