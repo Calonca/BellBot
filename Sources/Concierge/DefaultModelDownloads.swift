@@ -204,6 +204,35 @@ struct DefaultModelRow: View {
     }
 }
 
+/// What the concierge pill shows while a default model is still arriving: the session is running on
+/// the fallback model, and this says which one is on its way and how far it got, in the chat and in
+/// the dashboard alike. Renders nothing once every default is in place.
+struct DefaultModelInlineProgress: View {
+    @ObservedObject private var downloads = DefaultModelDownloads.shared
+
+    var body: some View {
+        if let pending = downloads.pending {
+            switch pending.state {
+            case .downloading(let done, let total):
+                let percent = Int(done * 100 / max(total, 1))
+                HStack(spacing: 5) {
+                    ProgressView(value: Double(done), total: Double(max(total, 1)))
+                        .frame(width: 34)
+                    Text("\(percent)%").font(.caption2).monospacedDigit()
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Downloading \(pending.model.title), \(percent) percent")
+            case .waiting, .verifying:
+                ProgressView()
+                    .controlSize(.mini)
+                    .accessibilityLabel("Preparing \(pending.model.title)")
+            case .ready, .failed:
+                EmptyView()
+            }
+        }
+    }
+}
+
 /// One line the guest or the operator reads while a default model is still arriving. Renders
 /// nothing once every model is in place.
 struct DefaultModelProgressLine: View {

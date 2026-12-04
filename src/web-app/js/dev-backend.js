@@ -724,13 +724,15 @@
     const current = voiceAttempt;
     await ready;
     if (current !== voiceAttempt) fail('Cancelled.');
-    const useMic = !localOnly && ctl.mic !== 'typed' && server.stt && navigator.mediaDevices && window.MediaRecorder;
-    rec = { chunks: [], typed: !useMic };
+    // The real microphone is asked for even when this dev server cannot transcribe: the guest gets the
+    // browser's permission prompt and the level meter either way, and a refusal is reported, not hidden.
+    const useMic = !localOnly && ctl.mic !== 'typed' && navigator.mediaDevices && window.MediaRecorder;
+    rec = { chunks: [], typed: !useMic, transcribe: server.stt };
     if (useMic) {
       let stream;
       try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); } catch (e) {
-        if (ctl.mic === 'mic') fail('Allow microphone access for BellBot in Settings, or type your message.');
-        stream = null;
+        rec = null;
+        fail('The browser did not give BellBot the microphone. Allow it in the address bar, then talk again, or type your message.');
       }
       if (current !== voiceAttempt) { stream && stream.getTracks().forEach((t) => t.stop()); fail('Cancelled.'); }
       if (stream) {
@@ -739,7 +741,8 @@
         rec.recorder.ondataavailable = (e) => e.data.size && rec && rec.chunks.push(e.data);
         rec.recorder.start(400); // 400 ms slices so partial transcripts can be sent while the guest speaks
         rec.meter = meterLevel(stream, current);
-        rec.partials = setInterval(() => partialTranscript(rec, current), 1300);
+        // Partial transcripts need the transcriber; without one the recording is still taken.
+        if (rec.transcribe) rec.partials = setInterval(() => partialTranscript(rec, current), 1300);
         rec.timer = setTimeout(() => { if (rec && voice.state === 'recording') { rec.recorder.stop(); setVoice('recorded'); } }, 30000);
       } else rec.typed = true;
     }
@@ -805,12 +808,20 @@
       r.stream.getTracks().forEach((t) => t.stop());
       if (current !== voiceAttempt) fail('Cancelled.');
       setVoice('transcribing');
-      const blob = new Blob(r.chunks, { type: r.recorder.mimeType || 'audio/webm' });
-      let res;
-      try { res = await (await fetch('/api/stt?lang=en', { method: 'POST', body: blob })).json(); } catch (e) { res = { ok: false }; }
-      if (current !== voiceAttempt) fail('Cancelled.');
-      if (!res.ok) { voiceStop(); fail('The microphone couldn’t record. Try again or type your message.'); }
-      text = res.text;
+      if (!r.transcribe) {
+        // Recorded through the real microphone, but there is no transcriber behind it: say so and take
+        // the words by typing rather than inventing a transcript.
+        setVoice('recorded');
+        text = await typedTranscript(r, 'This dev server has no transcriber, so the recording stays on this computer. Add WHISPER_SERVER and WHISPER_MODEL to src/web-twin/twin.local.json to transcribe it, or type what you said.');
+        if (current !== voiceAttempt) fail('Cancelled.');
+      } else {
+        const blob = new Blob(r.chunks, { type: r.recorder.mimeType || 'audio/webm' });
+        let res;
+        try { res = await (await fetch('/api/stt?lang=en', { method: 'POST', body: blob })).json(); } catch (e) { res = { ok: false }; }
+        if (current !== voiceAttempt) fail('Cancelled.');
+        if (!res.ok) { voiceStop(); fail('The microphone couldn’t record. Try again or type your message.'); }
+        text = res.text;
+      }
     }
     if (current !== voiceAttempt) fail('Cancelled.');
     rec = null;
@@ -818,12 +829,13 @@
     if (!text || !text.trim()) fail('No speech was recognized. Try again or type your message.');
     return { text: text.trim() };
   }
-  function typedTranscript(recording) { // the mic stand-in: lives outside #app so the UI's re-renders keep the text
+  // The mic stand-in: lives outside #app so the UI's re-renders keep the text.
+  function typedTranscript(recording, note) {
     return new Promise((resolve) => {
       const box = document.createElement('div');
       box.className = 'dev-typed';
       box.style.cssText = 'position:fixed;inset:0;z-index:250;display:grid;place-items:center;background:rgba(0,0,0,.35)';
-      box.innerHTML = `<div class="dev-sheet" role="dialog" aria-label="Mock microphone"><h3>Mock microphone</h3><p>Type what the guest said.</p>
+      box.innerHTML = `<div class="dev-sheet" role="dialog" aria-label="Mock microphone"><h3>Mock microphone</h3><p>${esc(note || 'Type what the guest said.')}</p>
         <input id="devTranscript" class="text-input" placeholder="e.g. Directions to Basel SBB" autocomplete="off">
         <button data-k="ok">Use transcript</button><button class="cancel" data-k="">Say nothing</button></div>`;
       document.body.appendChild(box);

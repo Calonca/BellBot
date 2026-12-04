@@ -390,6 +390,8 @@
       slot.innerHTML = row ? downloadRow(row) : '';
       slot.style.display = row ? '' : 'none';
     }
+    const percent = modelProgressText();
+    for (const badge of document.querySelectorAll('[data-model-progress]')) badge.textContent = percent;
   }
 
   function welcomeView() {
@@ -568,11 +570,24 @@
     if (!m) return null;
     return m.models.find((x) => x.id === m.selected) || m.models[0];
   }
+  // The model capsule says what is still arriving: the session runs on the fallback model while the
+  // default one downloads, and the guest sees how far along it is without leaving the chat.
+  function modelProgressText() {
+    const row = (S.downloads.models || []).find((m) => m.state !== 'ready') || null;
+    if (!row) return '';
+    const percent = Math.round(((row.done || 0) / Math.max(row.total || 1, 1)) * 100);
+    if (row.state === 'downloading') return percent + '%';
+    return row.state === 'verifying' || row.state === 'waiting' ? '…' : '';
+  }
+  function modelProgressBadge() {
+    const text = modelProgressText();
+    return `<span class="model-progress" data-model-progress title="Preparing the default model">${esc(text)}</span>`;
+  }
   function modelControl(compact) {
     const m = selectedModel();
     if (!m) return '';
     const label = m.cloud ? m.label : m.short;
-    return `<button class="capsule model-capsule ${compact ? 'icon-capsule' : ''}" data-act="modelMenu" aria-label="Model, ${esc(m.cloud ? m.label : m.name)}">${icon(m.cloud ? 'cloud' : 'cpu')}${compact ? '' : esc(label)}</button>`;
+    return `<button class="capsule model-capsule ${compact ? 'icon-capsule' : ''}" data-act="modelMenu" aria-label="Model, ${esc(m.cloud ? m.label : m.name)}">${icon(m.cloud ? 'cloud' : 'cpu')}${compact ? '' : esc(label)}${modelProgressBadge()}</button>`;
   }
 
   function buttonTitle(a) {
@@ -880,7 +895,7 @@
     const empty = !d.message.trim();
     return `<div class="bar-top">
         <button class="btn" data-act="showChat">${icon('messages-square')}<span>Chat with BellBot</span></button><span class="grow"></span>
-        <button class="btn" data-act="modelMenu">${icon(cloud ? 'cloud' : 'cpu')}<span>${esc(m ? (cloud ? m.label : m.short) : '')}</span></button>
+        <button class="btn" data-act="modelMenu">${icon(cloud ? 'cloud' : 'cpu')}<span>${esc(m ? (cloud ? m.label : m.short) : '')}</span>${modelProgressBadge()}</button>
         <button class="btn" data-act="endSession">${icon('lock')}<span>End session</span></button></div>
       <div class="dash-body" data-keep-scroll="dash"><div class="dash">
         <div style="display:flex;flex-direction:column;gap:6px"><h1 class="large-title">${esc(snap.stay.hotelName)}</h1><p class="body secondary">Guest concierge</p></div>
