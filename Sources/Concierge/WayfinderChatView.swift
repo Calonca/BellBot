@@ -4,7 +4,6 @@ private let paper = Color(red: 0.965, green: 0.956, blue: 0.928)
 private let ink = Color(red: 0.10, green: 0.19, blue: 0.16)
 private let pine = Color(red: 0.10, green: 0.29, blue: 0.23)
 private let muted = Color(red: 0.30, green: 0.36, blue: 0.31)
-private let rule = Color(red: 0.80, green: 0.81, blue: 0.75)
 
 private struct ChatLine: Identifiable {
     let id = UUID()
@@ -32,11 +31,12 @@ struct WayfinderChatView: View {
     @State private var audio: Task<Void, Never>?
     @State private var working = false
     @State private var notice = ""
+    @State private var showingHistory = false
+    @State private var showingEditor = false
     @State private var voiceDraft = false
     @State private var readVoiceReplies = true
     @FocusState private var composing: Bool
     @Environment(\.dynamicTypeSize) private var textSize
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var mood: BellBotAvatar.Mood {
         switch voice.state {
@@ -58,46 +58,50 @@ struct WayfinderChatView: View {
     }
 
     var body: some View {
-        GeometryReader { geo in
-            // Keyboard presentation changes the available height. Keep the focused editor in the same hierarchy.
-            let sideBySide = geo.size.width >= 1050 && !textSize.isAccessibilitySize
-            let compact = geo.size.height < 560 || textSize.isAccessibilitySize
-            Group {
-                if sideBySide {
-                    HStack(spacing: 0) {
-                        VStack(alignment: .leading, spacing: 0) {
-                            identity.padding(26)
-                            BellBotAvatar(mood: mood).accessibilityHidden(true)
-                        }
-                        .frame(width: min(geo.size.width * 0.37, 460))
-                        .background(ink)
-                        conversation
-                    }
-                } else {
-                    VStack(spacing: 0) {
-                        if !composing {
-                            HStack(spacing: 0) {
-                                identity.padding(.horizontal, compact ? 16 : 25)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                if !textSize.isAccessibilitySize {
-                                    BellBotAvatar(mood: mood)
-                                        .frame(width: max(135,geo.size.width * 0.43))
-                                        .accessibilityHidden(true)
-                                }
+        Group {
+            if showingHistory {
+                history
+            } else {
+                GeometryReader { geo in
+                    if textSize.isAccessibilitySize || geo.size.height < 420 {
+                        ScrollView {
+                            VStack(spacing: 0) {
+                                characterStage.frame(height: max(250, geo.size.height * 0.42))
+                                controls
                             }
-                            .frame(height: textSize.isAccessibilitySize ? nil : compact ? 112 : min(geo.size.height * 0.24, 240))
-                            .padding(.vertical, textSize.isAccessibilitySize ? 8 : 0)
-                            .background(ink)
                         }
-                        conversation
+                    } else {
+                        VStack(spacing: 0) {
+                            characterStage
+                            controls
+                        }
                     }
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .background(paper)
+        .background(ink)
         .foregroundStyle(ink)
         .tint(pine)
+        .sheet(isPresented: $showingEditor) {
+            NavigationStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        TextField("Message BellBot", text: $draft, axis: .vertical)
+                            .lineLimit(2...6).focused($composing).padding(14)
+                            .background(.background, in: RoundedRectangle(cornerRadius: 16))
+                        sendButton
+                    }
+                    .padding(24)
+                }
+                .background(paper)
+                .navigationTitle(voiceDraft ? "Review transcript" : "Type a message")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { showingEditor = false } } }
+                .onAppear { if !voiceDraft { composing = true } }
+            }
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
         .sheet(item: $map) { item in
             NavigationStack {
                 WayfinderMap(action: item.action)
@@ -111,86 +115,168 @@ struct WayfinderChatView: View {
         .onChange(of: model) { _, _ in cancel() }
     }
 
-    private var identity: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label("Hotel concierge", systemImage: "bell.and.waves.left.and.right")
-                .font(.subheadline.weight(.medium)).foregroundStyle(Color(red: 0.84, green: 0.81, blue: 0.66))
-            Text("BellBot").font(.system(.largeTitle, design: .serif)).foregroundStyle(.white)
-            HStack(spacing: 8) {
-                Circle().fill(Color(red: 0.66,green: 0.87,blue: 0.73)).frame(width: 7,height: 7)
-                Text(status).font(.subheadline).foregroundStyle(.white)
-            }.accessibilityElement(children: .combine)
+    private var characterStage: some View {
+        ZStack {
+            BellBotAvatar(mood: mood)
+                .accessibilityHidden(true)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(ink)
+        .overlay(alignment: .top) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("BellBot").font(.system(.title, design: .rounded).weight(.bold))
+                    Text("\(BaselWalkingGuide.hotelName) · Basel").font(.subheadline)
+                }
+                .accessibilityElement(children: .combine)
+                .padding(.horizontal, 12).padding(.vertical, 7)
+                .background(.black.opacity(0.60), in: RoundedRectangle(cornerRadius: 14))
+                Spacer()
+                Button { showingHistory = true } label: {
+                    Image(systemName: "text.bubble").frame(width: 44, height: 44)
+                        .background(.black.opacity(0.60), in: Circle())
+                }
+                .accessibilityLabel("Conversation history")
+                .disabled(voice.state == .recording || voice.state == .transcribing)
+                voiceOptions
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 22).padding(.top, 12)
         }
     }
 
-    private var conversation: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ScrollViewReader { reader in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 17) {
-                        Text(lines.isEmpty ? "Where would you like to go?" : "Your conversation")
-                            .font(.system(.largeTitle, design: .serif))
-                            .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityAddTraits(.isHeader)
-                        if lines.isEmpty {
-                            Text("Choose a request or tell me what you have in mind.")
-                                .foregroundStyle(muted)
-                            VStack(spacing: 0) {
-                                starter("map", "Explore the map", .map(""))
-                                starter("mappin.and.ellipse", "Find a place nearby", .nearby(""))
-                                starter("arrow.triangle.turn.up.right.diamond", "Get directions", .navigate(""))
-                                starter("car", "Arrange a ride", .ride(""))
-                            }
-                            .overlay(alignment: .top) { rule.frame(height: 1) }
-                        } else {
-                            ForEach(lines) { line in messageRow(line).id(line.id) }
-                        }
-                        if working { Label("Thinking…", systemImage: "ellipsis.bubble").foregroundStyle(muted) }
-                        Color.clear.frame(height: 1).id("bottom")
-                    }
-                    .padding(.horizontal, 24).padding(.vertical, 21)
-                    .frame(maxWidth: 840, alignment: .leading).frame(maxWidth: .infinity)
-                }
-                .scrollDismissesKeyboard(.interactively)
-                .onChange(of: lines.count) { _, _ in
-                    if reduceMotion { reader.scrollTo("bottom", anchor: .bottom) }
-                    else { withAnimation(.easeOut(duration: 0.2)) { reader.scrollTo("bottom", anchor: .bottom) } }
+    private var controls: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 7) {
+                Circle().fill(voice.state == .recording ? Color.orange : pine).frame(width: 8, height: 8)
+                Text(status).font(.subheadline.weight(.medium))
+            }
+            .accessibilityElement(children: .combine)
+
+            if !notice.isEmpty {
+                Text(notice).font(.callout).multilineTextAlignment(.center)
+            }
+            if let reply = lines.last, !reply.guest {
+                Text(reply.text).font(.body).lineLimit(2).multilineTextAlignment(.center)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 16) { replyControls(reply) }
+                    VStack { replyControls(reply) }
                 }
             }
-            composer
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 14) { voiceButton; typeButton; placesMenu }
+                VStack(spacing: 8) { voiceButton; typeButton; placesMenu }
+            }
+            if voice.state == .recording || voice.state == .recorded {
+                Button("Discard recording") { audio?.cancel(); voice.stop() }
+            }
+            if working { Button("Cancel response", action: cancel) }
+            Text(voice.useHotelSpeech ? "Hotel speech service" : "Voice stays on this iPad.")
+                .font(.caption).foregroundStyle(muted)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 20).padding(.vertical, 13)
         .background(paper)
     }
 
-    private func starter(_ symbol: String, _ title: String, _ action: WayfinderAction) -> some View {
-        Button {
-            switch action {
-            case .map: lines.append(.init(guest: true,text: title)); respond(.map(""))
-            case .nearby: prepare(title, "What would you like to find nearby?", prefix: "Find nearby ")
-            case .navigate: prepare(title, "Where would you like directions to?", prefix: "Directions to ")
-            case .ride: prepare(title, "Where would you like the ride to take you?", prefix: "Arrange a ride to ")
-            default: break
+    @ViewBuilder
+    private func replyControls(_ reply: ChatLine) -> some View {
+        if let action = reply.action {
+            Button { open(action) } label: {
+                Text(buttonTitle(action)).foregroundStyle(.white)
+            }.buttonStyle(.borderedProminent)
+        }
+        Button { play(reply.text) } label: {
+            Label(voice.state == .speaking ? "Stop playback" : "Read aloud", systemImage: "speaker.wave.2")
+                .frame(minHeight: 44)
+        }
+        .disabled(working || (voice.state != .idle && voice.state != .speaking) || audio != nil)
+    }
+
+    private var voiceButton: some View {
+        Button(action: toggleRecording) {
+            Label(voiceButtonTitle, systemImage: voice.state == .recording ? "stop.fill" : "mic.fill")
+                .font(.headline).padding(.horizontal, 12).frame(minHeight: 47)
+                .foregroundStyle(.white)
+        }
+        .buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
+        .disabled(working || voice.state == .speaking || voice.state == .transcribing || audio != nil)
+        .accessibilityHint(voice.state == .idle && !working ? "Starts a voice recording for you to review." : "")
+    }
+
+    private var voiceButtonTitle: String {
+        switch voice.state {
+        case .idle, .speaking: return "Talk to BellBot"
+        case .recording: return "Finish recording"
+        case .recorded: return "Transcribe recording"
+        case .transcribing: return "Transcribing"
+        }
+    }
+
+    private var typeButton: some View {
+        Button { showingEditor = true } label: {
+            Label(draft.isEmpty ? "Type" : "Edit draft", systemImage: "keyboard").frame(minHeight: 44)
+        }
+        .disabled(working || voice.state != .idle)
+    }
+
+    private var placesMenu: some View {
+        Menu {
+            Button("Explore the map", systemImage: "map") { open(.map("")) }
+            Button("Find nearby places", systemImage: "mappin.and.ellipse") { prepare("Find a place nearby", "What would you like to find nearby?", prefix: "Find nearby ") }
+            Button("Get directions", systemImage: "arrow.triangle.turn.up.right.diamond") { prepare("Get directions", "Where would you like directions to?", prefix: "Directions to ") }
+            Button("Arrange a ride", systemImage: "car") { prepare("Arrange a ride", "Where would you like the ride to take you?", prefix: "Arrange a ride to ") }
+            Button("View stay", systemImage: "bed.double") { onStay() }
+        } label: {
+            Label("Guest requests", systemImage: "bell").frame(minHeight: 44)
+        }
+        .disabled(working || voice.state != .idle)
+    }
+
+    private var voiceOptions: some View {
+        Menu {
+            Toggle("Read voice replies aloud", isOn: $readVoiceReplies)
+            if ProcessInfo.processInfo.environment["BELLBOT_FORCE_OFFLINE"] != "1" {
+                Toggle("Send audio and reply text to hotel speech service", isOn: $voice.useHotelSpeech)
             }
         } label: {
-            HStack(spacing: 14) {
-                Image(systemName: symbol).font(.title3).foregroundStyle(pine).frame(width: 29)
-                Text(title).font(.body.weight(.medium))
-                Spacer()
-                Image(systemName: "arrow.up.right").font(.caption.weight(.medium)).foregroundStyle(muted)
-            }
-            .padding(.vertical, 12).frame(minHeight: 48)
-            .contentShape(Rectangle())
-            .overlay(alignment: .bottom) { rule.frame(height: 1) }
+            Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44)
+                .background(.black.opacity(0.60), in: Circle())
         }
-        .buttonStyle(.plain)
+        .accessibilityLabel("Voice options")
+        .disabled(working || voice.state != .idle || audio != nil)
+    }
+
+    private var history: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button { showingHistory = false } label: {
+                Label("Back to BellBot", systemImage: "chevron.backward").frame(minHeight: 44)
+            }
+            Text("Conversation").font(.title.bold()).accessibilityAddTraits(.isHeader)
+            if lines.isEmpty {
+                Text("Your conversation will appear here.").foregroundStyle(muted)
+                Spacer()
+            } else {
+                ScrollViewReader { reader in
+                    ScrollView {
+                        VStack(spacing: 14) {
+                            ForEach(lines) { line in messageRow(line).id(line.id) }
+                        }
+                    }
+                    .onAppear { if let id = lines.last?.id { reader.scrollTo(id, anchor: .bottom) } }
+                }
+            }
+        }
+        .padding(20).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading).background(paper)
     }
 
     private func prepare(_ title: String, _ question: String, prefix: String) {
         lines.append(.init(guest: true,text: title))
         lines.append(.init(guest: false,text: question))
         draft = prefix
-        composing = true
+        voiceDraft = false
+        showingEditor = true
     }
 
     private func messageRow(_ line: ChatLine) -> some View {
@@ -219,58 +305,11 @@ struct WayfinderChatView: View {
         .frame(maxWidth: .infinity, alignment: line.guest ? .trailing : .leading)
     }
 
-    private var composer: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if !notice.isEmpty { Text(notice).font(.callout).foregroundStyle(ink) }
-            if voice.state == .recording || voice.state == .recorded {
-                HStack {
-                    Label(status, systemImage: "waveform")
-                    Spacer()
-                    Button("Discard") { audio?.cancel(); voice.stop() }
-                }.font(.callout)
-            }
-            TextField("Message BellBot", text: $draft, axis: .vertical)
-                .lineLimit(1...3).focused($composing).padding(.horizontal,14).padding(.vertical,12)
-                .background(.white, in: RoundedRectangle(cornerRadius: 12))
-                .overlay { RoundedRectangle(cornerRadius: 12).stroke(rule, lineWidth: 1) }
-            ViewThatFits(in: .horizontal) {
-                HStack { microphone; Spacer(); sendButton }
-                VStack(alignment: .leading) { microphone; sendButton }
-            }
-            HStack {
-                Text(voice.useHotelSpeech ? "Voice uses the hotel speech service." : "Voice stays on this iPad.")
-                    .font(.caption).foregroundStyle(muted)
-                Spacer()
-                Menu {
-                    Toggle("Read voice replies aloud", isOn: $readVoiceReplies)
-                    if ProcessInfo.processInfo.environment["BELLBOT_FORCE_OFFLINE"] != "1" {
-                        Toggle("Send audio and reply text to hotel speech service", isOn: $voice.useHotelSpeech)
-                    }
-                } label: {
-                    Image(systemName: "slider.horizontal.3").frame(minWidth: 44, minHeight: 44)
-                }
-                .accessibilityLabel("Voice options")
-                .disabled(working || voice.state != .idle || audio != nil)
-            }
-        }
-        .padding(.horizontal, 24).padding(.vertical, 12)
-        .frame(maxWidth: 840).frame(maxWidth: .infinity)
-        .overlay(alignment: .top) { rule.frame(height: 1) }
-    }
-
-    private var microphone: some View {
-        Button(action: toggleRecording) {
-            Label(voice.state == .recording ? "Finish recording" : voice.state == .recorded ? "Transcribe recording" : "Record voice",
-                  systemImage: voice.state == .recording ? "stop.circle" : "mic")
-                .font(.subheadline.weight(.medium)).frame(minHeight: 44)
-        }
-        .disabled(working || voice.state == .transcribing || voice.state == .speaking || audio != nil)
-    }
-
     private var sendButton: some View {
         Button(action: working ? cancel : send) {
             Label(working ? "Cancel" : model == nil ? "Send" : "Send to Keera", systemImage: working ? "xmark" : "arrow.up")
                 .font(.subheadline.weight(.semibold)).padding(.horizontal,14).frame(minHeight: 44)
+                .foregroundStyle(.white)
         }
         .buttonStyle(.borderedProminent).tint(pine)
         .disabled(!working && (draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || voice.state != .idle))
@@ -282,6 +321,7 @@ struct WayfinderChatView: View {
         draft = ""
         notice = ""
         composing = false
+        showingEditor = false
         working = true
         let history = lines.suffix(6).map { WayfinderTurn(guest: $0.guest, text: $0.text) }
         let shouldSpeak = voiceDraft && readVoiceReplies && !UIAccessibility.isVoiceOverRunning
@@ -350,7 +390,7 @@ struct WayfinderChatView: View {
                     try Task.checkCancellation()
                     draft += (draft.isEmpty || draft.last?.isWhitespace == true ? "" : " ") + transcription
                     voiceDraft = true
-                    notice = "Review your message before sending."
+                    showingEditor = true
                 } else {
                     try await voice.startRecording()
                 }

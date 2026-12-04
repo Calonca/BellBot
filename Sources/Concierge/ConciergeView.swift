@@ -53,17 +53,23 @@ struct ConciergeView: View {
                         Label(showingChat ? "Guest services" : "Chat with BellBot",
                               systemImage: showingChat ? "bed.double" : "bubble.left.and.bubble.right")
                     }
+                    .tint(showingChat ? .white : hotelGreen)
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
                         modelPicker
                     } label: { Label("Model", systemImage: "cpu") }
                     .disabled(checking)
+                    .tint(showingChat ? .white : hotelGreen)
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Button { cancelRequest(); onLock() } label: { Label("End session", systemImage: "lock") }
+                        .tint(showingChat ? .white : hotelGreen)
                 }
             }
+            .toolbarBackground(showingChat ? Color(red: 0.10, green: 0.19, blue: 0.16) : Color(uiColor: .systemBackground), for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .toolbarColorScheme(showingChat ? .dark : nil, for: .navigationBar)
             .sheet(item: $destination, onDismiss: { snapshot = store.snapshot }) { screen in
                 ReservationSheet(store: store, initial: snapshot, screen: screen) {
                     snapshot = store.snapshot

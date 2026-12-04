@@ -3,7 +3,7 @@ import SwiftUI
 
 /// A SceneKit rendition of the original tablet, sensor bar, tapered base and lidar rig.
 struct BellBotAvatar: UIViewRepresentable {
-    enum Mood: Equatable { case ready, listening, thinking, speaking }
+    enum Mood: String { case ready, listening, thinking, speaking }
     var mood: Mood
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -134,17 +134,60 @@ struct BellBotAvatar: UIViewRepresentable {
         key.light?.shadowColor = UIColor.black.withAlphaComponent(0.28)
         _ = lamp(.ambient, 450, .init(0,2,2), .white)
         _ = lamp(.omni, 160, .init(0.9,1.5,0.6), .init(red: 0.75, green: 0.95, blue: 1, alpha: 1))
+        if let model = teamModel() {
+            let bounds = model.boundingBox
+            let width = bounds.max.x - bounds.min.x
+            let height = bounds.max.y - bounds.min.y
+            let depth = bounds.max.z - bounds.min.z
+            let extent = max(width, height, depth)
+            if extent.isFinite && extent > 0 {
+                let scale = 1.12 / extent
+                model.scale = .init(scale, scale, scale)
+                model.position = .init(-scale * (bounds.max.x + bounds.min.x) / 2,
+                                       0.56 - scale * (bounds.max.y + bounds.min.y) / 2,
+                                       -scale * (bounds.max.z + bounds.min.z) / 2)
+                robot.removeFromParentNode()
+                room.addChildNode(model)
+                context.coordinator.teamModel = model
+            }
+        }
         return view
     }
 
-    final class Coordinator { var lastMood: Mood?; var reduced = false }
+    private func teamModel() -> SCNNode? {
+        for ext in ["scn", "usdz"] {
+            guard let url = Bundle.main.url(forResource: "BellBotCharacter", withExtension: ext),
+                  let scene = try? SCNScene(url: url, options: [.animationImportPolicy: SCNSceneSource.AnimationImportPolicy.doNotPlay])
+            else { continue }
+            return scene.rootNode.clone()
+        }
+        return nil
+    }
+
+    final class Coordinator {
+        var lastMood: Mood?
+        var reduced = false
+        var teamModel: SCNNode?
+    }
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func updateUIView(_ view: SCNView, context: Context) {
-        guard context.coordinator.lastMood != mood || context.coordinator.reduced != reduceMotion,
-              let head = view.scene?.rootNode.childNode(withName: "head", recursively: true) else { return }
+        guard context.coordinator.lastMood != mood || context.coordinator.reduced != reduceMotion else { return }
         context.coordinator.lastMood = mood
         context.coordinator.reduced = reduceMotion
+        if let model = context.coordinator.teamModel {
+            func updateClips(on node: SCNNode) {
+                for key in node.animationKeys {
+                    guard let player = node.animationPlayer(forKey: key) else { continue }
+                    if !reduceMotion && key == mood.rawValue { player.play() }
+                    else { player.stop() }
+                }
+            }
+            updateClips(on: model)
+            model.enumerateChildNodes { node, _ in updateClips(on: node) }
+            return
+        }
+        guard let head = view.scene?.rootNode.childNode(withName: "head", recursively: true) else { return }
         head.removeAllActions()
         let mouth = head.childNode(withName: "mouth", recursively: false)
         mouth?.removeAllActions()
