@@ -1,0 +1,5 @@
+# the durable store: one SQLite file plus WAL sidecars
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+node_modules/

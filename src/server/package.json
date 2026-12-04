@@ -1,0 +1,23 @@
+{
+  "name": "bellbot-server",
+  "private": true,
+  "type": "module",
+  "description": "BellBot's TypeScript server: the bridge contract, the durable visit state, and the concierge agent orchestration, on pi-durable",
+  "engines": {
+    "node": ">=22.19"
+  },
+  "scripts": {
+    "start": "node src/index.ts",
+    "typecheck": "tsc --noEmit -p .",
+    "test": "node --test test/"
+  },
+  "dependencies": {
+    "@earendil-works/chord": "1.8.0",
+    "@earendil-works/pi-ai": "1.8.0",
+    "@earendil-works/pi-durable": "1.8.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.0",
+    "@types/node": "^22.0.0"
+  }
+}
