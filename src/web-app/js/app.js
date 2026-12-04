@@ -827,7 +827,7 @@
     // Check in sits top right; anyone (no booking needed) can ask BellBot from the big mic at the bottom.
     return `${line}<div class="home-top">${dot}<span class="grow"></span>
       <button class="capsule home-checkin ${S.recognize.invite ? 'invite' : ''}" data-act="goCheckIn" id="homeCheckIn">${icon('key-round')}Check in</button></div>
-      ${ask ? `<div class="home-bar"><button class="home-ask" data-act="askBellBot" id="homeAsk"><span class="disc">${icon('mic')}</span><span class="headline">Ask BellBot</span></button></div>` : ''}`;
+      ${ask ? `<div class="home-bar"><div class="voice" style="pointer-events:auto"><button class="voice-btn" data-act="askBellBot" id="homeAsk">${icon('mic')}Talk to BellBot</button><div class="voice-state"><i></i>On-device voice</div></div></div>` : ''}`;
   }
   // Visitor chat: hotel info and wayfinding without a stay. Shown only when the backend says it has it (app.info).
   const visitorChat = () => !!S.info.visitorChat;
