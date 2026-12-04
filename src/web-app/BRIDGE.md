@@ -170,3 +170,11 @@ AttemptRecord = {
   in a camera overlay placed at the `face.preview` rect; controls for "the guest" and "another person".
 - The check-in assessment (`CheckInAssessment.systemPrompt`, `prompt`, `grammar`) runs on Keera through the dev server.
 - Local models (`local:*`) are not available in a browser: `available: false`.
+- **Durable variant (optional, `src/web-durable/`).** The dev backend may delegate the attempts
+  record and the stay ledger to a Node service that speaks this method table over HTTP
+  (`POST /durable/call {method, args}`). Same names, same payloads, with two additions: every
+  delegated mutation also carries `requestId` (`face.begin`, `arrival.confirm`, `gate.startNewArrival`,
+  `stay.confirm`, `session.end`), and because the sensor is in the browser `face.begin` accepts
+  `{ reference, requestId, result? }` — without `result` it is `A.begin`, with it `A.record`. A service
+  also needs the stay it is acting for, so `reference` is passed explicitly even where this table shows
+  no args. Extra args are ignored natively. See `src/web-durable/README.md` for what is and is not durable.

@@ -39,6 +39,57 @@
     return data;
   }
 
+  /* ------------------------------------------------------------ durable state (src/web-durable, optional)
+     When the Node service behind `node src/web-durable/server.mjs` answers /durable/status it owns the
+     attempt records and the stay ledger (durable in one SQLite file, exactly-once per requestId).
+     When it does not, this file keeps the same records exactly as before, in localStorage.
+     `durableBackend()` is what the dev panel and app.info report, so a stale localStorage can never
+     quietly stand in for a broken service. */
+  const DURABLE_URL = String(new URLSearchParams(location.search).get('durable') || store.get('durableUrl', '') || 'http://127.0.0.1:8792').replace(/\/+$/, '');
+  const durable = { state: 'probing', url: DURABLE_URL, store: null, piDurable: null, owns: [], error: null };
+  const durableUp = () => durable.state === 'up';
+  const durableBackend = () => ({
+    live: durableUp() ? 'node' : 'local', state: durable.state, url: durable.url,
+    store: durable.store, piDurable: durable.piDurable, owns: durable.owns, error: durable.error,
+  });
+  let refreshPanel = () => {};
+  let requestSeq = 0;
+  const newRequestId = () => `web-${Date.now().toString(36)}-${(++requestSeq).toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  // One requestId per user action, reused if that action is retried (a scan, a confirmation).
+  const actions = new Map();
+  function requestIdFor(key) {
+    const now = Date.now();
+    for (const [k, v] of actions) if (now - v.at > 60000) actions.delete(k);
+    if (!actions.has(key)) actions.set(key, { id: newRequestId(), at: now });
+    return actions.get(key).id;
+  }
+  const durableReady = fetch(durable.url + '/durable/status', { cache: 'no-store' })
+    .then((r) => (r.ok ? r.json() : Promise.reject(new Error('status ' + r.status))))
+    .then((s) => {
+      if (!s || s.available !== true) throw new Error('not available');
+      Object.assign(durable, { state: 'up', store: s.store, piDurable: s.piDurable, owns: s.owns || [], error: null });
+    })
+    .catch((e) => {
+      Object.assign(durable, { state: 'down', error: e.message || 'unreachable' });
+      console.info('[dev] no durable service at ' + durable.url + ' (' + durable.error + '): attempt records and the stay ledger stay in localStorage. Start it with: node src/web-durable/server.mjs');
+    })
+    .finally(() => refreshPanel());
+  async function durableCall(method, args) {
+    await durableReady;
+    if (!durableUp()) fail('The durable service is not running.');
+    let r;
+    try {
+      r = await fetch(durable.url + '/durable/call', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ method, args: args || {} }) });
+    } catch (e) {
+      durable.state = 'down'; durable.error = e.message || 'unreachable'; refreshPanel();
+      fail('The durable service stopped answering. Start node src/web-durable/server.mjs, or reload to fall back to localStorage.');
+    }
+    const body = await r.json().catch(() => null);
+    if (!body) fail('The durable service returned an invalid response.');
+    if (body.ok !== true) fail(body.error || 'The durable service could not save this step.');
+    return body.result;
+  }
+
   /* ------------------------------------------------------------ fixtures (HotelCore) */
   const DIRECTORY = [ // src/robot-sim/GuestDirectory.json, as AppGuestDirectory loads it
     { reference: 'ML-2048', guestName: 'Alex Morgan', documentEnding: '2048', room: 'River View King', nights: 3, nightlyRateCHF: 260 },
@@ -78,18 +129,34 @@
   function record(ref) { const r = records()[ref]; return r && r.expiresAt > Date.now() ? r : null; }
   function saveRecord(ref, value) { const all = records(); if (value) all[ref] = value; else delete all[ref]; store.set('records', all); }
   const attemptsAll = () => store.get('attempts', {});
-  const attempts = (ref) => A.read(attemptsAll(), ref); // { qualityFailures, result, active, completed }
   const saveAttempts = (ref, a) => store.set('attempts', A.write(attemptsAll(), ref, a || null));
   const blocked = (a) => A.blocked(a);
   const guestText = (a) => A.guestText(a);
+  /** A stay's record: the durable service's when it is up, localStorage otherwise. Same shape either way. */
+  async function attempts(ref) {
+    if (!durableUp()) return A.read(attemptsAll(), ref);
+    return (await durableCall('arrival.lookup', { reference: ref })).record;
+  }
+  /** A.begin: claim the scan under its requestId. */
+  async function beginAttempt(ref, requestId) {
+    if (!durableUp()) return saveAttempts(ref, A.begin(A.read(attemptsAll(), ref), requestId));
+    await durableCall('face.begin', { reference: ref, requestId });
+  }
   // Exactly-once: a duplicated reply, or a refused attempt, leaves the stored record as it is.
-  function recordOutcome(ref, outcome, requestId) {
+  async function recordOutcome(ref, outcome, requestId) {
+    if (durableUp()) {
+      try {
+        return (await durableCall('face.begin', { reference: ref, requestId, result: outcome })).record;
+      } catch (e) {
+        return attempts(ref); // refused (blocked or stale): the stored record is the answer, as in A.record
+      }
+    }
     try {
-      const next = A.record(attempts(ref), outcome, requestId).record;
+      const next = A.record(A.read(attemptsAll(), ref), outcome, requestId).record;
       saveAttempts(ref, next);
       return next;
     } catch (e) {
-      return attempts(ref);
+      return A.read(attemptsAll(), ref);
     }
   }
 
@@ -107,6 +174,7 @@
   }
   let signedForGate = null; // the verified signed ID handed over by arrival.confirm
   let scanToken = 0;
+  let scanSeq = 0; // identifies one scan for its requestId (stable across a retry of that scan)
   function startArrival() {
     Object.assign(gate, { checkedInGuest: null, enrolled: false, deskRequired: false, recordUnavailable: false, message: 'Find your booking to begin.' });
     signedForGate = null;
@@ -123,17 +191,17 @@
     camera.scanning(false);
     pushGate();
   }
-  function returning(r) { // DepthScanner.returning
+  async function returning(r) { // DepthScanner.returning
     if (gate.busy || gate.resetting || gate.checkedInGuest) return false;
-    const a = attempts(r.reference);
+    const a = await attempts(r.reference);
     if (blocked(a)) { Object.assign(gate, { checkedInGuest: binding(r), deskRequired: true, message: guestText(a) }); pushGate(); return true; }
     if (!record(r.reference)) return false;
     Object.assign(gate, { checkedInGuest: binding(r), enrolled: true, message: 'Verify your enrolled face to open your stay.' });
     pushGate();
     return true;
   }
-  function failAttempt(outcome, requestId) {
-    const a = recordOutcome(gate.checkedInGuest.bookingReference, outcome, requestId);
+  async function failAttempt(outcome, requestId) {
+    const a = await recordOutcome(gate.checkedInGuest.bookingReference, outcome, requestId);
     gate.deskRequired = blocked(a);
     stop(guestText(a));
   }
@@ -142,13 +210,14 @@
     const guest = gate.checkedInGuest;
     if (gate.busy || gate.resetting || gate.recordUnavailable || gate.deskRequired || !guest) return;
     const ref = guest.bookingReference;
-    const a = attempts(ref);
+    const a = await attempts(ref);
     if (blocked(a)) { gate.deskRequired = true; gate.message = guestText(a); pushGate(); return; }
     const enrolledRecord = record(ref);
     if (!enrolledRecord && !(signedForGate && signedForGate.reference === ref && signedForGate.expiresAt > Date.now())) { startArrival(); return; }
-    const requestId = crypto.randomUUID(); // this scan's attempt: every mutation carries it (exactly-once)
-    try { saveAttempts(ref, A.begin(a, requestId)); }
-    catch (e) { gate.deskRequired = blocked(a); gate.message = guestText(a); pushGate(); return; }
+    // this scan's attempt: every mutation carries it (exactly-once)
+    const requestId = durableUp() ? requestIdFor('face.begin:' + ref + ':' + (++scanSeq)) : crypto.randomUUID();
+    try { await beginAttempt(ref, requestId); }
+    catch (e) { gate.deskRequired = blocked(a); gate.message = guestText(a) || e.message; pushGate(); return; }
     const token = ++scanToken;
     const live = () => token === scanToken && gate.busy;
     gate.busy = true;
@@ -181,7 +250,7 @@
     if (enrolledRecord) { // returning guest: depth template check
       if (result === 'fail') return failAttempt('noMatch', requestId);
       if (result === 'unsure') return failAttempt(A.quality('Hold still after the head turn so the depth samples agree.'), requestId);
-      recordOutcome(ref, 'matched', requestId);
+      await recordOutcome(ref, 'matched', requestId);
       stop('Guest verified.');
       return openSession(ref);
     }
@@ -190,13 +259,13 @@
     await sleep(700); if (!live()) return;
     if (result === 'fail') return failAttempt('noMatch', requestId);
     if (result === 'unsure') return failAttempt(A.quality('The photos were too close to call. Face the camera in even light.'), requestId);
-    recordOutcome(ref, 'matched', requestId);
+    await recordOutcome(ref, 'matched', requestId);
     saveRecord(ref, { expiresAt: signedForGate.expiresAt });
     stop('Signed portrait matched. Guest checked in.');
     signedForGate = null;
     gate.enrolled = true;
     pushGate();
-    openSession(ref);
+    return openSession(ref);
   }
 
   /* ------------------------------------------------------------ arrival (PassportCheckInView) */
@@ -307,10 +376,10 @@
     if (error) {
       const stay = a.reservation;
       if (stay && error === 'unreadable') { // HybridArrival.scanID: an unusable capture is one attempt on the stay
-        const requestId = crypto.randomUUID();
-        try { saveAttempts(stay.reference, A.begin(attempts(stay.reference), requestId)); } catch (e) { /* already blocked */ }
-        const at = recordOutcome(stay.reference, A.quality(SCAN_ERRORS[error]), requestId);
-        if (blocked(at) && returning(stay)) return { status: 'returning' };
+        const requestId = durableUp() ? requestIdFor('arrival.scanID:' + stay.reference + ':' + (++scanSeq)) : crypto.randomUUID();
+        try { await beginAttempt(stay.reference, requestId); } catch (e) { /* already blocked */ }
+        const at = await recordOutcome(stay.reference, A.quality(SCAN_ERRORS[error]), requestId);
+        if (blocked(at) && await returning(stay)) return { status: 'returning' };
         fail(guestText(at) || SCAN_ERRORS[error]);
       }
       fail(SCAN_ERRORS[error]);
@@ -319,7 +388,7 @@
     const stay = a.reservation || uniqueMatch(passport);
     if (!stay) fail('We couldn’t identify a single booking from this ID. Enter your booking reference or ask the front desk.');
     if (!a.reservation) {
-      if (returning(stay)) return { status: 'returning' };
+      if (await returning(stay)) return { status: 'returning' };
       a.reservation = stay;
     }
     a.scanned = passport;
@@ -371,6 +440,39 @@
     return { revision: 1, stay: { guestName: r.guestName, hotelName: HOTEL, roomName: r.room, confirmationCode: r.reference, checkIn: day, checkOut: addDays(day, r.nights), nightlyRateCHF: r.nightlyRateCHF }, car: null };
   }
   const iso = (ms) => new Date(ms).toISOString();
+  function seedOfLedger() {
+    const { stay } = ledger;
+    return { guestName: stay.guestName, hotelName: stay.hotelName, roomName: stay.roomName, confirmationCode: stay.confirmationCode, checkIn: iso(stay.checkIn), checkOut: iso(stay.checkOut), nightlyRateCHF: stay.nightlyRateCHF };
+  }
+  /* In durable mode the service owns the ledger; this mirror keeps the local shape so
+     snapshot(), the session.opened payload and every guard above need no second code path. */
+  function adopt(s) {
+    if (!ledger || !s || !s.stay) return;
+    const st = s.stay;
+    ledger.stay = { ...st, checkIn: Date.parse(st.checkIn), checkOut: Date.parse(st.checkOut) };
+    ledger.car = s.car ? { pickup: Date.parse(s.car.pickup), destination: s.car.destination, fareCHF: s.car.fareCHF } : null;
+    ledger.revision++;
+  }
+  const stayIsDurable = () => durableUp() && !!ledger && !localOnly;
+  async function seedDurableStay(ref) {
+    if (!stayIsDurable()) return;
+    adopt(await durableCall('stay.snapshot', { reference: ref, stay: seedOfLedger(), requestId: requestIdFor('stay.snapshot:' + ref) }));
+  }
+  async function staySnapshot() {
+    if (!stayIsDurable()) return snapshot();
+    adopt(await durableCall('stay.snapshot', { reference: ledger.stay.confirmationCode, requestId: requestIdFor('stay.snapshot:' + ledger.stay.confirmationCode) }));
+    return snapshot();
+  }
+  async function proposeStay(args) {
+    if (!stayIsDurable()) return propose(args);
+    const key = 'stay.propose:' + ledger.stay.confirmationCode + ':' + ledger.revision + ':' + JSON.stringify(args);
+    return durableCall('stay.propose', { reference: ledger.stay.confirmationCode, ...args, requestId: requestIdFor(key) });
+  }
+  async function confirmStay(args) {
+    if (!stayIsDurable()) return confirm(args);
+    adopt(await durableCall('stay.confirm', { reference: ledger.stay.confirmationCode, id: args.id, requestId: requestIdFor('stay.confirm:' + ledger.stay.confirmationCode + ':' + args.id) }));
+    return snapshot();
+  }
   function snapshot() {
     if (!ledger) fail(ERR.unavailable);
     const { stay, car } = ledger;
@@ -432,12 +534,17 @@
     return snapshot();
   }
   let sessionModel = null;
-  function openSession(ref) {
+  let visitEpoch = 0;
+  async function openSession(ref) {
     if (ledger) return;
     const r = lookup(ref);
     if (!ledgers.has(ref)) ledgers.set(ref, freshLedger(r));
     ledger = ledgers.get(ref);
     proposals.clear();
+    visitEpoch++;
+    // A returning guest resumes the durable ledger; on a fresh stay the seeded facts are what
+    // the payload below already computed.
+    if (stayIsDurable()) await seedDurableStay(ref).catch((e) => console.warn('[dev] durable stay seed failed:', e.message));
     emit('session.opened', { snapshot: snapshot(), guest: binding(r), localOnly: false, sampleChat: false });
   }
   function openDisposableStay(r, sampleChat) {
@@ -692,7 +799,14 @@
     document.body.appendChild(box);
     const body = box.querySelector('#devControlsBody');
     const toggle = () => { body.hidden = !body.hidden; status(); };
-    const status = () => { box.querySelector('#dcStatus').textContent = `Server: Apertus ${server.llm ? 'on' : 'off (no key)'} · Kokoro ${server.tts ? 'on' : 'off'} · whisper ${server.stt ? 'on' : 'off'}`; };
+    const status = () => {
+      const d = durableBackend();
+      const where = d.state === 'up' ? `node · pi-durable ${d.piDurable} · ${d.store}` : d.state === 'probing' ? 'probing…' : `local — ${d.url} unreachable`;
+      box.querySelector('#dcStatus').textContent = `Server: Apertus ${server.llm ? 'on' : 'off (no key)'} · Kokoro ${server.tts ? 'on' : 'off'} · whisper ${server.stt ? 'on' : 'off'}\ndurable: ${where}`;
+      box.querySelector('#dcStatus').style.whiteSpace = 'pre-wrap';
+    };
+    refreshPanel = status;
+    status();
     box.querySelector('#devControlsToggle').addEventListener('click', toggle);
     addEventListener('keydown', (e) => { if (e.key === '`' && !/INPUT|TEXTAREA/.test((e.target.tagName || ''))) toggle(); });
     body.addEventListener('change', (e) => {
@@ -702,7 +816,16 @@
       saveCtl();
     });
     box.querySelector('#dcBackground').addEventListener('click', () => { emit('app.phase', { phase: 'background' }); voiceStop(); });
-    box.querySelector('#dcForget').addEventListener('click', () => { store.set('records', {}); store.set('attempts', {}); ledgers.clear(); if (!gate.busy) startArrival(); });
+    box.querySelector('#dcForget').addEventListener('click', async () => {
+      store.set('records', {}); store.set('attempts', {}); ledgers.clear();
+      // The durable service keeps its records: forget them for the stay in hand too, explicitly.
+      const held = (arrival && arrival.reservation && arrival.reservation.reference) || (gate.checkedInGuest && gate.checkedInGuest.bookingReference) || null;
+      if (durableUp() && held) {
+        await durableCall('gate.startNewArrival', { reference: held, requestId: requestIdFor('gate.erase:' + held + ':' + (++scanSeq)) }).catch(() => {});
+      }
+      if (!gate.busy) startArrival();
+      status();
+    });
   }
   if (document.body) panel(); else addEventListener('DOMContentLoaded', panel);
 
@@ -725,9 +848,35 @@
 
   /* ------------------------------------------------------------ methods */
   const methods = {
-    'app.info': async () => { await ready; return { backend: 'dev', localOnly: false, forcedOffline: !!ctl.offline, version: 'dev', openTablet: new URLSearchParams(location.search).has('tablet') }; },
-    'gate.load': () => { gate.loaded = true; if (!gate.busy) startArrival(); return { ...gate }; },
-    'gate.startNewArrival': () => { if (gate.loaded && !gate.busy && !gate.resetting) startArrival(); },
+    'app.info': async () => {
+      await Promise.all([ready, durableReady]);
+      return { backend: 'dev', localOnly: false, forcedOffline: !!ctl.offline, version: 'dev', openTablet: new URLSearchParams(location.search).has('tablet'), durable: durableBackend() };
+    },
+    'gate.load': async () => {
+      // DepthScanner.load(): arm the gate. The durable service is asked which records it holds; it is
+      // never asked to clear one here (only gate.startNewArrival is an explicit new visit).
+      gate.loaded = true;
+      let held = null;
+      if (durableUp()) held = await durableCall('gate.load', {}).catch(() => null);
+      if (!gate.busy) startArrival();
+      const blockedStay = held && Array.isArray(held.stays) ? held.stays.find((s) => s.blocked) : null;
+      if (blockedStay) {
+        const known = lookup(blockedStay.reference);
+        if (known && !gate.checkedInGuest) Object.assign(gate, { checkedInGuest: binding(known), deskRequired: true, message: A.guestText(blockedStay.record) });
+      }
+      pushGate();
+      return { ...gate };
+    },
+    'gate.startNewArrival': async () => {
+      // The explicit new visit: the only operation that clears a stay's record (A.clear).
+      if (!(gate.loaded && !gate.busy && !gate.resetting)) return;
+      const ref = (arrival && arrival.reservation && arrival.reservation.reference) || (gate.checkedInGuest && gate.checkedInGuest.bookingReference) || null;
+      if (ref) {
+        if (durableUp()) await durableCall('gate.startNewArrival', { reference: ref, requestId: requestIdFor('gate.startNewArrival:' + ref + ':' + (++scanSeq)) }).catch((e) => console.warn('[dev] durable new arrival failed:', e.message));
+        else saveAttempts(ref, A.clear());
+      }
+      startArrival();
+    },
     'gate.retry': () => { gate.loaded = true; startArrival(); },
     'gate.erase': async () => {
       if (gate.busy || gate.resetting) return;
@@ -737,15 +886,16 @@
       if (!ok || !gate.checkedInGuest) return;
       saveRecord(gate.checkedInGuest.bookingReference, null);
       saveAttempts(gate.checkedInGuest.bookingReference, null);
+      if (durableUp()) await durableCall('gate.startNewArrival', { reference: gate.checkedInGuest.bookingReference, requestId: requestIdFor('gate.erase:' + gate.checkedInGuest.bookingReference + ':' + (++scanSeq)) }).catch(() => {});
       startArrival();
     },
-    'face.begin': () => { faceBegin(); },
+    'face.begin': () => faceBegin(),
     'face.cancel': () => { if (gate.busy) stop('Scan cancelled. Access stays locked.'); },
     'face.preview': ({ rect }) => { camera.place(rect && Number.isFinite(rect.x) ? rect : null); },
-    'arrival.lookup': ({ reference }) => {
+    'arrival.lookup': async ({ reference }) => {
       const found = lookup(reference);
       if (!found) fail('We couldn’t find that reference. Check your confirmation and try again.');
-      if (returning(found)) return { returning: true };
+      if (await returning(found)) return { returning: true };
       arrival.reservation = found;
       pushArrival();
       return { returning: false };
@@ -762,10 +912,12 @@
     'arrival.presentStagedID': () => { importID('alex'); return { status: 'accepted' }; },
     'arrival.rescan': () => resetArrival(false),
     'arrival.startOver': () => resetArrival(true),
-    'arrival.confirm': () => {
+    'arrival.confirm': async () => {
       const stay = confirmable(), a = arrival;
       if (!stay || !a.signedID || a.signedID.reference !== stay.reference || !samePassport(a.signedID.passport, a.passport)) return;
       if (gate.busy || gate.resetting || gate.recordUnavailable || gate.checkedInGuest) return;
+      // The confirmed arrival is a durable fact (it goes in the stay log); the record stays put.
+      if (durableUp()) await durableCall('arrival.confirm', { reference: stay.reference, requestId: requestIdFor('arrival.confirm:' + stay.reference) }).catch((e) => console.warn('[dev] durable arrival.confirm failed:', e.message));
       signedForGate = a.signedID;
       gate.checkedInGuest = binding(stay);
       gate.message = 'Match your live face to the signed portrait to enroll for this stay.';
@@ -773,17 +925,18 @@
       pushGate();
     },
     'session.openSample': () => openDisposableStay(lookup('ML-2048'), true),
-    'session.end': () => {
+    'session.end': async () => {
       if (pendingChooser) pendingChooser(null);
       if (gate.busy || gate.resetting) stop('Scan ended.');
+      if (stayIsDurable()) await durableCall('session.end', { reference: ledger.stay.confirmationCode, requestId: requestIdFor('session.end:' + ledger.stay.confirmationCode + ':' + visitEpoch) }).catch((e) => console.warn('[dev] durable session.end failed:', e.message));
       cancelConcierge(); voiceStop(); ledger = null; localOnly = false; proposals.clear(); sessionModel = null;
       voice.useHotelSpeech = false;
       emit('dev.sheet', null);
       gate.enrolled = false; startArrival();
     },
-    'stay.snapshot': () => snapshot(),
-    'stay.propose': (args) => propose(args),
-    'stay.confirm': (args) => confirm(args),
+    'stay.snapshot': () => staySnapshot(),
+    'stay.propose': (args) => proposeStay(args),
+    'stay.confirm': (args) => confirmStay(args),
     'models.list': async () => { await ready; return modelsState(); },
     'models.select': ({ id }) => { if (!localOnly || String(id).startsWith('local:')) sessionModel = String(id); },
     'models.refresh': async () => {
