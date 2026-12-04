@@ -1167,7 +1167,7 @@ const SPOTS = {
   breakfast: [-4, -4.15], east: [3.6, -.6], c211: [9, 2.95], c212: [10.5, 2.05], c213: [11.5, 2.95], c215: [14, 2.95],
 };
 // spots the crowd keeps clear: BellBot's dock, the reception spot and the desk front by the encoder and the scanner
-const KEEP_OUT = [[-.6, -3.1], [1.7, -2.7], [1.55, -2.85], [2.9, -2.85]];
+const KEEP_OUT = [[-.6, -3.1], [1.7, -2.7], [1.55, -2.85], [2.35, -2.75], [2.9, -2.85]]; // dock, reception, key tray, keyDesk, scanner
 const KEEP_OUT_DISCS = KEEP_OUT.map(([x, z]) => ({ ax: x, az: z, bx: x, bz: z, hard: .55, soft: .6 }));
 const ROLES = [   // in the order bellbot.crowd(n) adds them
   { coat: 0x5a6470, pants: 0x2a2d33, hair: 0x6a5a48, skin: 0xc89878, h: 1.04, vmax: .95, spots: ['entrance', 'lifts1', 'lifts2', 'c213', 'c211'], suitcase: true },
