@@ -302,8 +302,9 @@
     let label;
     if (N.backend === 'dev') label = recognizeRunning && S.camera ? CAMERA_TEXT[S.camera] : '';
     else label = kioskState === 'unavailable' ? 'Arrival camera unavailable' : kioskState === 'watching' ? 'Arrival camera active' : '';
+    // No status strip across the top of the guest screen (user decision): the camera state stays in the debug camera panel.
     el.textContent = label;
-    el.hidden = N.backend === 'dev' ? !label : (!kioskWanted || !label);
+    el.hidden = true;
     if (N.backend === 'dev' && S.screen === 'home' && tablet && tablet.content.querySelector('.home-ui')) {
       const dot = document.getElementById('cameraOn'), html = homeUI();
       if (dot && !html.includes(dot.outerHTML)) tablet.content.querySelector('.home-ui').innerHTML = html;
