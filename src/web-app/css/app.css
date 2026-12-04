@@ -475,6 +475,9 @@ body:has(.dev-bar .dev-pill) .camera-debug { bottom: max(52px, calc(env(safe-are
 .camera-debug:is([data-state="unavailable"], [data-state="paused"]) .camera-debug-viewport { display: none; }
 .camera-debug-viewport :is(video, svg) { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); pointer-events: none; }
 #cameraDebugBoxes rect { fill: none; stroke: #79f5bc; stroke-width: 2; }
+#cameraDebugBoxes rect.unknown { stroke: #ffb35c; }
+#cameraDebugBoxes text { fill: #79f5bc; font-family: system-ui, sans-serif; font-weight: 700; paint-order: stroke; stroke: rgba(0,0,0,.8); stroke-width: 6px; }
+#cameraDebugBoxes text.unknown { fill: #ffb35c; }
 #cameraDebugStatus { margin: 0; padding: 8px 12px; color: #c6d9d2; font: 500 12px/1.4 var(--sans); }
 .dev-pill { font: 600 11px/1 var(--sans); color: #0b1220; background: #ffd166; padding: 5px 8px; border-radius: 999px; opacity: .9; pointer-events: none; }
 .demo-tag { display: inline-block; font: 600 11px/1 var(--sans); color: #0b1220; background: #ffd166; padding: 3px 6px; border-radius: 999px; vertical-align: 1px; }

@@ -1151,11 +1151,23 @@
       if (faces.length) {
         overlay.setAttribute('viewBox', `0 0 ${recognizer.video.videoWidth} ${recognizer.video.videoHeight}`);
         overlay.setAttribute('preserveAspectRatio', 'xMidYMid slice');
-        for (const { box: [x, y, width, height] } of faces) {
+        for (const { box: [x, y, width, height], label, known } of faces) {
           const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
           for (const [name, value] of Object.entries({ x, y, width, height })) rect.setAttribute(name, value);
           rect.setAttribute('vector-effect', 'non-scaling-stroke');
+          if (label && !known) rect.classList.add('unknown');
           overlay.appendChild(rect);
+          if (label) {
+            const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+            // The debug view is mirrored (scaleX(-1)): flip the text back so it reads normally, at the box's left edge.
+            text.setAttribute('x', -(x + width));
+            text.setAttribute('transform', 'scale(-1,1)');
+            text.setAttribute('y', Math.max(48, y - 10));
+            text.setAttribute('font-size', Math.max(28, recognizer.video.videoWidth / 14));
+            if (!known) text.classList.add('unknown');
+            text.textContent = label;
+            overlay.appendChild(text);
+          }
         }
       }
     }
@@ -1248,8 +1260,7 @@
       throw error;
     }
     if (generation !== cameraVersion) return { status: 'paused' };
-    debugCamera('live', faces);
-    if (!faces.length) return { status: 'noFace', recognized: [], unknown: 0 };
+    if (!faces.length) { debugCamera('live', faces); return { status: 'noFace', recognized: [], unknown: 0 }; }
     const enrolled = Object.entries(records()).filter(([, r]) => r && r.embedding && r.expiresAt > Date.now());
     const seen = new Map();
     let unknown = 0;
@@ -1261,8 +1272,13 @@
         if (score > bestScore) { best = ref; bestScore = score; }
       }
       if (best && bestScore >= MATCH) { if (!seen.has(best)) seen.set(best, recognized(best)); } else unknown++;
+      // Debug camera label: who this face matched (or the closest enrolled guest when below the threshold).
+      const who = best && (lookup(best)?.guestName || best);
+      face.label = best && bestScore >= MATCH ? `${who} · ${bestScore.toFixed(2)}` : `Unknown${who ? ` (closest ${who} · ${bestScore.toFixed(2)})` : ''}`;
+      face.known = !!best && bestScore >= MATCH;
     }
     if (generation !== cameraVersion) return { status: 'paused' };
+    debugCamera('live', faces);
     const list = [...seen.values()].map((r) => ({ reference: r.reference, guestName: r.guestName, checkedIn: r.checkedIn }));
     const first = list[0];
     return first ? { status: 'recognized', ...first, recognized: list, unknown } : { status: 'unknown', recognized: [], unknown };
