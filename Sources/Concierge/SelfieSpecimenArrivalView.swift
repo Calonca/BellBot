@@ -12,25 +12,22 @@ struct SelfieSpecimenArrivalView: View {
     let onCancel: () -> Void
 
     @StateObject private var session = PassportAssessmentSession()
-    @State private var photo: Data?
-    @State private var card: UIImage?
+    @State private var specimen: (photo: Data, card: UIImage)?
     @State private var error: String?
-    @State private var captureID = UUID()
-    @Environment(\.scenePhase) private var phase
 
     var body: some View {
-        Group {
+        VStack(spacing: 0) {
             if let error {
                 VStack(spacing: 18) {
                     Text(error).font(.headline)
                     Button("Take another selfie", action: retake).buttonStyle(.borderedProminent)
                     Button("Back to arrival", action: onCancel)
                 }.padding()
-            } else if let card, let photo {
+            } else if let specimen {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         Text("Your demo ID").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
-                        Image(uiImage: card).resizable().scaledToFit()
+                        Image(uiImage: specimen.card).resizable().scaledToFit()
                             .accessibilityLabel("Specimen ID for Mira Rhein with your selfie")
                             .accessibilityIdentifier("generatedSelfieID")
                         switch session.state {
@@ -46,9 +43,9 @@ struct SelfieSpecimenArrivalView: View {
                         case let .assessed(read, _):
                             if session.confirmableBinding(for: read) == SelfieDemoStay.reservation.binding {
                                 Button("Continue to face check") {
-                                    guard phase == .active, UIApplication.shared.applicationState == .active,
+                                    guard UIApplication.shared.applicationState == .active,
                                           session.confirm(read) == SelfieDemoStay.reservation.binding else { return }
-                                    onConfirm(photo)
+                                    onConfirm(specimen.photo)
                                 }
                                 .accessibilityIdentifier("verifySelfieID")
                                 .buttonStyle(.borderedProminent)
@@ -65,26 +62,14 @@ struct SelfieSpecimenArrivalView: View {
                     .padding(24).frame(maxWidth: 620)
                     .frame(maxWidth: .infinity)
                 }.privacySensitive()
-            } else if photo != nil {
-                ProgressView("Creating your demo ID…")
             } else {
-                SelfieCaptureView(onCapture: { bytes in
-                    if phase == .active { photo = bytes }
+                SelfieCaptureView(onCapture: { photo, card in
+                    guard UIApplication.shared.applicationState == .active else {
+                        error = "Selfie capture was interrupted. Please take another selfie."
+                        return
+                    }
+                    specimen = (photo, card)
                 }, onCancel: onCancel, onFailure: { error = $0 })
-                .id(captureID)
-            }
-        }
-        .task(id: photo != nil) {
-            guard let photo else { return }
-            do {
-                let data = try await Task.detached(priority: .userInitiated) {
-                    try SelfieSpecimen.render(portraitJPEG: photo)
-                }.value
-                try Task.checkCancellation()
-                guard let image = UIImage(data: data) else { throw SelfieSpecimen.RenderError.drawingFailed }
-                card = image
-            } catch {
-                if !Task.isCancelled { self.error = "BellBot couldn’t create the specimen. Please take another selfie." }
             }
         }
         .onDisappear { session.reset() }
@@ -93,8 +78,6 @@ struct SelfieSpecimenArrivalView: View {
     private func retake() {
         session.reset()
         error = nil
-        card = nil
-        photo = nil
-        captureID = UUID()
+        specimen = nil
     }
 }
