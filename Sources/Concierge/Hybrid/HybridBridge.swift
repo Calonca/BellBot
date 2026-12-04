@@ -23,6 +23,8 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     @Published var panel: Panel? { didSet { reconcileKioskWatch() } }
     @Published var routeDestination: BaselStop? { didSet { reconcileKioskWatch() } }
     @Published private(set) var previewRect: HybridPreviewRect?
+    @Published private(set) var debugPreviewRect: HybridPreviewRect?
+    @Published private(set) var debugPreviewLive = false
     @Published var alert: String?
     let scanner = DepthScanner()
     let lobby = HybridLobbyRelay()
@@ -35,15 +37,24 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     private var needsPageReload = false
     private var cancelSelfie: (() -> Void)?
     private var kioskRequested = false
+    private var kioskCheckIn = false
     private var kioskPageReady = false
     private var foreground = UIApplication.shared.applicationState == .active
     private var originalIdleTimer: Bool?
     private var kioskHolds = 0
     private var kioskStatus = "paused"
-    private lazy var kioskWatcher = KioskFaceWatcher(onDecision: { [weak self] guest in
+    private var debugStatus = "paused"
+    private var debugFaces = 0
+    var debugFeed: ScanPreviewFeed { kioskWatcher.preview }
+    private lazy var kioskWatcher = KioskFaceWatcher(onFrameCount: { [weak self] count in
+        self?.updateDebugState("live", faces: count)
+    }, onDecision: { [weak self] guest in
         self?.handleVisitor(guest)
+    }, onDeparture: { [weak self] in
+        self?.handleDeparture()
     }, onStatus: { [weak self] state in
         self?.kioskStatus = state
+        self?.updateDebugState(state == "watching" ? "starting" : state, faces: 0)
         self?.emit("kiosk.status", ["state": state])
     })
 
@@ -109,17 +120,28 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     }
 
     private func releaseKioskPage() {
+        debugPreviewRect = nil
         kioskRequested = false
+        kioskCheckIn = false
         kioskPageReady = false
         reconcileKioskWatch()
+    }
+
+    private func updateDebugState(_ status: String, faces: Int) {
+        let statusChanged = status != debugStatus
+        guard statusChanged || faces != debugFaces else { return }
+        debugStatus = status
+        debugFaces = faces
+        if debugPreviewLive != (status == "live") { debugPreviewLive = status == "live" }
+        if kioskPageReady && (statusChanged || debugPreviewRect != nil) {
+            emit("face.debugState", ["status": status, "faces": faces])
+        }
     }
 
     private var mayWatch: Bool {
         guard kioskRequested, kioskPageReady, foreground, kioskHolds == 0, panel == nil, routeDestination == nil,
               cancelSelfie == nil, scanner.loaded, !scanner.busy, !scanner.resetting else { return false }
-        if store != nil { return true }
-        if scanner.checkedInGuest != nil { return scanner.enrolled || scanner.deskRequired }
-        return !arrival.hasBooking
+        return true
     }
 
     private func reconcileKioskWatch() {
@@ -136,14 +158,23 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     }
 
     private func handleVisitor(_ guest: DemoGuestBinding?) {
-        guard mayWatch, UIApplication.shared.applicationState == .active else { return }
+        guard mayWatch, !kioskCheckIn, UIApplication.shared.applicationState == .active else { return }
         if let guest, guest == sessionGuest || guest == scanner.checkedInGuest { return }
         endSession()
         // Passive recognition chooses a screen. Opening a stay still requires explicit live verification.
         let returning = guest.flatMap { try? scanner.returning($0) } ?? false
         emit("gate.state", gateState())
         emitArrival()
+        kioskWatcher.setDepartureArmed(true)
         emit("kiosk.arrival", ["known": returning])
+    }
+
+    private func handleDeparture() {
+        guard mayWatch, UIApplication.shared.applicationState == .active else { return }
+        endSession()
+        emit("gate.state", gateState())
+        emitArrival()
+        emit("kiosk.departure", [String: Any]())
     }
 
     // MARK: Transport
@@ -201,6 +232,9 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         defer { if holdsWatcher { kioskHolds -= 1; reconcileKioskWatch() } }
         switch method {
         case "kiosk.watch":
+            let checkIn = args["checkIn"] as? Bool == true
+            if checkIn && !kioskCheckIn { kioskWatcher.setDepartureArmed(true) }
+            kioskCheckIn = checkIn
             kioskPageReady = true
             kioskRequested = args["enabled"] as? Bool == true
             reconcileKioskWatch()
@@ -232,13 +266,19 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         case "face.recognize": return ["status": "unavailable", "message": "Face recognition is not set up on this iPad yet."]
         case "face.recognizeStop": return nil
         case "face.openRecognized": throw HybridFailure("Face recognition is not set up on this iPad yet.") // TODO with face.recognize
-        case "face.preview":
+        case "face.preview", "face.debugPreview":
+            var rect: HybridPreviewRect?
             if let r = args["rect"] as? [String: Any], let x = number(r["x"]), let y = number(r["y"]),
                let w = number(r["width"]), let h = number(r["height"]), w > 0, h > 0 {
-                previewRect = HybridPreviewRect(x: x, y: y, width: w, height: h, radius: number(r["radius"]) ?? 0)
-            } else {
-                previewRect = nil
+                rect = HybridPreviewRect(x: x, y: y, width: w, height: h, radius: number(r["radius"]) ?? 0)
             }
+            if method == "face.debugPreview" {
+                debugPreviewRect = rect
+                let state: [String: Any] = ["status": debugStatus, "faces": debugFaces]
+                if rect != nil { emit("face.debugState", state) }
+                return state
+            }
+            previewRect = rect
             return nil
         case "arrival.startSelfie": return try await startSelfie()
         case "arrival.lookup": return ["returning": try arrival.lookup(string(args["reference"]), scanner: scanner)]
@@ -449,6 +489,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     private func beginSession(_ opened: ReservationStore, booking: GuestReservation, sampleChat: Bool = false) throws {
         store = opened
         sessionGuest = booking.binding
+        kioskWatcher.setDepartureArmed(true)
         proposals.removeAll()
         // A new visit starts from the default model, declared once in DefaultModels.
         choseModel = false
@@ -481,6 +522,8 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     }
 
     private func endSession() {
+        kioskWatcher.setDepartureArmed(false)
+        alert = nil
         stopArrivalPrompt()
         panel = nil
         routeDestination = nil

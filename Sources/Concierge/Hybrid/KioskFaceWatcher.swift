@@ -1,5 +1,7 @@
 import ARKit
 import AVFoundation
+import UIKit
+import Vision
 
 @MainActor
 final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
@@ -8,7 +10,10 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
         case returning(DemoGuestBinding)
     }
 
+    let preview = ScanPreviewFeed()
+    private let onFrameCount: (Int) -> Void
     private let onDecision: (DemoGuestBinding?) -> Void
+    private let onDeparture: () -> Void
     private let onStatus: (String) -> Void
     private var runID: UUID?
     private var capture: ARSession?
@@ -19,7 +24,15 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
     private var pending: Decision?
     private var reported: Decision?
 
-    init(onDecision: @escaping (DemoGuestBinding?) -> Void, onStatus: @escaping (String) -> Void) {
+    private var departureArmed = false
+    private var emptySince: TimeInterval?
+    private var lastEmptyCheck: TimeInterval?
+    private var lastFrameTime: TimeInterval?
+    private var emptyCheckID: UUID?
+
+    init(onFrameCount: @escaping (Int) -> Void, onDecision: @escaping (DemoGuestBinding?) -> Void, onDeparture: @escaping () -> Void, onStatus: @escaping (String) -> Void) {
+        self.onFrameCount = onFrameCount
+        self.onDeparture = onDeparture
         self.onDecision = onDecision
         self.onStatus = onStatus
     }
@@ -59,7 +72,9 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
         capture?.delegate = nil
         capture?.pause()
         capture = nil
+        preview.clear()
         interrupted = false
+        resetEmptyEvidence()
         resetFace()
     }
 
@@ -93,9 +108,79 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
         resetSamples()
     }
 
+    func setDepartureArmed(_ armed: Bool) {
+        departureArmed = armed
+        resetEmptyEvidence()
+    }
+
+    private func resetEmptyEvidence() {
+        emptySince = nil
+        lastEmptyCheck = nil
+        lastFrameTime = nil
+        emptyCheckID = nil
+    }
+
+    private func checkForDeparture(_ frame: ARFrame) {
+        guard departureArmed, case .normal = frame.camera.trackingState,
+              (frame.lightEstimate?.ambientIntensity ?? 1000) >= 20 else {
+            resetEmptyEvidence()
+            return
+        }
+        let now = frame.timestamp
+        if let lastFrameTime, now - lastFrameTime > 0.5 { resetEmptyEvidence() }
+        lastFrameTime = now
+        guard emptyCheckID == nil, now - (lastEmptyCheck ?? -.infinity) >= 0.75,
+              let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                .first(where: { $0.activationState == .foregroundActive }),
+              scene.interfaceOrientation != .unknown else { return }
+
+        // A turned head may lose its TrueDepth anchor. Count only frames where local Vision
+        // also sees no person, with a fresh run of observations after any interruption.
+        let display = frame.displayTransform(for: scene.interfaceOrientation, viewportSize: scene.coordinateSpace.bounds.size)
+        let x = display.a * display.d - display.b * display.c < 0 ? -display.a : display.a
+        let orientation: CGImagePropertyOrientation = abs(x) > abs(display.b)
+            ? (x > 0 ? .up : .down) : (display.b > 0 ? .right : .left)
+        let pixels = frame.capturedImage
+        let id = UUID()
+        emptyCheckID = id
+        if let lastEmptyCheck, now - lastEmptyCheck > 1.75 { emptySince = nil }
+        lastEmptyCheck = now
+        Task { [weak self] in
+            let empty = await Task.detached(priority: .utility) {
+                let people = VNDetectHumanRectanglesRequest()
+                people.upperBodyOnly = true
+                let faces = VNDetectFaceRectanglesRequest()
+                let handler = VNImageRequestHandler(cvPixelBuffer: pixels, orientation: orientation)
+                do {
+                    try handler.perform([people, faces])
+                    return people.results?.isEmpty == true && faces.results?.isEmpty == true
+                } catch { return false }
+            }.value
+            guard let self, self.emptyCheckID == id else { return }
+            self.emptyCheckID = nil
+            guard empty, (self.lastFrameTime ?? now) - now <= 1.5,
+                  ProcessInfo.processInfo.systemUptime - now <= 1.5 else {
+                self.emptySince = nil
+                return
+            }
+            let start = self.emptySince ?? now
+            self.emptySince = start
+            guard now - start >= 8 else { return }
+            self.setDepartureArmed(false)
+            self.onDeparture()
+        }
+    }
+
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         guard capture === session, !interrupted else { return }
         let faces = frame.anchors.compactMap { $0 as? ARFaceAnchor }.filter(\.isTracked)
+        preview.update(frame: frame, faces: faces)
+        onFrameCount(faces.count)
+        if faces.isEmpty {
+            checkForDeparture(frame)
+        } else {
+            setDepartureArmed(true)
+        }
         guard faces.count == 1, let face = faces.first else {
             resetFace()
             return
@@ -171,6 +256,8 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
     func sessionWasInterrupted(_ session: ARSession) {
         guard capture === session else { return }
         interrupted = true
+        preview.clear()
+        resetEmptyEvidence()
         resetFace()
         onStatus("paused")
     }

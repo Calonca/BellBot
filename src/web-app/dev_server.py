@@ -478,11 +478,14 @@ class DevHandler(twin.Handler):
             try:
                 return {"ok": True, "action": decode_native_tools()}
             except (ValueError, TypeError):
-                # A local llama-server (or a gateway in front of one) that ignores the tools
-                # parameter answers in the prompt's JSON form with finish="stop". Accepting it is
-                # not a loosening: the same tool set and the same validation apply, only the
-                # envelope differs. The iPad still requires native tool calls from Keera; say so
-                # in the log rather than silently pretending the two backends agree.
+                # A local llama-server (or a gateway in front of one) can answer a tools request in
+                # the prompt's JSON form with finish="stop" instead of emitting native tool calls.
+                # Measured: the same tools with a short system prompt produce a real tool_calls
+                # reply, and with ROUTER_INSTRUCTION produce the JSON form - so the trigger is the
+                # prompt, and any local backend can land here. Accepting it is not a loosening: the
+                # same tool set and the same validation apply, only the envelope differs. The log
+                # says which shape arrived, so a backend that cannot do native tool calls is
+                # visible instead of silently accommodated. The iPad's own path is untouched.
                 action = decode_json_form()
                 sys.stderr.write(
                     "route: %s answered in the JSON form, not native tool calls (finish=%r)\n"

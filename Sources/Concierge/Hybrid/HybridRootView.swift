@@ -16,6 +16,14 @@ struct HybridRootView: View {
         ZStack(alignment: .topLeading) {
             HybridWebView(bridge: bridge)
             // Native layers cannot render inside the page: the ARKit preview sits on top, at the rect the page reports.
+            if let rect = bridge.debugPreviewRect, bridge.debugPreviewLive {
+                ScanPreview(feed: bridge.debugFeed, showsDetectionBoxes: true)
+                    .frame(width: rect.width, height: rect.height)
+                    .clipShape(RoundedRectangle(cornerRadius: rect.radius))
+                    .offset(x: rect.x, y: rect.y)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
             if let rect = bridge.previewRect {
                 ScanPreview(feed: bridge.scanner.feed)
                     .frame(width: rect.width, height: rect.height)

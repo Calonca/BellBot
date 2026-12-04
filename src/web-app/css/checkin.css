@@ -1,6 +1,18 @@
 /* The guest tablet. Artwork and the current BellBot prompt share one stage. */
 .guest-tablet-preview:not(.show-preview-tools) :is(.view-toggle, .dev-badge, #devControls) { display: none; }
 .session { container: guest-checkin / size; background: #fbf9f4; }
+@media (prefers-reduced-motion: no-preference) {
+  .tablet.guest-arrival .tablet-content { background: #020611; }
+  .guest-arrival-face { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  .tablet.guest-arrival .session {
+    position: relative;
+    animation: guest-check-in-arrives 420ms cubic-bezier(.22,.75,.22,1);
+  }
+  @keyframes guest-check-in-arrives {
+    from { transform: translateX(100%); }
+    to { transform: translateX(0); }
+  }
+}
 .guide {
   --ink: #173c30;
   --accent: #245744;

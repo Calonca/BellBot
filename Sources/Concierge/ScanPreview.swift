@@ -9,7 +9,11 @@ final class ScanPreviewFeed {
     fileprivate weak var view: ScanCameraView?
 
     func update(frame: ARFrame, face: ARFaceAnchor?) {
-        view?.display(frame: frame, face: face)
+        view?.display(frame: frame, faces: face.map { [$0] } ?? [])
+    }
+
+    func update(frame: ARFrame, faces: [ARFaceAnchor]) {
+        view?.display(frame: frame, faces: faces)
     }
 
     func clear() {
@@ -36,9 +40,11 @@ final class ScanPreviewFeed {
 
 struct ScanPreview: UIViewRepresentable {
     let feed: ScanPreviewFeed
+    var showsDetectionBoxes = false
 
     func makeUIView(context: Context) -> ScanCameraView {
         let view = ScanCameraView()
+        view.showsDetectionBoxes = showsDetectionBoxes
         view.attach(to: feed)
         return view
     }
@@ -53,6 +59,7 @@ struct ScanPreview: UIViewRepresentable {
 }
 
 final class ScanCameraView: UIView {
+    fileprivate var showsDetectionBoxes = false
     private weak var feed: ScanPreviewFeed?
     private let renderer = CIContext(options: [.cacheIntermediates: false])
     private let camera = CALayer()
@@ -117,12 +124,12 @@ final class ScanCameraView: UIView {
         CATransaction.setDisableActions(true)
         camera.contents = nil
         contour.path = nil
-        guide.isHidden = false
+        guide.isHidden = showsDetectionBoxes
         CATransaction.commit()
         lastTimestamp = -.infinity
     }
 
-    fileprivate func display(frame: ARFrame, face: ARFaceAnchor?) {
+    fileprivate func display(frame: ARFrame, faces: [ARFaceAnchor]) {
         guard let scene = window?.windowScene, bounds.width > 0, bounds.height > 0,
               frame.timestamp - lastTimestamp >= 1.0 / 18.0 else { return }
         let orientation = scene.interfaceOrientation
@@ -131,7 +138,8 @@ final class ScanCameraView: UIView {
 
         // Cap conversion cost independently of the camera sensor's resolution.
         let input = CIImage(cvPixelBuffer: frame.capturedImage)
-        let scale = min(1, 960 / max(input.extent.width, input.extent.height))
+        let maxDimension: CGFloat = showsDetectionBoxes ? 480 : 960
+        let scale = min(1, maxDimension / max(input.extent.width, input.extent.height))
         let resized = input.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         guard let image = renderer.createCGImage(resized, from: resized.extent.integral) else {
             clear()
@@ -145,8 +153,14 @@ final class ScanCameraView: UIView {
             placement = placement.concatenating(CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: 1, ty: 0))
         }
         placement = placement.concatenating(CGAffineTransform(scaleX: bounds.width, y: bounds.height))
-        let path = face.flatMap { anchor in
-            anchor.isTracked ? outline(anchor, camera: frame.camera, orientation: orientation, reflect: addReflection) : nil
+        let path = CGMutablePath()
+        for face in faces where face.isTracked {
+            let shape = outline(face, camera: frame.camera, orientation: orientation, reflect: addReflection)
+            if showsDetectionBoxes {
+                path.addRect(shape.boundingBoxOfPath)
+            } else {
+                path.addPath(shape)
+            }
         }
 
         CATransaction.begin()
@@ -154,7 +168,7 @@ final class ScanCameraView: UIView {
         camera.setAffineTransform(placement)
         camera.contents = image
         contour.path = path
-        guide.isHidden = path != nil
+        guide.isHidden = showsDetectionBoxes || !path.isEmpty
         CATransaction.commit()
     }
 
