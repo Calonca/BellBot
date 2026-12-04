@@ -578,6 +578,30 @@
     if (!sessionModel || !all.some((m) => m.id === sessionModel)) sessionModel = !localOnly && server.llm && catalog.includes(server.defaultModel) ? 'cloud:' + server.defaultModel : 'local:mini';
     return { models: all, selected: sessionModel, refreshing: models.refreshing, error: models.error, forcedOffline: ctl.offline };
   }
+  /* The default models: the iPad fetches Apertus v1.5 8B by itself while the hotel sets up and the
+     guest registers. A browser cannot install one, so this replays the same progress so the line on
+     the welcome screen and the row in Operator setup can be reviewed here. */
+  const downloads = { ready: false, done: 0, total: 5059027136, timer: null };
+  function downloadsState() {
+    const state = downloads.ready ? 'ready' : downloads.timer ? 'downloading' : 'waiting';
+    return { models: [{ id: 'apertus-v1.5-8b-text', title: 'Apertus v1.5 8B',
+      detail: 'Reads the ID at check-in on this iPad.', repo: 'Colby/apertus-v1.5-8b-text-Q4_K_M-GGUF',
+      total: downloads.total, done: downloads.ready ? downloads.total : downloads.done, state }] };
+  }
+  function startDefaultDownload() {
+    if (downloads.ready || downloads.timer) return;
+    downloads.timer = setInterval(() => {
+      downloads.done = Math.min(downloads.total, downloads.done + downloads.total / 40);
+      if (downloads.done >= downloads.total) {
+        downloads.ready = true;
+        clearInterval(downloads.timer);
+        downloads.timer = null;
+      }
+      emit('models.downloads', downloadsState());
+    }, 700);
+    emit('models.downloads', downloadsState());
+  }
+
   function cloudModel(id) {
     if (localOnly) fail('Demo guest chat uses on-device Apertus on the iPad. In this browser, open Guest services to explore the map, stay or rides.');
     const m = String(id || sessionModel || '');
@@ -1106,6 +1130,7 @@
     'stay.propose': (args) => proposeStay(args),
     'stay.confirm': (args) => confirmStay(args),
     'models.list': async () => { await ready; return modelsState(); },
+    'models.downloads': () => { startDefaultDownload(); return downloadsState(); },
     'models.select': ({ id }) => { if (!localOnly || String(id).startsWith('local:')) sessionModel = String(id); },
     'models.refresh': async () => {
       if (localOnly || ctl.offline || models.refreshing) return modelsState();
@@ -1138,7 +1163,7 @@
     'voice.stop': () => voiceStop(),
     'voice.setHotelSpeech': ({ on }) => { voice.useHotelSpeech = !localOnly && !!on; emit('voice.state', voiceStatus()); return voiceStatus(); },
     'native.present': (args) => present(args),
-    'operator.status': async () => { await ready; return { issuerInstalled: true, issuerStaged: false, eightBInstalled: false, eightBFile: 'apertus-v1.5-8b-text-q4_k_m.gguf', keeraConfigured: !!server.llm, speechHost: server.tts ? 'dev server (Kokoro, whisper)' : null, speechAddress: '', webUI: true }; },
+    'operator.status': async () => { await ready; return { issuerInstalled: true, issuerStaged: false, eightBInstalled: downloads.ready, eightBFile: 'apertus-v1.5-8b-text-q4_k_m.gguf', keeraConfigured: !!server.llm, speechHost: server.tts ? 'dev server (Kokoro, whisper)' : null, speechAddress: '', webUI: true }; },
     'operator.chooseIssuerKey': () => ({ message: 'The browser uses a built-in demo issuer. Hotel public key installed.' }),
     'operator.importEightB': () => fail('The offline 8B model runs only on the iPad. In a browser, Apertus runs on Keera through the dev server.'),
     'operator.cancelImport': () => {},

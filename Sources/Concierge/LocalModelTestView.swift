@@ -58,7 +58,7 @@ struct BellBotModelPicker: View {
         Picker("Model", selection: $selection) {
             Text(LocalApertusModel.mini.installed ? "Apertus Mini 1.5B · On this iPad" : "Apertus Mini · Missing from app")
                 .tag(BellBotModel.local(.mini)).disabled(!LocalApertusModel.mini.installed)
-            Text(LocalEightBWeights.isInstalled ? "Apertus v1.5 8B · On this iPad" : "Apertus v1.5 8B · Import in Operator setup")
+            Text(LocalEightBWeights.isInstalled ? "Apertus v1.5 8B · On this iPad" : "Apertus v1.5 8B · Downloading for this iPad")
                 .tag(BellBotModel.local(.eightB)).disabled(!LocalEightBWeights.isInstalled)
             if !localOnly {
                 ForEach(catalog.models) { model in

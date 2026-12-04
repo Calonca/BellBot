@@ -50,6 +50,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         super.init()
         lobby.forward = { [weak self] event in self?.emit("lobby.event", event) }
         arrival.onChange = { [weak self] in self?.emitArrival() }
+        DefaultModelDownloads.shared.onChange = { [weak self] in self?.emit("models.downloads", self?.defaultModelDownloads() ?? [:]) }
         scanner.objectWillChange.sink { [weak self] _ in self?.scheduleGateState() }.store(in: &observers)
         scanner.load()
     }
@@ -169,6 +170,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             try store.confirm(proposal)
             return try snapshot()
         case "models.list": return models()
+        case "models.downloads": return defaultModelDownloads()
         case "models.select": if let model = model(string(args["id"])) { selection = model }; return nil
         case "models.refresh":
             guard !localOnly else { return models() }
@@ -455,7 +457,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
              "pickerLabel": LocalApertusModel.mini.installed ? "Apertus Mini 1.5B · On this iPad" : "Apertus Mini · Missing from app"],
             ["id": "local:eightB", "name": LocalApertusModel.eightB.displayName, "short": LocalApertusModel.eightB.shortLabel,
              "label": LocalApertusModel.eightB.displayName, "cloud": false, "available": LocalEightBWeights.isInstalled,
-             "pickerLabel": LocalEightBWeights.isInstalled ? "Apertus v1.5 8B · On this iPad" : "Apertus v1.5 8B · Import in Operator setup"]
+             "pickerLabel": LocalEightBWeights.isInstalled ? "Apertus v1.5 8B · On this iPad" : "Apertus v1.5 8B · Downloading for this iPad"]
         ]
         for cloud in catalog.models where !localOnly {
             rows.append(["id": "cloud:" + cloud.rawValue, "name": cloud.label, "short": cloud.label, "label": cloud.label,
@@ -464,6 +466,37 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         }
         return ["models": rows, "selected": modelID(selection), "refreshing": catalog.refreshing,
                 "error": catalog.error.map { $0 as Any } ?? NSNull(), "forcedOffline": offline]
+    }
+
+    /// The default models the app fetches by itself, with the progress the page shows on the
+    /// welcome screen and in Operator setup.
+    func defaultModelDownloads() -> [String: Any] {
+        let downloads = DefaultModelDownloads.shared
+        let rows: [[String: Any]] = DefaultModels.all.map { model in
+            var row: [String: Any] = ["id": model.id, "title": model.title, "detail": model.detail,
+                                      "repo": model.file.repo, "total": model.totalBytes]
+            switch downloads.state(of: model) {
+            case .ready:
+                row["state"] = "ready"
+                row["done"] = model.totalBytes
+            case .waiting:
+                row["state"] = "waiting"
+                row["done"] = downloads.partialBytes(model)
+            case .downloading(let done, let total):
+                row["state"] = "downloading"
+                row["done"] = done
+                row["total"] = total
+            case .verifying:
+                row["state"] = "verifying"
+                row["done"] = downloads.partialBytes(model)
+            case .failed(let message):
+                row["state"] = "failed"
+                row["message"] = message
+                row["done"] = downloads.partialBytes(model)
+            }
+            return row
+        }
+        return ["models": rows]
     }
 
     private func runInference<T: Sendable>(_ work: @escaping @MainActor () async throws -> T) async throws -> T {

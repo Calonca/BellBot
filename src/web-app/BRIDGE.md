@@ -64,6 +64,18 @@ Model = {
   available: bool, cloud: bool
 }
 Models = { models: [Model], selected: id, refreshing: bool, error: string | null, forcedOffline: bool }
+Downloads = {
+  models: [{
+    id: "apertus-v1.5-8b-text",
+    title: "Apertus v1.5 8B",
+    detail: string,              // what the model is for
+    repo: string,                // "Colby/apertus-v1.5-8b-text-Q4_K_M-GGUF", the pinned source
+    state: "waiting" | "downloading" | "verifying" | "ready" | "failed",
+    done: number, total: number, // bytes; total is the file size
+    message?: string             // failed: the operator-facing reason, shown in Operator setup only
+  }]
+}                              // the default models the app fetches by itself; the guest sees one line,
+                               // "Preparing Apertus v1.5 8B · 42%", while any of them is not ready
 Action = { kind: "map" | "navigate" | "nearby" | "ride" | "stay" | "clarify" | "reply", value: string }   // value "" for stay
 VoiceStatus = { state: "idle" | "recording" | "recorded" | "transcribing" | "preparingSpeech" | "speaking",
                 useHotelSpeech: bool, hotelSpeechAvailable: bool }
@@ -129,6 +141,7 @@ AttemptRecord = {
 | `models.list` | – | `Models` | `BellBotModel`, `BellBotCatalog.shared`, default `BellBotModel.localDefault` |
 | `models.select` | `{ id }` | – | Remembered for the session |
 | `models.refresh` | – | `Models` | `BellBotCatalog.shared.refresh()` |
+| `models.downloads` | – | `Downloads` | `DefaultModelDownloads.shared`: the default models the app fetches by itself (native); the dev backend replays the same progress, since a browser cannot install one |
 | `concierge.route` | `{ text, history: [{ guest, text }], model }` | `Action` | `WayfinderRouter().route(text, model:, engine:, history:, localModel:)` |
 | `concierge.answer` | `{ text, history }` | `{ text }` | Free-form answer from Apertus, streamed as `concierge.delta` events; used when `concierge.route` returns `clarify`. Native: not yet (the UI then falls back to the clarify text). |
 | `concierge.speakAnswer` | – | resolves when spoken | Speaks the streaming answer sentence by sentence as it arrives |
@@ -165,6 +178,7 @@ AttemptRecord = {
 | `voice.endpoint` | `{}` | While recording: the guest stopped talking; the UI finishes the turn and sends it without a review step. Native: not sent yet (use the speech recognizer's partial results and end-of-speech). |
 | `voice.level` | `{ level: 0...1 }` | While recording, about 20 times a second: mic volume (the ears' colour follows it). Native: not sent yet (from the recorder's average power); without it the ears stay fully lit. |
 | `models.state` | `Models` | Catalog refreshed |
+| `models.downloads` | `Downloads` | A default model started, progressed, verified, failed or completed |
 | `operator.import` | `{ progress: 0...100, done: bool, error?: string }` | 8B import progress |
 | `app.phase` | `{ phase: "active" \| "inactive" \| "background" }` | Scene phase (native). Background ends the session and closes the tablet. |
 | `lobby.event` | robot-sim event, e.g. `{ type: "ready" }`, `{ type: "openCheckIn" }` | Native only: forwards the robot-sim frame's `bellbot` messages |

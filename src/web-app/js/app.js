@@ -152,6 +152,7 @@
     gate: { loaded: false }, arrival: { reservation: null, check: { state: 'idle' } },
     reference: '', note: '', showingHelp: false, confirmingReset: false,
     setup: null, chat: null, dash: null, sheet: null, models: null, menu: null, dialog: null, devSheet: null,
+    downloads: { models: [] },
     info: { localOnly: false, backend: N.backend },
   };
 
@@ -330,6 +331,7 @@
       setKind('gate', '<div class="session"><div class="gate"></div><button class="btn btn-plain body" data-act="openSample" id="chatAsAlexMorgan">Chat as Alex Morgan</button><button class="operator-link body" data-act="openSetup" id="operatorSetup">Operator setup</button></div>');
       tablet.content.querySelector('.gate').innerHTML = gateView(w, h - 104);
     }
+    syncDownloads();
     // Overlays: menus, sheets, dialogs, browser-only dev sheets.
     let layer = tablet.content.querySelector(':scope > .layers');
     if (!layer) { layer = document.createElement('div'); layer.className = 'layers'; tablet.content.appendChild(layer); }
@@ -354,6 +356,41 @@
     return `<div class="scroll" data-keep-scroll="welcome">${welcomeView()}</div>`;
   }
 
+  // The default models the iPad fetches on its own while the hotel sets up and the guest registers.
+  function downloadLine() {
+    const row = (S.downloads.models || []).find((m) => m.state !== 'ready') || null;
+    if (!row) return '';
+    const percent = Math.round(((row.done || 0) / Math.max(row.total || 1, 1)) * 100);
+    const text = row.state === 'downloading' ? `Preparing ${row.title} · ${percent}%`
+      : row.state === 'verifying' ? `Verifying ${row.title}`
+        : row.state === 'waiting' ? `Preparing ${row.title}` : '';
+    if (!text) return '';
+    return `<div class="progress-label left" id="defaultModelProgress"><span class="spinner"></span><span class="body">${esc(text)}</span></div>`;
+  }
+
+  // The Operator setup row for one default model: what arrived, what is arriving, what failed.
+  function downloadRow(row) {
+    const percent = Math.round(((row.done || 0) / Math.max(row.total || 1, 1)) * 100);
+    const size = (bytes) => (bytes >= 1e9 ? (bytes / 1e9).toFixed(2) + ' GB' : Math.round(bytes / 1e6) + ' MB');
+    if (row.state === 'ready') return `${icon('circle-check')}<span>Downloaded from ${esc(row.repo)} · ${size(row.total)}</span>`;
+    if (row.state === 'failed') return `${icon('triangle-alert')}<span>${esc(row.message || 'The download failed.')}</span>`;
+    const label = row.state === 'verifying' ? `Verifying ${row.title}`
+      : row.state === 'downloading' ? `Downloading ${row.title} · ${percent}% of ${size(row.total)}` : `Waiting to download ${row.title} · ${size(row.total)}`;
+    return `<div style="flex:1;display:flex;flex-direction:column;gap:6px"><span>${esc(label)}</span><div class="bar"><i style="width:${row.state === 'downloading' ? percent : 100}%"></i></div></div>`;
+  }
+
+  // Progress arrives several times a second: patch these two slots instead of re-rendering the tablet,
+  // so a booking reference being typed and a running scan keep their place.
+  function syncDownloads() {
+    const line = downloadLine();
+    for (const slot of document.querySelectorAll('[data-download-line]')) slot.innerHTML = line;
+    const row = (S.downloads.models || []).find((m) => m.id === 'apertus-v1.5-8b-text') || null;
+    for (const slot of document.querySelectorAll('[data-download-row]')) {
+      slot.innerHTML = row ? downloadRow(row) : '';
+      slot.style.display = row ? '' : 'none';
+    }
+  }
+
   function welcomeView() {
     const g = S.gate;
     const title = g.deskRequired ? 'Please visit reception' : g.recordUnavailable ? 'Guest record unavailable' : (g.enrolled ? 'Verify your stay' : 'Guest enrollment');
@@ -371,6 +408,7 @@
     controls += `<p class="footnote">The first scan matches your face to the signed ID photo. For return visits, the iPad checks a face-shape template in its Keychain. Access expires with the ID. Camera images stay in memory. The device owner can clear the enrollment.</p>
       <p class="footnote">Demo matching can accept another person or reject the guest. It opens a sample stay on this device.</p>
       <button class="btn-bordered" data-act="newArrival" ${g.busy || g.resetting ? 'disabled' : ''}>Check in another guest</button>`;
+    controls += '<div data-download-line></div>';
     if (g.enrolled || g.recordUnavailable || g.deskRequired) {
       controls += `<button class="btn btn-danger footnote" data-act="askReset" ${g.busy || g.resetting ? 'disabled' : ''}>Clear demo enrollment</button>`;
     }
@@ -492,7 +530,8 @@
           <input class="text-input mono" id="bookingReference" placeholder="e.g. ML-2048" autocomplete="off" autocapitalize="characters" spellcheck="false" enterkeyhint="go" value="${esc(S.reference)}" aria-label="Booking reference"></label>
         ${primary('Find my booking', 'arrow-right', 'bookingLookup', 'lookup', empty)}
         <button class="btn btn-plain plain-row" data-act="scanID" id="scanToFindBooking">Scan ID to find my booking</button>
-        <button class="btn btn-plain plain-row" data-act="sampleBooking" id="skipBookingNumber">Skip typing and use ML-2048</button>`;
+        <button class="btn btn-plain plain-row" data-act="sampleBooking" id="skipBookingNumber">Skip typing and use ML-2048</button>
+        <div data-download-line></div>`;
     }
     const note = S.note ? `<p class="note callout" id="checkInNotice">${icon('circle-alert')}<span>${esc(S.note)}</span></p>` : '';
     return `<div class="arrival scroll" data-keep-scroll="arrival"><div class="frame"><div class="form">
@@ -1177,6 +1216,7 @@
       + rowEl(`<span class="footnote">${esc(s.issuerStatus || (st.issuerInstalled ? 'Hotel public key installed. Replacing it invalidates existing stays.' : "Import the public.bellbotkey file from the hotel's issuer."))}</span>`));
     const eightB = group('Offline Apertus 8B',
       rowEl(`${icon(st.eightBInstalled ? 'circle-check' : 'hard-drive')}<span>${st.eightBInstalled ? 'Installed on this iPad' : 'Not installed · 5.06 GB'}</span>`)
+      + '<div class="row" data-download-row></div>'
       + (s.importing ? rowEl(`<div style="flex:1;display:flex;flex-direction:column;gap:6px"><span>Importing and verifying · ${s.importProgress || 0}%</span><div class="bar"><i style="width:${s.importProgress || 0}%"></i></div></div>`) + rowEl('<button class="btn-plain" data-act="cancelImport">Cancel import</button>')
         : rowEl(`<button class="btn-plain" data-act="importEightB" ${busy ? 'disabled' : ''}>${st.eightBInstalled ? 'Replace GGUF from Files' : 'Import GGUF from Files'}</button>`))
       + (s.importError ? rowEl(`<span>${esc(s.importError)}</span>`) : ''),
@@ -1257,6 +1297,7 @@
   N.on('voice.partial', (p) => { if (S.chat && S.chat.voice.state === 'recording') { S.chat.partial = String(p && p.text || ''); render(); } });
   N.on('voice.endpoint', () => { if (S.chat && S.chat.voice.state === 'recording' && !S.chat.audio) toggleRecording(); });
   N.on('models.state', (m) => { S.models = m; render(); });
+  N.on('models.downloads', (d) => { S.downloads = d || { models: [] }; syncDownloads(); });
   N.on('operator.import', (p) => {
     if (!S.setup) return;
     S.setup.importing = !p.done;
@@ -1466,6 +1507,7 @@
     if (S.info.openTablet && !S.tabletOpen) openTablet();
   })();
   (async () => {
+    try { S.downloads = await call('models.downloads'); } catch (e) { /* the line stays hidden */ }
     try { S.gate = await call('gate.load'); } catch (e) { S.gate = { loaded: true, message: errorText(e), recordUnavailable: true }; }
     render();
   })();

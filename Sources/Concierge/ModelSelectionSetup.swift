@@ -15,6 +15,7 @@ struct ModelSelectionSetup: View {
     @State private var speechToken = ""
     @State private var speechHost: String?
     @State private var eightBInstalled = LocalEightBWeights.isInstalled
+    @ObservedObject private var downloads = DefaultModelDownloads.shared
     @State private var showingImporter = false
     @State private var showingModelTest = false
     @State private var importProgress = 0
@@ -35,6 +36,7 @@ struct ModelSelectionSetup: View {
                 Section {
                     Label(eightBInstalled ? "Installed on this iPad" : "Not installed · 5.06 GB",
                           systemImage: eightBInstalled ? "checkmark.circle" : "internaldrive")
+                    DefaultModelRow(model: DefaultModels.eightB)
                     if importTask != nil {
                         ProgressView(value: Double(importProgress), total: 100) {
                             Text("Importing and verifying · \(importProgress)%")
@@ -49,7 +51,7 @@ struct ModelSelectionSetup: View {
                 } header: {
                     Text("Offline Apertus 8B")
                 } footer: {
-                    Text("Choose \(LocalApertusModel.eightBModelURL.lastPathComponent) from Files.")
+                    Text("BellBot downloads this model on its own while the hotel sets up and the first guest registers. " + LocalApertusModel.eightBModelURL.lastPathComponent + " can also come from Files.")
                 }
                 .disabled(authentication != nil)
                 Section("Model tests") {
@@ -87,7 +89,9 @@ struct ModelSelectionSetup: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Done", action: close) }
             }
+            .onChange(of: downloads.states) { _, _ in eightBInstalled = LocalEightBWeights.isInstalled }
             .onAppear {
+                downloads.start()
                 eightBInstalled = LocalEightBWeights.isInstalled
                 do { configured = try KeeraKeyStore.isConfigured() }
                 catch { status = error.localizedDescription }
@@ -123,6 +127,8 @@ struct ModelSelectionSetup: View {
                 importError = error.localizedDescription
             }
         case .success(let url):
+            // One writer at a time: the automatic download pauses while Files supplies the model.
+            downloads.cancel(DefaultModels.eightB)
             importProgress = 0
             importTask = Task { @MainActor in
                 defer {

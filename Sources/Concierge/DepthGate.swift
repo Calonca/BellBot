@@ -532,6 +532,7 @@ struct DepthGateView: View {
                 case .enrolledGuest:
                     enrollmentControls
                 }
+                DefaultModelProgressLine()
             }
             .frame(maxWidth: typeSize.isAccessibilitySize ? 720 : 460, alignment: .leading)
             .padding(28)
