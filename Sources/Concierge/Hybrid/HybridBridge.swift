@@ -20,6 +20,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         var id: String { rawValue }
     }
     @Published var panel: Panel?
+    @Published var routeDestination: BaselStop?
     @Published private(set) var previewRect: HybridPreviewRect?
     @Published var alert: String?
     let scanner = DepthScanner()
@@ -191,8 +192,17 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             guard !localOnly, !BellBotModel.forcedOffline else { throw VoiceError.offlineOnly }
             currentVoice().useHotelSpeech = args["on"] as? Bool ?? false
             return voiceStatus()
+        case "maps.openRoute":
+            let id = args["id"] as? String
+            guard store != nil, !localOnly, !BellBotModel.forcedOffline,
+                  !scanner.busy, panel == nil, routeDestination == nil,
+                  let stop = BaselWalkingGuide.stops.first(where: { $0.id == id }) else {
+                throw HybridFailure("Google walking directions are unavailable for this stay.")
+            }
+            routeDestination = stop
+            return nil
         case "native.present":
-            guard let requested = Panel(rawValue: string(args["screen"])), panel == nil,
+            guard let requested = Panel(rawValue: string(args["screen"])), panel == nil, routeDestination == nil,
                   !scanner.busy, (requested == .operatorSetup) == (store == nil) else {
                 throw HybridFailure("This screen is unavailable right now.")
             }
@@ -332,6 +342,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
 
     private func endSession() {
         panel = nil
+        routeDestination = nil
         cancelSelfie?()
         cancelInference()
         voice?.stop()

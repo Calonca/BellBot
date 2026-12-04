@@ -29,6 +29,10 @@ struct HybridRootView: View {
         .statusBarHidden(true)
         .onChange(of: phase) { _, next in bridge.scenePhaseChanged(next) }
         .onDisappear { bridge.shutdown() }
+        .sheet(item: $bridge.routeDestination) { stop in
+            GoogleWalkingRouteSheet(stop: stop)
+                .environment(\.localGuestServicesOnly, bridge.localOnly)
+        }
         .sheet(item: $bridge.panel) { panel in
             switch panel {
             case .operatorSetup:

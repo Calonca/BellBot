@@ -12,6 +12,7 @@
             developmentRegion = en;
             knownRegions = (en, Base);
             mainGroup = A00000000000000000000002;
+            packageReferences = (D00000000000000000000001);
             preferredProjectObjectVersion = 77;
             productRefGroup = A00000000000000000000006;
             projectDirPath = "";
@@ -55,12 +56,13 @@
             dependencies = ();
             fileSystemSynchronizedGroups = (A00000000000000000000003, A00000000000000000000004);
             name = Concierge;
+            packageProductDependencies = (D00000000000000000000002);
             productName = Concierge;
             productReference = A00000000000000000000005;
             productType = "com.apple.product-type.application";
         };
         A00000000000000000000011 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (C00000000000000000000002); runOnlyForDeploymentPostprocessing = 0; };
-        A00000000000000000000012 = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000009, A00000000000000000000042, A00000000000000000000043, A00000000000000000000032); runOnlyForDeploymentPostprocessing = 0; };
+        A00000000000000000000012 = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000009, A00000000000000000000042, A00000000000000000000043, A00000000000000000000032, D00000000000000000000003); runOnlyForDeploymentPostprocessing = 0; };
         A00000000000000000000013 = { isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (A0000000000000000000000B, A00000000000000000000034, A00000000000000000000036, A00000000000000000000038, A0000000000000000000003A, C00000000000000000000004); runOnlyForDeploymentPostprocessing = 0; };
         A00000000000000000000014 = { isa = PBXCopyFilesBuildPhase; buildActionMask = 2147483647; dstPath = ""; dstSubfolderSpec = 10; files = (A0000000000000000000000A, A00000000000000000000033); name = "Embed Frameworks"; runOnlyForDeploymentPostprocessing = 0; };
         A00000000000000000000020 = { isa = XCConfigurationList; buildConfigurations = (A00000000000000000000022, A00000000000000000000023); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
@@ -70,6 +72,9 @@
         A00000000000000000000024 = { isa = XCBuildConfiguration; baseConfigurationReference = A00000000000000000000026; buildSettings = { SWIFT_OBJC_BRIDGING_HEADER = "Sources/Concierge/Concierge-Bridging-Header.h"; CLANG_ENABLE_OBJC_ARC = YES; }; name = Debug; };
         A00000000000000000000025 = { isa = XCBuildConfiguration; baseConfigurationReference = A00000000000000000000026; buildSettings = { SWIFT_OBJC_BRIDGING_HEADER = "Sources/Concierge/Concierge-Bridging-Header.h"; CLANG_ENABLE_OBJC_ARC = YES; }; name = Release; };
         A00000000000000000000026 = { isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Concierge.xcconfig; sourceTree = SOURCE_ROOT; };
+        D00000000000000000000001 = { isa = XCRemoteSwiftPackageReference; repositoryURL = "https://github.com/googlemaps/ios-maps-sdk"; requirement = { kind = exactVersion; version = 11.4.0; }; };
+        D00000000000000000000002 = { isa = XCSwiftPackageProductDependency; package = D00000000000000000000001; productName = GoogleMaps; };
+        D00000000000000000000003 = { isa = PBXBuildFile; productRef = D00000000000000000000002; };
         B00000000000000000000001 = {
             isa = PBXNativeTarget;
             name = CheckInUITests;

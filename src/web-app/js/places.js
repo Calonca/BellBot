@@ -67,7 +67,27 @@
     }));
   }
 
+  // Geographic waypoints for the pedestrian entrances. Street addresses use swisstopo's address directory.
+  const coordinates = {
+    'Basel SBB': [47.54746, 7.58970],
+    'Kunstmuseum Basel': [47.554317, 7.594012],
+    'Confiserie Schiesser': [47.558075, 7.587469],
+    'Confiserie Bachmann': [47.560047, 7.587576],
+    'Coop Vitality Apotheke Am Marktplatz': [47.557564, 7.587447],
+    'Basler Münster': [47.556282, 7.591960],
+    'Pfalz': [47.55664, 7.59291],
+    'Mittlere Brücke': [47.56098, 7.58969],
+    'Restaurant Löwenzorn': [47.556767, 7.586221],
+    'University Botanical Garden': [47.558216, 7.581721],
+    'Spalentor': [47.55823, 7.58108],
+  };
+  for (const s of stops) {
+    const [lat, lng] = coordinates[s.name];
+    s.location = { lat, lng };
+  }
+
   window.BaselGuide = {
+    origin: { lat: 47.55843, lng: 7.58767 },
     hotelName: 'Maison du Rhin', originName: 'Marktplatz',
     hotel, station, bridge, schifflaende, barfuesserplatz, cathedral, museum, gate, stops, results,
   };

@@ -4,6 +4,8 @@ struct WayfinderMap: View {
     let action: WayfinderAction
     @State private var selection: String?
     @State private var walking = false
+    @State private var onlineDestination: BaselStop?
+    @Environment(\.localGuestServicesOnly) private var localOnly
     private let pine = Color(red: 0.10, green: 0.31, blue: 0.25)
 
     private var query: String {
@@ -86,6 +88,14 @@ struct WayfinderMap: View {
                     Text(selected.name).font(.title2.bold())
                     Text("\(selected.category) · About \(selected.minutes) min on foot · \(selected.meters) m from the hotel")
                         .font(.subheadline)
+                    if !localOnly && !BellBotModel.forcedOffline {
+                        Button {
+                            onlineDestination = selected
+                        } label: {
+                            Label("Get walking route from Google Maps", systemImage: "map.fill")
+                        }
+                        .buttonStyle(.borderedProminent).tint(pine)
+                    }
                     if showsRoute {
                         Label("Simulated walk from \(BaselWalkingGuide.originName)", systemImage: "figure.walk")
                             .font(.headline).foregroundStyle(pine)
@@ -109,6 +119,9 @@ struct WayfinderMap: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .onChange(of: action) { _, _ in selection = nil; walking = false }
+        .sheet(item: $onlineDestination) { stop in
+            GoogleWalkingRouteSheet(stop: stop)
+        }
     }
 }
 

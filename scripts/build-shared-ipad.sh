@@ -53,9 +53,39 @@ destination=(-destination 'generic/platform=iOS')
 if [[ -n ${2:-} ]]; then
   destination=(-destination "id=$2" -allowProvisioningDeviceRegistration)
 fi
+build_plist="$derived/BellBot-Info.plist"
+python3 - "$build_plist" <<'PY'
+import os
+import pathlib
+import plistlib
+import shlex
+import sys
+import tempfile
+
+key = os.environ.get("GOOGLE_MAPS_IOS_KEY", "").strip()
+dotenv = pathlib.Path(".env")
+if not key and dotenv.is_file():
+    for line in dotenv.read_text().splitlines():
+        name, _, value = line.strip().removeprefix("export ").partition("=")
+        if name.strip() == "GOOGLE_MAPS_IOS_KEY":
+            fields = shlex.split(value, comments=True)
+            key = fields[0] if fields else ""
+
+info = plistlib.loads(pathlib.Path("Concierge-Info.plist").read_bytes())
+if key:
+    info["BellBotGoogleMapsKey"] = key
+output = pathlib.Path(sys.argv[1])
+data = plistlib.dumps(info)
+if not output.exists() or data != output.read_bytes():
+    with tempfile.NamedTemporaryFile(dir=output.parent, delete=False) as stream:
+        stream.write(data)
+    os.replace(stream.name, output)
+PY
+unset GOOGLE_MAPS_IOS_KEY
 xcrun xcodebuild -quiet -project Concierge.xcodeproj -scheme Concierge -configuration Release \
   "${destination[@]}" -derivedDataPath "$derived" -allowProvisioningUpdates \
   DEVELOPMENT_TEAM="$team" PRODUCT_BUNDLE_IDENTIFIER="$bundle_id" \
+  INFOPLIST_FILE="$build_plist" \
   BELLBOT_WEB_UI_DEFAULT="$web_ui" BELLBOT_DISPLAY_NAME="$display_name" \
   EXCLUDED_SOURCE_FILE_NAMES=ApertusMini.gguf COMPILER_INDEX_STORE_ENABLE=NO build
 
@@ -66,7 +96,7 @@ for resource in Concierge ApertusMini.gguf ggml-tiny.en-q5_1.bin web-app/index.h
 done
 codesign --verify --deep --strict "$app"
 
-python3 - "$app" "$team" "$bundle_id" "$web_ui" "$display_name" <<'PY'
+python3 - "$app" "$team" "$bundle_id" "$web_ui" "$display_name" "$build_plist" <<'PY'
 import datetime
 import fnmatch
 import pathlib
@@ -75,7 +105,7 @@ import subprocess
 import sys
 
 app = pathlib.Path(sys.argv[1])
-team, bundle, web_ui, display_name = sys.argv[2:]
+team, bundle, web_ui, display_name, build_plist = sys.argv[2:]
 def read_output(command):
     return plistlib.loads(subprocess.check_output(command))
 
@@ -83,6 +113,9 @@ profile = read_output(["security", "cms", "-D", "-i", str(app / "embedded.mobile
 with (app / "Info.plist").open("rb") as stream:
     info = plistlib.load(stream)
     actual_bundle = info["CFBundleIdentifier"]
+expected = plistlib.loads(pathlib.Path(build_plist).read_bytes())
+if info.get("BellBotGoogleMapsKey") != expected.get("BellBotGoogleMapsKey"):
+    sys.exit("Unexpected Google Maps configuration in the built app.")
 if info.get("BellBotWebUIDefault") != web_ui:
     sys.exit("Unexpected guest interface in the built app.")
 if info.get("CFBundleDisplayName") != display_name:
