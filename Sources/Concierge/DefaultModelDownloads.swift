@@ -140,14 +140,14 @@ final class DefaultModelDownloads: ObservableObject {
             }
             try await FileFetcher.fetch(model.file, to: model.destination) { [weak self] written in
                 Task { @MainActor in
-                    guard let self, tasks[model.id] != nil else { return }
+                    guard let self, self.tasks[model.id] != nil else { return }
                     // Never overwrite a cancelled or finished state with a late update.
-                    guard state(of: model).isBusy else { return }
-                    states[model.id] = .downloading(done: written, total: model.totalBytes)
+                    guard self.state(of: model).isBusy else { return }
+                    self.states[model.id] = .downloading(done: written, total: model.totalBytes)
                 }
             } verifying: { [weak self] in
                 Task { @MainActor in
-                    guard let self, tasks[model.id] != nil, self.state(of: model).isBusy else { return }
+                    guard let self, self.tasks[model.id] != nil, self.state(of: model).isBusy else { return }
                     self.states[model.id] = .verifying
                 }
             }
