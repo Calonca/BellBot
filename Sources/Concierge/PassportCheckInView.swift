@@ -225,7 +225,7 @@ struct PassportCheckInView: View {
                 primary("Choose signed demo ID", icon: "person.text.rectangle", id: "signedIDImport") { chooseID(stay) }
                 stagedID(stay)
             }
-            Text(testFixturesAllowed ? "Frame the whole specimen, capture one page and tap Save." : "Hold the specimen up to the front camera. Capture the front, then the back. For a passport, show the photo page and the facing page.")
+            Text(testFixturesAllowed ? "Frame the whole specimen, capture one page and tap Save." : "Hold the photo side up to the front camera. For a passport, show the photo page. Keep the portrait, printed details and all four corners visible.")
             primary("Open camera", icon: "viewfinder", id: "passportScan") {
                 rescan()
                 let next = Capture()

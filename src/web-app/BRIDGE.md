@@ -204,7 +204,7 @@ AttemptRecord = {
 - Mirror the native texts (DepthScanner messages, PassportAssessmentSession failures, ReservationError, scanner errors).
 - `face.begin` runs a simulated scan (stages center → turn → returnToCenter → complete, 12 samples) with mock controls
   in a camera overlay placed at the `face.preview` rect; controls for "the guest" and "another person".
-- The browser simulates both ID capture steps and compares the fictional specimen with the booking in memory. The iPad reads the document with Apple Vision and assesses it using local Apertus.
+- The browser simulates one capture of the specimen’s photo side. The iPad shows live framing guidance, reads the printed fields and portrait from that side using Apple Vision, and assesses the fields using local Apertus.
 - Local models (`local:*`) are not available in a browser: `available: false`.
 - **Durable variant (optional, `src/web-durable/`).** The dev backend may delegate the attempts
   record and the stay ledger to a Node service that speaks this method table over HTTP

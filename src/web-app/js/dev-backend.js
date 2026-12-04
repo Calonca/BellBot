@@ -462,8 +462,7 @@
     return { status: 'verified' };
   }
 
-  function captureSpecimen(side, initialKey, forced) {
-    const front = side === 'front';
+  function captureSpecimen(initialKey, forced) {
     const samples = Object.entries(SPECIMENS).map(([key, specimen]) => [key, specimen.label]).concat([
       ['unreadable', 'Blurry photo'], ['notSpecimen', 'Missing specimen marking'], ['expired', 'Expired specimen'],
     ]);
@@ -472,28 +471,28 @@
       const person = SPECIMENS[selected]?.passport || SPECIMENS.alex.passport;
       const options = samples.map(([key, label]) =>
         `<button type="button" data-act="dev:fixture" data-key="${key}" aria-pressed="${key === selected}">${esc(label)}</button>`).join('');
-      emit('dev.sheet', `<div class="scan-camera" role="dialog" aria-modal="true" aria-label="Capture ${side} of ID">
+      emit('dev.sheet', `<div class="scan-camera" role="dialog" aria-modal="true" aria-label="Capture the photo side of your ID">
         <div class="scan-layout">
           <header class="scan-bar"><button type="button" class="scan-cancel" data-act="dev:pick" data-key=""><span aria-hidden="true">‹</span> Cancel</button>
             <span class="scan-simulation">Simulated camera</span></header>
-          <div class="scan-prompt"><span>BellBot</span><h2>${front ? 'Fit the front of your ID inside the frame.' : 'Flip your ID and line up the back.'}</h2></div>
+          <div class="scan-prompt"><span>Photo side only</span><h2>Fit the photo side of your ID inside the frame.</h2></div>
           <div class="scan-field"><div class="scan-guide"><i></i><i></i><i></i><i></i>
-            <div class="scan-card ${front ? '' : 'scan-reverse'}" aria-hidden="true">
+            <div class="scan-card" aria-hidden="true">
               <div class="scan-waves"></div><small>Maison du Rhin</small>
-              ${front ? `<div class="scan-portrait"></div><strong>${esc(passportName(person))}</strong>` : '<div class="scan-stripe"></div><div class="scan-bars"></div>'}
+              <div class="scan-portrait"></div><strong>${esc(passportName(person))}</strong>
               <span>SPECIMEN</span>
             </div>
           </div></div>
           <footer class="scan-actions">
-            <button type="button" class="scan-shutter" data-act="dev:pick" data-key="${esc(selected)}"><i aria-hidden="true"></i>Capture ${side}</button>
-            ${front ? `<details class="scan-samples"><summary>Demo samples</summary><div>${forced ? `<p>${esc(SCAN_ERRORS[forced])}</p>` : ''}${options}</div></details>` : ''}
+            <button type="button" class="scan-shutter" data-act="dev:pick" data-key="${esc(selected)}"><i aria-hidden="true"></i>Capture photo side</button>
+            <details class="scan-samples"><summary>Demo samples</summary><div>${forced ? `<p>${esc(SCAN_ERRORS[forced])}</p>` : ''}${options}</div></details>
           </footer>
         </div></div>`);
     }
     return new Promise((resolve) => {
       function selectFixture(e) {
         const { name, el } = e.detail || {};
-        if (front && name === 'fixture' && samples.some(([key]) => key === el?.dataset.key)) {
+        if (name === 'fixture' && samples.some(([key]) => key === el?.dataset.key)) {
           selected = el.dataset.key;
           show();
           document.querySelector('.scan-samples summary')?.focus();
@@ -520,10 +519,8 @@
       if (r) return r;
     }
     const defaultKey = a.reservation?.reference === 'ML-3176' ? 'noa' : 'alex';
-    const key = await captureSpecimen('front', defaultKey, forced);
+    const key = await captureSpecimen(defaultKey, forced);
     if (!key || a !== arrival) return { status: 'cancelled' };
-    const back = await captureSpecimen('back', key, forced);
-    if (!back || a !== arrival) return { status: 'cancelled' };
     const error = forced || (SCAN_ERRORS[key] ? key : null);
     if (error) {
       const stay = a.reservation;

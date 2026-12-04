@@ -723,8 +723,8 @@
         caption: `Booking ${room.reference} is a demo stay. Scan the demo ID the front desk gave you; BellBot then compares it with your face.`,
         actions: scan + change });
     }
-    return guidedScreen({ key: 'identify', step: 3, title: 'Scan your ID.', speech: 'Please hold your ID up to the camera, photo side first.',
-      caption: 'Hold your ID up to the camera, photo side first.',
+    return guidedScreen({ key: 'identify', step: 3, title: 'Scan your ID.', speech: 'Show the photo side of your ID or the photo page of your passport.',
+      caption: 'I only need the photo side of your ID or the photo page of your passport. Keep the portrait and all four corners in view.',
       actions: scan + guideLink('Choose a signed ID instead', 'chooseID', 'signedIDImport') + change });
   }
 
