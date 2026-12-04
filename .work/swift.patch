@@ -1,0 +1,177 @@
+diff -ruN a/Package.swift b/Package.swift
+--- a/Package.swift	2026-12-04 23:13:44.430801557 +0100
++++ b/Package.swift	2026-12-04 23:13:44.435556899 +0100
+@@ -1,6 +1,9 @@
+ // swift-tools-version: 6.0
+ import PackageDescription
+ 
++// Vendored from finnvoor/PiDurableKit at 4e1120bb, carrying the pi-durable 1.8.0 JS bundle and the two Swift changes
++// 1.8 forces (CustomStorage.commit(batches:) -> CommitResult, HarnessReport tagging by `kind`). The upstream test
++// target is not vendored: it tests 1.4's semantics and would not compile against these types. See ../../SWIFT-PORT.md.
+ let package = Package(
+     name: "PiDurableKit",
+     platforms: [
+@@ -21,9 +24,5 @@
+             ],
+             linkerSettings: [.linkedLibrary("sqlite3")]
+         ),
+-        .testTarget(
+-            name: "PiDurableKitTests",
+-            dependencies: ["PiDurableKit"]
+-        ),
+     ]
+ )
+diff -ruN a/Sources/PiDurableKit/Harness.swift b/Sources/PiDurableKit/Harness.swift
+--- a/Sources/PiDurableKit/Harness.swift	2026-12-04 23:13:44.454524266 +0100
++++ b/Sources/PiDurableKit/Harness.swift	2026-12-04 23:13:44.455649861 +0100
+@@ -517,8 +517,8 @@
+         case terminal
+     }
+ 
+-    /// Runs a task the restart limit parked (``Settings/restartLimit``) again: clears its restart count and starts
+-    /// scheduling. Does nothing for a task that isn't parked; throws for an unknown one.
++    /// Removed upstream in pi-durable 1.8: parked tasks became `task_interrupted` reports, and the harness has no
++    /// retry. This method now always throws; a host that wants to retry re-submits the guest's input instead.
+     public func retryTask(_ id: TaskID) async throws {
+         try await perform("harness.retryTask", ["task": id])
+     }
+diff -ruN a/Sources/PiDurableKit/Reports.swift b/Sources/PiDurableKit/Reports.swift
+--- a/Sources/PiDurableKit/Reports.swift	2026-12-04 23:13:44.449869758 +0100
++++ b/Sources/PiDurableKit/Reports.swift	2026-12-04 23:13:44.450478765 +0100
+@@ -10,12 +10,14 @@
+ 
+     /// What a report is about (pi-durable `ReportInfo`).
+     public enum Kind: Sendable, Hashable {
+-        /// The error failed the harness's session, which closes: a storage error, often a platform reset.
++        /// The error failed the harness's session, which closes: a storage error, often a platform reset
++        /// (pi-durable 1.8 `storage_failed`).
+         case sessionFailed
+         /// The task ended faulted: its phase threw, or its abort handler was cut off ``Settings/restartLimit`` times.
+         case taskFaulted(ReportTask, extension: String?, restartLimit: Bool)
+-        /// The restart limit parked the task until ``Harness/retryTask(_:)``.
+-        case taskParked(ReportTask, extension: String?)
++        /// Crashes ended the task: it was cut off `restarts` times in a row, or a generation's run was interrupted
++        /// (pi-durable 1.8 `task_interrupted`; 1.4 called the parked variant `task_parked`).
++        case taskInterrupted(ReportTask, extension: String?, reason: ReportInterruptionReason, restarts: Int)
+         /// The task's stored state couldn't be migrated; it is blocked until the installed task types change.
+         case migrationFailed(ReportTask, extension: String?)
+         /// A running task keeps running under its old definition, which was uninstalled (`missingTask`) or replaced by
+@@ -38,11 +40,16 @@
+         self.message = message
+         let task = info?["task"].flatMap(ReportTask.init(json:))
+         let `extension` = info?["extension"]?.stringValue
+-        switch info?["type"]?.stringValue {
+-        case "session_failed": kind = .sessionFailed
++        // pi-durable 1.8 tags every report by `kind`; 1.4 used `type` and had no `task_interrupted`.
++        switch info?["kind"]?.stringValue {
++        case "storage_failed": kind = .sessionFailed
+         case "task_faulted" where task != nil:
+             kind = .taskFaulted(task!, extension: `extension`, restartLimit: info?["reason"]?.stringValue == "restart_limit")
+-        case "task_parked" where task != nil: kind = .taskParked(task!, extension: `extension`)
++        case "task_interrupted" where task != nil:
++            kind = .taskInterrupted(
++                task!, extension: `extension`,
++                reason: ReportInterruptionReason(rawValue: info?["reason"]?.stringValue ?? "") ?? .interrupted,
++                restarts: info?["restarts"]?.intValue ?? 0)
+         case "migration_failed" where task != nil: kind = .migrationFailed(task!, extension: `extension`)
+         case "task_outdated" where task != nil:
+             kind = .taskOutdated(task!, extension: `extension`, missingTask: info?["reason"]?.stringValue == "missing_task")
+@@ -57,6 +64,14 @@
+     }
+ }
+ 
++/// Why pi-durable interrupted a task (the `reason` of a 1.8 `task_interrupted` report).
++public enum ReportInterruptionReason: String, Sendable, Hashable, Codable {
++    /// Its abort handler was cut off ``Settings/restartLimit`` times in a row.
++    case restartLimit = "restart_limit"
++    /// The host kept stopping while the model answered.
++    case interrupted
++}
++
+ /// The task a ``HarnessReport`` is about (pi-durable `ReportTask`).
+ public struct ReportTask: Sendable, Hashable {
+     public let id: TaskID
+diff -ruN a/Sources/PiDurableKit/Runtime/HostRouter.swift b/Sources/PiDurableKit/Runtime/HostRouter.swift
+--- a/Sources/PiDurableKit/Runtime/HostRouter.swift	2026-12-04 23:13:44.460436161 +0100
++++ b/Sources/PiDurableKit/Runtime/HostRouter.swift	2026-12-04 23:13:44.462044262 +0100
+@@ -821,7 +821,17 @@
+         let cursor = arguments["cursor"].flatMap { $0.isNull ? JSONValue?.none : $0 }
+         let integer = { (key: String) in arguments[key]?.intValue ?? 0 }
+         switch arguments["operation"]?.stringValue {
+-        case "commit": return .number(Double(try await storage.commit(arguments["writes"]?.arrayValue ?? [])))
++        case "commit":
++            // pi-durable 1.8 sends every batch of one commit in a single call and takes back
++            // { kind, stored, seqs, refused }; the JS bridge replays the receipts to the Session.
++            let batches = (arguments["batches"]?.arrayValue ?? []).map { $0.arrayValue ?? [] }
++            let result = try await storage.commit(batches)
++            return [
++                "kind": .string(result.kind.rawValue),
++                "stored": .number(Double(result.stored)),
++                "seqs": .array(result.sequences.map { .number(Double($0)) }),
++                "refused": result.refused.map(JSONValue.string) ?? .null,
++            ]
+         case "mintId": return .number(Double(try await storage.mintId()))
+         case "conversation": return try await storage.conversation(integer("id"))
+         case "scanConversations": return try await storage.scanConversations(query, limit: limit, cursor: cursor)
+diff -ruN a/Sources/PiDurableKit/Session.swift b/Sources/PiDurableKit/Session.swift
+--- a/Sources/PiDurableKit/Session.swift	2026-12-04 23:13:44.441473711 +0100
++++ b/Sources/PiDurableKit/Session.swift	2026-12-04 23:13:44.443405898 +0100
+@@ -14,8 +14,13 @@
+ /// Most apps want ``Storage/sqlite(database:tablePrefix:)`` or ``Storage/jsonl(in:directory:fsync:)`` instead, which keep this
+ /// format for you.
+ public protocol CustomStorage: Sendable {
+-    /// Atomically persists one batch of `StorageWrite`s and returns its commit sequence number.
+-    func commit(_ writes: [JSONValue]) async throws -> Int
++    /// Atomically persists `batches` in order, each as one ordinary atomic commit with its own sequence number,
++    /// checked against the state the earlier ones left (pi-durable 1.8 `Storage.commit(batches, receive, context)`).
++    ///
++    /// The batches before a batch Durable's own checks refuse stay durable; that batch and the later ones do not.
++    /// Return one sequence number per durable batch, in order. A refusal is a return
++    /// (`CommitResult.refused(stored:refused:sequences:)`), not a throw: any error thrown here fails the session.
++    func commit(_ batches: [[JSONValue]]) async throws -> CommitResult
+     /// A fresh ID from the session-global numeric namespace.
+     func mintId() async throws -> Int
+     func conversation(_ id: Int) async throws -> JSONValue?
+@@ -40,6 +45,42 @@
+     func close() async throws
+ }
+ 
++/// What `CustomStorage.commit(_:)` stored (pi-durable 1.8 `CommitResult`): the number of durable batches, their
++/// sequence numbers, and, when one was refused, why.
++public struct CommitResult: Sendable, Hashable {
++    public enum Kind: String, Sendable, Hashable, Codable {
++        /// Every batch is durable.
++        case stored
++        /// A batch was refused: the batches before it are durable, it and the later ones are not.
++        case refused
++    }
++
++    public let kind: Kind
++    /// The number of durable batches.
++    public let stored: Int
++    /// The sequence number each durable batch committed at, in batch order.
++    public let sequences: [Int]
++    /// Why a batch was refused; `nil` for `.stored`.
++    public let refused: String?
++
++    public init(kind: Kind, stored: Int, sequences: [Int], refused: String? = nil) {
++        self.kind = kind
++        self.stored = stored
++        self.sequences = sequences
++        self.refused = refused
++    }
++
++    /// Every batch is durable; `sequences` holds one sequence number per batch.
++    public static func stored(_ sequences: [Int]) -> CommitResult {
++        CommitResult(kind: .stored, stored: sequences.count, sequences: sequences)
++    }
++
++    /// Durable's own checks refused a batch after `stored` batches.
++    public static func refused(stored: Int, refused: String, sequences: [Int] = []) -> CommitResult {
++        CommitResult(kind: .refused, stored: stored, sequences: sequences, refused: refused)
++    }
++}
++
+ // MARK: Plain sessions
+ 
+ /// A plain pi-durable session (pi-durable `createSession`): atomic commits of conversations, entries, and your
