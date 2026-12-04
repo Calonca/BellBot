@@ -445,3 +445,4 @@ button.dev-badge { pointer-events: auto; opacity: 1; cursor: pointer; border: 0;
   #demoIDCard { position: fixed; left: 20mm; top: 20mm; width: 110mm; box-shadow: 0 0 0 1px #000; }
 }
 .bottom-balance { min-width: 96px; } /* voice is the input; this keeps History and Discard where they were */
+.guide-step-label { font: 600 13px/1 var(--sans); color: #2f6b4f; margin-bottom: 8px; }

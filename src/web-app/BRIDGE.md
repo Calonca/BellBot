@@ -38,7 +38,7 @@ GateState = {
   tracking: bool, depthVisible: bool
 }
 ArrivalState = {
-  reservation: { reference, room, nights } | null,   // set after lookup or a scan found the booking
+  reservation: { reference, guestName, room, nights } | null,   // set after lookup or a scan found the booking; step 1 shows it for the guest to confirm
   check: {
     state: "idle" | "reading" | "failed" | "assessed",
     progressText?: string,           // reading: "Preparing the on-device model…" | "Reading booking details…" | "Comparing the specimen…" | "Finishing the check…"

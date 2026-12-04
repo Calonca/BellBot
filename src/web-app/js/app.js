@@ -570,7 +570,8 @@
     const caption = g.enrolled ? 'Look at the iPad so I can open your stay.' : 'With your permission, I’ll match your face to the photo on your signed ID.';
     const status = g.message && !g.message.startsWith('Match your live face') ? `<p class="guide-status" id="depthStatus" role="status">${esc(g.message)}</p>` : '';
     const privacy = `<details class="guide-privacy"><summary>How the face check works</summary><p>The iPad keeps a face template in its Keychain until the signed ID expires. Camera images stay in memory. The device owner can clear the enrollment. This demo can accept another person or reject the guest.</p></details>`;
-    return guidedScreen({ key: g.enrolled ? 'verify' : 'enroll', title, caption, speech: caption, body: status,
+    // a returning guest's verification is a single step; a new arrival's face check is step 3 of 3
+    return guidedScreen({ key: g.enrolled ? 'verify' : 'enroll', step: g.enrolled ? 0 : 3, title, caption, speech: caption, body: status,
       actions: guideAction(g.enrolled ? 'Verify my face' : 'Agree and scan my face', 'scan-face', 'faceEnrollmentAction', 'faceBegin') + privacy });
   }
 
@@ -586,6 +587,7 @@
     const [title, stageIcon] = STAGES[g.stage] || STAGES.center;
     const value = 0.65 * (g.stepPercent || 0) / 100 + 0.35 * (g.progress || 0) / 12;
     return `<div class="scroll" data-keep-scroll="scan"><div class="scanning ${wide ? 'wide' : ''}">
+      <p class="guide-step-label">3 of 3 · Face verification</p>
       <h1 class="large-title">${g.enrolled ? 'Verify your face' : 'Enroll your face'}</h1>
       <div class="scan-layout">
         <div class="scan-preview" id="scanPreview" style="height:${previewH}px" aria-hidden="true"></div>
@@ -630,10 +632,16 @@
     return `<button type="button" class="guide-link" data-act="${act}" ${id ? `id="${id}"` : ''} ${S.arrivalPending ? 'disabled' : ''}>${esc(label)}</button>`;
   }
 
+  // The ID check's result in one line (the on-device Apertus assessment).
+  function modelSummary(check) {
+    if (check.verdict === 'consistent') return 'Apertus found the name and document ending consistent.';
+    const fields = (check.issues || []).map((i) => (i === 'nameMismatch' ? 'guest name' : 'document ending')).join(' and ');
+    return check.verdict === 'needsReview' ? `Apertus flagged the ${fields} for review.` : `Apertus found a mismatch in the ${fields}.`;
+  }
   function guidedScreen({ key, step, title, caption = '', speech, body = '', actions = '', footer = '', headingId = 'checkInHeading' }) {
     const voice = window.CheckInVoice;
     const note = S.note ? `<p class="guide-notice" id="checkInNotice" role="alert">${icon('circle-alert')}${esc(S.note)}</p>` : '';
-    const stepNames = ['Welcome', 'Identification', 'Your stay'];
+    const stepNames = ['Find your stay', 'Your ID', 'Face verification'];
     const voiceButton = voice.available() ? `<button class="guide-sound" data-act="guideVoice" aria-pressed="${voice.enabled}" aria-label="${voice.enabled ? 'Mute BellBot' : 'Read BellBot’s guidance aloud'}">
       ${icon('volume-2')}<span>Sound ${voice.enabled ? 'on' : 'off'}</span></button>` : '';
     return `<div class="guide scroll" data-keep-scroll="guide-${key}" data-guide-key="${key}" data-guide-speech="${esc(speech)}">
@@ -691,12 +699,20 @@
           actions: (demoID || guideAction('Choose signed ID', 'id-card', 'signedIDImport', 'chooseID'))
             + (stagedIDAvailable ? guideLink('Use the ID on this iPad', 'stagedID', 'signedIDFromUSB') : '') });
       }
-      return guidedScreen({ key: 'stay', step: 3, title: 'Is this your stay?', headingId: 'passportVerdict',
-        speech: 'I found a match. Is this your stay?',
-        body: `<div class="guide-stay"><div class="guide-stay-name">${icon('bed-double')}<strong>${esc(check.guestName)}</strong></div>
+      // Step 2 ends with the ID check's result; the face check is step 3.
+      return guidedScreen({ key: 'idChecked', step: 2, title: 'Your ID matches your booking.', headingId: 'passportVerdict',
+        speech: 'Your ID matches your booking. Next, a quick face check.',
+        caption: `${check.guestName || room.guestName || ''} · Booking ${room.reference}`,
+        body: `<p class="guide-status" id="passportModelVerdict">${icon('circle-check')}${esc(modelSummary(check))}</p>`,
+        actions: guideAction('Continue to face check', 'scan-face', 'passportConfirm', 'confirm') + change });
+    }
+    // Step 1 ends with the stay found by its code: the guest confirms it before showing an ID.
+    if (room && check.state === 'idle' && S.stayConfirmed !== room.reference) {
+      return guidedScreen({ key: 'stay', step: 1, title: 'Is this your stay?', speech: 'I found your booking. Is this your stay?',
+        body: `<div class="guide-stay"><div class="guide-stay-name">${icon('bed-double')}<strong>${esc(room.guestName || check.guestName || '')}</strong></div>
           <p>${esc(room.room)} <span aria-hidden="true">·</span> ${esc(room.nights)} ${room.nights === 1 ? 'night' : 'nights'}</p>
           <p class="guide-reference">Booking ${esc(room.reference)}</p></div>`,
-        actions: guideAction('Yes, that’s my stay', 'check', 'passportConfirm', 'confirm') + guideLink('That’s not my stay', 'startOver', 'changeBooking') });
+        actions: guideAction('Yes, that’s my stay', 'check', 'stayConfirm', 'confirmStay') + guideLink('That’s not my stay', 'startOver', 'changeBooking') });
     }
     if (room) {
       if (demoID) {
@@ -1725,7 +1741,7 @@
     if (S.screen === 'home' && g && g.busy) S.screen = 'gate'; // a scan started (e.g. from the native UI)
     if (S.screen === 'gate') render();
   });
-  N.on('arrival.state', (a) => { S.arrival = a; if (a.reservation) S.enterReference = false; if (S.screen === 'gate') render(); });
+  N.on('arrival.state', (a) => { S.arrival = a; if (a.reservation) S.enterReference = false; else S.stayConfirmed = null; if (S.screen === 'gate') render(); });
   window.addEventListener('checkinvoicechange', () => { if (S.screen === 'gate') render(); });
   N.on('session.opened', (p) => openConcierge(p));
   N.on('voice.state', (v) => { if (S.chat) { Object.assign(S.chat.voice, v); render(); } });
@@ -1869,6 +1885,7 @@
       }
       case 'removeDemoGuest': return setupAction('operator.removeDemoGuest', { reference: el.dataset.ref });
       case 'showDemoID': return showDemoID(el.dataset.ref);
+      case 'confirmStay': S.stayConfirmed = S.arrival.reservation && S.arrival.reservation.reference; return render();
       case 'printDemoID': return window.print();
       case 'issuerKey': return setupAction('operator.chooseIssuerKey', { staged: !!el.dataset.staged }, (r) => { if (r && r.message) S.setup.issuerStatus = r.message; });
       case 'importEightB': S.setup.importError = null; return setupAction('operator.importEightB');

@@ -42,7 +42,7 @@ final class HybridArrival {
                      "issues": assessment.issues.map(\.rawValue), "eligible": binding != nil,
                      "guestName": binding?.guestName ?? ""]
         }
-        let room: Any = reservation.map { ["reference": $0.reference, "room": $0.room, "nights": $0.nights] as [String: Any] as Any } ?? NSNull()
+        let room: Any = reservation.map { ["reference": $0.reference, "guestName": $0.guestName, "room": $0.room, "nights": $0.nights] as [String: Any] as Any } ?? NSNull()
         let holdsID = reservation != nil && signedID?.binding == reservation?.binding
             && (assessedPassport == nil || signedID?.passport == assessedPassport)
         return ["reservation": room, "check": check, "signedID": holdsID,

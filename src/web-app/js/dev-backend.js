@@ -390,7 +390,7 @@
       if (eligible) out.guestName = r.guestName;
     }
     emit('arrival.state', {
-      reservation: r ? { reference: r.reference, room: r.room, nights: r.nights } : null, check: out,
+      reservation: r ? { reference: r.reference, guestName: r.guestName, room: r.room, nights: r.nights } : null, check: out,
       signedID: !!(a.signedID && r && a.signedID.reference === r.reference), stagedIDAvailable: !!r && !isDemoGuest(r),
       demoGuest: isDemoGuest(r) ? { guestName: r.guestName } : null,
     });
