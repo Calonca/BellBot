@@ -125,3 +125,12 @@
 .native-check-in .view-toggle { bottom: max(8px, env(safe-area-inset-bottom)); }
 .device-check-in .view-toggle .segmented { gap: 8px; }
 .device-check-in .view-toggle button { min-width: 56px; min-height: 56px; }
+
+.kiosk-status {
+  flex: none;
+  padding: 3px 12px;
+  color: #40574d;
+  background: #eff3ed;
+  text-align: center;
+  font: 500 11px/1.35 var(--sans);
+}

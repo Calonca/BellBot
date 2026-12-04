@@ -13,6 +13,7 @@ final class HybridArrival {
     private let session = PassportAssessmentSession()
     private var observer: Any?
     private var reservation: GuestReservation?
+    var hasBooking: Bool { reservation != nil }
     private var signedID: VerifiedHotelID?
     private var scannedDocument: (passport: DemoPassport, portrait: Data)?
 

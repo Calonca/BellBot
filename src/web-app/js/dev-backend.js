@@ -193,7 +193,9 @@
   }
   async function returning(r) { // DepthScanner.returning
     if (gate.busy || gate.resetting || gate.checkedInGuest) return false;
-    const a = await attempts(r.reference);
+    return setReturningGate(r, await attempts(r.reference));
+  }
+  function setReturningGate(r, a) {
     if (blocked(a)) { Object.assign(gate, { checkedInGuest: binding(r), deskRequired: true, message: guestText(a) }); pushGate(); return true; }
     if (!record(r.reference)) return false;
     Object.assign(gate, { checkedInGuest: binding(r), enrolled: true, message: 'Verify your enrolled face to open your stay.' });
@@ -489,7 +491,7 @@
   /* In durable mode the service owns the ledger; this mirror keeps the local shape so
      snapshot(), the session.opened payload and every guard above need no second code path. */
   function adopt(s) {
-    if (!ledger || !s || !s.stay) return;
+    if (!ledger || !s || !s.stay || s.stay.confirmationCode !== ledger.stay.confirmationCode) return;
     const st = s.stay;
     ledger.stay = { ...st, checkIn: Date.parse(st.checkIn), checkOut: Date.parse(st.checkOut) };
     ledger.car = s.car ? { pickup: Date.parse(s.car.pickup), destination: s.car.destination, fareCHF: s.car.fareCHF } : null;
@@ -585,10 +587,11 @@
     if (!ledgers.has(ref)) ledgers.set(ref, freshLedger(r));
     ledger = ledgers.get(ref);
     proposals.clear();
-    visitEpoch++;
+    const epoch = ++visitEpoch;
     // A returning guest resumes the durable ledger; on a fresh stay the seeded facts are what
     // the payload below already computed.
     if (stayIsDurable()) await seedDurableStay(ref).catch((e) => console.warn('[dev] durable stay seed failed:', e.message));
+    if (!ledger || visitEpoch !== epoch) return;
     emit('session.opened', { snapshot: snapshot(), guest: binding(r), localOnly: false, sampleChat });
   }
   function openDisposableStay(r, sampleChat) {
@@ -1035,6 +1038,39 @@
     return api;
   })();
 
+  function clearVisit() {
+    const closing = stayIsDurable() ? durableCall('session.end', {
+      reference: ledger.stay.confirmationCode,
+      requestId: requestIdFor('session.end:' + ledger.stay.confirmationCode + ':' + visitEpoch),
+    }).catch((e) => console.warn('[dev] durable session.end failed:', e.message)) : null;
+    visitEpoch++;
+    if (pendingChooser) pendingChooser(null);
+    if (gate.busy || gate.resetting) stop('Scan ended.');
+    cancelConcierge(); voiceStop(); ledger = null; localOnly = false; proposals.clear(); sessionModel = null; choseModel = false;
+    voice.useHotelSpeech = false;
+    emit('dev.sheet', null);
+    startArrival();
+    return closing;
+  }
+
+  let kioskWatching = false;
+  let watchVersion = 0;
+  function enrolledVisitor() {
+    return Object.keys(records()).filter((ref) => record(ref)).map(lookup).find(Boolean);
+  }
+  async function simulateArrival(known) {
+    if (!kioskWatching || document.hidden) return;
+    const version = ++watchVersion;
+    const guest = known && enrolledVisitor();
+    if (known && !guest) return;
+    const attempt = guest && await attempts(guest.reference);
+    if (version !== watchVersion || document.hidden || (guest && !record(guest.reference))) return;
+    clearVisit();
+    const matched = guest && setReturningGate(guest, attempt);
+    // pushGate publishes in a microtask. Deliver the fresh gate before changing screens.
+    queueMicrotask(() => emit('kiosk.arrival', { known: !!matched }));
+  }
+
   /* ------------------------------------------------------------ dev controls panel */
   function panel() {
     const box = document.createElement('div');
@@ -1043,6 +1079,8 @@
     const opt = (k, v, label) => `<label style="display:block"><input type="radio" name="dc-${k}" value="${v}" ${String(ctl[k]) === v ? 'checked' : ''}> ${label}</label>`;
     box.innerHTML = `<button id="devControlsToggle" style="background:#ffd166;border-radius:8px;padding:6px 10px;font-weight:600">Dev controls</button>
       <div id="devControlsBody" hidden style="margin-top:6px;width:250px;max-height:70vh;overflow:auto;background:#fffdf5;border-radius:12px;padding:12px;box-shadow:0 0 0 2px #ffd166,0 12px 40px rgba(0,0,0,.3)">
+        <b>Simulate kiosk arrival</b><div><button id="dcUnknown">Unrecognized visitor</button> <button id="dcKnown">Recognized guest</button></div>
+        <small id="dcArrivalHint"></small><br>
         <b>Face scan result</b>${opt('face', 'pass', 'Pass (the guest)')}${opt('face', 'unsure', 'Unsure (quality)')}${opt('face', 'fail', 'Fail (another person)')}${opt('face', 'liveness', 'Liveness fail (no depth)')}
         <b>ID camera</b>${opt('id', 'normal', 'Choose a card')}${opt('id', 'unreadable', 'Unreadable')}${opt('id', 'notSpecimen', 'No SPECIMEN marking')}${opt('id', 'expired', 'Expired')}
         <b>Arrival check (on-device model)</b>${opt('check', 'normal', 'Simulated on-device assessment')}${opt('check', 'fail', 'Check fails')}${opt('check', 'missing', '8B not installed')}
@@ -1058,6 +1096,10 @@
     const body = box.querySelector('#devControlsBody');
     const toggle = () => { body.hidden = !body.hidden; status(); };
     const status = () => {
+      const enrolled = !!enrolledVisitor();
+      box.querySelector('#dcUnknown').disabled = !kioskWatching;
+      box.querySelector('#dcKnown').disabled = !kioskWatching || !enrolled;
+      box.querySelector('#dcArrivalHint').textContent = !kioskWatching ? 'Arrival detection paused.' : !enrolled ? 'Check in and enroll a demo guest to simulate recognition.' : '';
       const d = durableBackend();
       const where = d.state === 'up' ? `node · pi-durable ${d.piDurable} · ${d.store}` : d.state === 'probing' ? 'probing…' : `local — ${d.url} unreachable`;
       box.querySelector('#dcStatus').textContent = `Server: Apertus ${server.llm ? 'on' : 'off (no key)'} · Kokoro ${server.tts ? 'on' : 'off'} · whisper ${server.stt ? 'on' : 'off'}\ndurable: ${where}`;
@@ -1073,6 +1115,13 @@
       if (t.id === 'dcOffline') { ctl.offline = t.checked; emit('models.state', modelsState()); emit('voice.state', voiceStatus()); }
       saveCtl();
     });
+    for (const id of ['dcUnknown', 'dcKnown']) {
+      box.querySelector('#' + id).addEventListener('click', () => {
+        simulateArrival(id === 'dcKnown').then(() => { body.hidden = true; }, (error) => {
+          box.querySelector('#dcArrivalHint').textContent = error.message;
+        });
+      });
+    }
     box.querySelector('#dcBackground').addEventListener('click', () => { emit('app.phase', { phase: 'background' }); voiceStop(); });
     box.querySelector('#dcForget').addEventListener('click', async () => {
       store.set('records', {}); store.set('attempts', {}); ledgers.clear();
@@ -1184,14 +1233,12 @@
     },
     // The demo guest opens the same full stay as a checked-in guest (Keera models included), not an on-device-only one.
     'session.openSample': () => openSession('ML-2048', true),
-    'session.end': async () => {
-      if (pendingChooser) pendingChooser(null);
-      if (gate.busy || gate.resetting) stop('Scan ended.');
-      if (stayIsDurable()) await durableCall('session.end', { reference: ledger.stay.confirmationCode, requestId: requestIdFor('session.end:' + ledger.stay.confirmationCode + ':' + visitEpoch) }).catch((e) => console.warn('[dev] durable session.end failed:', e.message));
-      cancelConcierge(); voiceStop(); ledger = null; localOnly = false; proposals.clear(); sessionModel = null; choseModel = false;
-      voice.useHotelSpeech = false;
-      emit('dev.sheet', null);
-      gate.enrolled = false; startArrival();
+    'session.end': clearVisit,
+    'kiosk.watch': ({ enabled }) => {
+      kioskWatching = enabled === true;
+      watchVersion++;
+      emit('kiosk.status', { state: kioskWatching ? 'watching' : 'paused' });
+      refreshPanel();
     },
     'stay.snapshot': () => staySnapshot(),
     'stay.propose': (args) => proposeStay(args),

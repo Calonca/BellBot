@@ -44,6 +44,8 @@ public struct GuestDirectory: Sendable {
         reservations = indexed
     }
 
+    var bindings: [DemoGuestBinding] { reservations.values.map(\.binding) }
+
     public func lookup(reference: String) -> GuestReservation? {
         reservations[reference.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()]
     }

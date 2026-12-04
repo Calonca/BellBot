@@ -222,6 +222,40 @@
     info: { localOnly: false, backend: N.backend },
   };
 
+  let kioskWanted = null;
+  let kioskState = 'paused';
+  function kioskEligible() {
+    if (document.hidden || S.arrivalPending || S.showingOptions || S.showingHelp || S.confirmingReset ||
+        S.devSheet || S.setup) return false;
+    if (S.screen === 'concierge') return true;
+    if (S.dialog || S.menu || S.sheet) return false;
+    const g = S.gate;
+    if (S.screen !== 'gate' || !g.loaded || g.busy || g.resetting || g.recordUnavailable) return false;
+    if (g.deskRequired) return true;
+    if (g.checkedInGuest) return !!g.enrolled;
+    return !S.enterReference && !S.reference && !S.arrival.reservation && S.arrival.check.state === 'idle';
+  }
+
+  function showKioskStatus() {
+    const el = document.getElementById('kioskStatus');
+    if (!el) return;
+    const label = kioskState === 'unavailable' ? 'Arrival camera unavailable' :
+      kioskState === 'watching' ? (N.backend === 'dev' ? 'Arrival camera · simulated' : 'Arrival camera active') : '';
+    el.textContent = label;
+    el.hidden = !kioskWanted || !label;
+  }
+
+  function syncKioskWatch() {
+    const enabled = kioskEligible();
+    if (enabled === kioskWanted) return;
+    kioskWanted = enabled;
+    kioskState = enabled ? 'starting' : 'paused';
+    showKioskStatus();
+    call('kiosk.watch', { enabled }).catch(() => {
+      if (enabled && kioskWanted) { kioskState = 'unavailable'; showKioskStatus(); }
+    });
+  }
+
   function newChat() {
     return {
       showingChat: true, lines: [], draft: '', working: false, notice: '', showingHistory: false, showingEditor: false,
@@ -349,6 +383,7 @@
         if (sel && el.setSelectionRange) try { el.setSelectionRange(sel[0], sel[1]); } catch (e) { /* number inputs */ }
       }
     }
+    syncKioskWatch();
     requestAnimationFrame(syncPreview);
     mirrorMood();
   }
@@ -371,7 +406,7 @@
     const roomy = S.expanded || REDUCED || !S.sceneReady || H < 500;
     const full = faceVisible();
     if (!tablet) {
-      lobbyUI.innerHTML = '<div class="tablet-dim"></div><div class="tablet"><div class="tablet-header"></div><div class="caption semibold" id="sampleChatGuest" style="text-align:center;padding:3px" hidden>Demo guest · Alex Morgan</div><div class="tablet-content"></div></div>';
+      lobbyUI.innerHTML = '<div class="tablet-dim"></div><div class="tablet"><div class="tablet-header"></div><div class="caption semibold" id="sampleChatGuest" style="text-align:center;padding:3px" hidden>Demo guest · Alex Morgan</div><div id="kioskStatus" class="kiosk-status" role="status" hidden></div><div class="tablet-content"></div></div>';
       tablet = { root: lobbyUI.querySelector('.tablet'), dim: lobbyUI.querySelector('.tablet-dim'), header: lobbyUI.querySelector('.tablet-header'), content: lobbyUI.querySelector('.tablet-content'), kind: null, avatar: null };
     }
     const in3d = S.view === '3d';
@@ -1148,6 +1183,7 @@
     const proposal = s.proposal;
     try {
       const snap = await call('stay.confirm', { id: proposal.id });
+      if (S.sheet !== s) return;
       S.session.snapshot = s.snapshot = snap;
       s.proposal = null;
       s.receipt = proposal.detail;
@@ -1156,7 +1192,14 @@
     render();
   }
   async function refreshSnapshot() {
-    try { const snap = await call('stay.snapshot'); S.session.snapshot = snap; if (S.sheet) S.sheet.snapshot = snap; } catch (e) { /* keep */ }
+    const session = S.session;
+    if (!session) return;
+    try {
+      const snap = await call('stay.snapshot');
+      if (S.session !== session) return;
+      session.snapshot = snap;
+      if (S.sheet) S.sheet.snapshot = snap;
+    } catch (e) { /* keep */ }
   }
 
   /* ------------------------------------------------------------ map: WayfinderMap */
@@ -1446,20 +1489,34 @@
     Object.assign(S.chat.voice, voice);
     render();
   }
-  function endSession(close = S.session?.sampleChat) {
+  function clearGuestUI() {
+    cancelAnimationFrame(simulated);
     if (S.chat) S.chat.token++;
     if (S.dash) S.dash.token++;
-    call('session.end').catch(() => {});
     S.session = null; S.chat = null; S.dash = null; S.sheet = null; S.menu = null; S.dialog = null; S.devSheet = null;
     S.models = null; S.setup = null; S.showingHelp = false; S.confirmingReset = false;
     S.screen = 'gate';
     S.reference = ''; S.note = ''; S.enterReference = false; S.showingOptions = false; S.arrivalPending = null;
     window.CheckInVoice.stop();
     if (window.CheckInVoice.enabled) window.CheckInVoice.toggle();
+  }
+  function endSession(close = S.session?.sampleChat) {
+    call('session.end').catch(() => {});
+    clearGuestUI();
     if (close) closeTablet(); else render();
   }
 
   /* ------------------------------------------------------------ events from the backend */
+  N.on('kiosk.status', ({ state }) => { kioskState = state; showKioskStatus(); });
+  N.on('kiosk.arrival', ({ known }) => {
+    if (!known) S.gate = { loaded: true };
+    S.arrival = { reservation: null, check: { state: 'idle' } };
+    clearGuestUI();
+    S.tabletOpen = true;
+    setView('2d', true);
+    render();
+  });
+  document.addEventListener('visibilitychange', syncKioskWatch);
   N.on('gate.state', (g) => { S.gate = g; renderViewBar(); if (S.screen === 'gate') render(); });
   N.on('arrival.state', (a) => { S.arrival = a; if (a.reservation) S.enterReference = false; if (S.screen === 'gate') render(); });
   window.addEventListener('checkinvoicechange', () => { if (S.screen === 'gate') render(); });
@@ -1531,7 +1588,12 @@
     S.note = '';
     render();
     try { await call(method, args); }
-    catch (e) { if (S.arrivalPending === attempt && errorText(e) !== 'Cancelled.') S.note = errorText(e); }
+    catch (e) {
+      if (S.arrivalPending === attempt && errorText(e) !== 'Cancelled.') {
+        if (S.chat) S.chat.notice = errorText(e);
+        else S.note = errorText(e);
+      }
+    }
     finally {
       if (S.arrivalPending === attempt) { S.arrivalPending = null; render(); }
     }
@@ -1539,26 +1601,25 @@
 
   async function act(name, el) {
     const a = S.arrival, c = S.chat;
-    if (S.showingOptions && name !== 'guideOptions') { S.showingOptions = false; render(); }
-    const guard = async (fn) => { try { await fn(); } catch (e) { S.note = errorText(e); render(); } };
+    if (S.showingOptions && name !== 'guideOptions') S.showingOptions = false;
     switch (name) {
       // lobby
       case 'openTablet': return openTablet();
       case 'openSample':
         if (!S.tabletOpen) openTablet();
-        return guard(() => call('session.openSample'));
+        return runArrival('session.openSample');
       case 'closeTablet': return endSession(true);
       case 'toggleExpand': S.expanded = !S.expanded; return render();
       // gate
       case 'openSetup':
-        if (N.backend === 'native') return guard(() => call('native.present', { screen: 'operatorSetup' }));
+        if (N.backend === 'native') return runArrival('native.present', { screen: 'operatorSetup' });
         S.screen = 'setup'; S.setup = { speechAddress: '' }; render(); return loadSetup();
       case 'guideVoice': window.CheckInVoice.toggle(); return;
       case 'guideOptions': S.showingOptions = true; return render();
       case 'closeGuideOptions': return render();
       case 'togglePreviewTools': document.body.classList.toggle('show-preview-tools'); return render();
       case 'guideReference': S.enterReference = true; S.note = ''; render(); return document.getElementById('bookingReference')?.focus();
-      case 'guideWelcome': S.enterReference = false; S.note = ''; return render();
+      case 'guideWelcome': S.reference = ''; S.enterReference = false; S.note = ''; return render();
       case 'sampleBooking':
       case 'lookup': {
         if (name === 'lookup' && !S.reference.trim()) return;
@@ -1581,13 +1642,13 @@
       case 'faceBegin':
         window.CheckInVoice.stop();
         if (N.backend === 'native') setView('2d', true);
-        return call('face.begin').catch((e) => { if (errorText(e) !== 'Cancelled.') { S.gate.message = errorText(e); render(); } });
+        return runArrival('face.begin');
       case 'faceCancel': return call('face.cancel').catch(() => {});
-      case 'newArrival': S.reference = ''; S.note = ''; S.enterReference = false; return call('gate.startNewArrival').catch(() => {});
+      case 'newArrival': S.reference = ''; S.note = ''; S.enterReference = false; return runArrival('gate.startNewArrival');
       case 'gateRetry': return call('gate.retry').catch(() => {});
       case 'askReset': S.confirmingReset = true; return render();
       case 'cancelReset': S.confirmingReset = false; return render();
-      case 'erase': S.confirmingReset = false; render(); return call('gate.erase').catch(() => {});
+      case 'erase': S.confirmingReset = false; return runArrival('gate.erase');
       // operator setup
       case 'closeSetup': S.screen = 'gate'; S.setup = null; return render();
       case 'issuerKey': return setupAction('operator.chooseIssuerKey', { staged: !!el.dataset.staged }, (r) => { if (r && r.message) S.setup.issuerStatus = r.message; });
@@ -1613,7 +1674,7 @@
         return setupAction('operator.saveSpeech', { address: S.setup.speechAddress.trim(), token: value });
       }
       case 'toggleWebUI': return setupAction('operator.setWebUI', { on: false });
-      case 'present': S.menu = null; render(); return call('native.present', { screen: el.dataset.screen, model: S.models && S.models.selected }).catch((e) => { if (c) { c.notice = errorText(e); render(); } });
+      case 'present': S.menu = null; return runArrival('native.present', { screen: el.dataset.screen, model: S.models && S.models.selected });
       // concierge chat
       case 'guestMenu': return openMenu('guest', el);
       case 'modelMenu': return openMenu('model', el);
@@ -1669,6 +1730,7 @@
       case 'pickStop': c.map.selection = el.dataset.id; return render();
       case 'googleRoute':
         return call('maps.openRoute', { id: el.dataset.id }).catch((e) => {
+          if (S.chat !== c) return;
           S.dialog = { title: 'Google walking directions', message: errorText(e), actions: '<button data-act="closeDialog">Close</button>' };
           render();
         });

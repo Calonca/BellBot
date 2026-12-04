@@ -229,3 +229,11 @@ On iPad, `lobby.document` supplies its HTML when the guest first selects Third p
   opens the floor plan with the route instead of the city map. "Take me there" calls `escort`; `pose` events move the arrow;
   `arrived` shows "Here is …" and speaks it with `voice.speak`. "Back to the lobby" calls `goTo('dock')`.
   Without `pose` events (no scene), the map animates the walk on its own.
+
+## Foreground kiosk arrivals
+
+The page calls `kiosk.watch` with `{ enabled: boolean }` when the guest screen becomes eligible or ineligible for passive arrivals. The welcome screen, returning verification prompt, and concierge can request monitoring. The iPad owns camera availability, foreground lifecycle, protected presentations, and suppression of repeated arrivals.
+
+- `kiosk.status` carries `{ state: "starting" | "watching" | "paused" | "unavailable" }`. Guests can still start check-in manually when the arrival camera is unavailable.
+- `kiosk.arrival` carries `{ known: boolean }`. The backend ends the previous visit and publishes the new gate and arrival state before sending the event. The page discards the previous guest’s UI and immediately opens the full 2D check-in screen. A recognized visitor must complete the returning face check before the stay opens.
+- Browser Dev controls simulate both arrival events while monitoring is enabled. “Recognized guest” requires a current mock enrollment from check-in. The simulator uses button presses for arrivals.

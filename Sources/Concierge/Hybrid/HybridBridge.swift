@@ -20,8 +20,8 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         case operatorSetup, modelTest, voiceModels
         var id: String { rawValue }
     }
-    @Published var panel: Panel?
-    @Published var routeDestination: BaselStop?
+    @Published var panel: Panel? { didSet { reconcileKioskWatch() } }
+    @Published var routeDestination: BaselStop? { didSet { reconcileKioskWatch() } }
     @Published private(set) var previewRect: HybridPreviewRect?
     @Published var alert: String?
     let scanner = DepthScanner()
@@ -34,8 +34,21 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     private var reloadOnReturn = false
     private var needsPageReload = false
     private var cancelSelfie: (() -> Void)?
+    private var kioskRequested = false
+    private var kioskPageReady = false
+    private var foreground = UIApplication.shared.applicationState == .active
+    private var originalIdleTimer: Bool?
+    private var kioskHolds = 0
+    private var kioskStatus = "paused"
+    private lazy var kioskWatcher = KioskFaceWatcher(onDecision: { [weak self] guest in
+        self?.handleVisitor(guest)
+    }, onStatus: { [weak self] state in
+        self?.kioskStatus = state
+        self?.emit("kiosk.status", ["state": state])
+    })
 
     private var store: ReservationStore?
+    private var sessionGuest: DemoGuestBinding?
     private var disposableDirectory: URL?
     var localOnly: Bool { disposableDirectory != nil }
     private var proposals = [String: ReservationProposal]()
@@ -84,13 +97,53 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     func webViewWebContentProcessDidTerminate(_ view: WKWebView) {
         guard view === webView else { return }
         needsPageReload = true
+        releaseKioskPage()
         endSession()
         if UIApplication.shared.applicationState == .active { loadLobby(in: view) }
     }
 
     func shutdown() {
+        releaseKioskPage()
         scanner.stop("Scan ended.")
         endSession()
+    }
+
+    private func releaseKioskPage() {
+        kioskRequested = false
+        kioskPageReady = false
+        reconcileKioskWatch()
+    }
+
+    private var mayWatch: Bool {
+        guard kioskRequested, kioskPageReady, foreground, kioskHolds == 0, panel == nil, routeDestination == nil,
+              cancelSelfie == nil, scanner.loaded, !scanner.busy, !scanner.resetting else { return false }
+        if store != nil { return true }
+        if scanner.checkedInGuest != nil { return scanner.enrolled || scanner.deskRequired }
+        return !arrival.hasBooking
+    }
+
+    private func reconcileKioskWatch() {
+        if kioskPageReady && foreground {
+            if originalIdleTimer == nil {
+                originalIdleTimer = UIApplication.shared.isIdleTimerDisabled
+                UIApplication.shared.isIdleTimerDisabled = true
+            }
+        } else if let originalIdleTimer {
+            UIApplication.shared.isIdleTimerDisabled = originalIdleTimer
+            self.originalIdleTimer = nil
+        }
+        if mayWatch { kioskWatcher.start() } else { kioskWatcher.stop() }
+    }
+
+    private func handleVisitor(_ guest: DemoGuestBinding?) {
+        guard mayWatch, UIApplication.shared.applicationState == .active else { return }
+        if let guest, guest == sessionGuest || guest == scanner.checkedInGuest { return }
+        endSession()
+        // Passive recognition chooses a screen. Opening a stay still requires explicit live verification.
+        let returning = guest.flatMap { try? scanner.returning($0) } ?? false
+        emit("gate.state", gateState())
+        emitArrival()
+        emit("kiosk.arrival", ["known": returning])
     }
 
     // MARK: Transport
@@ -141,7 +194,18 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     // MARK: Methods
 
     private func handle(_ method: String, _ args: [String: Any]) async throws -> Any? {
+        let holdsWatcher = ["face.begin", "arrival.startSelfie", "arrival.scanID", "arrival.lookup",
+                            "arrival.chooseSignedID", "arrival.presentStagedID", "arrival.confirm",
+                            "gate.erase", "session.openSample"].contains(method)
+        if holdsWatcher { kioskHolds += 1; reconcileKioskWatch() }
+        defer { if holdsWatcher { kioskHolds -= 1; reconcileKioskWatch() } }
         switch method {
+        case "kiosk.watch":
+            kioskPageReady = true
+            kioskRequested = args["enabled"] as? Bool == true
+            reconcileKioskWatch()
+            emit("kiosk.status", ["state": kioskStatus])
+            return ["state": kioskStatus]
         case "app.info":
             return ["backend": "native", "localOnly": false, "forcedOffline": BellBotModel.forcedOffline,
                     "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
@@ -275,6 +339,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             guard let self else { return }
             self.gatePending = false
             if !self.scanner.busy { self.previewRect = nil }
+            self.reconcileKioskWatch()
             self.emit("gate.state", self.gateState())
         }
     }
@@ -361,6 +426,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
 
     private func beginSession(_ opened: ReservationStore, booking: GuestReservation, sampleChat: Bool = false) throws {
         store = opened
+        sessionGuest = booking.binding
         proposals.removeAll()
         // A new visit starts from the default model, declared once in DefaultModels.
         choseModel = false
@@ -401,6 +467,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         voice = nil
         voiceObserver = nil
         store = nil
+        sessionGuest = nil
         if let disposableDirectory {
             try? FileManager.default.removeItem(at: disposableDirectory)
             self.disposableDirectory = nil
@@ -413,6 +480,8 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     }
 
     func scenePhaseChanged(_ phase: ScenePhase) {
+        foreground = phase == .active
+        reconcileKioskWatch()
         switch phase {
         case .background:
             emit("app.phase", ["phase": "background"])
