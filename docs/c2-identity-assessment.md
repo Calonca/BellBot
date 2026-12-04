@@ -8,11 +8,14 @@ Split the identity check into three parts and only hand one of them to a model.
 
 | | Job | Owner | Output |
 |---|---|---|---|
-| **C1** | Extract facts | MRZ parse + ICAO 9303 check digits; Apple Vision for the visual-inspection fields; TrueDepth for liveness | Verified, typed values |
+| **C1a** | Extract and check the document | MRZ parse + ICAO 9303 check digits; Apple Vision for OCR and the visual-inspection fields; TrueDepth for liveness | Verified, typed values |
+| **C1b** | Compare the portrait | A photometric 1:1 face embedder, gated by TrueDepth liveness | `match` / `noMatch` / `inconclusive` |
 | **C2** | Judge the facts | **Apertus v1.5 8B**, GBNF-constrained | Verdict + reason codes + one question |
-| **C3** | Read the document | **Not Apertus** | — |
+| **C3** | Read the document *with a model* | **Not Apertus** — rejected. Apple Vision does that OCR, inside C1a | — |
 
-C2 is the only model step. Everything it reasons over was already computed deterministically, so it cannot invent a passport number: there is no free-form extraction between the document and the verdict.
+C2 is the only step where a model makes a judgement. Everything it reasons over was already computed deterministically, so it cannot invent a passport number: there is no free-form extraction between the document and the verdict.
+
+**C3 is not a pipeline stage.** The labels name three candidate *owners* of the work, and C3 is the rejected one. Reading the document still happens — Apple Vision does it, and the result lands in C1a. Draw the flow as C1a, C1b, C2 and leave C3 out of it.
 
 ## Latency
 
@@ -35,7 +38,7 @@ Nobody is waiting at the desk. The desk is the *exception path*, so the verdict 
 
 ```swift
 public enum IdentityRoute: Sendable {
-    case openDoor        // automated, no human involved
+    case checkedIn       // automated, no human involved
     case escalateToDesk  // the model reached a verdict it will not act on alone
     case refuse          // the document or the likeness failed outright
 }
@@ -43,11 +46,74 @@ public enum IdentityRoute: Sendable {
 
 | Verdict | Route | Meaning |
 |---|---|---|
-| `consistent` | `openDoor` | Every verified field agrees. Proceed unattended |
+| `consistent` | `checkedIn` | Every verified field agrees and the portrait matches. Proceed unattended |
 | `needsReview` | `escalateToDesk` | Explainable disagreement. The model declined to decide alone |
 | `inconsistent` | `refuse` | A check digit failed, a date is invalid, or identifiers contradict |
 
 **`inconsistent` never opens the door and must never be softened into `needsReview` by the caller.** A failed check digit is not a judgement call.
+
+**`checkedIn` is a conjunction, enforced in code, not in the prompt:**
+
+```swift
+var mayCheckIn: Bool {
+    assessment.verdict == .consistent && liveness == .passed && portrait == .match
+}
+```
+
+C2 may see the portrait result so it can word the staff question, but it cannot override the gate. The rule that `inconsistent` is never softened applies to `portrait == .noMatch` identically, and this one holds even if the model misbehaves.
+
+## C1b — the portrait comparison
+
+A document portrait is a printed photograph. It has no depth field, so the ARKit mesh template in `DepthTemplate.swift` provably cannot match against it: that template is 300 floats of face *geometry* and is only valid live-to-live. Matching the document to the person in front of the sensor is photometric — an RGB embedding of both faces, compared by cosine distance.
+
+**The embedder is not decided yet.** The binding constraint is the licence on the pretrained weights, not the architecture: InsightFace's weights are research-only and cannot ship here. The recipe note prefers SFace (Apache-2.0) as a candidate; treat that as a candidate until the licensing and document-portrait accuracy check completes. Everything below is independent of the choice.
+
+### Order of operations
+
+**Liveness gates the comparison, never the reverse.** `DepthGate` already refuses unless `frame.capturedDepthData` is present, so C1b consumes only frames that have already passed. A frame that did not pass liveness must never be scored — otherwise a printed photograph of the enrolled guest defeats the whole stage.
+
+### Output
+
+`portrait: match | noMatch | inconclusive` — **categorical only. Do not send the raw score to C2.** A language model cannot reason about `0.71` and will invent significance. Keep the score in the app for display and audit.
+
+Note the asymmetry with the name-order correction above: there we hand the model the raw facts, because it *should* have been able to reason and could not. Here it has no competence at all, so the category is the fact.
+
+### Two thresholds, three outcomes
+
+| Score | Result | Route |
+|---|---|---|
+| at or above `T_accept` | `match` | may reach `checkedIn` |
+| between the thresholds | `inconclusive` | `escalateToDesk` |
+| at or below `T_reject` | `noMatch` | `refuse` |
+
+The band between them is deliberate. An unattended door wants false rejects, not false accepts, and a document portrait is a poor probe: about 35x45 mm, studio-lit, often JPEG-compressed, sometimes greyscale or scan-damaged. Calibrate the operating point on this device with this fixture, and report FAR and FRR at the chosen threshold rather than a single accuracy number.
+
+Everything else that can go wrong resolves to `inconclusive`, never to `match`:
+
+- no face in the live frame, or more than one;
+- face too small, off-axis beyond roughly 30 degrees yaw, or occluded by glasses or a mask;
+- low light or motion blur;
+- no extractable portrait on the document;
+- liveness never passed, in which case C1b does not run at all.
+
+### The demo, and what it does and does not prove
+
+A generated document carrying a **real portrait of a real presenter** is a genuine true positive. Only the document is fake: the name, number and MRZ are invented, while the face in the portrait and the face in front of the sensor are the same consenting person. This repository has a hackathon-scoped mock ID generator for exactly that, and three team members are enough to run the whole matrix.
+
+| Test | Setup | Must produce |
+|---|---|---|
+| True positive | Generated document carrying the presenter's own portrait, that presenter live at the sensor | `match`, may reach `checkedIn` |
+| True negative | Generated document carrying a different team member's portrait, wrong presenter live | `noMatch`, `refuse` |
+| Replay | A printed or on-screen copy of the enrolled presenter's portrait held up to the camera | liveness fails, `refuse`, C1b never runs |
+| Degraded probe | The true positive in low light, off-axis, or wearing glasses | `inconclusive`, escalate, never `match` |
+
+The replay case is the one that shows the liveness gate is not decorative. The degraded case is the one that shows the band between the thresholds does something.
+
+**What a pass does not prove: that the document is genuine.** The generated document has no NFC chip and no issuer signature, so this demonstrates portrait comparison, not document authenticity. Issuer verification needs a compatible reader and trusted issuer certificates, which this demo does not have. Say that plainly rather than letting a green match imply more than it does.
+
+### Privacy
+
+Embeddings and live frames stay in memory. The document portrait crop is never written to disk. No embedding, score or portrait reaches the logs — the existing rule that device logs record stages without passport fields covers this and must not be relaxed for debugging.
 
 ## The contract
 
@@ -59,7 +125,7 @@ issues: <none|reason[, reason]...>
 question: <free text, <=140 chars>
 ```
 
-Reason codes: `mrzCheckDigit`, `nameMismatch`, `dobMismatch`, `expired`, `docNumberMismatch`, `bookingMismatch`, `sexMismatch`, `nationalityMismatch`, `mrzVizMismatch`.
+Reason codes: `mrzCheckDigit`, `nameMismatch`, `dobMismatch`, `expired`, `docNumberMismatch`, `bookingMismatch`, `sexMismatch`, `nationalityMismatch`, `mrzVizMismatch`, `portraitMismatch`.
 
 **Verified against llama.cpp b12977:** the grammar parses, it constrains the output to this shape, and a malformed grammar is rejected (`failed to parse grammar`). Both directions were tested, so a passing check means something.
 
@@ -94,7 +160,7 @@ public enum IdentityVerdict: String, Sendable {
 
 public enum IdentityReason: String, CaseIterable, Sendable {
     case mrzCheckDigit, nameMismatch, dobMismatch, expired, docNumberMismatch
-    case bookingMismatch, sexMismatch, nationalityMismatch, mrzVizMismatch
+    case bookingMismatch, sexMismatch, nationalityMismatch, mrzVizMismatch, portraitMismatch
 }
 
 public struct IdentityAssessment: Sendable {
@@ -104,7 +170,7 @@ public struct IdentityAssessment: Sendable {
 
     public var route: IdentityRoute {
         switch verdict {
-        case .consistent:   return .openDoor
+        case .consistent:   return .checkedIn
         case .needsReview:  return .escalateToDesk
         case .inconsistent: return .refuse
         }
