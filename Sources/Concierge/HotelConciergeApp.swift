@@ -24,6 +24,7 @@ struct HotelConciergeApp: App {
                 .sheet(isPresented: $showingModelTest) {
                     LocalModelTestView(selection: .local(.eightB), engine: engine, receiptID: Self.testID)
                 }
+                .hybridWebUI(engine: engine)
         }
     }
 }

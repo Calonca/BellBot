@@ -21,7 +21,7 @@ enum GuestGateMode: Hashable {
 }
 
 @MainActor
-private final class DepthScanner: NSObject, ObservableObject, @preconcurrency ARSessionDelegate {
+final class DepthScanner: NSObject, ObservableObject, @preconcurrency ARSessionDelegate {
     @Published private(set) var message = "Register the demo guest to begin."
     @Published private(set) var enrolled = false
     @Published private(set) var busy = false

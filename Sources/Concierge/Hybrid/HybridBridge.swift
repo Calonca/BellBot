@@ -1,0 +1,471 @@
+#if canImport(UIKit) && canImport(WebKit)
+import Combine
+import SwiftUI
+import UIKit
+@preconcurrency import WebKit
+
+struct HybridFailure: LocalizedError {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+}
+
+/// Answers `window.bellbotNative` calls from the bundled page with the app's existing services.
+/// Everything runs on the main actor. Only results, prompts and state cross into the page:
+/// never face templates, depth data, camera frames, portraits, keys or tokens.
+@MainActor
+final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMessageHandlerWithReply, @preconcurrency WKNavigationDelegate {
+    @Published private(set) var previewRect: HybridPreviewRect?
+    @Published var alert: String?
+    let scanner = DepthScanner()
+    let lobby = HybridLobbyRelay()
+    private let engine: ApertusEngine
+    private let arrival: HybridArrival
+    private weak var webView: WKWebView?
+    private var observers = Set<AnyCancellable>()
+    private var gatePending = false
+    private var reloadOnReturn = false
+
+    private var store: ReservationStore?
+    private var proposals = [String: ReservationProposal]()
+    private var selection = BellBotModel.localDefault
+    private var cancelRunning: (() -> Void)?
+    private var inferenceID: UUID?
+    private var voice: WayfinderVoice?
+    private var voiceObserver: AnyCancellable?
+
+    init(engine: ApertusEngine) {
+        self.engine = engine
+        arrival = HybridArrival(engine: engine)
+        super.init()
+        lobby.forward = { [weak self] event in self?.emit("lobby.event", event) }
+        arrival.onChange = { [weak self] in self?.emitArrival() }
+        scanner.objectWillChange.sink { [weak self] _ in self?.scheduleGateState() }.store(in: &observers)
+        scanner.load()
+    }
+
+    func attach(_ view: WKWebView) {
+        webView = view
+        lobby.webView = view
+    }
+
+    func shutdown() {
+        scanner.stop("Scan ended.")
+        endSession()
+    }
+
+    // MARK: Transport
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage,
+                               replyHandler: @escaping @MainActor @Sendable (Any?, String?) -> Void) {
+        guard message.webView === webView, message.frameInfo.isMainFrame,
+              message.frameInfo.securityOrigin.protocol == "file",
+              HybridBundle.same(message.frameInfo.request.url, HybridBundle.index),
+              let body = message.body as? [String: Any], let method = body["method"] as? String else {
+            replyHandler(["ok": false, "error": "This request is not allowed."], nil)
+            return
+        }
+        let args = body["args"] as? [String: Any] ?? [:]
+        Task { @MainActor in
+            do {
+                let result = try await self.handle(method, args) ?? NSNull()
+                guard JSONSerialization.isValidJSONObject(["result": result]) else { throw HybridFailure("The iPad could not finish this step.") }
+                replyHandler(["ok": true, "result": result], nil)
+            } catch {
+                replyHandler(["ok": false, "error": error.localizedDescription], nil)
+            }
+        }
+    }
+
+    /// Sends `window.__bellbotNativeEvent(name, payload)`; the payload goes in as a JSON string argument, never as script source.
+    func emit(_ name: String, _ payload: Any) {
+        guard let webView, let data = try? JSONSerialization.data(withJSONObject: ["p": payload]),
+              let json = String(data: data, encoding: .utf8) else { return }
+        webView.callAsyncJavaScript("if (window.__bellbotNativeEvent) window.__bellbotNativeEvent(name, JSON.parse(payload).p);",
+                                    arguments: ["name": name, "payload": json], in: nil, in: .page, completionHandler: nil)
+    }
+
+    // Only the bundled files load; no remote content, no other schemes.
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
+        let url = navigationAction.request.url
+        let allowed = HybridBundle.isBundled(url) || url?.absoluteString == "about:blank" || url?.absoluteString == "about:srcdoc"
+        decisionHandler(allowed ? .allow : .cancel)
+    }
+
+    // MARK: Methods
+
+    private func handle(_ method: String, _ args: [String: Any]) async throws -> Any? {
+        switch method {
+        case "app.info":
+            return ["backend": "native", "localOnly": false, "forcedOffline": BellBotModel.forcedOffline,
+                    "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
+                    "openTablet": ProcessInfo.processInfo.environment["CONCIERGE_FLOW_CHECK"] != nil] as [String: Any]
+        case "gate.load": return gateState()
+        case "gate.retry": scanner.load(); return nil
+        case "gate.startNewArrival": scanner.startNewArrival(); arrival.startOver(); return nil
+        case "gate.erase": scanner.erase(); return nil
+        case "face.begin":
+            scanner.begin { [weak self] guest in self?.openStay(guest) }
+            while scanner.busy { try? await Task.sleep(for: .milliseconds(200)) }
+            return nil
+        case "face.cancel": scanner.stop("Scan cancelled. Access stays locked."); return nil
+        case "face.preview":
+            if let r = args["rect"] as? [String: Any], let x = number(r["x"]), let y = number(r["y"]),
+               let w = number(r["width"]), let h = number(r["height"]), w > 0, h > 0 {
+                previewRect = HybridPreviewRect(x: x, y: y, width: w, height: h, radius: number(r["radius"]) ?? 0)
+            } else {
+                previewRect = nil
+            }
+            return nil
+        case "arrival.lookup": return ["returning": try arrival.lookup(string(args["reference"]), scanner: scanner)]
+        case "arrival.scanID": return try await arrival.scanID(scanner: scanner, presenter: presenter())
+        case "arrival.chooseSignedID": return try await arrival.chooseSignedID(presenter: presenter())
+        case "arrival.presentStagedID": try arrival.importID(DemoIDImport.staged("bellbot-demo-guest.bellbotid")); return ["status": "accepted"]
+        case "arrival.rescan": arrival.rescan(); return nil
+        case "arrival.startOver": arrival.startOver(); return nil
+        case "arrival.confirm":
+            guard UIApplication.shared.applicationState == .active else { return nil }
+            let (binding, id, portrait) = try arrival.confirm()
+            scanner.confirmCheckIn(binding, id: id, portrait: portrait, mode: .enrolledGuest)
+            arrival.rescan()
+            return nil
+        case "session.end": endSession(); return nil
+        case "stay.snapshot": return try snapshot()
+        case "stay.propose": return try propose(args)
+        case "stay.confirm":
+            guard let store, let proposal = proposals[string(args["id"])] else { throw ReservationError.staleProposal }
+            proposals.removeAll()
+            try store.confirm(proposal)
+            return try snapshot()
+        case "models.list": return models()
+        case "models.select": if let model = model(string(args["id"])) { selection = model }; return nil
+        case "models.refresh":
+            await BellBotCatalog.shared.refresh()
+            let state = models()
+            emit("models.state", state)
+            return state
+        case "concierge.route": return try await route(args)
+        case "concierge.classify": return try await classify(args)
+        case "concierge.cancel": cancelInference(); return nil
+        case "voice.status": return voiceStatus()
+        case "voice.start": try await currentVoice().startRecording(); return nil
+        case "voice.finish": return ["text": try await currentVoice().finishRecording()]
+        case "voice.speak":
+            let voice = currentVoice()
+            try await voice.speak(string(args["text"]))
+            while voice.state != .idle { try? await Task.sleep(for: .milliseconds(150)) }
+            return nil
+        case "voice.stop": voice?.stop(); return nil
+        case "voice.setHotelSpeech":
+            guard !BellBotModel.forcedOffline else { throw VoiceError.offlineOnly }
+            currentVoice().useHotelSpeech = args["on"] as? Bool ?? false
+            return voiceStatus()
+        case "operator.setWebUI":
+            HybridUISetting.shared.set(args["on"] as? Bool ?? false)
+            return nil
+        case "lobby.call": try lobby.call(string(args["fn"]), args["args"] as? [Any] ?? []); return nil
+        default:
+            throw HybridFailure("Unknown method \(method).")
+        }
+    }
+
+    // MARK: Gate and session
+
+    private func scheduleGateState() {
+        guard !gatePending else { return }
+        gatePending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.gatePending = false
+            if !self.scanner.busy { self.previewRect = nil }
+            self.emit("gate.state", self.gateState())
+        }
+    }
+
+    private func gateState() -> [String: Any] {
+        let stage: String
+        switch scanner.stage {
+        case .center: stage = "center"
+        case .turn: stage = "turn"
+        case .returnToCenter: stage = "returnToCenter"
+        case .complete: stage = "complete"
+        }
+        let guest: Any = scanner.checkedInGuest.map { ["guestName": $0.guestName, "bookingReference": $0.bookingReference] as Any } ?? NSNull()
+        return ["loaded": scanner.loaded, "busy": scanner.busy, "enrolled": scanner.enrolled, "resetting": scanner.resetting,
+                "recordUnavailable": scanner.recordUnavailable, "deskRequired": scanner.deskRequired,
+                "checkedInGuest": guest, "message": scanner.message, "stage": stage,
+                "stepPercent": scanner.stepPercent, "progress": scanner.progress,
+                "tracking": scanner.tracking, "depthVisible": scanner.depthVisible]
+    }
+
+    private func emitArrival() { emit("arrival.state", arrival.state()) }
+
+    // Same checks and ledger location as the native guest session, so both UIs share one stay file.
+    private func openStay(_ guest: DemoGuestBinding) {
+        guard UIApplication.shared.applicationState == .active else { return }
+        do {
+            guard let booking = try AppGuestDirectory.load().lookup(reference: guest.bookingReference), booking.binding == guest else {
+                alert = "The checked-in guest does not match this reservation."
+                return
+            }
+            let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+            var directory = support.appendingPathComponent("LocalGuestDemo", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                    attributes: [.protectionKey: FileProtectionType.complete])
+            var properties = URLResourceValues()
+            properties.isExcludedFromBackup = true
+            try directory.setResourceValues(properties)
+            let filename = guest == .sample ? "basel-stay.json" : booking.reference + ".json"
+            store = try ReservationStore(fileURL: directory.appendingPathComponent(filename), reservation: booking)
+            selection = .localDefault
+            let opened: [String: Any] = ["snapshot": try snapshot(),
+                                         "guest": ["guestName": guest.guestName, "bookingReference": guest.bookingReference]]
+            emit("session.opened", opened)
+        } catch {
+            alert = "The local reservation could not be opened. Unlock the iPad and try again."
+        }
+    }
+
+    private func endSession() {
+        cancelInference()
+        voice?.stop()
+        voice = nil
+        voiceObserver = nil
+        store = nil
+        proposals.removeAll()
+        previewRect = nil
+        arrival.startOver()
+        if !scanner.busy { scanner.load() }
+    }
+
+    func scenePhaseChanged(_ phase: ScenePhase) {
+        switch phase {
+        case .background:
+            emit("app.phase", ["phase": "background"])
+            scanner.stop("Camera paused. Start a fresh scan.")
+            reloadOnReturn = true
+            endSession()
+        case .inactive:
+            emit("app.phase", ["phase": "inactive"])
+            scanner.pauseIfCapturing()
+            if store != nil && !WayfinderVoice.requestingMicrophonePermission { endSession() }
+        case .active:
+            emit("app.phase", ["phase": "active"])
+            if reloadOnReturn { reloadOnReturn = false; scanner.load() }
+        @unknown default:
+            break
+        }
+    }
+
+    // MARK: Stay
+
+    private static let isoFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter
+    }()
+
+    private func date(_ value: Any?) -> Date? {
+        guard let text = value as? String else { return nil }
+        if let date = Self.isoFormatter.date(from: text) { return date }
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return fractional.date(from: text)
+    }
+
+    private func snapshot() throws -> [String: Any] {
+        guard let store else { throw HybridFailure("The guest session has ended.") }
+        let s = store.snapshot
+        let format = Self.isoFormatter
+        let car: Any = s.car.map { ["pickup": format.string(from: $0.pickup), "destination": $0.destination, "fareCHF": $0.fareCHF] as [String: Any] as Any } ?? NSNull()
+        return ["stay": ["guestName": s.stay.guestName, "hotelName": s.stay.hotelName, "roomName": s.stay.roomName,
+                         "confirmationCode": s.stay.confirmationCode, "checkIn": format.string(from: s.stay.checkIn),
+                         "checkOut": format.string(from: s.stay.checkOut), "nightlyRateCHF": s.stay.nightlyRateCHF] as [String: Any],
+                "car": car]
+    }
+
+    private func propose(_ args: [String: Any]) throws -> [String: Any] {
+        guard let store else { throw HybridFailure("The guest session has ended.") }
+        let proposal: ReservationProposal
+        switch string(args["kind"]) {
+        case "checkout":
+            guard let day = date(args["date"]) else { throw ReservationError.invalidCheckout }
+            proposal = try store.proposeCheckout(day)
+        case "car":
+            guard let pickup = date(args["pickup"]) else { throw ReservationError.invalidPickup }
+            proposal = try store.proposeCar(pickup: pickup, destination: string(args["destination"]))
+        case "cancelCar":
+            proposal = try store.proposeCarCancellation()
+        default:
+            throw HybridFailure("Unknown change.")
+        }
+        let id = proposal.id.uuidString
+        proposals = [id: proposal]
+        return ["id": id, "title": proposal.title, "detail": proposal.detail]
+    }
+
+    // MARK: Models and Apertus
+
+    private func modelID(_ model: BellBotModel) -> String {
+        switch model {
+        case .local(let local): return local == .eightB ? "local:eightB" : "local:mini"
+        case .cloud(let cloud): return "cloud:" + cloud.rawValue
+        }
+    }
+
+    private func model(_ id: String) -> BellBotModel? {
+        switch id {
+        case "local:mini": return .local(.mini)
+        case "local:eightB": return .local(.eightB)
+        default:
+            guard id.hasPrefix("cloud:"), let cloud = KeeraModel(rawValue: String(id.dropFirst(6))) else { return nil }
+            return .cloud(cloud)
+        }
+    }
+
+    private func models() -> [String: Any] {
+        let catalog = BellBotCatalog.shared
+        let offline = BellBotModel.forcedOffline
+        var rows: [[String: Any]] = [
+            ["id": "local:mini", "name": LocalApertusModel.mini.displayName, "short": LocalApertusModel.mini.shortLabel,
+             "label": LocalApertusModel.mini.displayName, "cloud": false, "available": LocalApertusModel.mini.installed,
+             "pickerLabel": LocalApertusModel.mini.installed ? "Apertus Mini 1.5B · On this iPad" : "Apertus Mini · Missing from app"],
+            ["id": "local:eightB", "name": LocalApertusModel.eightB.displayName, "short": LocalApertusModel.eightB.shortLabel,
+             "label": LocalApertusModel.eightB.displayName, "cloud": false, "available": LocalEightBWeights.isInstalled,
+             "pickerLabel": LocalEightBWeights.isInstalled ? "Apertus v1.5 8B · On this iPad" : "Apertus v1.5 8B · Import in Operator setup"]
+        ]
+        for cloud in catalog.models {
+            rows.append(["id": "cloud:" + cloud.rawValue, "name": cloud.label, "short": cloud.label, "label": cloud.label,
+                         "cloud": true, "available": !offline,
+                         "pickerLabel": cloud.label + (offline ? " · Cloud offline" : " · Keera cloud")])
+        }
+        return ["models": rows, "selected": modelID(selection), "refreshing": catalog.refreshing,
+                "error": catalog.error.map { $0 as Any } ?? NSNull(), "forcedOffline": offline]
+    }
+
+    private func runInference<T: Sendable>(_ work: @escaping @MainActor () async throws -> T) async throws -> T {
+        cancelInference()
+        let id = UUID()
+        let task = Task { @MainActor in try await work() }
+        cancelRunning = { task.cancel() }
+        inferenceID = id
+        defer { if inferenceID == id { cancelRunning = nil; inferenceID = nil } }
+        return try await task.value
+    }
+
+    private func cancelInference() {
+        cancelRunning?()
+        cancelRunning = nil
+        inferenceID = nil
+    }
+
+    private func route(_ args: [String: Any]) async throws -> [String: Any] {
+        guard store != nil else { throw HybridFailure("The guest session has ended.") }
+        let chosen = model(string(args["model"])) ?? selection
+        let text = string(args["text"])
+        let history = (args["history"] as? [[String: Any]] ?? []).suffix(6).map {
+            WayfinderTurn(guest: $0["guest"] as? Bool ?? false, text: $0["text"] as? String ?? "")
+        }
+        let engine = engine
+        let action = try await runInference {
+            try await WayfinderRouter().route(text, model: chosen.cloud, engine: engine, history: Array(history),
+                                              localModel: chosen.local ?? .mini)
+        }
+        switch action {
+        case .map(let v): return ["kind": "map", "value": v]
+        case .navigate(let v): return ["kind": "navigate", "value": v]
+        case .nearby(let v): return ["kind": "nearby", "value": v]
+        case .ride(let v): return ["kind": "ride", "value": v]
+        case .stay: return ["kind": "stay", "value": ""]
+        case .clarify(let v): return ["kind": "clarify", "value": v]
+        case .reply(let v): return ["kind": "reply", "value": v]
+        }
+    }
+
+    private func classify(_ args: [String: Any]) async throws -> [String: Any] {
+        guard store != nil else { throw HybridFailure("The guest session has ended.") }
+        let chosen = model(string(args["model"])) ?? selection
+        let text = string(args["text"])
+        let engine = engine
+        let action: HotelAction? = try await runInference {
+            if let cloud = chosen.cloud {
+                return try await KeeraClient().classify(text, model: cloud, apiKey: KeeraKeyStore.read())
+            }
+            return try await engine.classify(text, localModel: chosen.local ?? .mini)
+        }
+        return ["action": action.map { $0.rawValue as Any } ?? NSNull()]
+    }
+
+    // MARK: Voice
+
+    private func currentVoice() -> WayfinderVoice {
+        if let voice { return voice }
+        let created = WayfinderVoice()
+        voice = created
+        voiceObserver = created.objectWillChange.sink { [weak self] _ in
+            DispatchQueue.main.async { if let self { self.emit("voice.state", self.voiceStatus()) } }
+        }
+        return created
+    }
+
+    private func voiceStatus() -> [String: Any] {
+        let state: String
+        switch voice?.state ?? .idle {
+        case .idle: state = "idle"
+        case .recording: state = "recording"
+        case .recorded: state = "recorded"
+        case .transcribing: state = "transcribing"
+        case .preparingSpeech: state = "preparingSpeech"
+        case .speaking: state = "speaking"
+        }
+        let available = !BellBotModel.forcedOffline && (try? HotelSpeechService.configured()) != nil
+        return ["state": state, "useHotelSpeech": voice?.useHotelSpeech ?? false, "hotelSpeechAvailable": available]
+    }
+
+    // MARK: Helpers
+
+    private func presenter() throws -> UIViewController {
+        var top = webView?.window?.rootViewController
+        while let next = top?.presentedViewController { top = next }
+        guard let top else { throw HybridFailure("The iPad could not open this screen. Try again.") }
+        return top
+    }
+
+    private func string(_ value: Any?) -> String { value as? String ?? "" }
+
+    private func number(_ value: Any?) -> CGFloat? {
+        guard let n = value as? NSNumber else { return nil }
+        let d = n.doubleValue
+        return d.isFinite ? CGFloat(d) : nil
+    }
+}
+
+/// Relays the lobby scene frame (`robot-sim`) to the page: its `bellbot` messages become `lobby.event`,
+/// and `lobby.call` runs an allow-listed `window.bellbot` function in that frame.
+@MainActor
+final class HybridLobbyRelay: NSObject, @preconcurrency WKScriptMessageHandler {
+    weak var webView: WKWebView?
+    var forward: (([String: Any]) -> Void)?
+    private var frame: WKFrameInfo?
+    private static let allowed: Set<String> = ["focusTablet", "leaveTablet", "pause", "resume", "face", "say", "listen", "goTo"]
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.webView === webView, !message.frameInfo.isMainFrame,
+              message.frameInfo.securityOrigin.protocol == "file",
+              HybridBundle.same(message.frameInfo.request.url, HybridBundle.robotScene),
+              let body = message.body as? [String: Any], body["type"] is String,
+              JSONSerialization.isValidJSONObject(body) else { return }
+        frame = message.frameInfo
+        forward?(body)
+    }
+
+    func call(_ function: String, _ arguments: [Any]) throws {
+        guard Self.allowed.contains(function), arguments.count <= 4,
+              JSONSerialization.isValidJSONObject(arguments) else { throw HybridFailure("This request is not allowed.") }
+        guard let webView, let frame else { return }
+        webView.callAsyncJavaScript("const api = window.bellbot; if (api && typeof api[fn] === 'function') { api[fn](...args); }",
+                                    arguments: ["fn": function, "args": arguments], in: frame, in: .page, completionHandler: nil)
+    }
+}
+#endif
