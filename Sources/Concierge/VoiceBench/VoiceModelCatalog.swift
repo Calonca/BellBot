@@ -31,6 +31,13 @@ enum VoiceModelCatalog {
 
     static let all: [VoiceModelSpec] = [system, kokoroInt8, kokoroFP32, chatterboxQ4, chatterboxCommunity, qwen3]
 
+    /// BellBot's voice on the iPad: Kokoro v1.0 int8, speaker af_heart, on the CPU. It sounds far more natural
+    /// than the compact system voice, needs 160 MB (fp32: 372 MB), has no token loop, and keeps all speech on the
+    /// iPad. Chatterbox's CPU token loop is too slow for live replies, and Qwen3-TTS has no engine here.
+    /// The app downloads it at launch (`GuestVoiceDefault`); until it arrives, replies use the system voice.
+    static let guestDefault = kokoroInt8
+    static let guestDefaultVoiceKey = "3" // af_heart (US, female)
+
     static func spec(_ id: VoiceModelID) -> VoiceModelSpec {
         all.first { $0.id == id }!
     }
