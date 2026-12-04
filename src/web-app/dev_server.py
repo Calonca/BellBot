@@ -518,9 +518,12 @@ class DevHandler(twin.Handler):
             if finish != "stop" or msg.get("tool_calls"):
                 raise ValueError(SELECTION_ERROR)
             obj = json.loads(msg.get("content") or "")
-            if not isinstance(obj, dict) or set(obj) != {"name", "arguments"} or not isinstance(obj["arguments"], dict):
+            # "arguments" may be absent for a bare tool (measured: {"name": "ride"} for a small talk turn).
+            if not isinstance(obj, dict) or set(obj) - {"name", "arguments"} or "name" not in obj:
                 raise ValueError(SELECTION_ERROR)
-            return tool_action(obj["name"], obj["arguments"])
+            if not isinstance(obj.get("arguments") or {}, dict):
+                raise ValueError(SELECTION_ERROR)
+            return tool_action(obj["name"], obj.get("arguments") or {})
 
         def decode_native_tools():
             calls = msg.get("tool_calls") or []
