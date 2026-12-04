@@ -54,6 +54,14 @@ struct KeeraClient: Sendable {
         return try Self.action(from: await Self.send(request))
     }
 
+    /// Opens the gateway's route and TLS session while the guest is still speaking, so the first
+    /// delegated answer does not pay for a handshake. The answer is discarded; a warm path is the point.
+    static func prewarm(apiKey: String) async {
+        guard ProcessInfo.processInfo.environment["BELLBOT_FORCE_OFFLINE"] != "1",
+              let request = try? authorizedRequest(url: modelsURL, apiKey: apiKey) else { return }
+        _ = try? await send(request)
+    }
+
     func availableModels(apiKey: String) async throws -> [KeeraModel] {
         var request = try Self.authorizedRequest(url: Self.modelsURL, apiKey: apiKey)
         request.timeoutInterval = 15

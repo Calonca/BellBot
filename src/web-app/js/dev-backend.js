@@ -25,6 +25,12 @@
   /* ------------------------------------------------------------ server */
   let server = { llm: false, tts: false, stt: false, defaultModel: 'apertus-v1-5-70b' };
   const ready = fetch('/api/dev/status').then((r) => r.json()).then((s) => { server = s; }).catch(() => {});
+  // /api/dev/status again. The dev server prepares whisper in the background, so the copy fetched at
+  // load can still say "preparing" when the guest finally speaks.
+  async function serverStatus() {
+    try { server = await (await fetch('/api/dev/status')).json(); } catch (e) { /* keep the last one */ }
+    return server;
+  }
   const aborts = new Set();
   async function api(path, body, { cloud = true, signal } = {}) {
     if (cloud && ctl.offline) fail(OFFLINE);
@@ -829,6 +835,8 @@
     const current = voiceAttempt;
     await ready;
     if (current !== voiceAttempt) fail('Cancelled.');
+    if (server.stt !== true) await serverStatus(); // the background whisper setup may have finished
+    if (current !== voiceAttempt) fail('Cancelled.');
     // The real microphone is asked for even when this dev server cannot transcribe: the guest gets the
     // browser's permission prompt and the level meter either way, and a refusal is reported, not hidden.
     const useMic = !localOnly && ctl.mic !== 'typed' && navigator.mediaDevices && window.MediaRecorder;
@@ -886,15 +894,21 @@
       const db = 20 * Math.log10(Math.sqrt(sum / buf.length) + 1e-6);
       const level = Math.max(0, Math.min(1, (db + 55) / 40));
       emit('voice.level', { level });
-      // End of speech: after the guest has spoken, 1.2 s of quiet finishes the turn.
+      // End of speech: after the guest has spoken, 400 ms of quiet ends the turn; speech that
+      // returns inside the grace window keeps the same turn, as it does on the iPad.
       const now = performance.now();
-      if (level > 0.35) { spoke = true; quietSince = now; if (r) r.spoke = true; }
-      else if (spoke && level < 0.2 && now - quietSince > 1200 && attempt === voiceAttempt && voice.state === 'recording') {
+      if (level > 0.35) {
+        spoke = true;
+        quietSince = now;
+        if (r) r.spoke = true;
+        if (endedAt && now - endedAt < 1600) { endedAt = 0; emit('voice.resumed', {}); }
+      } else if (spoke && level < 0.2 && now - quietSince > 400 && attempt === voiceAttempt && voice.state === 'recording') {
         spoke = false;
+        endedAt = now;
         emit('voice.endpoint', {});
       }
     }, 50);
-    let spoke = false, quietSince = performance.now();
+    let spoke = false, endedAt = 0, quietSince = performance.now();
     return () => { clearInterval(timer); ac.close().catch(() => {}); };
   }
   async function voiceFinish() {
@@ -927,17 +941,28 @@
       }
       setVoice('transcribing');
       if (!r.transcribe) {
-        // Recorded through the real microphone, but there is no transcriber behind it: say so and take
-        // the words by typing rather than inventing a transcript.
-        setVoice('recorded');
-        text = await typedTranscript(r, 'This dev server has no transcriber, so the recording stays on this computer. Add WHISPER_SERVER and WHISPER_MODEL to src/web-twin/twin.local.json to transcribe it, or type what you said.');
+        // Recorded through the real microphone, but whisper was not ready when Talk was pressed. The
+        // dev server is still preparing it, so ask once more before falling back.
+        const s = await serverStatus();
+        if (current !== voiceAttempt) fail('Cancelled.');
+        r.transcribe = s.stt === true;
+        if (!r.transcribe) setVoice('recorded');
+      }
+      if (!r.transcribe) {
+        // No transcriber behind it after all: say why in the guest's language, and take the words by
+        // typing rather than inventing a transcript.
+        const s = server;
+        text = await typedTranscript(r, s.stt === 'preparing'
+          ? 'BellBot is still setting up speech recognition in the dev server. Try again in a moment, or type what you said.'
+          : `The dev server could not set up speech recognition${s.sttDetail ? ': ' + s.sttDetail : ''}, or type what you said.`);
         if (current !== voiceAttempt) fail('Cancelled.');
       } else {
         const blob = new Blob(r.chunks, { type: r.recorder.mimeType || 'audio/webm' });
         let res;
         try { res = await (await fetch('/api/stt?lang=en', { method: 'POST', body: blob })).json(); } catch (e) { res = { ok: false }; }
         if (current !== voiceAttempt) fail('Cancelled.');
-        if (!res.ok) { voiceStop(); fail('The microphone couldn’t record. Try again or type your message.'); }
+        // The dev server's own sentence (still preparing, or why whisper is missing) beats a guess.
+        if (!res.ok) { voiceStop(); fail(res.error || 'The microphone couldn’t record. Try again or type your message.'); }
         text = spokenText(res.text);
       }
     }

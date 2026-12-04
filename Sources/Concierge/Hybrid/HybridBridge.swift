@@ -357,7 +357,11 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         case "voice.speak":
             let voice = currentVoice()
             try await voice.speak(string(args["text"]))
-            while voice.state != .idle { try? await Task.sleep(for: .milliseconds(150)) }
+            // Resolves when the reply stops. A guest who interrupts is already in their own turn, and
+            // that turn ends with its own `voice.endpoint`, so this call does not wait for it.
+            while voice.state == .preparingSpeech || voice.state == .speaking {
+                try? await Task.sleep(for: .milliseconds(150))
+            }
             return nil
         case "voice.stop": voice?.stop(); return nil
         case "voice.setHotelSpeech":
@@ -529,6 +533,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         routeDestination = nil
         cancelSelfie?()
         cancelInference()
+        voice?.shutdown()
         voice?.stop()
         voice = nil
         voiceObserver = nil
@@ -783,6 +788,12 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         voiceObserver = created.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async { if let self { self.emit("voice.state", self.voiceStatus()) } }
         }
+        // The page draws the ears from this, and re-opens the microphone when the guest only paused.
+        created.onLevel = { [weak self] level in
+            guard let self, self.voice?.state == .recording else { return }
+            self.emit("voice.level", ["level": Double(level)])
+        }
+        created.onResume = { [weak self] in self?.emit("voice.resumed", [:]) }
         return created
     }
 

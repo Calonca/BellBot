@@ -170,9 +170,9 @@ AttemptRecord = {
 | `concierge.classify` | `{ text, model }` | `{ action: "list" \| "changeCheckout" \| "bookCar" \| "showCar" \| "cancelCar" \| null }` | `KeeraClient().classify` or `ApertusEngine.classify` |
 | `concierge.cancel` | – | – | Cancel the running route/classify task; that call rejects with `Cancelled.` |
 | `voice.status` | – | `VoiceStatus` | `WayfinderVoice` |
-| `voice.start` | – | – | `WayfinderVoice.startRecording()` |
+| `voice.start` | – | – | `WayfinderVoice.startRecording()`: opens the audio plane (microphone and speaker together, echo-subtracted), so the first words are transcribed 400 ms after the guest stops |
 | `voice.finish` | – | `{ text }` | `WayfinderVoice.finishRecording()` |
-| `voice.speak` | `{ text }` | – (resolves when playback ends or stops) | `WayfinderVoice.speak(text)` (AVSpeech via OfflineSpeech, or the hotel speech service) |
+| `voice.speak` | `{ text }` | – (resolves when playback ends, the guest takes the floor, or playback stops) | `WayfinderVoice.speak(text)`: clause by clause through the audio plane (the resident Kokoro voice, else AVSpeech via OfflineSpeech). The microphone stays open while it talks, so an interruption is already being recorded when the call returns |
 | `voice.stop` | – | – | `WayfinderVoice.stop()` |
 | `voice.setHotelSpeech` | `{ on }` | `VoiceStatus` | `WayfinderVoice.useHotelSpeech` |
 | `native.present` | `{ screen: "operatorSetup" \| "modelTest" \| "voiceModels", model? }` | – | On iPad, presents the native operator form at arrival or the selected model test / voice bench during a guest session. The browser emulator uses its own operator form and test sheets. |
@@ -197,8 +197,9 @@ AttemptRecord = {
 | `voice.state` | `VoiceStatus` | Voice state changes |
 | `concierge.delta` | `{ text }` | While `concierge.answer` streams: the answer so far |
 | `voice.partial` | `{ text }` | While recording: the words heard so far (replaces the previous partial) |
-| `voice.endpoint` | iPad: `{ state: "recorded" }`, browser: `{}` | Ends a spoken turn after a pause. On iPad the recorder has already stopped and its audio is ready for `voice.finish`. |
-| `voice.level` | `{ level: 0...1 }` | While recording, about 20 times a second: mic volume (the ears' colour follows it). Native: not sent yet (from the recorder's average power); without it the ears stay fully lit. |
+| `voice.endpoint` | iPad: `{ state: "recorded" }`, browser: `{}` | Ends a spoken turn after 400 ms of silence. On iPad the audio so far is ready for `voice.finish`; capture goes on for the resume window, so a guest who only drew breath can take the turn back. |
+| `voice.resumed` | `{}` | The guest spoke again inside the resume window: the turn is not over, and the `voice.finish` in flight is abandoned. Keep listening. |
+| `voice.level` | `{ level: 0...1 }` | While listening, about 20 times a second: mic volume, from the audio plane's own meter (the ears' colour follows it). |
 | `models.state` | `Models` | Catalog refreshed |
 | `models.downloads` | `Downloads` | A default model started, progressed, verified, failed or completed |
 | `operator.import` | `{ progress: 0...100, done: bool, error?: string }` | 8B import progress |
