@@ -88,11 +88,13 @@ const conciergeCall = async (orchestrator: Orchestrator, method: string, args: R
       return { ok: true, result: { action: await orchestrator.classify(text, { requestId: id, ...(model === undefined ? {} : { model }) }) } };
     }
     let reply = "";
+    const lang = typeof args.lang === "string" ? args.lang : undefined;
     await orchestrator.answer(text, {
       onChunk: (delta) => {
         reply += delta;
       },
       ...(model === undefined ? {} : { model }),
+      ...(lang === undefined ? {} : { lang }),
     });
     return { ok: true, result: { text: reply } };
   } catch (error) {

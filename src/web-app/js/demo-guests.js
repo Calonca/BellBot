@@ -21,16 +21,18 @@
   const isDemo = (r) => !!r && !!find(r.reference);
 
   const NAME_PART = /^[\p{L}][\p{L}\p{M} '’-]{0,39}$/u;
-  const REF_RE = /^[A-Z0-9][A-Z0-9-]{1,15}$/;
+  const REF_RE = /^[\p{L}\p{N}][\p{L}\p{N}-]{0,15}$/u; // any code from 1 character: easy to type in a demo
   /** Adds a demo guest. `taken(ref)` says whether another stay already uses a booking code. */
-  function add({ givenName, surname, reference, nights, room, language }, taken) {
+  function add({ name, givenName, surname, reference, nights, room, language }, taken) {
     const clean = (v) => String(v || '').normalize('NFC').replace(/\s+/g, ' ').trim();
     const used = (ref) => !!find(ref) || taken(ref);
-    const given = clean(givenName), family = clean(surname);
-    if (!NAME_PART.test(given) || !NAME_PART.test(family)) fail('Enter the first and last name using letters, spaces, hyphens or apostrophes (up to 40 characters each).');
+    // One name field is enough: "Zoë Keller" or just "Zoë".
+    const full = clean(name), parts = full.split(' ');
+    const given = full ? parts[0] : clean(givenName), family = full ? parts.slice(1).join(' ') : clean(surname);
+    if (!NAME_PART.test(given) || (family && !NAME_PART.test(family))) fail('Enter a name using letters, spaces, hyphens or apostrophes.');
     let ref = clean(reference).toUpperCase();
     if (ref) {
-      if (!REF_RE.test(ref)) fail('Use 2 to 16 letters, digits or hyphens for the booking reference.');
+      if (!REF_RE.test(ref)) fail('Use up to 16 letters, digits or hyphens for the booking code.');
       if (used(ref)) fail('That booking reference is already used.');
     } else {
       do { ref = 'ML-' + String(1000 + Math.floor(Math.random() * 9000)); } while (used(ref));
@@ -40,7 +42,7 @@
     const roomName = clean(room) || 'Demo room';
     if (roomName.length > 40) fail('Keep the room name under 40 characters.');
     const digits = ref.replace(/\D/g, '');
-    const stay = { reference: ref, guestName: given + ' ' + family, documentEnding: (digits.slice(-4) || '0000').padStart(4, '0'), room: roomName, nights: n, nightlyRateCHF: 0,
+    const stay = { reference: ref, guestName: family ? given + ' ' + family : given, documentEnding: (digits.slice(-4) || '0000').padStart(4, '0'), room: roomName, nights: n, nightlyRateCHF: 0,
       language: ['en', 'de', 'fr', 'it'].includes(language) ? language : 'en', demo: true };
     set('walkins', added().concat([stay]).slice(-50));
     return stay;

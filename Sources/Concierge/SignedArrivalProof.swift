@@ -10,6 +10,9 @@ struct SignedStayEnrollment: Codable {
     let template: DepthTemplate
     let issuerPublicKey: Data
     let expiresAt: Date
+    /// Unit-length appearance embedding (BellBotFace) from the live camera at the last verified scan. It only
+    /// labels faces in the lobby camera's debug view; access still requires the depth match above.
+    var faceEmbedding: [Float]?
 
     func isCurrent(for binding: DemoGuestBinding, trustedKey: Data, now: Date) -> Bool {
         guest == binding && guest.hasValidKey && issuerPublicKey == trustedKey

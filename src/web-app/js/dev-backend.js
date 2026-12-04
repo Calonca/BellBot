@@ -751,7 +751,7 @@
     const run = { text: '', sentences: [], spoken: 0, speaker: null, done: false, ctrl };
     answerRun = run;
     try {
-      const r = await fetch('/api/dev/answer', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text, history: (history || []).slice(-6) }), signal: ctrl.signal });
+      const r = await fetch('/api/dev/answer', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text, history: (history || []).slice(-6), lang: guestLang }), signal: ctrl.signal });
       if (!r.ok || !r.body) { const j = await r.json().catch(() => ({})); fail(j.error || 'Keera couldn’t answer right now.'); }
       const reader = r.body.getReader();
       const dec = new TextDecoder();
@@ -875,7 +875,7 @@
     r.busy = true;
     r.sent = r.capture.samples();
     try {
-      const res = await (await fetch('/api/stt?lang=en', { method: 'POST', body: r.capture.wav(r.from) })).json();
+      const res = await transcribeSwiss(r.capture.wav(r.from));
       const words = res.ok ? heardWords(res, r) : '';
       if (attempt === voiceAttempt && voice.state === 'recording' && words) emit('voice.partial', { text: words });
     } catch (e) { /* the final transcript still runs */ }
@@ -988,7 +988,9 @@
         if (current !== voiceAttempt) fail('Cancelled.');
       } else {
         let res;
-        try { res = await (await fetch('/api/stt?lang=en', { method: 'POST', body: r.capture.wav(r.from) })).json(); } catch (e) { res = { ok: false }; }
+        try { res = await transcribeSwiss(r.capture.wav(r.from)); } catch (e) { res = { ok: false }; }
+        // The guest's language, as Whisper heard it: the answer and BellBot's voice follow it.
+        if (res && res.ok && SWISS_LANGS.has(res.language) && spokenText(res.text)) guestLang = res.language;
         if (current !== voiceAttempt) fail('Cancelled.');
         // The dev server's own sentence (still preparing, or why whisper is missing) beats a guess.
         if (!res.ok) { voiceStop(); fail(res.error || 'The microphone couldn’t record. Try again or type your message.'); }
@@ -1025,14 +1027,27 @@
       setTimeout(() => input.focus(), 0);
     });
   }
-  const renderTts = (sentence) => fetch('/api/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: sentence, lang: 'en' }) })
+  // Languages heard and spoken: Whisper detects the guest's language; Kokoro has voices for these, and any
+  // other language (German, for one) is spoken by the browser's own voice for it.
+  let guestLang = 'en';
+  // Only Switzerland's languages (German, French, Italian; Romansh isn't in Whisper) plus English, the hotel's
+  // default. Anything else Whisper thinks it heard is transcribed again in the guest's current language.
+  const SWISS_LANGS = new Set(['de', 'fr', 'it', 'en']);
+  async function transcribeSwiss(wav) {
+    const res = await (await fetch('/api/stt', { method: 'POST', body: wav })).json();
+    if (!res.ok || !res.language || SWISS_LANGS.has(res.language)) return res;
+    return (await fetch('/api/stt?lang=' + guestLang, { method: 'POST', body: wav })).json();
+  }
+  const KOKORO_LANGS = new Set(['en', 'fr', 'it']);
+  const BCP47 = { en: 'en-US', de: 'de-CH', fr: 'fr-CH', it: 'it-CH', es: 'es-ES', pt: 'pt-PT' };
+  const renderTts = (sentence) => fetch('/api/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: sentence, lang: guestLang }) })
     .then((r) => (r.ok ? r.blob() : null)).then((b) => (b ? URL.createObjectURL(b) : null)).catch(() => null);
   // A voice that takes sentences as they arrive: each is rendered at once and played in order.
   function streamSpeaker() {
     voiceStop();
     const current = voiceAttempt;
     setVoice('preparingSpeech');
-    const kokoro = server.tts && !localOnly;
+    const kokoro = server.tts && !localOnly && KOKORO_LANGS.has(guestLang);
     const queue = [], urls = [];
     let ended = false, playing = false, audio = null, closed = false, resolveFinished;
     const finished = new Promise((r) => { resolveFinished = r; });
@@ -1053,7 +1068,7 @@
       const item = queue.shift();
       if (!kokoro) {
         const u = new SpeechSynthesisUtterance(item);
-        u.lang = 'en-US';
+        u.lang = BCP47[guestLang] || guestLang;
         u.onstart = started; u.onend = next; u.onerror = next;
         return speechSynthesis.speak(u);
       }
@@ -1085,9 +1100,9 @@
       if (out.length && out[out.length - 1].length < 30) out[out.length - 1] += p; else out.push(p);
       return out;
     }, []).map((x) => x.trim()).filter(Boolean);
-    const render = (sentence) => fetch('/api/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: sentence, lang: 'en' }) })
+    const render = (sentence) => fetch('/api/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: sentence, lang: guestLang }) })
       .then((r) => (r.ok ? r.blob() : null)).then((b) => (b ? URL.createObjectURL(b) : null)).catch(() => null);
-    let first = server.tts && !localOnly && sentences.length ? await render(sentences[0]) : null;
+    let first = server.tts && !localOnly && KOKORO_LANGS.has(guestLang) && sentences.length ? await render(sentences[0]) : null;
     if (current !== voiceAttempt) { if (first) URL.revokeObjectURL(first); return; }
     await new Promise((resolve, reject) => {
       const urls = [];
@@ -1115,7 +1130,7 @@
           if (!localVoice) return finish(new Error('No local English voice is installed. Read the reply in the chat.'));
           u.voice = localVoice;
         }
-        u.lang = 'en-US';
+        u.lang = BCP47[guestLang] || guestLang;
         playback = { id: current, stop: () => finish() };
         u.onstart = () => { if (current === voiceAttempt) setVoice('speaking'); };
         u.onend = () => finish();
@@ -1512,7 +1527,7 @@
   const methods = {
     'app.info': async () => {
       await Promise.all([ready, durableReady]);
-      return { backend: 'dev', localOnly: false, forcedOffline: !!ctl.offline, version: 'dev', openTablet: new URLSearchParams(location.search).has('tablet'), durable: durableBackend() };
+      return { backend: 'dev', localOnly: false, forcedOffline: !!ctl.offline, version: 'dev', openTablet: new URLSearchParams(location.search).has('tablet'), durable: durableBackend(), visitorChat: true };
     },
     'gate.load': async () => {
       // DepthScanner.load(): arm the gate. The durable service is asked which records it holds; it is
@@ -1611,6 +1626,13 @@
     },
     // The demo guest opens the same full stay as a checked-in guest (Keera models included), not an on-device-only one.
     'session.openSample': () => openSession('ML-2048', true),
+    // A visitor (no booking, not checked in) talks with BellBot: no stay, no ledger, no key. The concierge
+    // methods work as for a guest; stay.* and keys.issue refuse, as with no session (the page never calls them).
+    'session.openVisitor': () => {
+      if (ledger) fail('End this guest’s session first.');
+      sessionModel = defaultSessionModel();
+      emit('session.opened', { snapshot: null, guest: null, visitor: true, localOnly: false, sampleChat: false });
+    },
     'session.end': clearVisit,
     'kiosk.watch': ({ enabled, checkIn }) => {
       kioskCheckIn = !!checkIn;

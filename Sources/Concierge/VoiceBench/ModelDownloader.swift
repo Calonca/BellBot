@@ -90,6 +90,10 @@ enum VoiceBenchStorage {
 /// attempt continues it with an HTTP range request, also after the app was closed.
 @MainActor
 final class ModelDownloader: ObservableObject {
+    /// The app's only downloader: the launch download of the default guest voice and the voice screen
+    /// share it, so two tasks never write the same `.part` file.
+    static let shared = ModelDownloader()
+
     enum State: Equatable {
         case missing(bytes: Int64)
         case downloading(done: Int64, total: Int64, file: String)
@@ -168,6 +172,9 @@ final class ModelDownloader: ObservableObject {
                 finished += file.size
             }
             states[spec.id] = .ready(bytes: total)
+            if spec.id == VoiceModelCatalog.guestDefault.id {
+                Task { await VoiceBenchWorker.guestVoice.warmGuestVoice() }
+            }
         } catch is CancellationError {
             let left = VoiceBenchStorage.missingFiles(for: spec).reduce(0) { $0 + $1.size }
             states[spec.id] = .failed("Paused with about \(Self.format(left)) left. Tap Download to continue where it stopped.")

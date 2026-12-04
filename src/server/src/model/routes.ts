@@ -179,6 +179,8 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator }: RouteD
       json(response, { ok: false, error: "Enter a request." }, 400);
       return;
     }
+    // The guest's language, as Whisper heard it: the model answers in it even if the words came out mixed.
+    const lang = typeof body.lang === "string" ? body.lang : undefined;
     // The answer conversation is one turn by design: history is accepted on the wire and not sent.
     let streaming = false;
     const startStream = (): void => {
@@ -192,6 +194,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator }: RouteD
     };
     try {
       await orchestrator.answer(text, {
+        lang,
         onChunk: (delta) => {
           startStream();
           response.write(delta);

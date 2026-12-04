@@ -208,9 +208,23 @@ export const ANSWER_SYSTEM = "You are BellBot, the night concierge robot at Mais
   "hotel facts; if the answer isn't in them, say you'll ask reception. Never claim to have booked " +
   "anything.\n" + HOTEL_FACTS;
 
-const answerExtension = (): Extension => defineExtension({
+/**
+ * The guest's language, as Whisper heard it. The page sends the two-letter code; the model is told
+ * to answer in it even when the words came out mixed. Kept as a reader so the section stays a
+ * single rendered string per turn, and reset after each answer.
+ */
+const LANGUAGE_NAMES: Readonly<Record<string, string>> = {
+  en: "English", de: "German", fr: "French", it: "Italian", es: "Spanish", pt: "Portuguese"
+};
+
+export const answerSystemFor = (lang: string | undefined): string => {
+  const name = lang === undefined ? undefined : LANGUAGE_NAMES[lang];
+  return name === undefined ? ANSWER_SYSTEM : ANSWER_SYSTEM + "\nThe guest speaks " + name + ": answer in " + name + ".";
+};
+
+const answerExtension = (language: () => string | undefined): Extension => defineExtension({
   name: "concierge-answer",
-  sections: [{ key: "concierge-answer", tag: false, render: () => ANSWER_SYSTEM }],
+  sections: [{ key: "concierge-answer", tag: false, render: () => answerSystemFor(language()) }],
   hooks: [payloadHook((_model, payload) => ({ ...payload, temperature: 0.3, max_tokens: 160 }))],
 });
 
@@ -252,7 +266,10 @@ export type Orchestrator = {
   /** `concierge.classify`: the stay-intent label, or null for the in-band `unknown` label. */
   classify(text: string, options?: Omit<TurnOptions, "reference">): Promise<string | null>;
   /** `concierge.answer`: a streamed free-form reply, chunk by chunk as the model writes it. */
-  answer(text: string, options: Omit<TurnOptions, "reference"> & { onChunk: (delta: string) => void }): Promise<void>;
+  answer(
+    text: string,
+    options: Omit<TurnOptions, "reference"> & { onChunk: (delta: string) => void; lang?: string }
+  ): Promise<void>;
   /**
    * The Harness's own Session, over the storage this orchestrator was opened on. The durable store
    * reads and writes the same file through it, so there is one Session and one cache, not two.
@@ -449,13 +466,15 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
   const routeJsonForm = options.routeJsonForm ?? cfg.routeJsonForm;
   const router = conciergeExtension({ routeJsonForm });
   const classifier = classifyExtension();
-  const answerer = answerExtension();
+  const answerer = answerExtension(() => answerLanguage);
   const registry = createRegistry();
   registry.install(router);
   registry.install(classifier);
   registry.install(answerer);
 
   const listeners = new Map<string, Set<(delta: string) => void>>();
+  /** Set for the duration of one `answer()` turn; read by the answer extension's section. */
+  let answerLanguage: string | undefined;
   const emitChunk: ChunkEmitter = (sessionId, delta) => {
     if (sessionId === undefined) return;
     for (const listener of listeners.get(sessionId) ?? []) {
@@ -628,22 +647,30 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
       const input = text.trim().slice(0, 1200);
       if (input === "") throw new Error("Enter a request.");
       const model = modelRef(answerOptions.model);
-      await singleTurn("u.answer", answerer, model, async (conversation) => {
-        // The provider identity is how the tap knows which answer's deltas these are; it survives a reset.
-        const provider = await harness.snapshot(ProviderDoc, conversation.id, ctx);
-        const sessionId = provider?.sessionId;
-        if (sessionId === undefined) throw new Error("the concierge conversation has no provider session");
-        const bucket = listeners.get(sessionId) ?? new Set<(delta: string) => void>();
-        bucket.add(answerOptions.onChunk);
-        listeners.set(sessionId, bucket);
-        try {
-          const settled = await submit(conversation, input, answerOptions.requestId);
-          if (settled.status !== "done") throw new Error("Keera couldn’t answer right now.");
-        } finally {
-          bucket.delete(answerOptions.onChunk);
-          if (bucket.size === 0) listeners.delete(sessionId);
-        }
-      });
+      // Two-letter code only, as the page sends it; anything else leaves the prompt as it was.
+      const lang = typeof answerOptions.lang === "string" ? answerOptions.lang.replace(/[^a-z]/g, "").slice(0, 2) : undefined;
+      answerLanguage = lang === "" ? undefined : lang;
+      try {
+        await singleTurn("u.answer", answerer, model, async (conversation) => {
+          // The provider identity is how the tap knows which answer's deltas these are; it survives a reset.
+          const provider = await harness.snapshot(ProviderDoc, conversation.id, ctx);
+          const sessionId = provider?.sessionId;
+          if (sessionId === undefined) throw new Error("the concierge conversation has no provider session");
+          const bucket = listeners.get(sessionId) ?? new Set<(delta: string) => void>();
+          bucket.add(answerOptions.onChunk);
+          listeners.set(sessionId, bucket);
+          try {
+            const settled = await submit(conversation, input, answerOptions.requestId);
+            if (settled.status !== "done") throw new Error("Keera couldn’t answer right now.");
+          } finally {
+            bucket.delete(answerOptions.onChunk);
+            if (bucket.size === 0) listeners.delete(sessionId);
+          }
+        });
+      } finally {
+        // The next answer must not inherit this one's language.
+        answerLanguage = undefined;
+      }
     },
 
     close: async () => {

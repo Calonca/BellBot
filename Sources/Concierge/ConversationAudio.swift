@@ -172,8 +172,8 @@ final class ConversationAudioPlane {
     private(set) var isCapturing = false
     private(set) var isSpeaking = false
 
-    private let engine = AVAudioEngine()
-    private let player = AVAudioPlayerNode()
+    private var engine = AVAudioEngine()
+    private var player = AVAudioPlayerNode()
     private var queue: MicrophoneQueue?
     private var attached = false
     private var tapped = false
@@ -213,18 +213,27 @@ final class ConversationAudioPlane {
         try session.setCategory(.playAndRecord, mode: .voiceChat,
                                 options: [.defaultToSpeaker, .allowBluetooth, .duckOthers])
         try session.setActive(true)
+        // Voice processing must be on before the input format is read: enabling it swaps the node's
+        // format for the one the echo canceller uses. Without it the robot hears itself.
+        if AVAudioApplication.shared.recordPermission == .granted, !tapped {
+            // Switching voice processing on rewires the engine's I/O; on an engine that already played a
+            // reply it raises an Objective-C exception that aborts the app. Start from a fresh engine and
+            // enable it before anything else is connected.
+            if attached {
+                engine = AVAudioEngine()
+                player = AVAudioPlayerNode()
+                attached = false
+            }
+            let node = engine.inputNode
+            // Without echo cancellation the guest is still heard; only interruption suffers, because
+            // the robot's own voice comes back through the microphone.
+            let hasInput = node.inputFormat(forBus: 0).channelCount > 0
+            tapped = hasInput && (installTap(on: node, voiceProcessing: true) || installTap(on: node, voiceProcessing: false))
+        }
         if !attached {
             engine.attach(player)
             engine.connect(player, to: engine.mainMixerNode, format: nil)
             attached = true
-        }
-        // Voice processing must be on before the input format is read: enabling it swaps the node's
-        // format for the one the echo canceller uses. Without it the robot hears itself.
-        if AVAudioApplication.shared.recordPermission == .granted, !tapped {
-            let node = engine.inputNode
-            // Without echo cancellation the guest is still heard; only interruption suffers, because
-            // the robot's own voice comes back through the microphone.
-            tapped = installTap(on: node, voiceProcessing: true) || installTap(on: node, voiceProcessing: false)
         }
         engine.prepare()
         try engine.start()
