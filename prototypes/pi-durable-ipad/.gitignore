@@ -1,0 +1,4 @@
+# scratch: the pristine checkout this patch was made against, and rebuild output
+.work/
+.pnpm-store/
+node_modules/

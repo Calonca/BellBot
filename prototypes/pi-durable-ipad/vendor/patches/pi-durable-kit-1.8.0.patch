@@ -1,11 +1,11 @@
-diff -ruN a/JS/.npmrc b/JS/.npmrc
---- a/JS/.npmrc	1970-01-01 01:00:00.000000000 +0100
-+++ b/JS/.npmrc	2026-12-04 22:55:22.052301939 +0100
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/.npmrc vendored/JS/.npmrc
+--- pristine/JS/.npmrc	1970-01-01 01:00:00.000000000 +0100
++++ vendored/JS/.npmrc	2026-12-04 23:27:20.456524174 +0100
 @@ -0,0 +1 @@
 +dangerously-allow-all-builds=true
-diff -ruN a/JS/package.json b/JS/package.json
---- a/JS/package.json	2026-10-31 12:50:11.000000000 +0100
-+++ b/JS/package.json	2026-12-04 23:10:59.101923226 +0100
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/package.json vendored/JS/package.json
+--- pristine/JS/package.json	2026-10-31 12:50:11.000000000 +0100
++++ vendored/JS/package.json	2026-12-04 23:27:20.456673842 +0100
 @@ -1,25 +1,28 @@
  {
 -  "name": "pi-durable-kit-bridge",
@@ -58,17 +58,17 @@ diff -ruN a/JS/package.json b/JS/package.json
 +	},
 +	"license": "CC0-1.0"
  }
-diff -ruN a/JS/pnpm-workspace.yaml b/JS/pnpm-workspace.yaml
---- a/JS/pnpm-workspace.yaml	1970-01-01 01:00:00.000000000 +0100
-+++ b/JS/pnpm-workspace.yaml	2026-12-04 22:55:31.405746155 +0100
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/pnpm-workspace.yaml vendored/JS/pnpm-workspace.yaml
+--- pristine/JS/pnpm-workspace.yaml	1970-01-01 01:00:00.000000000 +0100
++++ vendored/JS/pnpm-workspace.yaml	2026-12-04 23:27:20.456743759 +0100
 @@ -0,0 +1,4 @@
 +allowBuilds:
 +  core-js: true
 +  esbuild: true
 +  protobufjs: true
-diff -ruN a/JS/port/commit-shim.test.ts b/JS/port/commit-shim.test.ts
---- a/JS/port/commit-shim.test.ts	1970-01-01 01:00:00.000000000 +0100
-+++ b/JS/port/commit-shim.test.ts	2026-12-04 23:00:43.550358790 +0100
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/port/commit-shim.test.ts vendored/JS/port/commit-shim.test.ts
+--- pristine/JS/port/commit-shim.test.ts	1970-01-01 01:00:00.000000000 +0100
++++ vendored/JS/port/commit-shim.test.ts	2026-12-04 23:27:20.456780051 +0100
 @@ -0,0 +1,101 @@
 +// Smoke test for the 1.8 port's HostStorage.commit bridge. Swift's CustomStorage.commit takes every batch in one
 +// call and returns a CommitResult carrying one sequence number per durable batch; the bridge replays those receipts.
@@ -171,9 +171,9 @@ diff -ruN a/JS/port/commit-shim.test.ts b/JS/port/commit-shim.test.ts
 +	assert.equal(second.stored, 0);
 +	await storage.close(context);
 +});
-diff -ruN a/JS/PORT-NOTES.md b/JS/PORT-NOTES.md
---- a/JS/PORT-NOTES.md	1970-01-01 01:00:00.000000000 +0100
-+++ b/JS/PORT-NOTES.md	2026-12-04 23:20:56.304687390 +0100
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/PORT-NOTES.md vendored/JS/PORT-NOTES.md
+--- pristine/JS/PORT-NOTES.md	1970-01-01 01:00:00.000000000 +0100
++++ vendored/JS/PORT-NOTES.md	2026-12-04 23:27:20.456551632 +0100
 @@ -0,0 +1,62 @@
 +# PiDurableKit JS: pi-durable 1.4.0 -> 1.8.0 port notes
 +
@@ -237,9 +237,9 @@ diff -ruN a/JS/PORT-NOTES.md b/JS/PORT-NOTES.md
 +  unchanged in this port.
 +- `CustomExecutionEnvironment.flushFile(at:)` now also receives directories: JsonlStorage flushes a directory's entries
 +  through it (only when `fsync: true`).
-diff -ruN a/JS/src/bridge/core.ts b/JS/src/bridge/core.ts
---- a/JS/src/bridge/core.ts	2026-10-31 12:50:11.000000000 +0100
-+++ b/JS/src/bridge/core.ts	2026-12-04 22:55:22.055673546 +0100
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/src/bridge/core.ts vendored/JS/src/bridge/core.ts
+--- pristine/JS/src/bridge/core.ts	2026-10-31 12:50:11.000000000 +0100
++++ vendored/JS/src/bridge/core.ts	2026-12-04 23:27:20.456933844 +0100
 @@ -1,7 +1,7 @@
  // Bridge plumbing shared by every module: Swift → JavaScript calls, JavaScript → Swift host calls, pushed streams,
  // and scoped handles that let Swift reach JavaScript objects (transactions, tool calls, task runs) by number.
@@ -262,9 +262,9 @@ diff -ruN a/JS/src/bridge/core.ts b/JS/src/bridge/core.ts
  		const cause = end.error;
  		return Object.assign(new Error(`The session failed: ${cause instanceof Error ? cause.message : messageOf(cause)}`, { cause }), {
  			name: "SessionFailed",
-diff -ruN a/JS/src/bridge/docs.ts b/JS/src/bridge/docs.ts
---- a/JS/src/bridge/docs.ts	2026-10-31 12:50:11.000000000 +0100
-+++ b/JS/src/bridge/docs.ts	2026-12-04 22:55:22.057279932 +0100
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/src/bridge/docs.ts vendored/JS/src/bridge/docs.ts
+--- pristine/JS/src/bridge/docs.ts	2026-10-31 12:50:11.000000000 +0100
++++ vendored/JS/src/bridge/docs.ts	2026-12-04 23:27:20.456955594 +0100
 @@ -1,5 +1,6 @@
  // Application documents defined from Swift: scopes, keyed families, rewindable history, and migrations.
 -import type { Context, JsonValue } from "@earendil-works/chord";
@@ -273,9 +273,9 @@ diff -ruN a/JS/src/bridge/docs.ts b/JS/src/bridge/docs.ts
  import {
  	type ConversationId,
  	defineDoc,
-diff -ruN a/JS/src/bridge/envapi.ts b/JS/src/bridge/envapi.ts
---- a/JS/src/bridge/envapi.ts	2026-10-31 12:50:11.000000000 +0100
-+++ b/JS/src/bridge/envapi.ts	2026-12-04 22:55:22.057491559 +0100
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/src/bridge/envapi.ts vendored/JS/src/bridge/envapi.ts
+--- pristine/JS/src/bridge/envapi.ts	2026-10-31 12:50:11.000000000 +0100
++++ vendored/JS/src/bridge/envapi.ts	2026-12-04 23:27:20.457013928 +0100
 @@ -1,6 +1,6 @@
  // Execution environments as Swift sees them (`ExecutionEnv` in Swift): the environment of a tool call, task phase, or
  // section, or one the host builds for a conversation, reached through handles.
@@ -302,9 +302,9 @@ diff -ruN a/JS/src/bridge/envapi.ts b/JS/src/bridge/envapi.ts
  		emit(stream, { mode: watcher.mode });
  	},
  });
-diff -ruN a/JS/src/bridge/env.ts b/JS/src/bridge/env.ts
---- a/JS/src/bridge/env.ts	2026-10-31 12:50:11.000000000 +0100
-+++ b/JS/src/bridge/env.ts	2026-12-04 22:55:22.057748227 +0100
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/src/bridge/env.ts vendored/JS/src/bridge/env.ts
+--- pristine/JS/src/bridge/env.ts	2026-10-31 12:50:11.000000000 +0100
++++ vendored/JS/src/bridge/env.ts	2026-12-04 23:27:20.456980553 +0100
 @@ -5,7 +5,7 @@
  // Two backends: `NativeBackend`, a sandbox rooted at one host directory (the model never sees the app's container paths
  // and cannot leave the directory; a shell runs there only when Swift enables it, on macOS), and `HostBackend`, an
@@ -372,9 +372,9 @@ diff -ruN a/JS/src/bridge/env.ts b/JS/src/bridge/env.ts
  				closed = true;
  				if (timer !== undefined) clearTimeout(timer);
  			},
-diff -ruN a/JS/src/bridge/extensions.ts b/JS/src/bridge/extensions.ts
---- a/JS/src/bridge/extensions.ts	2026-10-31 12:50:11.000000000 +0100
-+++ b/JS/src/bridge/extensions.ts	2026-12-04 22:55:22.058064980 +0100
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/src/bridge/extensions.ts vendored/JS/src/bridge/extensions.ts
+--- pristine/JS/src/bridge/extensions.ts	2026-10-31 12:50:11.000000000 +0100
++++ vendored/JS/src/bridge/extensions.ts	2026-12-04 23:27:20.457034803 +0100
 @@ -1,6 +1,6 @@
  // Extensions defined in Swift (tools, sections, hooks, wraps, and durable tasks, each calling back into Swift), and
  // JavaScript extensions evaluated as they are.
@@ -383,9 +383,9 @@ diff -ruN a/JS/src/bridge/extensions.ts b/JS/src/bridge/extensions.ts
  import {
  	CompactionTask,
  	type Extension,
-diff -ruN a/JS/src/bridge/harness.ts b/JS/src/bridge/harness.ts
---- a/JS/src/bridge/harness.ts	2026-10-31 12:50:11.000000000 +0100
-+++ b/JS/src/bridge/harness.ts	2026-12-04 23:00:19.546183217 +0100
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/src/bridge/harness.ts vendored/JS/src/bridge/harness.ts
+--- pristine/JS/src/bridge/harness.ts	2026-10-31 12:50:11.000000000 +0100
++++ vendored/JS/src/bridge/harness.ts	2026-12-04 23:27:20.457080053 +0100
 @@ -1,5 +1,5 @@
  // Harnesses, conversations, submissions, documents, and task inspection.
 -import type { Context } from "@earendil-works/chord";
@@ -506,9 +506,9 @@ diff -ruN a/JS/src/bridge/harness.ts b/JS/src/bridge/harness.ts
  	},
  
  	/** A built-in conversation document: `pi.agent` (optionally as of an entry), `pi.live`, `pi.inbox`, `pi.usage`, `pi.provider`. */
-diff -ruN a/JS/src/bridge/models.ts b/JS/src/bridge/models.ts
---- a/JS/src/bridge/models.ts	2026-10-31 12:50:11.000000000 +0100
-+++ b/JS/src/bridge/models.ts	2026-12-04 22:55:22.058562108 +0100
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/src/bridge/models.ts vendored/JS/src/bridge/models.ts
+--- pristine/JS/src/bridge/models.ts	2026-10-31 12:50:11.000000000 +0100
++++ vendored/JS/src/bridge/models.ts	2026-12-04 23:27:20.457151471 +0100
 @@ -1,5 +1,5 @@
  // Model access: pi-ai Models collections, credentials kept by Swift, OAuth sign-in, custom and faux providers.
 -import type { Context } from "@earendil-works/chord";
@@ -525,9 +525,9 @@ diff -ruN a/JS/src/bridge/models.ts b/JS/src/bridge/models.ts
  
  // MARK: Models
  
-diff -ruN a/JS/src/bridge/scopes.ts b/JS/src/bridge/scopes.ts
---- a/JS/src/bridge/scopes.ts	2026-10-31 12:50:11.000000000 +0100
-+++ b/JS/src/bridge/scopes.ts	2026-12-04 22:55:22.061034334 +0100
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/src/bridge/scopes.ts vendored/JS/src/bridge/scopes.ts
+--- pristine/JS/src/bridge/scopes.ts	2026-10-31 12:50:11.000000000 +0100
++++ vendored/JS/src/bridge/scopes.ts	2026-12-04 23:27:20.457175138 +0100
 @@ -1,5 +1,6 @@
  // Invocation scopes: what a Swift tool call, task phase, hook, or section can do while it runs.
 -import type { Context, JsonValue } from "@earendil-works/chord";
@@ -545,9 +545,9 @@ diff -ruN a/JS/src/bridge/scopes.ts b/JS/src/bridge/scopes.ts
  			(error) => finish(args.stream, error),
  		);
  	},
-diff -ruN a/JS/src/bridge/sqlite.ts b/JS/src/bridge/sqlite.ts
---- a/JS/src/bridge/sqlite.ts	2026-10-31 12:50:11.000000000 +0100
-+++ b/JS/src/bridge/sqlite.ts	2026-12-04 22:55:22.061534004 +0100
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/src/bridge/sqlite.ts vendored/JS/src/bridge/sqlite.ts
+--- pristine/JS/src/bridge/sqlite.ts	2026-10-31 12:50:11.000000000 +0100
++++ vendored/JS/src/bridge/sqlite.ts	2026-12-04 23:27:20.457199013 +0100
 @@ -39,6 +39,12 @@
  	async run(sql: string, ...params: SqliteValue[]): Promise<void> {
  		await host("sqlite.run", { database: this.database, transaction: this.transactionId, sql, params: params.map(encode) });
@@ -561,9 +561,9 @@ diff -ruN a/JS/src/bridge/sqlite.ts b/JS/src/bridge/sqlite.ts
  	async get<T extends object>(sql: string, ...params: SqliteValue[]): Promise<T | undefined> {
  		const row = await host<Record<string, Wire> | null>("sqlite.get", {
  			database: this.database,
-diff -ruN a/JS/src/bridge/state.ts b/JS/src/bridge/state.ts
---- a/JS/src/bridge/state.ts	2026-10-31 12:50:11.000000000 +0100
-+++ b/JS/src/bridge/state.ts	2026-12-04 22:55:22.061696089 +0100
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/src/bridge/state.ts vendored/JS/src/bridge/state.ts
+--- pristine/JS/src/bridge/state.ts	2026-10-31 12:50:11.000000000 +0100
++++ vendored/JS/src/bridge/state.ts	2026-12-04 23:27:20.457219846 +0100
 @@ -1,5 +1,5 @@
  // Open harnesses and the conversions every module shares.
 -import type { Context } from "@earendil-works/chord";
@@ -588,9 +588,9 @@ diff -ruN a/JS/src/bridge/state.ts b/JS/src/bridge/state.ts
  		},
  		toolExecution: settings.toolExecution ?? "parallel",
  		steeringMode: settings.steeringMode ?? "one-at-a-time",
-diff -ruN a/JS/src/bridge/storage.ts b/JS/src/bridge/storage.ts
---- a/JS/src/bridge/storage.ts	2026-10-31 12:50:11.000000000 +0100
-+++ b/JS/src/bridge/storage.ts	2026-12-04 23:00:19.521183035 +0100
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/src/bridge/storage.ts vendored/JS/src/bridge/storage.ts
+--- pristine/JS/src/bridge/storage.ts	2026-10-31 12:50:11.000000000 +0100
++++ vendored/JS/src/bridge/storage.ts	2026-12-04 23:27:20.457240013 +0100
 @@ -1,8 +1,8 @@
  // Storage backends chosen by Swift, including ones implemented in Swift (`CustomStorage`), plain Sessions without a
  // Harness, and pi-durable's conformance suites run against Swift implementations.
@@ -636,9 +636,9 @@ diff -ruN a/JS/src/bridge/storage.ts b/JS/src/bridge/storage.ts
  			finish(stream);
  		});
  	},
-diff -ruN a/JS/src/bridge/tx.ts b/JS/src/bridge/tx.ts
---- a/JS/src/bridge/tx.ts	2026-10-31 12:50:11.000000000 +0100
-+++ b/JS/src/bridge/tx.ts	2026-12-04 22:55:22.062050508 +0100
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/src/bridge/tx.ts vendored/JS/src/bridge/tx.ts
+--- pristine/JS/src/bridge/tx.ts	2026-10-31 12:50:11.000000000 +0100
++++ vendored/JS/src/bridge/tx.ts	2026-12-04 23:27:20.457274888 +0100
 @@ -1,6 +1,6 @@
  import type { TelemetryCarrier } from "@earendil-works/pi-telemetry";
  // Transactions: Swift runs a closure inside a pi-durable commit and reaches the `Tx` through a handle.
@@ -647,9 +647,9 @@ diff -ruN a/JS/src/bridge/tx.ts b/JS/src/bridge/tx.ts
  import {
  	type ConversationId,
  	type ConversationOwnership,
-diff -ruN a/JS/src/versions.ts b/JS/src/versions.ts
---- a/JS/src/versions.ts	2026-10-31 12:50:11.000000000 +0100
-+++ b/JS/src/versions.ts	2026-12-04 23:01:21.226634878 +0100
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/src/versions.ts vendored/JS/src/versions.ts
+--- pristine/JS/src/versions.ts	2026-10-31 12:50:11.000000000 +0100
++++ vendored/JS/src/versions.ts	2026-12-04 23:27:20.457610433 +0100
 @@ -1,7 +1,7 @@
  // Generated by build.mjs. Do not edit.
  export const VERSIONS = {
@@ -662,9 +662,9 @@ diff -ruN a/JS/src/versions.ts b/JS/src/versions.ts
 +	"chord": "1.8.0",
 +	"piCodemode": "1.8.0"
  } as const;
-diff -ruN a/JS/verify/route-surface.mjs b/JS/verify/route-surface.mjs
---- a/JS/verify/route-surface.mjs	1970-01-01 01:00:00.000000000 +0100
-+++ b/JS/verify/route-surface.mjs	2026-12-04 23:09:04.025879483 +0100
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/verify/route-surface.mjs vendored/JS/verify/route-surface.mjs
+--- pristine/JS/verify/route-surface.mjs	1970-01-01 01:00:00.000000000 +0100
++++ vendored/JS/verify/route-surface.mjs	2026-12-04 23:27:20.457771768 +0100
 @@ -0,0 +1,215 @@
 +// The route surface ConciergeHarness.swift mirrors, run against the genuine pi-durable 1.8.0 in Node.
 +//
@@ -881,9 +881,9 @@ diff -ruN a/JS/verify/route-surface.mjs b/JS/verify/route-surface.mjs
 +} finally {
 +	await rm(directory, { recursive: true, force: true });
 +}
-diff -ruN a/Package.swift b/Package.swift
---- a/Package.swift	2026-10-31 12:50:11.000000000 +0100
-+++ b/Package.swift	2026-12-04 23:09:49.943406296 +0100
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/Package.swift vendored/Package.swift
+--- pristine/Package.swift	2026-10-31 12:50:11.000000000 +0100
++++ vendored/Package.swift	2026-12-04 23:27:20.457811268 +0100
 @@ -1,6 +1,9 @@
  // swift-tools-version: 6.0
  import PackageDescription
@@ -904,9 +904,9 @@ diff -ruN a/Package.swift b/Package.swift
 -        ),
      ]
  )
-diff -ruN a/Sources/PiDurableKit/Harness.swift b/Sources/PiDurableKit/Harness.swift
---- a/Sources/PiDurableKit/Harness.swift	2026-10-31 12:50:11.000000000 +0100
-+++ b/Sources/PiDurableKit/Harness.swift	2026-12-04 23:02:55.362327178 +0100
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/Sources/PiDurableKit/Harness.swift vendored/Sources/PiDurableKit/Harness.swift
+--- pristine/Sources/PiDurableKit/Harness.swift	2026-10-31 12:50:11.000000000 +0100
++++ vendored/Sources/PiDurableKit/Harness.swift	2026-12-04 23:27:20.460479291 +0100
 @@ -517,8 +517,8 @@
          case terminal
      }
@@ -918,9 +918,9 @@ diff -ruN a/Sources/PiDurableKit/Harness.swift b/Sources/PiDurableKit/Harness.sw
      public func retryTask(_ id: TaskID) async throws {
          try await perform("harness.retryTask", ["task": id])
      }
-diff -ruN a/Sources/PiDurableKit/Reports.swift b/Sources/PiDurableKit/Reports.swift
---- a/Sources/PiDurableKit/Reports.swift	2026-10-31 12:50:11.000000000 +0100
-+++ b/Sources/PiDurableKit/Reports.swift	2026-12-04 23:02:32.806160993 +0100
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/Sources/PiDurableKit/Reports.swift vendored/Sources/PiDurableKit/Reports.swift
+--- pristine/Sources/PiDurableKit/Reports.swift	2026-10-31 12:50:11.000000000 +0100
++++ vendored/Sources/PiDurableKit/Reports.swift	2026-12-04 23:27:20.460781044 +0100
 @@ -10,12 +10,14 @@
  
      /// What a report is about (pi-durable `ReportInfo`).
@@ -974,9 +974,9 @@ diff -ruN a/Sources/PiDurableKit/Reports.swift b/Sources/PiDurableKit/Reports.sw
  /// The task a ``HarnessReport`` is about (pi-durable `ReportTask`).
  public struct ReportTask: Sendable, Hashable {
      public let id: TaskID
-diff -ruN a/Sources/PiDurableKit/Runtime/HostRouter.swift b/Sources/PiDurableKit/Runtime/HostRouter.swift
---- a/Sources/PiDurableKit/Runtime/HostRouter.swift	2026-10-31 12:50:11.000000000 +0100
-+++ b/Sources/PiDurableKit/Runtime/HostRouter.swift	2026-12-04 23:02:04.200950506 +0100
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/Sources/PiDurableKit/Runtime/HostRouter.swift vendored/Sources/PiDurableKit/Runtime/HostRouter.swift
+--- pristine/Sources/PiDurableKit/Runtime/HostRouter.swift	2026-10-31 12:50:11.000000000 +0100
++++ vendored/Sources/PiDurableKit/Runtime/HostRouter.swift	2026-12-04 23:27:20.469514327 +0100
 @@ -821,7 +821,17 @@
          let cursor = arguments["cursor"].flatMap { $0.isNull ? JSONValue?.none : $0 }
          let integer = { (key: String) in arguments[key]?.intValue ?? 0 }
@@ -996,9 +996,9 @@ diff -ruN a/Sources/PiDurableKit/Runtime/HostRouter.swift b/Sources/PiDurableKit
          case "mintId": return .number(Double(try await storage.mintId()))
          case "conversation": return try await storage.conversation(integer("id"))
          case "scanConversations": return try await storage.scanConversations(query, limit: limit, cursor: cursor)
-diff -ruN a/Sources/PiDurableKit/Session.swift b/Sources/PiDurableKit/Session.swift
---- a/Sources/PiDurableKit/Session.swift	2026-10-31 12:50:11.000000000 +0100
-+++ b/Sources/PiDurableKit/Session.swift	2026-12-04 23:01:59.865918634 +0100
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/Sources/PiDurableKit/Session.swift vendored/Sources/PiDurableKit/Session.swift
+--- pristine/Sources/PiDurableKit/Session.swift	2026-10-31 12:50:11.000000000 +0100
++++ vendored/Sources/PiDurableKit/Session.swift	2026-12-04 23:27:20.469720037 +0100
 @@ -14,8 +14,13 @@
  /// Most apps want ``Storage/sqlite(database:tablePrefix:)`` or ``Storage/jsonl(in:directory:fsync:)`` instead, which keep this
  /// format for you.
@@ -1058,10 +1058,10 @@ diff -ruN a/Sources/PiDurableKit/Session.swift b/Sources/PiDurableKit/Session.sw
  // MARK: Plain sessions
  
  /// A plain pi-durable session (pi-durable `createSession`): atomic commits of conversations, entries, and your
-diff -ruN a/VERSIONS b/VERSIONS
---- a/VERSIONS	1970-01-01 01:00:00.000000000 +0100
-+++ b/VERSIONS	2026-12-04 23:11:22.930101484 +0100
-@@ -0,0 +1,39 @@
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/VERSIONS vendored/VERSIONS
+--- pristine/VERSIONS	1970-01-01 01:00:00.000000000 +0100
++++ vendored/VERSIONS	2026-12-04 23:27:20.471866681 +0100
+@@ -0,0 +1,40 @@
 +# Versions in this vendored copy
 +
 +Everything here ships together: the Swift package in `Sources/PiDurableKit` and the JavaScript it runs.
@@ -1071,10 +1071,10 @@ diff -ruN a/VERSIONS b/VERSIONS
 +- Upstream: https://github.com/finnvoor/PiDurableKit
 +- Revision: `4e1120bb` (2026-10-31). Upstream has no tags or releases.
 +- Licence: CC0-1.0 (see `LICENSE`).
-+- Changes from 4e1120bb: the pi-durable 1.8.0 port (JS), the rebuilt bundle, and two Swift changes. Neither is
-+  upstream: `Session.swift`'s `CustomStorage.commit`, `HostRouter.swift`'s `storage.custom` commit case,
-+  `Reports.swift`'s report tags, and `Harness.swift`'s `retryTask` doc. `SWIFT-PORT.md` in the prototype root lists
-+  them, and `pi-durable-kit-1.8.0-swift.patch` there is the diff against pristine 4e1120bb.
++- Changes from 4e1120bb: the pi-durable 1.8.0 port (JS), the rebuilt bundle, and the Swift changes that forces:
++  `Session.swift`'s `CustomStorage.commit`, `HostRouter.swift`'s `storage.custom` commit case, `Reports.swift`'s
++  report tags, and `Harness.swift`'s `retryTask` doc. `../../SWIFT-PORT.md` lists exactly what changed and why;
++  `../patches/pi-durable-kit-1.8.0.patch` is the diff against pristine 4e1120bb.
 +- Removed from the copy: upstream's `Tests/` (it asserts 1.4 semantics) and `.github/`.
 +
 +## pi-durable
@@ -1088,8 +1088,9 @@ diff -ruN a/VERSIONS b/VERSIONS
 +  - sha256: `26d39383c4c7eda058cb0b93608ddfa779c47b2f329b21493784fe2534422dfe`
 +- Runtime: `Sources/PiDurableKit/Resources/quickjs.wasm` (quickjs-wasi 3.6.2, unmodified upstream)
 +  - sha256: `d4c9375f2b1ca4dc95f72c8aa2982a7a9951ac8011490d79c6582df732b4bbd9`
-+- Port patch: `pi-durable-1.8.0.patch` (in the prototype root; the same 17-file patch that was verified against
-+  pristine 4e1120bb). The ported JS lives in `JS/` and rebuilds this bundle in place.
++- Port patch: `../patches/pi-durable-kit-1.8.0.patch` — the whole diff from pristine 4e1120bb (25 files, 54 KB):
++  the JS port, the two Swift changes, the commit/report bridge changes, and `JS/verify/route-surface.mjs`. The ported
++  JS lives in `JS/` and rebuilds this bundle in place.
 +
 +## How the bundle was built
 +
