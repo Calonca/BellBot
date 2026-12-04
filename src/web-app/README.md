@@ -25,6 +25,7 @@ The iPad app's screens as a web page: develop in any browser, run on the iPad in
 
 - From the repository root, run `python3 src/web-app/dev_server.py`, then open the printed URL.
 - `?tablet=1` opens the guest tablet at start.
+- For Google Maps, set `GOOGLE_MAPS_BROWSER_KEY` in the server environment or repository-root `.env` and restart the dev server. Use a browser key restricted to the Maps JavaScript API and Routes API, with website referrers for the origins you serve, such as `http://localhost:8791/*` and `http://127.0.0.1:8791/*`. The browser receives this key from `/api/maps/config`.
 
 ## Enable on the iPad
 

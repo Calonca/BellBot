@@ -16,6 +16,7 @@
     <key>NSCameraUsageDescription</key><string>Use the front camera to scan both sides of your specimen ID, then check your live face with TrueDepth. Images are processed on this iPad.</string>
     <key>NSMicrophoneUsageDescription</key><string>Record a short guest request when you tap the microphone. BellBot transcribes it on this iPad unless you choose the hotel speech service.</string>
     <key>NSFaceIDUsageDescription</key><string>The device owner can use Face ID to manage the Keera API key or delete the demo guest’s enrollment.</string>
+    <key>LSApplicationQueriesSchemes</key><array><string>comgooglemaps</string><string>googlechromes</string></array>
     <key>UILaunchScreen</key><dict/>
     <key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>
     <key>UISupportedInterfaceOrientations~ipad</key>

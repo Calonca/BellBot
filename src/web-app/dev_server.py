@@ -9,6 +9,7 @@ Serves the web UI, the 3D lobby (src/robot-sim) and the lobby image, plus a smal
 js/dev-backend.js uses where the iPad would run something on the device or in the cloud:
 
   GET  /api/dev/status    which services are available (Apertus on Keera, Kokoro, whisper)
+  GET  /api/maps/config   public Google Maps browser key for this site
   GET  /api/dev/version   newest change time of the web files (the page reloads itself when it changes)
   POST /api/dev/checkin   the arrival check (CheckInAssessment prompt and grammar) on Apertus via Keera
   POST /api/dev/route     the concierge tool choice (WayfinderRouter's Keera request)
@@ -224,6 +225,7 @@ class Budget:
 
 class DevHandler(twin.Handler):
     budget = None
+    maps_browser_key = ""
 
     def translate_path(self, path):
         path = path.split("?", 1)[0].split("#", 1)[0]
@@ -245,6 +247,8 @@ class DevHandler(twin.Handler):
             self.end_headers()
             return
         try:
+            if self.path == "/api/maps/config":
+                return self._json({"browserKey": self.maps_browser_key})
             if self.path == "/api/dev/status":
                 t = self.twin
                 return self._json({"llm": t.secrets.available, "tts": t.tts.available, "stt": t.stt.available,
@@ -504,6 +508,9 @@ def main():
                 if k in TWIN_SETTINGS and isinstance(v, str) and not os.environ.get(k):
                     os.environ[k] = v
     t = twin.Twin()
+    local_env = twin.read_env_file(os.path.join(REPO, ".env"))
+    DevHandler.maps_browser_key = (os.environ.get("GOOGLE_MAPS_BROWSER_KEY") or
+                                   local_env.get("GOOGLE_MAPS_BROWSER_KEY", "")).strip()
     DevHandler.twin, DevHandler.quiet, DevHandler.budget = t, args.quiet, Budget(args.max_llm_calls)
     srv = twin.ThreadingHTTPServer((args.host, args.port), DevHandler)
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))

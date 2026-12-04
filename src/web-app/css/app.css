@@ -316,7 +316,7 @@ p { margin: 0; }
 .msg.guest .who { color: rgba(255, 255, 255, .85); }
 .msg button { color: var(--pine); display: inline-flex; gap: 6px; align-items: center; min-height: 36px; }
 .composer { width: 100%; min-height: 76px; resize: vertical; padding: 14px; border-radius: 16px; border: 0; background: #fff; outline: none; font: 400 17px/22px var(--sans); color: var(--ink); }
-.plan { position: relative; height: 270px; border-radius: 15px; overflow: hidden; }
+.plan, .google-map { position: relative; height: 270px; border-radius: 15px; overflow: hidden; }
 .plan canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
 .pin { position: absolute; width: 35px; height: 35px; transform: translate(-50%, -50%); display: grid; place-items: center; }
 .pin span { width: 27px; height: 27px; border-radius: 50%; display: grid; place-items: center; background: #fff; color: #1a4f40; box-shadow: inset 0 0 0 1px #1a4f40; }

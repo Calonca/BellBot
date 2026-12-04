@@ -334,6 +334,15 @@
     let layer = tablet.content.querySelector(':scope > .layers');
     if (!layer) { layer = document.createElement('div'); layer.className = 'layers'; tablet.content.appendChild(layer); }
     layer.innerHTML = overlays();
+    const slot = layer.querySelector('#googleMapSlot');
+    if (slot) {
+      const sheet = S.chat.map;
+      const matches = G.results(sheet.action.value || '');
+      const selected = matches.find((s) => s.id === sheet.selection) || matches[0];
+      window.BellBotMaps.attach(sheet, slot, matches, selected, sheet.walking || sheet.action.kind === 'navigate',
+        render, (id) => { sheet.selection = id; render(); });
+    } else window.BellBotMaps.close();
+    if (layer.querySelector('#planCanvas')) drawPlan();
   }
 
   /* ------------------------------------------------------------ gate: DepthGateView */
@@ -536,7 +545,7 @@
     const portrait = h > w, short = h < 530;
     const last = c.lines[c.lines.length - 1];
     const reply = last && !last.guest && last.id !== c.dismissedReply ? last : null;
-    const showSuggestions = !reply && !c.notice && canSubmit();
+    const showSuggestions = (!reply || ['map', 'nearby', 'navigate'].includes(reply.action?.kind)) && !c.notice && canSubmit();
     const brand = `<div class="stage-brand"><span class="bell-badge">${icon('bell')}</span>
       <div><div class="brand-name">BellBot</div>${compact ? '' : `<div class="brand-sub">${G.hotelName} · Basel</div>`}</div></div>`;
     const header = `<div class="stage-header">${brand}${modelControl(compact)}
@@ -553,9 +562,9 @@
           <button data-act="dismissReply" aria-label="Dismiss reply">${icon('x')}</button>
         </div></div>`;
     }
-    const suggestion = (title, ic, id) => `<button class="suggestion capsule" data-act="suggest" data-text="${esc(title)}" id="${id}">
+    const suggestion = (title, ic, id, kind, value) => `<button class="suggestion capsule" data-act="suggest" data-text="${esc(title)}" data-kind="${kind}" data-value="${esc(value)}" id="${id}">
       <span class="lead">${icon(ic)}</span>${esc(title)}${icon('arrow-up-right', 'trail')}</button>`;
-    const suggestions = showSuggestions ? `<div class="suggestions">${suggestion('Directions to Basel SBB', 'tram-front', 'guestStation')}<span class="spacer"></span>${suggestion('Find a nearby café', 'coffee', 'guestCafe')}</div>` : '';
+    const suggestions = showSuggestions ? `<div class="suggestions">${suggestion('Directions to Basel SBB', 'tram-front', 'guestStation', 'navigate', 'Basel SBB')}<span class="spacer"></span>${suggestion('Find a nearby café', 'coffee', 'guestCafe', 'nearby', 'café')}</div>` : '';
 
     const st = c.voice.state;
     const symbol = st === 'idle' && !c.working ? 'mic' : st === 'recorded' ? 'audio-waveform' : 'square';
@@ -968,14 +977,34 @@
     const matches = G.results(query);
     const selected = matches.find((s) => s.id === m.selection) || matches[0];
     const showsRoute = m.action.kind === 'navigate' || m.walking;
+    const canRequestRoute = !localOnly() && !(S.models?.forcedOffline ?? S.info.forcedOffline) && navigator.onLine;
+    const online = /^https?:$/.test(location.protocol) && canRequestRoute;
+    const nativeRoute = location.protocol === 'file:' && N.backend === 'native' && canRequestRoute;
+    const live = online && m.live?.status === 'ready';
+    const route = live && m.live.request === selected?.id && m.live.route;
+    const routeFailed = live && m.live.request === selected?.id && m.live.routeError;
+    let directions = '';
+    if (showsRoute && selected) {
+      const steps = route ? (route.legs || []).flatMap((leg) => (leg.steps || []).map((step) => step.instructions).filter(Boolean)) : selected.directions;
+      const heading = route ? `Walk from ${G.originName}` : live && !routeFailed ? 'Finding a walking route…' : `Offline walking guide from ${G.originName}`;
+      const navigation = new URL('https://www.google.com/maps/dir/');
+      navigation.search = new URLSearchParams({ api: '1', origin: `${G.origin.lat},${G.origin.lng}`,
+        destination: `${selected.location.lat},${selected.location.lng}`, travelmode: 'walking', dir_action: 'navigate' });
+      directions = `<p class="headline" aria-live="polite" style="color:#1a4f40;display:flex;gap:8px;align-items:center">${icon('footprints')}${esc(heading)}</p>
+        ${routeFailed ? '<p class="caption secondary">Google walking directions are unavailable. Showing the hotel’s saved directions.</p>' : ''}
+        ${route || !live || routeFailed ? `<div class="steps-list">${steps.map((d, i) => `<div><b>${i + 1}.</b><span>${esc(d)}</span></div>`).join('')}</div>` : ''}
+        ${route ? '<p class="caption secondary">Google’s walking routes are in beta and may omit sidewalks or pedestrian paths.</p>' : ''}
+        ${route ? (route.warnings || []).map((warning) => `<p class="caption secondary">${esc(warning)}</p>`).join('') : ''}
+        ${online ? `<a class="btn-bordered" style="align-self:flex-start" href="${esc(navigation.href)}" target="_blank" rel="noopener noreferrer">Continue in Google Maps</a>` : ''}`;
+    }
     let details;
     if (selected) {
       details = `<p class="headline">${query ? `Results for “${esc(query)}”` : 'Explore nearby places'}</p>
         <div class="chips">${matches.map((s) => `<button class="chip ${s.id === selected.id ? 'on' : ''}" data-act="pickStop" data-id="${esc(s.id)}">${icon(s.icon)}${esc(s.name)}</button>`).join('')}</div>
         <hr class="hr"><p class="title2 bold">${esc(selected.name)}</p>
-        <p class="subheadline">${esc(selected.category)} · About ${selected.minutes} min on foot · ${selected.meters} m from the hotel</p>
-        ${showsRoute ? `<p class="headline" style="color:#1a4f40;display:flex;gap:8px;align-items:center">${icon('footprints')}Simulated walk from ${G.originName}</p>
-          <div class="steps-list">${selected.directions.map((d, i) => `<div><b>${i + 1}.</b><span>${esc(d)}</span></div>`).join('')}</div>`
+        <p class="subheadline">${esc(selected.category)} · ${route ? esc([route.localizedValues?.duration, route.localizedValues?.distance].filter(Boolean).join(' · ')) : `About ${selected.minutes} min on foot · ${selected.meters} m from the hotel (guide estimate)`}</p>
+        ${nativeRoute ? `<button class="btn-bordered" data-act="googleRoute" data-id="${esc(selected.id)}" style="align-self:flex-start">Get walking route from Google Maps</button>` : ''}
+        ${showsRoute ? directions
         : `<button class="btn-bordered" data-act="walk" style="--tint:#1a4f40;align-self:flex-start">${icon('footprints')}Show walking directions</button>`}`;
     } else {
       details = `<p class="headline">No local matches for “${esc(query)}”</p>
@@ -986,12 +1015,14 @@
       return `<button class="pin ${selected && s.id === selected.id ? 'on' : ''}" style="left:${end.x}%;top:${end.y}%" data-act="pickStop" data-id="${esc(s.id)}" aria-label="${esc(s.name)}"><span>${icon(s.icon)}</span></button>`;
     }).join('');
     const hotelPin = `<span class="pin hotel" style="left:${G.hotel.x}%;top:${G.hotel.y}%" aria-label="Your hotel, ${G.hotelName}, at ${G.originName}"><span>${icon('bed-double')}</span></span>`;
+    const plan = `<div class="plan"><canvas id="planCanvas" data-route="${showsRoute && selected ? esc(selected.id) : ''}"></canvas>${pins}${hotelPin}</div>`;
+    const mapLabel = live ? 'Google Maps' : online && (!m.live || m.live.status === 'loading') ? 'Loading Google Maps…' : 'Offline city guide';
     return `<div class="overlay"><div class="sheet tall" role="dialog" aria-label="Places" style="color:var(--label)">
       <div class="sheet-head"><span></span><span class="sheet-title">Places</span><button class="btn btn-plain right" data-act="closeMap" style="font-weight:600">Done</button></div>
       <div class="sheet-body" data-keep-scroll="map"><div style="display:flex;flex-direction:column;gap:14px">
         <h1 class="large-title">Central Basel</h1>
-        <div class="caption secondary" style="display:flex;justify-content:space-between"><span style="display:inline-flex;gap:6px;align-items:center">${icon('map')}Offline city guide</span><span>Schematic · North up</span></div>
-        <div class="plan"><canvas id="planCanvas" data-route="${showsRoute && selected ? esc(selected.id) : ''}"></canvas>${pins}${hotelPin}</div>
+        <div class="caption secondary" style="display:flex;justify-content:space-between"><span style="display:inline-flex;gap:6px;align-items:center">${icon('map')}${mapLabel}</span>${live ? '' : '<span>Schematic · North up</span>'}</div>
+        <div ${online ? 'id="googleMapSlot"' : ''}>${live ? '' : plan}</div>
         ${details}</div></div></div></div>`;
   }
 
@@ -1348,8 +1379,10 @@
       case 'exploreMap': S.menu = null; return openAction({ kind: 'map', value: '' });
       case 'prepare': {
         const k = el.dataset.kind;
-        if (k === 'nearby') return prepare('Find a place nearby', 'What would you like to find nearby?', 'Find nearby ');
-        if (k === 'directions') return prepare('Get directions', 'Where would you like directions to?', 'Directions to ');
+        if (k === 'nearby' || k === 'directions') {
+          S.menu = null;
+          return openAction({ kind: k === 'nearby' ? 'nearby' : 'navigate', value: '' });
+        }
         return prepare('Arrange a ride', 'Where would you like the ride to take you?', 'Arrange a ride to ');
       }
       case 'viewStay': return openSheet({ kind: 'stay' });
@@ -1363,7 +1396,13 @@
       case 'dismissReply': c.dismissedReply = c.lines[c.lines.length - 1].id; return render();
       case 'readReply': return play(c.lines[c.lines.length - 1].text);
       case 'openReplyAction': return openAction(c.lines[c.lines.length - 1].action);
-      case 'suggest': return submit(el.dataset.text);
+      case 'suggest': {
+        if (!canSubmit()) return;
+        const action = { kind: el.dataset.kind, value: el.dataset.value };
+        c.lines.push(line(true, el.dataset.text));
+        respond(action);
+        return openAction(action);
+      }
       case 'voice':
         if (c.working || isPlayback() || c.voice.state === 'transcribing') return cancelChat();
         return toggleRecording();
@@ -1380,6 +1419,11 @@
       case 'indoorClose': cancelAnimationFrame(simulated); c.indoor = null; return render();
       case 'indoorBack': c.indoor = null; sceneCall('goTo', 'dock'); return render();
       case 'pickStop': c.map.selection = el.dataset.id; return render();
+      case 'googleRoute':
+        return call('maps.openRoute', { id: el.dataset.id }).catch((e) => {
+          S.dialog = { title: 'Google walking directions', message: errorText(e), actions: '<button data-act="closeDialog">Close</button>' };
+          render();
+        });
       case 'walk': c.map.walking = true; return render();
       // dashboard + reservation sheet
       case 'ask': return ask();
@@ -1404,9 +1448,11 @@
     }
   }
 
-  // The plan canvas is drawn after each render that shows it.
-  const observer = new MutationObserver(() => { if (document.getElementById('planCanvas')) drawPlan(); });
-  observer.observe(app, { childList: true, subtree: true });
+  for (const event of ['online', 'offline']) window.addEventListener(event, () => {
+    if (!S.chat?.map) return;
+    delete S.chat.map.live;
+    render();
+  });
   window.addEventListener('resize', () => render());
 
   /* ------------------------------------------------------------ start */

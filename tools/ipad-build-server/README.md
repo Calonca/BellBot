@@ -12,6 +12,8 @@ Use a logged-in Mac with full Xcode, an Apple Development signing identity and p
 
 Run from the checkout containing the code the team wants to build. Prepare the dependencies after cloning or changing their versions.
 
+For live Google walking directions and an interactive street map, enable **Routes API** and **Maps SDK for iOS** in the Google Cloud project. Set `GOOGLE_MAPS_IOS_KEY` in the build Mac’s environment or its ignored repository-root `.env`, then rebuild and install the app. Restrict the key to those two APIs and the iOS bundle identifiers you build. For this team these are `ch.maisonlimmat.concierge.demo.4l6u97bvmp` and `ch.maisonlimmat.concierge.demo.4l6u97bvmp.web`. An override through `CONCIERGE_BUNDLE_ID` changes both identifiers. The signed app contains the key. Builds without it retain the saved Basel guide.
+
 ```sh
 scripts/prepare-model.sh
 scripts/prepare-runtime.sh
