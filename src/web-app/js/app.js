@@ -229,17 +229,13 @@
 
   let kioskWanted = null;
   let kioskState = 'paused';
+  let kioskCheckIn = null;
+  let watchVersion = 0;
+  let visitVersion = 0;
   function kioskEligible() {
-    if (document.hidden || S.arrivalPending || S.showingOptions || S.showingHelp || S.confirmingReset ||
-        S.devSheet || S.setup) return false;
-    if (S.screen === 'concierge') return true;
-    if (S.dialog || S.menu || S.sheet) return false;
-    if (S.screen === 'home') return !S.session;
-    const g = S.gate;
-    if (S.screen !== 'gate' || !g.loaded || g.busy || g.resetting || g.recordUnavailable) return false;
-    if (g.deskRequired) return true;
-    if (g.checkedInGuest) return !!g.enrolled;
-    return !S.enterReference && !S.reference && !S.arrival.reservation && S.arrival.check.state === 'idle';
+    if (document.hidden || S.setup || S.arrivalPending || S.gate.busy || S.gate.resetting ||
+        S.arrival.check.state === 'reading') return false;
+    return S.screen === 'home' || S.screen === 'gate' || S.screen === 'concierge';
   }
 
   // In the browser the arrival camera is the real webcam of the recognition loop: one status (S.camera) drives
@@ -261,11 +257,14 @@
 
   function syncKioskWatch() {
     const enabled = kioskEligible();
-    if (enabled === kioskWanted) return;
+    const checkIn = S.screen === 'gate';
+    if (enabled === kioskWanted && checkIn === kioskCheckIn) return;
+    watchVersion++;
+    kioskCheckIn = checkIn;
     kioskWanted = enabled;
     kioskState = enabled ? 'starting' : 'paused';
     showKioskStatus();
-    call('kiosk.watch', { enabled }).catch(() => {
+    call('kiosk.watch', { enabled, checkIn }).catch(() => {
       if (enabled && kioskWanted) { kioskState = 'unavailable'; showKioskStatus(); }
     });
   }
@@ -387,7 +386,6 @@
     } else {
       renderTablet();
     }
-    syncRecognize();
     devButtons();
     for (const [key, top] of scroll) {
       const el = app.querySelector(`[data-keep-scroll="${key}"]`);
@@ -401,6 +399,7 @@
       }
     }
     syncKioskWatch();
+    syncRecognize();
     requestAnimationFrame(syncPreview);
     mirrorMood();
   }
@@ -427,6 +426,7 @@
     }
     const in3d = S.view === '3d';
     tablet.root.classList.toggle('in3d', in3d);
+    tablet.root.classList.toggle('guest-arrival', S.screen === 'gate' && !!S.automaticArrival);
     tablet.dim.classList.toggle('roomy', roomy);
     tablet.root.classList.toggle('roomy', false);
     tablet.root.classList.toggle('full', false);
@@ -763,26 +763,29 @@
     if (N.backend !== 'dev') return; // face.recognize is a native TODO; the iPad uses kiosk.watch
     if (watching() && !recognizeRunning) recognizeLoop();
   }
-  // The camera runs whenever BellBot's face is on screen: the start screen, and a guest's session (chat or
-  // dashboard), so a new person can take over. Not during check-in, the face scan, setup or a hidden tab.
-  const watching = () => S.tabletOpen && !document.hidden &&
-    ((S.screen === 'home' && !S.session) || (S.screen === 'concierge' && !!S.session && !S.session.sampleChat));
-  document.addEventListener('visibilitychange', () => syncRecognize());
-  // No lock on one face: people move, so every look counts on its own. A guest is accepted when they match in
-  // 2 of the last 5 looks; an unmatched face in 2 of the last 5 looks is an unknown visitor. Several faces at once
-  // are fine. When nobody is in view for a few looks, the invitation goes away. During a session, a different
-  // known guest takes over once the current one has not been seen for 5 looks (~2 s); an unknown face ends the
-  // session (back to the face with a Check in button) once the current guest has been gone for 10 looks.
+  const watching = () => S.tabletOpen && kioskEligible();
+  document.addEventListener('visibilitychange', () => { syncKioskWatch(); syncRecognize(); });
+  // Only consecutive valid camera observations can establish absence.
+  const DEPARTURE_MS = 8000;
   const LOOKS = 5, HITS = 2;
   async function recognizeLoop() {
     recognizeRunning = true;
     const looks = [];
-    let empty = 0;
+    let absentSince = null;
+    let generation;
+    let visit;
     try {
       while (watching()) {
+        if (generation !== watchVersion || visit !== visitVersion) {
+          looks.length = 0;
+          absentSince = null;
+          generation = watchVersion;
+          visit = visitVersion;
+        }
         let r = null;
         try { r = await call('face.recognize', {}); } catch (e) { r = { status: 'unavailable', message: errorText(e) }; }
         if (!watching()) break;
+        if (generation !== watchVersion || visit !== visitVersion) continue;
         const off = !!r && (r.status === 'unavailable' || r.status === 'noCamera');
         if (r && r.status !== 'paused') {
           S.camera = r.status === 'noCamera' ? 'unavailable' : r.status === 'unavailable' ? 'noModel' : 'active';
@@ -797,21 +800,32 @@
           const current = S.session && S.session.guest && S.session.guest.bookingReference;
           const currentGone = (n) => !current || !looks.slice(-n).some((l) => l.refs.has(current));
           for (const g of guests) {
+            if (S.screen === 'gate' || S.recognize.invite) break;
             if (g.reference === current || recent.filter((l) => l.refs.has(g.reference)).length < HITS) continue;
             if (current && (looks.length < LOOKS || !currentGone(LOOKS))) continue;
             if (await onRecognized(g)) { looks.length = 0; break; }
           }
-          if (recent.filter((l) => l.unknown > 0).length >= HITS && !guests.length) {
-            if (!current && Date.now() > S.recognize.quietUntil) onUnknown();
+          if (S.screen !== 'gate' && unknown && recent.filter((l) => l.unknown > 0).length >= HITS && !guests.length) {
+            if (!current && Date.now() > S.recognize.quietUntil) {
+              if (S.gate.checkedInGuest) call('session.end').catch(() => {});
+              onUnknown();
+            }
             else if (current && looks.length >= 2 * LOOKS && currentGone(2 * LOOKS)) {
-              endSession(false);
+              call('session.end').catch(() => {});
               onUnknown();
               looks.length = 0;
             }
           }
-          if (!guests.length && !unknown) {
-            if (++empty >= 6 && S.recognize.invite) { S.recognize.invite = ''; render(); }
-          } else empty = 0;
+          if (r.status === 'noFace' && (S.screen !== 'home' || S.recognize.invite)) {
+            absentSince ??= performance.now();
+            if (performance.now() - absentSince >= DEPARTURE_MS) {
+              call('session.end').catch(() => {});
+              kioskDeparture();
+            }
+          } else absentSince = null;
+        } else {
+          absentSince = null;
+          looks.length = 0;
         }
         await new Promise((ok) => setTimeout(ok, off ? 4000 : 400));
       }
@@ -827,22 +841,55 @@
     if (Date.now() - last < 10000) return false;
     S.recognize.greeted[r.reference] = Date.now();
     const first = String(r.guestName || '').split(' ')[0] || 'there';
-    S.recognize.greeting = r.checkedIn
+    const greeting = r.checkedIn
       ? { text: `Hi ${first}!` }
       : { text: `Welcome, ${r.guestName}, shall we check you in?`, action: { kind: 'checkin', value: r.reference } };
     try {
-      if (S.session) { await call('session.end').catch(() => {}); clearGuestUI(); render(); } // the new guest takes over
+      if (S.session) {
+        clearGuestUI();
+        render();
+      }
+      S.recognize.greeting = greeting;
       await call('face.openRecognized', { reference: r.reference });
       return true;
     } catch (e) { S.recognize.greeting = null; return false; }
   }
-  function onUnknown() { if (!S.recognize.invite) invite('Hello! I don’t think we’ve met. Tap Check in to start.'); }
+  function onUnknown() {
+    if (S.screen === 'gate') return;
+    const avatar = !REDUCED && tablet?.content.querySelector('.avatar-host .avatar-canvas');
+    let backdrop;
+    if (avatar?.width && avatar.height) {
+      backdrop = document.createElement('canvas');
+      backdrop.className = 'guest-arrival-face';
+      backdrop.setAttribute('aria-hidden', 'true');
+      backdrop.width = avatar.width;
+      backdrop.height = avatar.height;
+      backdrop.getContext('2d').drawImage(avatar, 0, 0);
+    }
+    clearGuestUI();
+    S.gate = { loaded: true };
+    S.automaticArrival = true;
+    S.screen = 'gate';
+    setView('2d', true);
+    render();
+    if (backdrop) {
+      tablet.content.prepend(backdrop);
+      setTimeout(() => backdrop.remove(), 420);
+    }
+  }
+  function kioskDeparture() {
+    clearGuestUI();
+    S.gate = { loaded: true };
+    S.recognize.quietUntil = 0;
+    setView('2d', true);
+    render();
+  }
   // From the recognized guest's chat: leave the session and go straight into check-in for their booking.
   function startCheckIn(reference) {
     endSession(false);
     S.screen = 'gate';
     render();
-    call('arrival.lookup', { reference }).then(() => { S.note = ''; render(); }, (e) => { S.note = errorText(e); render(); });
+    return runArrival('arrival.lookup', { reference });
   }
 
   /* Browser only: yellow developer shortcuts in the bottom-right corner, not part of the guest UI. */
@@ -1692,6 +1739,8 @@
     S.dash = { message: '', result: '', thinking: false, token: 0 };
     S.sheet = null;
     S.menu = null;
+    visitVersion++;
+    S.automaticArrival = false;
     S.screen = 'concierge';
     S.recognize.invite = '';
     const greeting = S.recognize.greeting;
@@ -1705,40 +1754,43 @@
     if (greeting) play(greeting.text);
   }
   function clearGuestUI() {
-    const leaving = S.session && S.session.guest && S.session.guest.bookingReference;
+    visitVersion++;
+    S.automaticArrival = false;
+    S.arrival = { reservation: null, check: { state: 'idle' } };
+    S.stayConfirmed = null;
+    S.setupFrom = null;
     cancelAnimationFrame(simulated);
+    if (S.chat?.indoor) sceneCall('goTo', 'dock');
+    lastPose = null;
     if (S.chat) S.chat.token++;
     if (S.dash) S.dash.token++;
     S.session = null; S.chat = null; S.dash = null; S.sheet = null; S.menu = null; S.dialog = null; S.devSheet = null;
     S.models = null; S.setup = null; S.showingHelp = false; S.confirmingReset = false;
     S.screen = START_SCREEN;
     S.recognize.quietUntil = Date.now() + 20000; // the guest who just left is still standing there
-    S.recognize.invite = '';
-    if (leaving) S.recognize.greeted[leaving] = Date.now() + 10000; // and is not greeted again for 20 s
+    Object.assign(S.recognize, { invite: '', invitedAt: 0, greeting: null, greeted: {} });
     S.reference = ''; S.note = ''; S.enterReference = false; S.showingOptions = false; S.arrivalPending = null;
     window.CheckInVoice.stop();
   }
   function endSession(close = S.session?.sampleChat) {
+    const leaving = S.session?.guest?.bookingReference;
     call('session.end').catch(() => {});
     clearGuestUI();
+    S.gate = { loaded: true };
+    if (leaving) S.recognize.greeted[leaving] = Date.now();
     if (close) closeTablet(); else render();
   }
 
   /* ------------------------------------------------------------ events from the backend */
   N.on('kiosk.status', ({ state }) => { kioskState = state; showKioskStatus(); });
-  // A new visitor (iPad watcher, or the browser's simulator): the previous guest's UI goes, BellBot's face stays,
-  // and a Check in button invites them. A known visitor still verifies their face on the check-in page.
+  N.on('kiosk.departure', kioskDeparture);
   N.on('kiosk.arrival', ({ known }) => {
-    if (!known) S.gate = { loaded: true };
-    S.arrival = { reservation: null, check: { state: 'idle' } };
+    if (!kioskEligible() || S.screen === 'gate') return;
+    if (!known) return onUnknown();
     clearGuestUI();
-    S.tabletOpen = true;
-    if (N.backend === 'native') setView('2d', true);
-    S.screen = 'home';
-    invite(known ? 'Welcome back! Tap Check in to verify your face and open your stay.' : 'Hello! I don’t think we’ve met. Tap Check in to start.');
-    render();
+    setView('2d', true);
+    invite('Welcome back! Tap Check in to verify your face and open your stay.');
   });
-  document.addEventListener('visibilitychange', syncKioskWatch);
   N.on('gate.state', (g) => {
     S.gate = g;
     renderViewBar();
@@ -1879,8 +1931,8 @@
       case 'erase': S.confirmingReset = false; return runArrival('gate.erase');
       // operator setup
       case 'closeSetup': S.screen = S.setupFrom === 'home' ? 'home' : 'gate'; S.setup = null; return render();
-      case 'goCheckIn': S.screen = 'gate'; S.recognize.invite = ''; return render();
-      case 'goHome': S.screen = 'home'; S.note = ''; S.recognize.quietUntil = Date.now() + 20000; return render();
+      case 'goCheckIn': S.automaticArrival = false; S.screen = 'gate'; S.recognize.invite = ''; return render();
+      case 'goHome': return endSession(false);
       case 'addDemoGuest': {
         const f = S.setup.demoForm;
         return setupAction('operator.addDemoGuest', { givenName: f.givenName, surname: f.surname, reference: f.reference, nights: f.nights || 2, room: f.room, language: f.language },
@@ -1920,7 +1972,7 @@
       case 'modelPicker': return openMenu('picker', el);
       case 'closeMenu': S.menu = null; return render();
       case 'pickModel': S.menu = null; S.models.selected = el.dataset.id; if (c) cancelChat(); if (S.dash) { S.dash.result = ''; S.dash.token++; S.dash.thinking = false; } render(); return call('models.select', { id: el.dataset.id }).catch(() => {});
-      case 'refreshModels': return call('models.refresh').then((m) => { if (m) S.models = m; render(); }).catch(() => {});
+      case 'refreshModels': return call('models.refresh').then((m) => { if (m && S.chat === c) { S.models = m; render(); } }).catch(() => {});
       case 'showDashboard': S.menu = null; c.showingChat = false; return cancelChat();
       case 'showChat': S.dash.token++; S.dash.thinking = false; c.showingChat = true; return render();
       case 'exploreMap': S.menu = null; return openAction({ kind: 'map', value: '' });
@@ -1944,7 +1996,7 @@
         return render();
       case 'toggleHotelSpeech': {
         const on = !c.voice.useHotelSpeech;
-        return call('voice.setHotelSpeech', { on }).then((v) => { Object.assign(c.voice, v || { useHotelSpeech: on }); render(); }).catch((e) => { c.notice = errorText(e); S.menu = null; render(); });
+        return call('voice.setHotelSpeech', { on }).then((v) => { Object.assign(c.voice, v || { useHotelSpeech: on }); render(); }).catch((e) => { if (S.chat === c) { c.notice = errorText(e); S.menu = null; render(); } });
       }
       case 'endSession': S.menu = null; return endSession();
       case 'dismissNotice': c.notice = ''; return render();
@@ -2023,7 +2075,13 @@
   })();
   (async () => {
     try { S.downloads = await call('models.downloads'); } catch (e) { /* the line stays hidden */ }
-    try { S.gate = await call('gate.load'); } catch (e) { S.gate = { loaded: true, message: errorText(e), recordUnavailable: true }; }
+    const visit = visitVersion;
+    try {
+      const gate = await call('gate.load');
+      if (visit === visitVersion) S.gate = gate;
+    } catch (e) {
+      if (visit === visitVersion) S.gate = { loaded: true, message: errorText(e), recordUnavailable: true };
+    }
     render();
   })();
 })();

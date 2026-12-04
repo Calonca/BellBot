@@ -1064,6 +1064,7 @@
       return face ? await F.embed(video, face) : null;
     } catch (e) { return null; }
   }
+  let cameraVersion = 0;
   async function recognizeCamera() {
     if (!recognizer.video) {
       recognizer.video = document.createElement('video');
@@ -1083,13 +1084,17 @@
     if (recognizer.stream) { recognizer.stream.getTracks().forEach((t) => t.stop()); recognizer.stream = null; }
     if (!navigator.mediaDevices || ctl.webcam === false) return false;
     try {
-      recognizer.stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480, facingMode: 'user' } });
-      recognizer.video.srcObject = recognizer.stream;
+      const version = cameraVersion;
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480, facingMode: 'user' } });
+      if (version !== cameraVersion) { stream.getTracks().forEach((track) => track.stop()); return false; }
+      recognizer.stream = stream;
+      recognizer.video.srcObject = stream;
       await recognizer.video.play();
       return true;
     } catch (e) { recognizer.stream = null; return false; }
   }
   function recognizeStop() {
+    cameraVersion++;
     if (recognizer.stream) recognizer.stream.getTracks().forEach((t) => t.stop());
     recognizer.stream = null;
     if (recognizer.video) recognizer.video.srcObject = null;
@@ -1102,6 +1107,7 @@
   // One look at the camera: every face in view, each matched on its own (people move; nothing is held).
   async function recognize() {
     if (gate.busy) return { status: 'paused' }; // the face scan has the camera; a session does not pause it
+    if (performance.now() < recognizer.absentUntil) return { status: 'noFace', recognized: [], unknown: 0 };
     if (recognizer.as) { // dev: report this guest for a few looks, as a real face in view would be
       const ref = recognizer.as.ref;
       if (--recognizer.as.looks <= 0) recognizer.as = null;
@@ -1182,6 +1188,8 @@
       requestId: requestIdFor('session.end:' + ledger.stay.confirmationCode + ':' + visitEpoch),
     }).catch((e) => console.warn('[dev] durable session.end failed:', e.message)) : null;
     visitEpoch++;
+    recognizer.last.clear();
+    recognizer.as = null;
     if (pendingChooser) pendingChooser(null);
     if (gate.busy || gate.resetting) stop('Scan ended.');
     cancelConcierge(); voiceStop(); ledger = null; localOnly = false; proposals.clear(); sessionModel = null; choseModel = false;
@@ -1192,15 +1200,18 @@
   }
 
   let kioskWatching = false;
+  let kioskCheckIn = false;
   let watchVersion = 0;
   function enrolledVisitor() {
     return Object.keys(records()).filter((ref) => record(ref)).map(lookup).find(Boolean);
   }
   async function simulateArrival(known) {
-    if (!kioskWatching || document.hidden) return;
+    recognizer.absentUntil = 0;
+    if (!kioskWatching || kioskCheckIn || document.hidden) return;
     const version = ++watchVersion;
     const guest = known && enrolledVisitor();
-    if (known && !guest) return;
+    if (known && (!guest || guest.reference === ledger?.stay.confirmationCode ||
+        guest.reference === gate.checkedInGuest?.bookingReference)) return;
     const attempt = guest && await attempts(guest.reference);
     if (version !== watchVersion || document.hidden || (guest && !record(guest.reference))) return;
     clearVisit();
@@ -1218,6 +1229,7 @@
     box.innerHTML = `<button id="devControlsToggle" hidden style="background:#ffd166;border-radius:8px;padding:6px 10px;font-weight:600">Dev controls</button>
       <div id="devControlsBody" hidden style="margin-top:6px;width:250px;max-height:70vh;overflow:auto;background:#fffdf5;border-radius:12px;padding:12px;box-shadow:0 0 0 2px #ffd166,0 12px 40px rgba(0,0,0,.3)">
         <b>Simulate kiosk arrival</b><div><button id="dcUnknown">Unrecognized visitor</button> <button id="dcKnown">Recognized guest</button></div>
+        <div><button id="dcWalkAway">Walk away (8 seconds)</button></div>
         <div><button id="dcRecognizeAlex">Camera recognizes Alex Morgan</button></div>
         <small id="dcArrivalHint"></small><br>
         <b>Face scan result</b>${opt('face', 'pass', 'Pass (the guest)')}${opt('face', 'unsure', 'Unsure (quality)')}${opt('face', 'fail', 'Fail (another person)')}${opt('face', 'liveness', 'Liveness fail (no depth)')}
@@ -1237,8 +1249,9 @@
     const toggle = () => { body.hidden = !body.hidden; status(); };
     const status = () => {
       const enrolled = !!enrolledVisitor();
-      box.querySelector('#dcUnknown').disabled = !kioskWatching;
-      box.querySelector('#dcKnown').disabled = !kioskWatching || !enrolled;
+      box.querySelector('#dcUnknown').disabled = !kioskWatching || kioskCheckIn;
+      box.querySelector('#dcWalkAway').disabled = !kioskWatching;
+      box.querySelector('#dcKnown').disabled = !kioskWatching || kioskCheckIn || !enrolled;
       box.querySelector('#dcArrivalHint').textContent = !kioskWatching ? 'Arrival detection paused.' : !enrolled ? 'Check in and enroll a demo guest to simulate recognition.' : '';
       const d = durableBackend();
       const where = d.state === 'up' ? `node · pi-durable ${d.piDurable} · ${d.store}` : d.state === 'probing' ? 'probing…' : `local — ${d.url} unreachable`;
@@ -1263,6 +1276,19 @@
     });
     // the browser camera reports Alex Morgan (ML-2048) for a few looks, as if he stood in front of BellBot
     box.querySelector('#dcRecognizeAlex').addEventListener('click', () => { recognizer.as = { ref: 'ML-2048', looks: 3 }; });
+    box.querySelector('#dcWalkAway').addEventListener('click', () => {
+      recognizer.as = null;
+      recognizer.absentUntil = performance.now() + 8500;
+      const version = ++watchVersion;
+      const visit = visitEpoch;
+      body.hidden = true;
+      // Also simulate a departure while a webcam permission prompt is unanswered.
+      setTimeout(() => {
+        if (version !== watchVersion || visit !== visitEpoch || !kioskWatching || document.hidden) return;
+        clearVisit();
+        emit('kiosk.departure', {});
+      }, 8000);
+    });
     for (const id of ['dcUnknown', 'dcKnown']) {
       box.querySelector('#' + id).addEventListener('click', () => {
         simulateArrival(id === 'dcKnown').then(() => { body.hidden = true; }, (error) => {
@@ -1286,8 +1312,10 @@
 
   /* ------------------------------------------------------------ dev sheets for native screens */
   async function present({ screen, model }) {
+    const visit = visitEpoch;
     if (screen === 'voiceModels') {
       await ready;
+      if (visit !== visitEpoch) return;
       const html = `<div class="overlay"><div class="dev-sheet" role="dialog" aria-label="Voice models"><h3>Voice models (dev)</h3>
         <p>Kokoro on the dev server: ${server.tts ? 'ready' : 'not configured'}. whisper: ${server.stt ? 'ready' : 'not configured'}. Browser voice: ${'speechSynthesis' in window ? 'available' : 'none'}.</p>
         <p>The iPad's voice bench (Chatterbox, system voices) is native only.</p><button class="cancel" data-act="dev:close">Close</button></div></div>`;
@@ -1298,6 +1326,7 @@
     emit('dev.sheet', `<div class="overlay"><div class="dev-sheet" role="dialog" aria-label="Model test"><h3>Test selected model</h3><p>Asking ${esc(id)}…</p></div></div>`);
     let out;
     try { const res = await keeraCall('/api/dev/test', { model: cloudModel(id) }); out = `<p>${esc(res.prompt)}</p><p><b>${esc(res.reply)}</b></p>`; } catch (e) { out = `<p>${esc(e.message)}</p>`; }
+    if (visit !== visitEpoch) return;
     emit('dev.sheet', `<div class="overlay"><div class="dev-sheet" role="dialog" aria-label="Model test"><h3>Test selected model</h3>${out}<button class="cancel" data-act="dev:close">Close</button></div></div>`);
   }
 
@@ -1311,9 +1340,12 @@
       // DepthScanner.load(): arm the gate. The durable service is asked which records it holds; it is
       // never asked to clear one here (only gate.startNewArrival is an explicit new visit).
       gate.loaded = true;
+      const visit = visitEpoch;
+      const currentArrival = arrival;
       let held = null;
       if (durableUp()) held = await durableCall('gate.load', {}).catch(() => null);
-      if (!gate.busy) startArrival();
+      if (visit !== visitEpoch || currentArrival !== arrival || gate.busy || gate.checkedInGuest || arrival.reservation) return { ...gate };
+      startArrival();
       const blockedStay = held && Array.isArray(held.stays) ? held.stays.find((s) => s.blocked) : null;
       if (blockedStay) {
         const known = lookup(blockedStay.reference);
@@ -1352,7 +1384,12 @@
     'face.openRecognized': async ({ reference }) => {
       const at = recognizer.last.get(reference);
       if (!at || Date.now() - at > 30000) fail('Look at the camera again.');
-      if (ledger) fail('End the current session first.');
+      if (ledger) {
+        if (reference === ledger.stay.confirmationCode) return;
+        const version = visitEpoch + 1;
+        await clearVisit();
+        if (version !== visitEpoch || kioskCheckIn || !kioskWatching || document.hidden || ledger) return;
+      }
       await openSession(reference);
     },
     // dev only: the next face.recognize reports this guest, as if the camera had recognized them
@@ -1397,7 +1434,9 @@
     // The demo guest opens the same full stay as a checked-in guest (Keera models included), not an on-device-only one.
     'session.openSample': () => openSession('ML-2048', true),
     'session.end': clearVisit,
-    'kiosk.watch': ({ enabled }) => {
+    'kiosk.watch': ({ enabled, checkIn }) => {
+      kioskCheckIn = !!checkIn;
+      if (!enabled) recognizeStop();
       kioskWatching = enabled === true;
       watchVersion++;
       emit('kiosk.status', { state: kioskWatching ? 'watching' : 'paused' });

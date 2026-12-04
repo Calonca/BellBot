@@ -245,11 +245,11 @@ On iPad, `lobby.document` supplies its HTML when the guest first selects Third p
 
 ## Foreground kiosk arrivals
 
-The page calls `kiosk.watch` with `{ enabled: boolean }` when the guest screen becomes eligible or ineligible for passive arrivals. The welcome screen, returning verification prompt, and concierge can request monitoring. The iPad owns camera availability, foreground lifecycle, protected presentations, and suppression of repeated arrivals.
+The page calls `kiosk.watch` with `{ enabled: boolean, checkIn: boolean }` as the screen changes. The foreground iPad watches for visitors on BellBot’s home and concierge screens. On check-in screens it can still detect a departure while the guest enters a booking code or reviews a stay. Document capture and explicit face verification have exclusive use of the camera.
 
 - `kiosk.status` carries `{ state: "starting" | "watching" | "paused" | "unavailable" }`. Guests can still start check-in manually when the arrival camera is unavailable.
-- `kiosk.arrival` carries `{ known: boolean }`. The backend ends the previous visit and publishes the new gate and arrival state before sending the event. The page discards the previous guest’s UI and stays on BellBot’s face with a short invitation and a prominent Check in button (no jump to the check-in screen; on iPad it switches to the 2D view). A recognized visitor must complete the returning face check before the stay opens.
-- Browser Dev controls simulate both arrival events while monitoring is enabled. “Recognized guest” requires a current mock enrollment from check-in. The simulator uses button presses for arrivals.
+- `kiosk.arrival` carries `{ known: boolean }`. The native bridge ends the previous visit before publishing the new gate and arrival state. An unfamiliar visitor opens the Maison du Rhin booking-code screen automatically. The screen slides in from the right when motion is enabled. A recognized visitor sees the returning verification invitation. Recognizing the current guest keeps their session open.
+- `kiosk.departure` carries `{}` after the native bridge has ended the visit and reset its temporary guest state. The page clears its guest data and returns to full-screen BellBot. The iPad waits for approximately eight seconds of reliable, empty-scene observations. Camera interruptions suspend that decision. Leaving ends the visit while preserving the booking, enrollment and verification-attempt history.
 
 ## Guest check-in path
 

@@ -35,6 +35,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     private var needsPageReload = false
     private var cancelSelfie: (() -> Void)?
     private var kioskRequested = false
+    private var kioskCheckIn = false
     private var kioskPageReady = false
     private var foreground = UIApplication.shared.applicationState == .active
     private var originalIdleTimer: Bool?
@@ -42,6 +43,8 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     private var kioskStatus = "paused"
     private lazy var kioskWatcher = KioskFaceWatcher(onDecision: { [weak self] guest in
         self?.handleVisitor(guest)
+    }, onDeparture: { [weak self] in
+        self?.handleDeparture()
     }, onStatus: { [weak self] state in
         self?.kioskStatus = state
         self?.emit("kiosk.status", ["state": state])
@@ -110,6 +113,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
 
     private func releaseKioskPage() {
         kioskRequested = false
+        kioskCheckIn = false
         kioskPageReady = false
         reconcileKioskWatch()
     }
@@ -117,9 +121,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     private var mayWatch: Bool {
         guard kioskRequested, kioskPageReady, foreground, kioskHolds == 0, panel == nil, routeDestination == nil,
               cancelSelfie == nil, scanner.loaded, !scanner.busy, !scanner.resetting else { return false }
-        if store != nil { return true }
-        if scanner.checkedInGuest != nil { return scanner.enrolled || scanner.deskRequired }
-        return !arrival.hasBooking
+        return true
     }
 
     private func reconcileKioskWatch() {
@@ -136,14 +138,23 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     }
 
     private func handleVisitor(_ guest: DemoGuestBinding?) {
-        guard mayWatch, UIApplication.shared.applicationState == .active else { return }
+        guard mayWatch, !kioskCheckIn, UIApplication.shared.applicationState == .active else { return }
         if let guest, guest == sessionGuest || guest == scanner.checkedInGuest { return }
         endSession()
         // Passive recognition chooses a screen. Opening a stay still requires explicit live verification.
         let returning = guest.flatMap { try? scanner.returning($0) } ?? false
         emit("gate.state", gateState())
         emitArrival()
+        kioskWatcher.setDepartureArmed(true)
         emit("kiosk.arrival", ["known": returning])
+    }
+
+    private func handleDeparture() {
+        guard mayWatch, UIApplication.shared.applicationState == .active else { return }
+        endSession()
+        emit("gate.state", gateState())
+        emitArrival()
+        emit("kiosk.departure", [String: Any]())
     }
 
     // MARK: Transport
@@ -201,6 +212,9 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         defer { if holdsWatcher { kioskHolds -= 1; reconcileKioskWatch() } }
         switch method {
         case "kiosk.watch":
+            let checkIn = args["checkIn"] as? Bool == true
+            if checkIn && !kioskCheckIn { kioskWatcher.setDepartureArmed(true) }
+            kioskCheckIn = checkIn
             kioskPageReady = true
             kioskRequested = args["enabled"] as? Bool == true
             reconcileKioskWatch()
@@ -449,6 +463,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     private func beginSession(_ opened: ReservationStore, booking: GuestReservation, sampleChat: Bool = false) throws {
         store = opened
         sessionGuest = booking.binding
+        kioskWatcher.setDepartureArmed(true)
         proposals.removeAll()
         // A new visit starts from the default model, declared once in DefaultModels.
         choseModel = false
@@ -481,6 +496,8 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     }
 
     private func endSession() {
+        kioskWatcher.setDepartureArmed(false)
+        alert = nil
         stopArrivalPrompt()
         panel = nil
         routeDestination = nil
