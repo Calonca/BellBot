@@ -50,17 +50,17 @@
     return new window.ort.Tensor('float32', out, [1, 3, size, size]);
   }
 
-  /** The largest confident face in the video frame: { box, kps (5 points in video px), score } or null. */
-  async function detect(video) {
+  /** Every confident face in the video frame, largest first: [{ box, kps (5 points in video px), score }]. */
+  async function detectAll(video) {
     const vw = video.videoWidth, vh = video.videoHeight;
-    if (!vw || !vh) return null;
+    if (!vw || !vh) return [];
     const scale = SIZE / Math.max(vw, vh);
     work.width = work.height = SIZE;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.fillStyle = '#000'; ctx.fillRect(0, 0, SIZE, SIZE);
     ctx.drawImage(video, 0, 0, vw * scale, vh * scale);
     const out = await det.run({ [det.inputNames[0]]: tensor(SIZE, true) });
-    let best = null;
+    const found = [];
     for (const s of [8, 16, 32]) {
       const cls = out['cls_' + s].data, obj = out['obj_' + s].data, bbox = out['bbox_' + s].data, kps = out['kps_' + s].data;
       const cols = SIZE / s;
@@ -70,14 +70,25 @@
         const c = i % cols, r = Math.floor(i / cols);
         const cx = (c + bbox[i * 4]) * s, cy = (r + bbox[i * 4 + 1]) * s;
         const w = Math.exp(bbox[i * 4 + 2]) * s, h = Math.exp(bbox[i * 4 + 3]) * s;
-        if (best && w * h <= best.area) continue;
         const pts = [];
         for (let k = 0; k < 5; k++) pts.push([(kps[i * 10 + 2 * k] + c) * s / scale, (kps[i * 10 + 2 * k + 1] + r) * s / scale]);
-        best = { area: w * h, score, box: [(cx - w / 2) / scale, (cy - h / 2) / scale, w / scale, h / scale], kps: pts };
+        found.push({ area: w * h, score, box: [(cx - w / 2) / scale, (cy - h / 2) / scale, w / scale, h / scale], kps: pts });
       }
     }
-    return best;
+    // keep the strongest of overlapping boxes (simple non-maximum suppression)
+    found.sort((a, b) => b.score - a.score);
+    const iou = (a, b) => {
+      const x1 = Math.max(a.box[0], b.box[0]), y1 = Math.max(a.box[1], b.box[1]);
+      const x2 = Math.min(a.box[0] + a.box[2], b.box[0] + b.box[2]), y2 = Math.min(a.box[1] + a.box[3], b.box[1] + b.box[3]);
+      const inter = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
+      return inter / (a.box[2] * a.box[3] + b.box[2] * b.box[3] - inter || 1);
+    };
+    const kept = [];
+    for (const f of found) if (kept.length < 6 && kept.every((k) => iou(k, f) < 0.3)) kept.push(f);
+    return kept.sort((a, b) => b.area - a.area);
   }
+  /** The largest confident face, or null. */
+  async function detect(video) { return (await detectAll(video))[0] || null; }
 
   // least-squares similarity transform mapping src points onto REF
   function similarity(src) {
@@ -107,5 +118,5 @@
   }
   const cosine = (a, b) => a.reduce((s, x, i) => s + x * b[i], 0);
 
-  window.bellbotFace = { load, detect, embed, cosine };
+  window.bellbotFace = { load, detect, detectAll, embed, cosine };
 })();

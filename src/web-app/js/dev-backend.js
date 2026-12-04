@@ -1090,22 +1090,35 @@
     recognizer.last = { ref, at: Date.now() };
     return { status: 'recognized', reference: ref, guestName: r ? r.guestName : ref, checkedIn: !!record(ref) };
   }
+  // One look at the camera: every face in view, each matched on its own (people move; nothing is held).
   async function recognize() {
     if (ledger || gate.busy) return { status: 'paused' };
-    if (recognizer.as) { const ref = recognizer.as; recognizer.as = null; return recognized(ref); }
+    if (recognizer.as) { // dev: report this guest for a few looks, as a real face in view would be
+      const ref = recognizer.as.ref;
+      if (--recognizer.as.looks <= 0) recognizer.as = null;
+      const r = recognized(ref);
+      return { ...r, recognized: [{ reference: r.reference, guestName: r.guestName, checkedIn: r.checkedIn }], unknown: 0 };
+    }
     if (!(await recognizeCamera())) return { status: 'noCamera', message: 'The camera is not available.' };
     const F = window.bellbotFace;
     if (!F || !(await F.load())) return { status: 'unavailable', message: 'Recognition model not configured.' };
-    const face = await F.detect(recognizer.video);
-    if (!face) return { status: 'noFace' };
-    const probe = await F.embed(recognizer.video, face);
-    let best = null, bestScore = -1;
-    for (const [ref, r] of Object.entries(records())) {
-      if (!r || !r.embedding || r.expiresAt <= Date.now()) continue;
-      const score = F.cosine(probe, r.embedding);
-      if (score > bestScore) { best = ref; bestScore = score; }
+    const faces = F.detectAll ? await F.detectAll(recognizer.video) : [await F.detect(recognizer.video)].filter(Boolean);
+    if (!faces.length) return { status: 'noFace', recognized: [], unknown: 0 };
+    const enrolled = Object.entries(records()).filter(([, r]) => r && r.embedding && r.expiresAt > Date.now());
+    const seen = new Map();
+    let unknown = 0;
+    for (const face of faces) {
+      const probe = await F.embed(recognizer.video, face);
+      let best = null, bestScore = -1;
+      for (const [ref, r] of enrolled) {
+        const score = F.cosine(probe, r.embedding);
+        if (score > bestScore) { best = ref; bestScore = score; }
+      }
+      if (best && bestScore >= MATCH) { if (!seen.has(best)) seen.set(best, recognized(best)); } else unknown++;
     }
-    return best && bestScore >= MATCH ? recognized(best) : { status: 'unknown' };
+    const list = [...seen.values()].map((r) => ({ reference: r.reference, guestName: r.guestName, checkedIn: r.checkedIn }));
+    const first = list[0];
+    return first ? { status: 'recognized', ...first, recognized: list, unknown } : { status: 'unknown', recognized: [], unknown };
   }
 
   /* ------------------------------------------------------------ mock camera at the face.preview rect */
@@ -1332,7 +1345,7 @@
       await openSession(reference);
     },
     // dev only: the next face.recognize reports this guest, as if the camera had recognized them
-    'dev.recognizeAs': ({ reference }) => { recognizer.as = reference; },
+    'dev.recognizeAs': ({ reference }) => { recognizer.as = { ref: reference, looks: 3 }; },
     'face.preview': ({ rect }) => { camera.place(rect && Number.isFinite(rect.x) ? rect : null); },
     'arrival.lookup': async ({ reference }) => {
       const found = lookup(reference);

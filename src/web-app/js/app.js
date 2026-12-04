@@ -212,7 +212,7 @@
   /* ------------------------------------------------------------ state */
   const START_SCREEN = 'home'; // BellBot's face; check-in is one tap (or one recognition) away
   const S = {
-    recognize: { greeted: {}, unknownSince: 0, quietUntil: 0, greeting: null, invite: '', invitedAt: 0 },
+    recognize: { greeted: {}, quietUntil: 0, greeting: null, invite: '', invitedAt: 0 },
     tabletOpen: false, expanded: false, sceneReady: false,
     view: initialView(), // 2d: the guest's screen full size · 3d: the lobby seen by an observer, the screen on the robot
     // home (BellBot's face, looking for a known guest) | gate (check-in) | setup | concierge. The iPad starts at
@@ -740,22 +740,38 @@
     if (S.screen === 'home' && !S.session && !recognizeRunning) recognizeLoop();
   }
   const onHome = () => S.screen === 'home' && !S.session && S.tabletOpen;
+  // No lock on one face: people move, so every look counts on its own. A guest is accepted when they match in
+  // 2 of the last 5 looks; an unmatched face in 2 of the last 5 looks is an unknown visitor. Several faces at once
+  // are fine. When nobody is in view for a few looks, the invitation goes away.
+  const LOOKS = 5, HITS = 2;
   async function recognizeLoop() {
     recognizeRunning = true;
-    S.recognize.unknownSince = 0;
+    const looks = [];
+    let empty = 0;
     try {
       while (onHome()) {
         let r = null;
         try { r = await call('face.recognize', {}); } catch (e) { r = { status: 'unavailable', message: errorText(e) }; }
         if (!onHome()) break;
+        const off = !!r && (r.status === 'unavailable' || r.status === 'noCamera');
         const dot = document.getElementById('cameraOn');
-        if (dot) dot.classList.toggle('off', !!r && (r.status === 'unavailable' || r.status === 'noCamera'));
-        if (r && r.status === 'recognized') { S.recognize.unknownSince = 0; if (await onRecognized(r)) break; }
-        if (r && r.status === 'unknown' && Date.now() > S.recognize.quietUntil) {
-          if (!S.recognize.unknownSince) S.recognize.unknownSince = Date.now();
-          else if (Date.now() - S.recognize.unknownSince >= 2000) onUnknown();
-        } else if (r && r.status !== 'paused') S.recognize.unknownSince = 0;
-        await new Promise((ok) => setTimeout(ok, r && (r.status === 'unavailable' || r.status === 'noCamera') ? 4000 : 500));
+        if (dot) dot.classList.toggle('off', off);
+        if (r && r.status !== 'paused' && !off) {
+          const guests = r.recognized || (r.status === 'recognized' ? [r] : []);
+          const unknown = r.unknown !== undefined ? r.unknown : (r.status === 'unknown' ? 1 : 0);
+          looks.push({ refs: new Set(guests.map((g) => g.reference)), unknown });
+          if (looks.length > LOOKS) looks.shift();
+          let opened = false;
+          for (const g of guests) {
+            if (looks.filter((l) => l.refs.has(g.reference)).length >= HITS && await onRecognized(g)) { opened = true; break; }
+          }
+          if (opened) break;
+          if (looks.filter((l) => l.unknown > 0).length >= HITS && Date.now() > S.recognize.quietUntil) onUnknown();
+          if (!guests.length && !unknown) {
+            if (++empty >= 6 && S.recognize.invite) { S.recognize.invite = ''; render(); }
+          } else empty = 0;
+        }
+        await new Promise((ok) => setTimeout(ok, off ? 4000 : 400));
       }
     } finally {
       recognizeRunning = false;
@@ -772,7 +788,7 @@
       : { text: `Welcome, ${r.guestName}, shall we check you in?`, action: { kind: 'checkin', value: r.reference } };
     try { await call('face.openRecognized', { reference: r.reference }); return true; } catch (e) { S.recognize.greeting = null; return false; }
   }
-  function onUnknown() { invite('Hello! I don’t think we’ve met. Tap Check in to start.'); }
+  function onUnknown() { if (!S.recognize.invite) invite('Hello! I don’t think we’ve met. Tap Check in to start.'); }
   // From the recognized guest's chat: leave the session and go straight into check-in for their booking.
   function startCheckIn(reference) {
     endSession(false);
