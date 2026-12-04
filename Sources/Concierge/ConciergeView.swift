@@ -11,6 +11,10 @@ struct ConciergeView: View {
     @State private var message = ""
     @State private var result = ""
     @State private var selection = BellBotModel.localDefault
+    /// Set only when the operator picks a model: until then the screen follows the default model
+    /// declared in `DefaultModels`, so a download that finishes mid-session switches the app.
+    @State private var choseModel = false
+    @ObservedObject private var downloads = DefaultModelDownloads.shared
     private let catalog = BellBotCatalog.shared
     @State private var showingModelTest = false
     @State private var showingVoiceModels = false
@@ -75,6 +79,8 @@ struct ConciergeView: View {
                 }
             }
             .onChange(of: selection) { _, _ in cancelRequest(); result = "" }
+            .onChange(of: downloads.states) { _, _ in followDefaultModel() }
+            .onAppear { followDefaultModel() }
             .sheet(isPresented: $showingModelTest) {
                 LocalModelTestView(selection: selection, engine: engine)
             }
@@ -107,7 +113,14 @@ struct ConciergeView: View {
     }
 
     private var modelPicker: some View {
-        BellBotModelPicker(selection: $selection)
+        BellBotModelPicker(selection: Binding(get: { selection },
+                                              set: { selection = $0; choseModel = true }))
+    }
+
+    private func followDefaultModel() {
+        let next = DefaultModels.selection(following: selection, chosen: choseModel)
+        guard next != selection else { return }
+        selection = next
     }
 
     private var dashboard: some View {

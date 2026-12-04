@@ -39,6 +39,9 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     var localOnly: Bool { disposableDirectory != nil }
     private var proposals = [String: ReservationProposal]()
     private(set) var selection = BellBotModel.localDefault
+    /// Set only when the operator picks a model in the web UI; until then the session follows
+    /// `DefaultModels.selection`, so a finished download switches the concierge by itself.
+    private var choseModel = false
     private var cancelRunning: (() -> Void)?
     private var inferenceID: UUID?
     private var voice: WayfinderVoice?
@@ -50,7 +53,13 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         super.init()
         lobby.forward = { [weak self] event in self?.emit("lobby.event", event) }
         arrival.onChange = { [weak self] in self?.emitArrival() }
-        DefaultModelDownloads.shared.onChange = { [weak self] in self?.emit("models.downloads", self?.defaultModelDownloads() ?? [:]) }
+        DefaultModelDownloads.shared.onChange = { [weak self] in
+            guard let self else { return }
+            let followed = self.followDefaultModel()
+            self.emit("models.downloads", self.defaultModelDownloads())
+            // The page reads the selected model from here, so a switch has to reach it too.
+            if followed { self.emit("models.state", self.models()) }
+        }
         scanner.objectWillChange.sink { [weak self] _ in self?.scheduleGateState() }.store(in: &observers)
         scanner.load()
     }
@@ -171,7 +180,12 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             return try snapshot()
         case "models.list": return models()
         case "models.downloads": return defaultModelDownloads()
-        case "models.select": if let model = model(string(args["id"])) { selection = model }; return nil
+        case "models.select":
+            if let model = model(string(args["id"])) {
+                selection = model
+                choseModel = true
+            }
+            return nil
         case "models.refresh":
             guard !localOnly else { return models() }
             await BellBotCatalog.shared.refresh()
@@ -315,7 +329,9 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     private func beginSession(_ opened: ReservationStore, booking: GuestReservation, sampleChat: Bool = false) throws {
         store = opened
         proposals.removeAll()
-        selection = .localDefault
+        // A new visit starts from the default model, declared once in DefaultModels.
+        choseModel = false
+        selection = BellBotModel.localDefault
         emit("session.opened", ["snapshot": try snapshot(), "sampleChat": sampleChat, "localOnly": localOnly,
                                 "guest": ["guestName": booking.guestName, "bookingReference": booking.reference]] as [String: Any])
     }
@@ -466,6 +482,15 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         }
         return ["models": rows, "selected": modelID(selection), "refreshing": catalog.refreshing,
                 "error": catalog.error.map { $0 as Any } ?? NSNull(), "forcedOffline": offline]
+    }
+
+    /// Moves the session onto the default model when it arrives and nobody chose another one.
+    @discardableResult
+    private func followDefaultModel() -> Bool {
+        let next = DefaultModels.selection(following: selection, chosen: choseModel)
+        guard next != selection else { return false }
+        selection = next
+        return true
     }
 
     /// The default models the app fetches by itself, with the progress the page shows on the

@@ -384,7 +384,8 @@
   function syncDownloads() {
     const line = downloadLine();
     for (const slot of document.querySelectorAll('[data-download-line]')) slot.innerHTML = line;
-    const row = (S.downloads.models || []).find((m) => m.id === 'apertus-v1.5-8b-text') || null;
+    // The default set's first row is the one Operator setup shows; the page names no model id.
+    const row = (S.downloads.models || [])[0] || null;
     for (const slot of document.querySelectorAll('[data-download-row]')) {
       slot.innerHTML = row ? downloadRow(row) : '';
       slot.style.display = row ? '' : 'none';

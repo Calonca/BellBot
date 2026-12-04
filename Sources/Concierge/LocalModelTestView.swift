@@ -16,7 +16,8 @@ enum BellBotModel: Hashable {
     case local(LocalApertusModel)
     case cloud(KeeraModel)
 
-    static var localDefault: Self { .local(LocalEightBWeights.isInstalled ? .eightB : .mini) }
+    /// Declared once, in `DefaultModels`: which model the app runs when nobody chose one.
+    static var localDefault: Self { DefaultModels.selection }
     static var forcedOffline: Bool { ProcessInfo.processInfo.environment["BELLBOT_FORCE_OFFLINE"] == "1" }
     var local: LocalApertusModel? {
         guard case .local(let model) = self else { return nil }
