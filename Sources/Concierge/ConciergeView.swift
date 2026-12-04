@@ -13,6 +13,7 @@ struct ConciergeView: View {
     @State private var selection = BellBotModel.localDefault
     private let catalog = BellBotCatalog.shared
     @State private var showingModelTest = false
+    @State private var showingVoiceModels = false
     private var localModel: LocalApertusModel { selection.local ?? .mini }
     @State private var requestID: UUID?
     private var isThinking: Bool { requestID != nil }
@@ -66,6 +67,7 @@ struct ConciergeView: View {
                         .disabled(catalog.refreshing || BellBotModel.forcedOffline)
                         if let error = catalog.error { Text(error) }
                         Button("Test selected model", systemImage: "play.circle") { showingModelTest = true }
+                        Button("Voice models", systemImage: "waveform") { showingVoiceModels = true }
                     } label: {
                         Label(cloudModel?.label ?? localModel.shortLabel, systemImage: cloudModel == nil ? "cpu" : "cloud")
                             .labelStyle(.titleAndIcon)
@@ -91,6 +93,7 @@ struct ConciergeView: View {
             .sheet(isPresented: $showingModelTest) {
                 LocalModelTestView(selection: selection, engine: engine)
             }
+            .navigationDestination(isPresented: $showingVoiceModels) { VoiceBenchView() }
             .onDisappear { cancelRequest() }
         }
         .task { await runDeviceCheck() }

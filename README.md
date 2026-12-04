@@ -60,6 +60,8 @@ The model switch starts on local **Apertus v1.5 8B** when its verified weights a
 
 Open **Operator setup → Choose a model to test** before guest verification, or **Test selected model** from the guest’s model menu. Choose a model and run the fixed Basel question to see its reply and elapsed time. **Refresh Keera models** loads the catalog for the saved API key. **Send test prompt to Keera** runs a hosted test. To install local 8B, import the 5.06 GB Q4_K_M GGUF through Operator setup. BellBot checks the SHA-256 before making the model available. [Pinned 8B weights](https://huggingface.co/Colby/apertus-v1.5-8b-text-Q4_K_M-GGUF/tree/248ec68a63e219e3f061e4c946fc8a20d63b9975)
 
+To compare on-device text-to-speech models, open the guest’s model menu and choose **Voice models**. [Voice model setup and testing](src/voice-bench/INTEGRATION.md)
+
 If the 8B test app already has the model on a paired development iPad, install both apps under the same development team. With `tidevice==0.12.11` in a Python environment, run `python scripts/copy-ipad-8b.py "$IPAD_UDID" "$DEVELOPMENT_TEAM"`. The helper streams the existing weights over USB and verifies BellBot’s copy before publishing it.
 
 To configure the API key, tap **Operator setup** on the welcome screen. The iPad owner authorizes key changes. The key is kept in the device-only Keychain. For USB setup, run `scripts/install-ipad.sh --configure-keera` and enter the key at the private prompt after signing and installation. The installer’s automatic check always exercises local Mini.

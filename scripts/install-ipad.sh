@@ -16,6 +16,7 @@ fi
 scripts/prepare-model.sh
 scripts/prepare-runtime.sh
 scripts/prepare-speech.sh
+bash scripts/prepare-voice-bench.sh
 
 team=${DEVELOPMENT_TEAM:-}
 if [[ -z "$team" ]]; then
