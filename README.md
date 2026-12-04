@@ -1,10 +1,10 @@
 # BellBot iPad concierge
 
-A native hotel demo for a physical TrueDepth iPad. A consenting guest enrolls and verifies against a local face-shape template. The camera pauses before the concierge opens. Apertus Mini v1.1 1.5B Instruct interprets short requests on the iPad. The app confirms and saves sample booking changes and car reservations in local storage.
+A native hotel demo for a physical TrueDepth iPad. A consenting guest enrolls and verifies against a local face-shape template. The camera pauses before the concierge opens. Apertus Mini v1.1 1.5B Instruct interprets short requests on the iPad by default. After verification, the guest can select CSCS-hosted Apertus v1.5 via Keera. The app confirms and saves sample booking changes and car reservations in local storage.
 
 ## Challenge context
 
-The [BellBot challenge brief](https://github.com/Calonca/BellBot/blob/main/challenge_description.md) calls for a standalone guest identity prototype, measured false accepts and rejects, and a contribution from Apertus v1.5 8B or 70B to identity verification. This iPad experiment uses Mini v1.1 after authentication. A challenge submission still needs the specified model in the identity workflow and a measured, consent-based evaluation of the matcher. Physical temi integration is outside the challenge scope.
+The [BellBot challenge brief](https://github.com/Calonca/BellBot/blob/main/challenge_description.md) calls for a standalone guest identity prototype, measured false accepts and rejects, and a contribution from Apertus v1.5 8B or 70B to identity verification. This iPad experiment uses its selected language model after authentication. A challenge submission still needs v1.5 in the identity workflow and a measured, consent-based evaluation of the matcher. Physical temi integration is outside the challenge scope.
 
 ## Run on an iPad
 
@@ -21,7 +21,13 @@ The script downloads checksum-pinned llama.cpp and Q4_K_M model files when neede
 3. To use your own demo record, ask “I’d like to extend my stay.” Select a checkout date, review the room total and confirm. Ask “Book a car to Zurich airport.” Enter the destination and pickup time, review the fare and confirm. Review or cancel the ride under **Your car**.
 4. **End session** locks the concierge. Moving the app out of the active state also locks the guest session. To delete enrollment, use **Clear demo enrollment** at the locked gate and authenticate as the iPad owner.
 
-The sample stay, prices and rides are fictional. The matcher uses ARKit face geometry, depth frames and a blink challenge. Its thresholds need calibration and its acceptance and rejection rates have not been established. Use consenting participants and demo reservations. The app includes no live booking, dispatch or cloud inference integration. The sample guest’s reservation file survives enrollment reset.
+The sample stay, prices and rides are fictional. The matcher uses ARKit face geometry, depth frames and a blink challenge. Its thresholds need calibration and its acceptance and rejection rates have not been established. Use consenting participants and demo reservations. Bookings and rides are recorded only in the local demo store. The sample guest’s reservation file survives enrollment reset.
+
+## Choose an inference model
+
+Use **Model** under **Ask the concierge** to select on-device Mini or a Keera-hosted Apertus v1.5 model. Keera offers 8B and 70B in standard and Thinking modes. Pressing **Send to Keera** transmits the typed request and a routing instruction to the gateway. The app keeps depth frames, face templates and stored reservations on the iPad. All five models open the same local forms for review and confirmation.
+
+To configure the API key, tap **Operator setup** on the welcome screen. The iPad owner authorizes key changes. The key is kept in the device-only Keychain. For USB setup, run `scripts/install-ipad.sh --configure-keera` and enter the key at the private prompt after signing and installation. The installer’s automatic check always exercises local Mini.
 
 ## Run local checks
 
@@ -30,7 +36,10 @@ swift test
 scripts/prepare-model.sh
 scripts/prepare-runtime.sh
 scripts/test-local-model.sh
+scripts/test-keera.sh
 ```
+
+Use `scripts/test-keera.sh --live` on the Mac to send two synthetic requests per model to the specified Keera endpoint. The test reads the API key privately, creates a temporary stay per model, confirms checkout and car changes, and reopens each local store.
 
 The Swift package exercises proposal validation, confirmation, persistence, competing updates and action parsing. The model check uses the bundled runtime and weights on an Apple silicon Mac and exercises reservations in a temporary fixture. To run the geometry checks, compile `Sources/Concierge/DepthTemplate.swift` and `Tests/DepthChecks/DepthTemplateChecks.swift` together with `swiftc` and run the executable. These host checks complement camera testing on a physical iPad.
 

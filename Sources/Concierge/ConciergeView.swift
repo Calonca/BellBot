@@ -1,5 +1,6 @@
 import SwiftUI
 
+private let localModelID = "local-apertus-mini"
 private let hotelGreen = Color(red: 0.13, green: 0.37, blue: 0.31)
 
 struct ConciergeView: View {
@@ -10,7 +11,10 @@ struct ConciergeView: View {
     @State private var engine = ApertusEngine()
     @State private var message = ""
     @State private var result = ""
-    @State private var isThinking = false
+    @AppStorage("concierge.model") private var modelID = localModelID
+    @State private var requestID: UUID?
+    private var isThinking: Bool { requestID != nil }
+    private var cloudModel: KeeraModel? { KeeraModel(rawValue: modelID) }
     @State private var inference: Task<Void, Never>?
     @State private var destination: HotelScreen?
     @State private var checkStatus: String?
@@ -29,7 +33,7 @@ struct ConciergeView: View {
                 VStack(alignment: .leading, spacing: 24) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(snapshot.stay.hotelName).font(.system(.largeTitle, design: .serif))
-                        Text("Guest concierge · Local demo").foregroundStyle(.secondary)
+                        Text("Guest concierge").foregroundStyle(.secondary)
                     }
                     ViewThatFits(in: .horizontal) {
                         HStack(alignment: .top, spacing: 18) { stayCard; carCard }.frame(minWidth: 630)
@@ -40,15 +44,27 @@ struct ConciergeView: View {
                     }
                     VStack(alignment: .leading, spacing: 12) {
                         Label("Ask the concierge", systemImage: "text.bubble").font(.headline)
+                        Picker("Model", selection: $modelID) {
+                            Text("Apertus Mini 1.5B · On this iPad").tag(localModelID)
+                            ForEach(KeeraModel.allCases) { model in
+                                Text("\(model.label) · Keera cloud").tag(model.rawValue)
+                            }
+                        }
+                        .disabled(checking)
+                        if cloudModel != nil {
+                            Label("Sending shares the text you type below with Keera.", systemImage: "cloud")
+                                .font(.callout)
+                        }
                         TextField("For example, “I’d like to extend my stay”", text: $message, axis: .vertical)
                             .lineLimit(1...4).textFieldStyle(.roundedBorder).disabled(isThinking)
                         HStack {
-                            Button("Ask Apertus", action: ask)
+                            Button(cloudModel == nil ? "Ask Apertus Mini" : "Send to Keera", action: ask)
                                 .buttonStyle(.borderedProminent)
                                 .disabled(isThinking || checking || message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             if isThinking {
                                 ProgressView().controlSize(.small)
-                                Text("Reading your request on this iPad…").font(.caption)
+                                Text(cloudModel == nil ? "Reading on this iPad…" : "Waiting for Keera…").font(.caption)
+                                Button("Cancel", action: cancelRequest)
                             }
                         }
                         if !result.isEmpty { Text(result).font(.callout).accessibilityIdentifier("modelStatus") }
@@ -58,7 +74,7 @@ struct ConciergeView: View {
             }
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
-                    Button { inference?.cancel(); onLock() } label: { Label("End session", systemImage: "lock") }
+                    Button { cancelRequest(); onLock() } label: { Label("End session", systemImage: "lock") }
                 }
             }
             .sheet(item: $destination, onDismiss: { snapshot = store.snapshot }) { screen in
@@ -66,7 +82,9 @@ struct ConciergeView: View {
                     snapshot = store.snapshot
                 }
             }
-            .onDisappear { inference?.cancel() }
+            .onChange(of: modelID) { _, _ in cancelRequest(); result = "" }
+            .onAppear { if cloudModel == nil { modelID = localModelID } }
+            .onDisappear { cancelRequest() }
         }
         .task { await runDeviceCheck() }
         .environment(\.calendar, ReservationStore.calendar)
@@ -103,7 +121,7 @@ struct ConciergeView: View {
             Label("Your stay", systemImage: "bed.double").foregroundStyle(hotelGreen)
             Text(snapshot.stay.roomName).font(.title2)
             Text("Checkout \(hotelDate(snapshot.stay.checkOut))")
-            Button("View booking") { destination = .stay }.buttonStyle(.bordered)
+            Button("View booking") { cancelRequest(); destination = .stay }.buttonStyle(.bordered)
         }.hotelCard()
     }
 
@@ -113,20 +131,35 @@ struct ConciergeView: View {
             Text(snapshot.car?.destination ?? "No car booked").font(.title2)
             Text(snapshot.car.map { hotelDate($0.pickup, time: true) } ?? "Pickup from the hotel lobby")
             Button(snapshot.car == nil ? "Arrange a car" : "View car reservation") {
+                cancelRequest()
                 destination = snapshot.car == nil ? .carEditor : .car
             }.buttonStyle(.bordered)
         }.hotelCard()
     }
 
+    private func cancelRequest() {
+        inference?.cancel()
+        inference = nil
+        requestID = nil
+    }
+
     private func ask() {
         guard !isThinking else { return }
         let request = message
-        isThinking = true
+        let model = cloudModel
+        let id = UUID()
+        requestID = id
         result = ""
         inference = Task { @MainActor in
-            defer { isThinking = false }
+            defer { if requestID == id { requestID = nil; inference = nil } }
             do {
-                let parsed = try await engine.classify(request)
+                try Task.checkCancellation()
+                let parsed: HotelAction?
+                if let model {
+                    parsed = try await KeeraClient().classify(request, model: model, apiKey: KeeraKeyStore.read())
+                } else {
+                    parsed = try await engine.classify(request)
+                }
                 try Task.checkCancellation()
                 guard let action = parsed else {
                     result = "Try asking about your checkout or a car pickup. You can also use the buttons above."
@@ -142,7 +175,8 @@ struct ConciergeView: View {
                 result = ""
             } catch {
                 guard !Task.isCancelled else { return }
-                result = "Apertus could not process that request. \(error.localizedDescription)"
+                let source = model == nil ? "Apertus Mini" : "Keera"
+                result = "\(source) could not process that request. \(error.localizedDescription)"
             }
         }
     }

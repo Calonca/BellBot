@@ -2,6 +2,10 @@
 # Build for a paired physical iPad and launch the locally signed app.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+case "${1:-}" in
+  ""|--configure-keera) ;;
+  *) echo "Usage: scripts/install-ipad.sh [--configure-keera]" >&2; exit 2 ;;
+esac
 if [[ -z ${DEVELOPER_DIR:-} && -d /Applications/Xcode.app/Contents/Developer ]]; then
   export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 fi
@@ -53,8 +57,20 @@ test -f "$app/Frameworks/llama.framework/llama"
 codesign --verify --deep --strict "$app"
 xcrun devicectl device install app --device "$device" "$app"
 check_id=$(uuidgen)
-xcrun devicectl device process launch --device "$device" --terminate-existing \
-  --environment-variables "{\"CONCIERGE_FLOW_CHECK\":\"$check_id\"}" "$bundle_id"
+launch=(xcrun devicectl device process launch --quiet --device "$device" --terminate-existing "$bundle_id")
+if [[ ${1:-} == --configure-keera ]]; then
+  if [[ -t 0 ]]; then
+    IFS= read -rs -p "Keera API key for this iPad: " gateway_key
+    echo >&2
+  else
+    IFS= read -r gateway_key
+  fi
+  if [[ -z "$gateway_key" ]]; then echo "Keera key is empty." >&2; exit 2; fi
+  DEVICECTL_CHILD_BELLBOT_KEERA_BOOTSTRAP_KEY="$gateway_key" DEVICECTL_CHILD_CONCIERGE_FLOW_CHECK="$check_id" "${launch[@]}"
+  unset gateway_key
+else
+  DEVICECTL_CHILD_CONCIERGE_FLOW_CHECK="$check_id" "${launch[@]}"
+fi
 echo "On the iPad, enroll the demo guest and complete the separate verification scan."
 echo "Waiting for the on-device booking and car test (Ctrl-C leaves the app installed)."
 report="$build_dir/check-$check_id.txt"
