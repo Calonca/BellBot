@@ -8,6 +8,11 @@ enum SpecimenPassportOCR {
     private static let log = Logger(subsystem: "ch.maisonlimmat.concierge", category: "specimen-ocr")
 
     static func read(_ image: CGImage, orientation: CGImagePropertyOrientation = .up) throws -> PassportMRZ {
+        try readPage(image, orientation: orientation).record
+    }
+
+    /// Carries the verified page orientation and crop through to printed-portrait detection.
+    static func readPage(_ image: CGImage, orientation: CGImagePropertyOrientation = .up) throws -> (record: PassportMRZ, page: CIImage) {
         let context = CIContext()
         let upright = CIImage(cgImage: image).oriented(orientation)
         var lastError: Error = PassportMRZ.ReadError.specimenRequired
@@ -16,9 +21,9 @@ enum SpecimenPassportOCR {
             let page = upright.oriented(rotation)
             let observations = try recognize(page, level: .fast)
             if let transform = try cardTransform(observations, page: page.extent) {
-                return try readEventCard(page, transform: transform, context: context)
+                return try verifiedEventCard(page, transform: transform, context: context)
             }
-            do { return try PassportMRZ.parse(lines: rows(observations)) }
+            do { return (try PassportMRZ.parse(lines: rows(observations)), page) }
             catch PassportMRZ.ReadError.invalidDates { throw PassportMRZ.ReadError.invalidDates }
             catch { if rotation == .up { lastError = error } }
         }
@@ -27,10 +32,17 @@ enum SpecimenPassportOCR {
         // fallback for a text-poor page or a TD3 that failed its checks.
         let observations = try recognize(upright, level: .accurate)
         if let transform = try cardTransform(observations, page: upright.extent) {
-            return try readEventCard(upright, transform: transform, context: context)
+            return try verifiedEventCard(upright, transform: transform, context: context)
         }
-        do { return try PassportMRZ.parse(lines: rows(observations)) }
+        do { return (try PassportMRZ.parse(lines: rows(observations)), upright) }
         catch PassportMRZ.ReadError.specimenRequired { throw lastError }
+    }
+
+    private static func verifiedEventCard(_ page: CIImage, transform: CGAffineTransform, context: CIContext) throws -> (PassportMRZ, CIImage) {
+        let record = try readEventCard(page, transform: transform, context: context)
+        let bounds = CGRect(x: 0, y: 0, width: 1017, height: 644)
+        let card = page.transformed(by: transform.inverted()).cropped(to: bounds)
+        return (record, card)
     }
 
     private static func recognize(_ page: CIImage, level: VNRequestTextRecognitionLevel) throws -> [VNRecognizedTextObservation] {

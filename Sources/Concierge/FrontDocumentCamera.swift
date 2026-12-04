@@ -1,83 +1,132 @@
 import CoreImage
 import Foundation
 import ImageIO
+import OSLog
 import Vision
 import UniformTypeIdentifiers
 
-enum DocumentPageReader {
-    struct Side {
-        let record: PassportMRZ?
-        let portrait: Data?
-        let thumbnail: [UInt8]
+/// Vision points are normalized to the image and start at its bottom-left corner.
+struct DocumentFrame {
+    enum Fit { case clipped, small, ready }
+    let corners: [CGPoint]
+    let bounds: CGRect
+    let fit: Fit
+    private let score: CGFloat
 
-        func completed(with other: Side) throws -> (PassportMRZ, Data) {
-            // Detect an accidental second capture of the same page after perspective correction.
-            let count = thumbnail.count
-            guard count > 0, count == other.thumbnail.count else { throw Failure.unreadable }
-            let bias = zip(thumbnail, other.thumbnail).reduce(0) { $0 + Int($1.0) - Int($1.1) } / count
-            let variation = zip(thumbnail, other.thumbnail).reduce(0) { $0 + abs(Int($1.0) - Int($1.1) - bias) }
-            guard variation > 6 * count else { throw Failure.sameSide }
-            if let record, let back = other.record, record != back { throw Failure.mismatch }
-            guard let verified = record ?? other.record else { throw Failure.missingDetails }
-            guard let reference = portrait ?? other.portrait else { throw Failure.missingPortrait }
-            return (verified, reference)
+    private init?(_ rect: VNRectangleObservation, size: CGSize) {
+        let points = [rect.topLeft, rect.topRight, rect.bottomRight, rect.bottomLeft]
+        func length(_ a: CGPoint, _ b: CGPoint) -> CGFloat {
+            hypot((a.x - b.x) * size.width, (a.y - b.y) * size.height)
+        }
+        let width = length(points[0], points[1]) + length(points[2], points[3])
+        let height = length(points[0], points[3]) + length(points[1], points[2])
+        let aspect = min(width, height) / max(width, height)
+        guard (0.43...0.92).contains(aspect) else { return nil }
+        bounds = rect.boundingBox
+        let area = abs((points[2].x - points[0].x) * (points[3].y - points[1].y)
+                     - (points[2].y - points[0].y) * (points[3].x - points[1].x)) / 2
+        guard area > 0.028 else { return nil }
+        corners = points
+        if !CGRect(x: 0.004, y: 0.004, width: 0.992, height: 0.992).contains(bounds) { fit = .clipped }
+        else { fit = area < 0.085 ? .small : .ready }
+        // Centering helps choose between objects. An ID at the edge of the guide is still readable.
+        score = min(area, 0.55) - 0.65 * abs(aspect - 0.65) - 0.15 * hypot(bounds.midX - 0.5, bounds.midY - 0.5)
+    }
+
+    static func find(in handler: VNImageRequestHandler, size: CGSize, stillPhoto: Bool = false) throws -> [DocumentFrame] {
+        let request = VNDetectRectanglesRequest()
+        request.minimumAspectRatio = 0.42
+        request.maximumAspectRatio = 0.94
+        request.minimumSize = 0.14
+        request.minimumConfidence = 0.60
+        request.quadratureTolerance = 35
+        request.maximumObservations = 10
+        try handler.perform([request])
+        var frames = (request.results ?? []).compactMap { DocumentFrame($0, size: size) }
+        if stillPhoto && !frames.contains(where: { $0.fit == .ready }) {
+            let document = VNDetectDocumentSegmentationRequest()
+            if (try? handler.perform([document])) != nil, let outline = document.results?.first,
+               let frame = DocumentFrame(outline, size: size) { frames.append(frame) }
+        }
+        return frames.sorted {
+            if ($0.fit == .ready) != ($1.fit == .ready) { return $0.fit == .ready }
+            return $0.score > $1.score
         }
     }
 
-    enum Failure: Error { case documentBounds, unreadable, mismatch, sameSide, missingDetails, missingPortrait }
+    func corrected(_ image: CIImage) -> CIImage {
+        let points = corners.map { CIVector(x: $0.x * image.extent.width, y: $0.y * image.extent.height) }
+        return image.applyingFilter("CIPerspectiveCorrection", parameters: [
+            "inputTopLeft": points[0], "inputTopRight": points[1],
+            "inputBottomRight": points[2], "inputBottomLeft": points[3]
+        ])
+    }
+}
 
-    static func read(_ data: Data) throws -> Side {
+enum DocumentPageReader {
+    struct PhotoSide {
+        let record: PassportMRZ
+        let portrait: Data
+    }
+
+    enum Progress { case readingText, checkingPortrait }
+    enum Failure: Error { case documentBounds, tooSmall, unreadable, missingPortrait }
+    private static let log = Logger(subsystem: "ch.maisonlimmat.concierge", category: "specimen-ocr")
+
+    static func read(_ data: Data, progress: (Progress) -> Void = { _ in }) throws -> PhotoSide {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let frame = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: 3000
               ] as CFDictionary) else { throw Failure.unreadable }
-        let rectangles = VNDetectRectanglesRequest()
-        rectangles.minimumAspectRatio = 0.42
-        rectangles.maximumAspectRatio = 0.93
-        rectangles.minimumSize = 0.25
-        rectangles.minimumConfidence = 0.75
-        rectangles.maximumObservations = 8
-        try VNImageRequestHandler(cgImage: frame).perform([rectangles])
-        let center = CGPoint(x: 0.5, y: 0.5)
-        let candidates = (rectangles.results ?? []).filter { rect in
-            let bounds = rect.boundingBox
-            return bounds.contains(center) && bounds.width * bounds.height >= 0.12
-                && bounds.width * CGFloat(frame.width) > bounds.height * CGFloat(frame.height)
-                && bounds.minX > 0.005 && bounds.maxX < 0.995
-                && bounds.minY > 0.005 && bounds.maxY < 0.995
+        let candidates = try DocumentFrame.find(in: VNImageRequestHandler(cgImage: frame),
+            size: CGSize(width: frame.width, height: frame.height), stillPhoto: true)
+        let cards = candidates.filter { $0.fit == .ready }
+        guard !cards.isEmpty else {
+            log.notice("Photo side: no complete readable-size outline")
+            throw candidates.first?.fit == .small ? Failure.tooSmall : .documentBounds
         }
-        // Favor the card at the center over larger background rectangles (e.g. a window).
-        guard let card = candidates.min(by: {
-            $0.boundingBox.width * $0.boundingBox.height < $1.boundingBox.width * $1.boundingBox.height
-        }) else { throw Failure.documentBounds }
+        let context = CIContext()
+        let image = CIImage(cgImage: frame)
+        var firstError: Error?
+        progress(.readingText)
+        for card in cards.prefix(3) {
+            let crop = card.corrected(image)
+            guard let pixels = context.createCGImage(crop, from: crop.extent) else { continue }
+            let read: (record: PassportMRZ, page: CIImage)
+            do { read = try SpecimenPassportOCR.readPage(pixels) }
+            catch PassportMRZ.ReadError.invalidDates { throw PassportMRZ.ReadError.invalidDates }
+            catch {
+                if firstError == nil { firstError = error }
+                continue
+            }
 
-        let input = CIImage(cgImage: frame)
-        func point(_ p: CGPoint) -> CIVector {
-            CIVector(x: p.x * input.extent.width, y: p.y * input.extent.height)
+            // The OCR crop also bounds the portrait. Never borrow a face from a second object.
+            progress(.checkingPortrait)
+            log.notice("Photo side: printed fields read")
+            guard let upright = context.createCGImage(read.page, from: read.page.extent),
+                  let portrait = try printedPortrait(in: upright) else { throw Failure.missingPortrait }
+            log.notice("Photo side: printed portrait found")
+            return PhotoSide(record: read.record, portrait: portrait)
         }
-        let page = input.applyingFilter("CIPerspectiveCorrection", parameters: [
-            "inputTopLeft": point(card.topLeft), "inputTopRight": point(card.topRight),
-            "inputBottomLeft": point(card.bottomLeft), "inputBottomRight": point(card.bottomRight)
-        ])
-        guard let pixels = CIContext().createCGImage(page, from: page.extent) else { throw Failure.unreadable }
-        let record = try? SpecimenPassportOCR.read(pixels)
-        let portrait = try printedPortrait(in: pixels)
-        guard let thumb = CGContext(data: nil, width: 24, height: 16, bitsPerComponent: 8, bytesPerRow: 24,
-                                    space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue),
-              let buffer = thumb.data else { throw Failure.unreadable }
-        thumb.interpolationQuality = .high
-        thumb.draw(pixels, in: CGRect(x: 0, y: 0, width: 24, height: 16))
-        return Side(record: record, portrait: portrait,
-                    thumbnail: Array(UnsafeBufferPointer(start: buffer.assumingMemoryBound(to: UInt8.self), count: 24 * 16)))
+        throw firstError ?? Failure.unreadable
     }
 
     private static func printedPortrait(in page: CGImage) throws -> Data? {
         let faces = VNDetectFaceRectanglesRequest()
         let print = VNRecognizeTextRequest()
         print.recognitionLevel = .fast
-        try VNImageRequestHandler(cgImage: page).perform([faces, print])
+        let handler = VNImageRequestHandler(cgImage: page)
+        do { try handler.perform([faces, print]) }
+        catch {
+            // Vision can fail to load its accelerated face model even after the OCR succeeded.
+            guard #available(macOS 14, iOS 17, *),
+                  let cpu = try faces.supportedComputeStageDevices[.main]?.first(where: { if case .cpu = $0 { return true }; return false })
+            else { throw error }
+            faces.setComputeDevice(cpu, for: .main)
+            try handler.perform([faces, print])
+        }
         guard let boxes = faces.results, boxes.count == 1, let face = boxes.first?.boundingBox,
               face.width > 0.045, face.width < 0.52, face.height < 0.88,
               CGRect(x: 0.015, y: 0.015, width: 0.97, height: 0.97).contains(face),
@@ -97,6 +146,31 @@ enum DocumentPageReader {
 #if os(iOS)
 import AVFoundation
 import SwiftUI
+
+/// Preview frames yield an outline and a print-presence hint. OCR runs on the shutter photo.
+private final class DocumentGuideFrames: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+    let queue = DispatchQueue(label: "BellBot.document.guide", qos: .userInitiated)
+    private let report: @MainActor (DocumentFrame?, CGSize, Bool?) -> Void
+    private var lastAnalysis = -Double.infinity
+
+    init(report: @escaping @MainActor (DocumentFrame?, CGSize, Bool?) -> Void) { self.report = report }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastAnalysis >= 0.35, let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        lastAnalysis = now
+        let size = CGSize(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
+        let handler = VNImageRequestHandler(cvPixelBuffer: buffer)
+        let frame = try? DocumentFrame.find(in: handler, size: size).first
+        var printVisible: Bool?
+        if let frame, frame.fit == .ready {
+            let text = VNDetectTextRectanglesRequest()
+            text.regionOfInterest = frame.bounds
+            if (try? handler.perform([text])) != nil { printVisible = (text.results?.count ?? 0) >= 2 }
+        }
+        DispatchQueue.main.async { [report, printVisible] in report(frame, size, printVisible) }
+    }
+}
 
 struct FrontDocumentCamera: UIViewControllerRepresentable {
     let onRead: (PassportMRZ, Data) -> Void
@@ -122,6 +196,10 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
         private let session = AVCaptureSession()
         private let queue = DispatchQueue(label: "BellBot.document.camera")
         private let output = AVCapturePhotoOutput()
+        private let guideOutput = AVCaptureVideoDataOutput()
+        private lazy var guideFrames = DocumentGuideFrames { [weak self] frame, size, printVisible in
+            self?.updateFraming(frame, size: size, printVisible: printVisible)
+        }
         private lazy var preview = AVCaptureVideoPreviewLayer(session: session)
         private var rotation: AVCaptureDevice.RotationCoordinator?
         private var previewRotation: NSKeyValueObservation?
@@ -131,7 +209,13 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
         private let prompt = UILabel()
         private let detail = UILabel()
         private let shutter = UIButton(type: .system)
-        private var first: DocumentPageReader.Side?
+        private var outline: DocumentFrame?
+        private var frameSize: CGSize = .zero
+        private var reading = false
+        private var lastFit: DocumentFrame.Fit?
+        private var lastPrintVisible: Bool?
+        private var consistentFrames = 0
+        private var lastAnnouncement = -Double.infinity
         private var started = false
 
         override func viewDidLoad() {
@@ -204,7 +288,9 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
                 buttons.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -12),
                 buttons.centerXAnchor.constraint(equalTo: safe.centerXAnchor)
             ])
-            showCaptureInstructions()
+            step.text = "Photo side only"
+            shutter.configuration?.title = "Capture photo side"
+            showPrompt("Show the photo side of your ID.", detail: "For a passport, show the photo page. Keep all four corners in view.", speak: true)
             NotificationCenter.default.addObserver(self, selector: #selector(cancelled),
                                                    name: UIApplication.didEnterBackgroundNotification, object: nil)
             NotificationCenter.default.addObserver(self, selector: #selector(interrupted),
@@ -230,7 +316,7 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
         }
 
         private func start() {
-            let session = session, output = output
+            let session = session, output = output, guideOutput = guideOutput, guideFrames = guideFrames
             queue.async { [self] in
                 guard let camera = AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front),
                       let input = try? AVCaptureDeviceInput(device: camera) else {
@@ -251,6 +337,11 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
                     return
                 }
                 session.addOutput(output)
+                if session.canAddOutput(guideOutput) {
+                    guideOutput.alwaysDiscardsLateVideoFrames = true
+                    session.addOutput(guideOutput)
+                    guideOutput.setSampleBufferDelegate(guideFrames, queue: guideFrames.queue)
+                }
                 session.commitConfiguration()
                 session.startRunning()
                 DispatchQueue.main.async { [self] in
@@ -275,6 +366,20 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
         private func drawGuide() {
             let bounds = cameraArea.bounds
             guard !bounds.isEmpty else { return }
+            guide.frame = bounds
+            if let outline, frameSize.width > 0 {
+                let video = AVMakeRect(aspectRatio: frameSize, insideRect: bounds)
+                let path = UIBezierPath()
+                for (index, corner) in outline.corners.enumerated() {
+                    let point = CGPoint(x: video.minX + corner.x * video.width, y: video.maxY - corner.y * video.height)
+                    if index == 0 { path.move(to: point) } else { path.addLine(to: point) }
+                }
+                path.close()
+                guide.path = path.cgPath
+                guide.strokeColor = (outline.fit == .ready && lastPrintVisible != false ? UIColor.systemMint : .systemYellow).cgColor
+                return
+            }
+            guide.strokeColor = UIColor.white.cgColor
             // Fit the brackets inside both the preview and its letterboxed video.
             let video = preview.layerRectConverted(fromMetadataOutputRect: CGRect(x: 0, y: 0, width: 1, height: 1))
             let visible = video.isEmpty ? bounds : bounds.intersection(video)
@@ -293,24 +398,57 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
                     path.addLine(to: CGPoint(x: x, y: y - ySign * arm))
                 }
             }
-            guide.frame = bounds
             guide.path = path.cgPath
         }
 
-        private func showCaptureInstructions() {
-            let front = first == nil
-            step.text = front ? "Photo 1 of 2" : "Photo 2 of 2"
-            prompt.text = front ? "Hold the photo side up to the camera." : "Turn your ID over."
-            detail.text = front
-                ? "For a passport, show the photo page. Keep all four corners inside the guides."
-                : "For a passport, show the facing page. Keep all four corners inside the guides."
-            shutter.configuration?.title = front ? "Capture photo side" : "Capture other side"
-            if let text = prompt.text, !UIAccessibility.isVoiceOverRunning { callbacks?.onPrompt?(text) }
+        private func updateFraming(_ frame: DocumentFrame?, size: CGSize, printVisible: Bool?) {
+            guard !closed, !reading, rotation != nil else { return }
+            if frame?.fit == lastFit && printVisible == lastPrintVisible { consistentFrames += 1 }
+            else {
+                lastFit = frame?.fit
+                lastPrintVisible = printVisible
+                consistentFrames = 1
+            }
+            guard consistentFrames >= 2 else { return }
+            outline = frame
+            frameSize = size
+            drawGuide()
+            switch frame?.fit {
+            case .none:
+                showPrompt("Looking for the ID…", detail: "Hold the photo side against a plain background with all four corners visible.")
+            case .small:
+                showPrompt("Move the ID closer.", detail: "Fill more of the frame so I can read the print.", speak: true)
+            case .clipped:
+                showPrompt("Move the ID back a little.", detail: "Leave a little space around all four edges.", speak: true)
+            case .ready:
+                if printVisible == false {
+                    showPrompt("Edges found. Looking for print…", detail: "Show the photo side and tilt it slightly to reduce glare.")
+                } else {
+                    let text = printVisible == true ? "Print found. Hold steady." : "Edges found. Hold steady."
+                    showPrompt(text, detail: "If the photo and print are clear, tap Capture photo side.", speak: true)
+                }
+            }
+        }
+
+        private func showPrompt(_ text: String, detail explanation: String, speak: Bool = false) {
+            guard prompt.text != text else { return }
+            prompt.text = text
+            detail.text = explanation
+            let now = ProcessInfo.processInfo.systemUptime
+            if UIAccessibility.isVoiceOverRunning {
+                UIAccessibility.post(notification: .announcement, argument: text)
+            } else if speak && now - lastAnnouncement > 3 {
+                lastAnnouncement = now
+                callbacks?.onPrompt?(text)
+            }
         }
 
         private func updatePreviewRotation(_ angle: CGFloat) {
             guard !closed else { return }
             orient(preview.connection, angle: angle)
+            orient(guideOutput.connection(with: .video), angle: angle)
+            outline = nil
+            consistentFrames = 0
             drawGuide()
         }
 
@@ -326,10 +464,13 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
         }
 
         @objc private func capture() {
-            guard !closed, shutter.isEnabled, let rotation else { return }
+            guard !closed, !reading, shutter.isEnabled, let rotation else { return }
+            reading = true
             shutter.isEnabled = false
-            prompt.text = "Reading this side…"
-            detail.text = nil
+            shutter.configuration?.showsActivityIndicator = true
+            shutter.configuration?.title = "Checking photo"
+            guideOutput.setSampleBufferDelegate(nil, queue: nil)
+            showPrompt("Taking the photo…", detail: "Hold the ID still.")
             orient(output.connection(with: .video), angle: rotation.videoRotationAngleForHorizonLevelCapture)
             output.capturePhoto(with: AVCapturePhotoSettings(), delegate: self)
         }
@@ -339,9 +480,23 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
                 DispatchQueue.main.async { self.fail("The camera could not capture this page. Please try again.") }
                 return
             }
+            DispatchQueue.main.async {
+                guard !self.closed else { return }
+                self.showPrompt("Finding the ID in your photo…", detail: "You can lower your ID now.")
+            }
             DispatchQueue.global(qos: .userInitiated).async {
-                let result = Result { () -> DocumentPageReader.Side in
-                    return try DocumentPageReader.read(data)
+                let result = Result {
+                    try DocumentPageReader.read(data) { progress in
+                        DispatchQueue.main.async {
+                            guard !self.closed else { return }
+                            switch progress {
+                            case .readingText:
+                                self.showPrompt("Reading the printed details…", detail: "Apple Vision is reading the photo on this iPad.")
+                            case .checkingPortrait:
+                                self.showPrompt("Text read. Checking the printed photo…", detail: "Keep this screen open.")
+                            }
+                        }
+                    }
                 }
                 DispatchQueue.main.async { self.received(result) }
             }
@@ -353,38 +508,29 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
             }
         }
 
-        private func received(_ result: Result<DocumentPageReader.Side, Error>) {
+        private func received(_ result: Result<DocumentPageReader.PhotoSide, Error>) {
             guard !closed else { return }
             switch result {
-            case .failure:
-                fail("Couldn’t read this side. Center the document against a plain background and leave room around all four edges.", countsAsAttempt: true)
-                return
             case .success(let side):
-                if let first {
-                    do {
-                        let (record, portrait) = try first.completed(with: side)
-                        finish { $0.onRead(record, portrait) }
-                    } catch {
-                        let message: String
-                        switch error {
-                        case DocumentPageReader.Failure.sameSide:
-                            message = "Both captures show the same page. Scan the front and back, or two different passport pages."
-                        case DocumentPageReader.Failure.mismatch:
-                            message = "The printed details differ between captures. Scan both sides of the same specimen."
-                        case DocumentPageReader.Failure.missingPortrait:
-                            message = "No printed portrait was found. Include the specimen’s photo side."
-                        default:
-                            message = "The printed details could not be verified. Include the entire specimen and its printed details."
-                        }
-                        fail(message, countsAsAttempt: true)
-                    }
-                    return
+                finish { $0.onRead(side.record, side.portrait) }
+            case .failure(let error):
+                let message: String
+                switch error {
+                case DocumentPageReader.Failure.documentBounds:
+                    message = "I couldn’t find all four edges. Place the photo side against a plain background and leave space around it."
+                case DocumentPageReader.Failure.tooSmall:
+                    message = "The ID was too small to read. Move it closer and keep all four corners visible."
+                case DocumentPageReader.Failure.missingPortrait:
+                    message = "I read the text but couldn’t find the printed portrait. Show the photo side and tilt it away from glare."
+                case PassportMRZ.ReadError.specimenRequired:
+                    message = "I couldn’t read the SPECIMEN marking. Show the photo side of your hotel demo ID with the marking visible."
+                case PassportMRZ.ReadError.invalidDates:
+                    message = "The dates on this specimen are invalid or expired. Use a current hotel demo ID."
+                default:
+                    message = "I couldn’t read the printed details. Hold the photo side steady in even light and try again."
                 }
-                first = side
-                showCaptureInstructions()
-                UIAccessibility.post(notification: .screenChanged, argument: prompt)
+                fail(message, countsAsAttempt: true)
             }
-            shutter.isEnabled = true
         }
 
         fileprivate func finish(_ deliver: @escaping (FrontDocumentCamera) -> Void) {
@@ -395,7 +541,7 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
             callbacks = nil
             previewRotation = nil
             rotation = nil
-            first = nil
+            guideOutput.setSampleBufferDelegate(nil, queue: nil)
             shutter.isEnabled = false
             queue.async {
                 if session.isRunning { session.stopRunning() }

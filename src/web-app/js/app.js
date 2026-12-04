@@ -720,8 +720,8 @@
           caption: `Booking ${room.reference} is a demo stay. Scan the demo ID the front desk gave you; BellBot then compares it with your face.`,
           actions: demoID + change });
       }
-      return guidedScreen({ key: 'identify', step: 2, title: 'Let’s check your ID.', speech: 'I found your booking. Have your ID ready and open the camera.',
-        caption: `I found booking ${room.reference}. Show me the photo side of your ID first.`,
+      return guidedScreen({ key: 'identify', step: 2, title: 'Let’s check your ID.', speech: 'I found your booking. Show the photo side of your ID to the camera.',
+        caption: `I found booking ${room.reference}. I only need the photo side of your ID or the photo page of your passport.`,
         actions: scan + guideLink('Choose a signed ID instead', 'chooseID', 'signedIDImport') });
     }
     if (S.enterReference) {
@@ -729,8 +729,8 @@
         body: `<label class="guide-field" for="bookingReference">Booking reference</label><input class="text-input mono" id="bookingReference" placeholder="e.g. ML-2048" autocomplete="off" autocapitalize="characters" spellcheck="false" enterkeyhint="go" value="${esc(S.reference)}">`,
         actions: guideAction('Find my booking', 'key-round', 'bookingLookup', 'lookup', !S.reference.trim()) + guideLink('Back to welcome', 'guideWelcome') });
     }
-    return guidedScreen({ key: 'welcome', step: 1, title: 'Welcome to Basel.', speech: 'Welcome to Basel. I’m BellBot. May I scan your ID to find your stay?',
-      caption: 'May I scan your ID to find your stay?', actions: scan + guideLink('Use a booking reference', 'guideReference')
+    return guidedScreen({ key: 'welcome', step: 1, title: 'Welcome to Basel.', speech: 'Welcome to Basel. I’m BellBot. May I scan the photo side of your ID to find your stay?',
+      caption: 'May I scan the photo side of your ID to find your stay?', actions: scan + guideLink('Use a booking reference', 'guideReference')
         + (START_SCREEN === 'home' ? guideLink('Back to BellBot', 'goHome', 'backToBellBot') : ''),
       footer: icon('lock') + 'Your ID is checked on this iPad.' });
   }
