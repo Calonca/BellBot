@@ -128,6 +128,7 @@
     // Same element, same layout: only its transform changes (fitted in 2D, on the robot in 3D).
     if (tablet) tablet.root.style.visibility = '';
     lastMatrix = ''; lastVisible = null;
+    sceneCall('draw', v === '3d'); // Robot screen view covers the lobby: it keeps running (escorts), undrawn
     applyView(true);
     render();
   }
@@ -144,6 +145,7 @@
     lobby.classList.toggle('view-3d', S.view === '3d');
     renderViewBar();
     if (!S.sceneReady || quiet) return;
+    sceneCall('draw', S.view === '3d');
     if (S.view === '3d') { sceneCall('resume'); sceneCall('observe'); } else sceneCall('pause');
   }
   // 3D: map the live screen (a 768×512 DOM element) onto the robot screen's projected corners every frame.
@@ -181,7 +183,8 @@
     const shot = api.screenCorners();
     const src = [[0, 0], [SCREEN_W, 0], [SCREEN_W, SCREEN_H], [0, SCREEN_H]];
     const t = mul(basis(shot.corners), adj(basis(src)));
-    const n = t.map((x) => x / t[8]);
+    // 7 significant digits: sub-pixel exact, and a camera at rest gives the same string (no style write per frame)
+    const n = t.map((x) => +(x / t[8]).toPrecision(7));
     const matrix = `matrix3d(${n[0]},${n[3]},0,${n[6]},${n[1]},${n[4]},0,${n[7]},0,0,1,0,${n[2]},${n[5]},0,${n[8]})`;
     if (matrix !== lastMatrix) { tablet.root.style.transform = matrix; lastMatrix = matrix; }
     if (shot.facing !== lastVisible) { tablet.root.style.visibility = shot.facing ? '' : 'hidden'; lastVisible = shot.facing; }
@@ -2046,8 +2049,20 @@
   window.addEventListener('checkinvoicechange', () => { if (S.screen === 'gate') render(); });
   N.on('session.opened', (p) => openConcierge(p));
   N.on('voice.state', (v) => { if (S.chat) { Object.assign(S.chat.voice, v); chatActiveAt = Date.now(); render(); } });
-  N.on('concierge.delta', (p) => { if (S.chat && S.chat.streamLine) { S.chat.streamLine.text = String(p && p.text || ''); render(); } });
-  N.on('voice.partial', (p) => { if (S.chat && S.chat.voice.state === 'recording') { S.chat.partial = String(p && p.text || ''); render(); } });
+  // Streamed words and live captions change one line of text: patch it when it is on screen, else render.
+  const patchText = (selector, text) => {
+    const el = tablet && tablet.kind === 'chat' && tablet.content.querySelector(selector);
+    if (!el || !text) return false;
+    el.textContent = text;
+    return true;
+  };
+  N.on('concierge.delta', (p) => {
+    const c = S.chat;
+    if (!c || !c.streamLine) return;
+    c.streamLine.text = String(p && p.text || '');
+    if (c.showingHistory || c.lines[c.lines.length - 1] !== c.streamLine || !patchText('.reply-text', c.streamLine.text)) render();
+  });
+  N.on('voice.partial', (p) => { if (S.chat && S.chat.voice.state === 'recording') { S.chat.partial = String(p && p.text || ''); if (!patchText('.live-caption', S.chat.partial)) render(); } });
   N.on('voice.endpoint', (event) => {
     const c = S.chat;
     if (!c) return;

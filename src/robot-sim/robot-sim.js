@@ -22,12 +22,15 @@ function emit(type, data) {
 /* ------------------------------------------------------------------ renderer */
 const stage = document.getElementById('stage');
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-// The iPad composites the scene and its foreground canvas at tablet size.
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, window.webkit?.messageHandlers?.bellbotNative ? 1 : 2));
+// The iPad composites the scene and its foreground canvas at tablet size. Desktop browsers at a DPR of 2 would
+// fill four times the pixels (twice, with the foreground canvas) for little visible gain: 1.5 at most, and 1
+// once frames are slow (adaptResolution).
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, window.webkit?.messageHandlers?.bellbotNative ? 1 : 1.5));
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.1;
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.shadowMap.autoUpdate = false; // redrawn only when a caster or the sun moved (shadowsMoved)
 stage.appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
@@ -1361,7 +1364,7 @@ const projectedTablet = new V3();
 function placeTabletLauncher() {
   if (!tabletEnabled || tabletView) return;
   tabletScreen.getWorldPosition(projectedTablet).project(camera);
-  const w = stage.clientWidth, h = stage.clientHeight;
+  const w = stageW, h = stageH;
   tabletLauncher.style.left = clamp((projectedTablet.x + 1) * w / 2, 65, w - 65) + 'px';
   tabletLauncher.style.top = clamp((1 - projectedTablet.y) * h / 2 + 22, 8, h - 52) + 'px';
 }
@@ -1369,10 +1372,10 @@ let frameHook = null;
 /* Occluders over the host's screen: the host lays its live DOM screen over BellBot's screen, above this page.
    A second, transparent canvas (owned by the host, above that DOM) draws only what lies between the camera
    and the screen plane, inside the screen's rectangle, so the guest's body hides the screen as it should. */
-let front = null, frontHidden = null, frontEnv = null;
+let front = null, frontHidden = null, frontEnv = null, frontShadowsStale = true;
 const frontPlane = new THREE.Plane(), frontSize = new THREE.Vector2();
 function renderFront() {
-  const c = front.domElement, w = c.clientWidth, h = c.clientHeight;
+  const w = stageW, h = stageH; // the host's canvas covers the same area as this page (no layout read per frame)
   if (!w || !h) return;
   if (front.getPixelRatio() !== renderer.getPixelRatio()) front.setPixelRatio(renderer.getPixelRatio());
   front.getSize(frontSize);
@@ -1406,7 +1409,14 @@ function renderFront() {
   const bg = scene.background, env = scene.environment;
   scene.background = null;
   scene.environment = frontEnv;
+  front.shadowMap.needsUpdate = frontShadowsStale;
+  frontShadowsStale = false;
+  // Only the screen's rectangle: the camera cropped to it also culls everything around it (same pixels).
+  camera.setViewOffset(w, h, x0, y0, x1 - x0, y1 - y0);
+  front.setViewport(x0, h - y1, x1 - x0, y1 - y0);
   front.render(scene, camera);
+  front.setViewport(0, 0, w, h);
+  camera.clearViewOffset();
   scene.background = bg;
   scene.environment = env;
   frontHidden.forEach((o, i) => { o.visible = was[i]; });
@@ -1422,6 +1432,8 @@ function useFrontCanvas(canvas) {
   front.outputColorSpace = renderer.outputColorSpace;
   front.shadowMap.enabled = renderer.shadowMap.enabled;
   front.shadowMap.type = renderer.shadowMap.type;
+  front.shadowMap.autoUpdate = false;
+  frontShadowsStale = true;
   // the main environment map lives in the main context; without its own copy the front pass renders darker
   const pm = new THREE.PMREMGenerator(front);
   frontEnv = pm.fromScene(envScene, 0.04).texture;
@@ -1453,7 +1465,7 @@ async function escortTo(place) {
 }
 const screenCorner = new V3(), toCamera = new V3();
 function screenCorners() {
-  const { width, height } = tabletScreen.geometry.parameters, w = stage.clientWidth, h = stage.clientHeight;
+  const { width, height } = tabletScreen.geometry.parameters, w = stageW, h = stageH;
   tabletScreen.updateWorldMatrix(true, false);
   const corners = [[-1, 1], [1, 1], [1, -1], [-1, -1]].map(([sx, sy]) => {
     screenCorner.set(sx * width / 2, sy * height / 2, 0);
@@ -1768,7 +1780,7 @@ async function runDemo(name, arg) {
 function stopDemo() { demoToken++; resetWorld(); R.path = []; G.path = []; }
 
 /* ------------------------------------------------------------------ loop */
-let beamLevel = 0, tilt = 0, running = true, rafId = 0;
+let beamLevel = 0, tilt = 0, running = true, rafId = 0, drawing = true;
 const clock = new THREE.Clock();
 const tmp = new V3();
 function frame() {
@@ -1813,7 +1825,7 @@ function frame() {
   face.blink = bp < 1 ? Math.sin(bp * Math.PI) : 0;
   M.ear.emissiveIntensity = .2 + face.ear * 2.6;
   face.earSprites.forEach((e) => { e.material.opacity = face.ear * (.75 + .25 * Math.sin(t * 6)); });
-  drawFace(t);
+  if (drawing && !frameHook) drawFace(t); // with a host, its live screen covers this face
 
   // lidar ring: steady when parked, pulses while driving
   const moving = clamp(R.v / VMAX + Math.abs(R.w) / WMAX * .6, 0, 1);
@@ -1861,15 +1873,44 @@ function frame() {
 
   updateCamera(dt);
   updateWalls(camera.position, cam.focus);
-  renderer.render(scene, camera);
-  if (frameHook) { try { frameHook(); } catch (e) { /* host error */ } }
-  if (front) renderFront();
+  if (drawing) {
+    if (shadowsMoved()) { renderer.shadowMap.needsUpdate = true; frontShadowsStale = true; }
+    renderer.render(scene, camera);
+    if (frameHook) { try { frameHook(); } catch (e) { /* host error */ } }
+    if (front) renderFront();
+    adaptResolution(dt);
+  } else scene.updateMatrixWorld(); // what render() would do: the lobby logic reads world matrices
   // Position for the host's floor-plan map: ~10/s while BellBot moves, once more when it stops.
   const posing = R.path.length > 0 || R.v > .01;
   if ((posing || poseWasMoving) && simTime - lastPoseAt > .1) { lastPoseAt = simTime; poseWasMoving = posing; emitQuiet('pose', robotPose()); }
-  placeBubbles();
-  placeTabletLauncher();
+  if (drawing) { placeBubbles(); placeTabletLauncher(); }
   rafId = requestAnimationFrame(frame);
+}
+// The shadow map is redrawn only when it would change: a visible caster moved, appeared or disappeared, or the
+// sun (which follows the robot) moved. Idle lobby frames only animate glows, sprites and faces.
+let shadowKey = new Float64Array(0), shadowLen = -1;
+function shadowsMoved() {
+  scene.updateMatrixWorld();
+  let i = 0, moved = false;
+  const put = (m) => {
+    if (i + 16 > shadowKey.length) { const k = new Float64Array(Math.max(256, shadowKey.length * 2)); k.set(shadowKey); shadowKey = k; }
+    const e = m.elements;
+    for (let j = 0; j < 16; j++, i++) if (shadowKey[i] !== e[j]) { shadowKey[i] = e[j]; moved = true; }
+  };
+  put(sun.matrixWorld); put(sun.target.matrixWorld);
+  scene.traverseVisible((o) => { if (o.castShadow && o.isMesh) put(o.matrixWorld); });
+  if (i !== shadowLen) { shadowLen = i; moved = true; }
+  return moved;
+}
+// Slow frames (under ~45 fps for two seconds of drawing) drop the scene to one pixel per CSS pixel, once.
+const pace = { sum: 0, n: 0 };
+function adaptResolution(dt) {
+  if (renderer.getPixelRatio() <= 1 || dt > .1) return; // hitches (shader compiles, a busy tab) are not the pace
+  pace.sum += dt; pace.n++;
+  if (pace.sum < 2) return;
+  const slow = pace.sum / pace.n > 1 / 45;
+  pace.sum = pace.n = 0;
+  if (slow) renderer.setPixelRatio(1);
 }
 function setRunning(on) {
   running = on;
@@ -1877,8 +1918,10 @@ function setRunning(on) {
 }
 document.addEventListener('visibilitychange', () => setRunning(!document.hidden));
 
+let stageW = 0, stageH = 0; // the stage's CSS size, read once per resize rather than every frame
 function resize() {
   const w = stage.clientWidth || innerWidth, h = stage.clientHeight || innerHeight;
+  stageW = w; stageH = h;
   renderer.setSize(w, h, false);
   camera.aspect = w / h;
   camera.fov = w / h < 1 ? 56 : 40;   // portrait (the iPad side panel) needs a wider view
@@ -1913,6 +1956,9 @@ window.bellbot = {
   /** Pause or resume rendering (the page also pauses itself when hidden). */
   pause: () => setRunning(false),
   resume: () => setRunning(true),
+  /** Draw frames (true, the default) or only run the lobby (false): while the host shows its own screen over the
+      whole window, BellBot still drives, escorts and emits `pose`, without rendering what nobody sees. */
+  draw: (on) => { drawing = on !== false; if (drawing) pace.sum = pace.n = 0; },
   focusTablet: () => { if (nativeCheckIn) focusTablet(); },
   leaveTablet: () => { if (nativeCheckIn) leaveTablet(); },
   places: () => Object.keys(NODES).filter((k) => resolvePlace(k) === k),
