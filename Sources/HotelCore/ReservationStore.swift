@@ -73,8 +73,9 @@ public final class ReservationStore {
         self.fileURL = fileURL
         self.now = now
         let day = Self.calendar.startOfDay(for: now())
-        let stay = HotelStay(guestName: "Alex Morgan", hotelName: "Maison Limmat",
-                             roomName: "River View King", confirmationCode: "ML-2048",
+        let guest = DemoGuestBinding.sample
+        let stay = HotelStay(guestName: guest.guestName, hotelName: "Maison Limmat",
+                             roomName: "River View King", confirmationCode: guest.bookingReference,
                              checkIn: day, checkOut: Self.day(3, after: day), nightlyRateCHF: 260)
         let seed = ReservationSnapshot(stay: stay, car: nil, revision: UUID())
         try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(),

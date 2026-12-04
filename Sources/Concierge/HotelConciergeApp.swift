@@ -45,7 +45,7 @@ private struct GuestSessionView: View {
     }
 
     private var gate: some View {
-        DepthGateView {
+        DepthGateView { guest in
             guard !showingSetup, scenePhase == .active, UIApplication.shared.applicationState == .active else { return }
             do {
                 let support = try FileManager.default.url(for: .applicationSupportDirectory,
@@ -57,7 +57,14 @@ private struct GuestSessionView: View {
                 var properties = URLResourceValues()
                 properties.isExcludedFromBackup = true
                 try localDirectory.setResourceValues(properties)
-                store = try ReservationStore(fileURL: directory.appendingPathComponent("stay.json"))
+                let reservation = try ReservationStore(fileURL: directory.appendingPathComponent("stay.json"))
+                let stay = reservation.snapshot.stay
+                guard guest == .sample, guest.bookingReference == stay.confirmationCode,
+                      guest.guestName == stay.guestName else {
+                    error = "The checked-in guest does not match this reservation."
+                    return
+                }
+                store = reservation
             } catch {
                 self.error = "The local reservation could not be opened. Unlock the iPad and try again."
             }

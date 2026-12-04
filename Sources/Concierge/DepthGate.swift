@@ -10,6 +10,8 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
     @Published private(set) var busy = false
     @Published private(set) var resetting = false
     @Published private(set) var recordUnavailable = false
+    @Published private(set) var checkedInGuest: DemoGuestBinding?
+    @Published private(set) var loaded = false
     private var ownerContext: LAContext?
     @Published private(set) var progress = 0
     @Published private(set) var stage = HeadTurnGuide.Stage.center
@@ -23,14 +25,17 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
     private var session: ARSession?
     private var attempt = UUID()
     private var deadline: Task<Void, Never>?
-    private var authenticate: (() -> Void)?
+    private var authenticate: ((DemoGuestBinding) -> Void)?
     private var samples = [DepthTemplate]()
     private var faceID: UUID?
     private var lastTimestamp: TimeInterval = 0
 
     func load() {
+        defer { loaded = true }
         do {
-            reference = try GuestTemplateStore.read()
+            let record = try GuestTemplateStore.read()
+            reference = record?.template
+            checkedInGuest = record?.guest
             recordUnavailable = false
             enrolled = reference != nil
             message = enrolled ? "Ready to verify the enrolled guest." : "Register the demo guest to begin."
@@ -38,21 +43,30 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
             recordUnavailable = true
             enrolled = false
             reference = nil
+            checkedInGuest = nil
             message = "Guest record unavailable. Unlock the device or clear the demo enrollment."
         }
     }
 
-    func begin(onAuthenticated: @escaping () -> Void) {
-        guard !busy, !resetting, !recordUnavailable else { return }
+    func confirmCheckIn(_ guest: DemoGuestBinding) {
+        guard loaded, !busy, !resetting, !recordUnavailable, checkedInGuest == nil,
+              guest == .sample else { return }
+        checkedInGuest = guest
+        message = enrolled ? "Verify the previously enrolled face to finish check-in."
+                           : "Your stay is ready for face enrollment."
+    }
+
+    func begin(onAuthenticated: @escaping (DemoGuestBinding) -> Void) {
+        guard !busy, !resetting, !recordUnavailable, let guest = checkedInGuest else { return }
         guard ARFaceTrackingConfiguration.isSupported,
               AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front) != nil else {
             message = "This experience requires an iPhone or iPad with a front TrueDepth camera."
             return
         }
-        let verifying = enrolled
         do {
-            reference = try GuestTemplateStore.read()
-            guard verifying == (reference != nil) else { load(); return }
+            let current = try GuestTemplateStore.read()
+            guard current?.template.coordinates == reference?.coordinates,
+                  current?.guest == nil || current?.guest == guest else { load(); return }
         } catch {
             recordUnavailable = true
             message = "Guest record unavailable. Unlock the device or clear the demo enrollment."
@@ -75,12 +89,19 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
     }
 
     private func startSession(token: UUID) {
+        guard let format = ARFaceTrackingConfiguration.supportedVideoFormats.first(where: {
+            $0.captureDevicePosition == .front && $0.captureDeviceType == .builtInTrueDepthCamera
+        }) else {
+            stop("ARKit could not open a front TrueDepth format on this device.")
+            return
+        }
+        let configuration = ARFaceTrackingConfiguration()
+        configuration.videoFormat = format
+        configuration.maximumNumberOfTrackedFaces = ARFaceTrackingConfiguration.supportedNumberOfTrackedFaces
         let capture = ARSession()
         session = capture
         capture.delegateQueue = .main
         capture.delegate = self
-        let configuration = ARFaceTrackingConfiguration()
-        configuration.maximumNumberOfTrackedFaces = ARFaceTrackingConfiguration.supportedNumberOfTrackedFaces
         capture.run(configuration, options: [.resetTracking, .removeExistingAnchors])
         message = "Opening the front camera…"
         startDeadline(token: token)
@@ -212,6 +233,7 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
     }
 
     private func finish() {
+        guard let guest = checkedInGuest else { stop("Complete guest check-in first."); return }
         guard let template = DepthTemplate(averaging: samples) else { stop("Incomplete scan. Try again."); return }
         if let reference {
             // Prototype thresholds in normalized coordinates, pending hardware calibration.
@@ -220,17 +242,20 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
                 stop("Face did not match the enrolled guest. Access stays locked.")
                 return
             }
-            guard let current = try? GuestTemplateStore.read(), current.coordinates == reference.coordinates else {
-                stop("Guest enrollment changed. Start a fresh scan.")
+            do {
+                try GuestTemplateStore.verifyBinding(for: reference, guest: guest)
+            } catch {
+                stop("Guest enrollment could not be verified.")
                 load()
+                if !recordUnavailable { message = "Guest enrollment changed. Start a fresh scan." }
                 return
             }
             let completion = authenticate
             stop("Guest verified.")
-            completion?()
+            completion?(guest)
         } else {
             do {
-                try GuestTemplateStore.enroll(template)
+                try GuestTemplateStore.enroll(template, guest: guest)
                 stop("Guest enrolled. Start a new scan to verify.")
                 enrolled = true
                 reference = template
@@ -250,19 +275,35 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
 }
 
 struct DepthGateView: View {
-    let onAuthenticated: () -> Void
+    let onAuthenticated: (DemoGuestBinding) -> Void
     @StateObject private var scanner = DepthScanner()
     @State private var confirmingReset = false
+    @State private var reloadOnReturn = false
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         VStack {
-            if scanner.busy { scanningView } else { welcomeView }
+            if !scanner.loaded || reloadOnReturn {
+                ProgressView("Loading check-in")
+            } else if scanner.busy {
+                scanningView
+            } else if !scanner.recordUnavailable && scanner.checkedInGuest == nil {
+                PassportCheckInView(onConfirm: scanner.confirmCheckIn)
+            } else {
+                welcomeView
+            }
         }
         .onAppear { scanner.load() }
         .onDisappear { scanner.stop("Scan ended.") }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background { scanner.stop("Camera paused. Start a fresh scan.") }
+            if phase == .background {
+                scanner.stop("Camera paused. Start a fresh scan.")
+                reloadOnReturn = true
+            }
+            if phase == .active && reloadOnReturn {
+                scanner.load()
+                reloadOnReturn = false
+            }
             if phase == .inactive { scanner.pauseIfCapturing() }
         }
         .confirmationDialog("Delete the enrolled guest’s face template?", isPresented: $confirmingReset) {
@@ -280,10 +321,10 @@ struct DepthGateView: View {
                     .accessibilityHidden(true)
                 Text(scanner.recordUnavailable ? "Guest record unavailable" : (scanner.enrolled ? "Verify your stay" : "Guest enrollment"))
                     .font(.system(.largeTitle, design: .serif))
-                if !scanner.recordUnavailable {
+                if !scanner.recordUnavailable, let guest = scanner.checkedInGuest {
                     Text(scanner.enrolled
                      ? "Verify your face to open the hotel concierge."
-                     : "For this demo, the guest at check-in can register one face on this device.")
+                     : "Enroll your face for \(guest.guestName)’s demo stay, booking \(guest.bookingReference).")
                         .font(.body)
                 }
                 Divider()
@@ -304,7 +345,7 @@ struct DepthGateView: View {
                     }
                     .buttonStyle(.borderedProminent)
                 }
-                Text("TrueDepth measures your face shape. Only the shape template is saved in this device’s Keychain. Enrollment and verification images stay in memory. The device owner can authenticate to delete the template.")
+                Text("TrueDepth measures your face shape. The template and its link to your demo stay are saved in this device’s Keychain. Camera images stay in memory. The device owner can delete the enrollment.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 Text("Demo matching can accept another person or reject the guest. It opens a sample stay on this device.")

@@ -71,7 +71,7 @@ if [[ ${1:-} == --configure-keera ]]; then
 else
   DEVICECTL_CHILD_CONCIERGE_FLOW_CHECK="$check_id" "${launch[@]}"
 fi
-echo "On the iPad, enroll the demo guest and complete the separate verification scan."
+echo "On first check-in, present the demo passport and confirm the stay. Enroll if prompted, then verify your face."
 echo "Waiting for the on-device booking and car test (Ctrl-C leaves the app installed)."
 report="$build_dir/check-$check_id.txt"
 deadline=$((SECONDS + 600))

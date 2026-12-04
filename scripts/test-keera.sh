@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-sources=(Sources/HotelCore/ActionClassifier.swift Sources/HotelCore/ReservationStore.swift Sources/Concierge/KeeraClient.swift)
+sources=(Sources/HotelCore/*.swift Sources/Concierge/KeeraClient.swift)
 swiftc -swift-version 6 "${sources[@]}" Tests/KeeraChecks/KeeraClientChecks.swift -o "$work/contract"
 "$work/contract"
 if [[ ${1:-} == --live ]]; then

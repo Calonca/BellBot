@@ -1,6 +1,6 @@
 # BellBot iPad concierge
 
-A native hotel demo for a physical TrueDepth iPad. A consenting guest enrolls and verifies against a local face-shape template. The camera pauses before the concierge opens. Apertus Mini v1.1 1.5B Instruct interprets short requests on the iPad by default. After verification, the guest can select CSCS-hosted Apertus v1.5 via Keera. The app confirms and saves sample booking changes and car reservations in local storage.
+A native hotel demo for a physical TrueDepth iPad. On first check-in the guest presents a fictional passport, confirms the matched stay and enrolls their face. A separate TrueDepth scan unlocks the concierge. Apertus Mini v1.1 1.5B Instruct interprets short requests on the iPad by default. After verification, the guest can select CSCS-hosted Apertus v1.5 via Keera. The app confirms and saves sample booking changes and car reservations in local storage.
 
 ## Challenge context
 
@@ -16,12 +16,15 @@ scripts/install-ipad.sh
 
 The script downloads checksum-pinned llama.cpp and Q4_K_M model files when needed, builds and signs the app, installs it, and launches an on-device flow check. It picks a single wired iPad and an Apple development certificate. Set `IPAD_UDID` or `DEVELOPMENT_TEAM` to select a different device or team. A release build includes the entire model, so the app can run offline. For a regular launch without the automatic check, open BellBot from the iPad Home Screen, or run the Concierge scheme in Xcode after preparing the model and runtime.
 
-1. Tap **Agree and enroll** and allow camera access. Center your face in the live preview, turn slightly to either side, then face the camera again. The outline follows your face and the counter fills as TrueDepth captures 12 samples. Enrollment saves a device-only Keychain template.
-2. Tap **Verify guest** and complete a second scan. During a check launched by the install script, the concierge now tests the booking and car flows in a fresh sample record. A receipt appears on the iPad and the Mac.
-3. To use your own demo record, ask “I’d like to extend my stay.” Select a checkout date, review the room total and confirm. Ask “Book a car to Zurich airport.” Enter the destination and pickup time, review the fare and confirm. Review or cancel the ride under **Your car**.
-4. **End session** locks the concierge. Moving the app out of the active state also locks the guest session. To delete enrollment, use **Clear demo enrollment** at the locked gate and authenticate as the iPad owner.
+1. On **Guest check-in**, select **Guest with a booking** and tap **Read demo passport**. The mock reader finds Alex Morgan’s booking, ML-2048. Tap **Confirm and continue**. Choose **Guest without a booking** to test a mismatch and retry. Both documents are built-in fictional examples. This step works offline.
+2. Tap **Agree and enroll** and allow camera access. Center your face in the live preview, turn slightly to either side, then face the camera again. The outline follows your face and the counter fills as TrueDepth captures 12 samples. The device-only Keychain holds the face template and a link to the sample stay.
+3. Tap **Verify guest** and complete a separate scan. Later visits go straight to verification. If you enrolled with an earlier build, the app asks you to present the demo passport once and match the previously enrolled face before it links the stay.
+4. During a check launched by the install script, the concierge tests the booking and car flows in a fresh sample record. A receipt appears on the iPad and the Mac. To try the forms yourself, ask “I’d like to extend my stay.” Select a checkout date, review the room total and confirm. Ask “Book a car to Zurich airport.” Enter the destination and pickup time, review the fare and confirm. Review or cancel the ride under **Your car**.
+5. **End session** locks the concierge. Moving the app out of the active state also locks the guest session. To return to first-time check-in, use **Clear demo enrollment** at the locked gate and authenticate as the iPad owner.
 
-The sample stay, prices and rides are fictional. The matcher uses ARKit face geometry, depth frames and a guided head turn. Its thresholds need calibration and its acceptance and rejection rates have not been established. Use consenting participants and demo reservations. Bookings and rides are recorded only in the local demo store. The sample guest’s reservation file survives enrollment reset.
+The sample stay, prices and rides are fictional. The mock passport reader compares three fixture fields. Anyone holding the iPad at first enrollment can select the matching card and enroll their own face. Later verification compares the live guest with that enrollment. Establishing the passport holder’s identity at check-in would require an independent check of the document and its holder.
+
+The matcher uses ARKit face geometry, depth frames and a guided head turn. Its thresholds need calibration and its acceptance and rejection rates have not been established. Use consenting participants and demo reservations. Bookings and rides are recorded only in the local demo store. The sample guest’s reservation file survives enrollment reset.
 
 ## Choose an inference model
 
@@ -37,6 +40,8 @@ scripts/prepare-model.sh
 scripts/prepare-runtime.sh
 scripts/test-local-model.sh
 scripts/test-keera.sh
+swiftc Sources/Concierge/DepthTemplate.swift Sources/Concierge/GuestEnrollmentStore.swift Sources/HotelCore/DemoPassportCheckIn.swift Tests/DepthChecks/GuestEnrollmentChecks.swift -o .build/guest-enrollment-checks
+.build/guest-enrollment-checks
 ```
 
 Use `scripts/test-keera.sh --live` on the Mac to send two synthetic requests per model to the specified Keera endpoint. The test reads the API key privately, creates a temporary stay per model, confirms checkout and car changes, and reopens each local store.

@@ -11,6 +11,6 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 swiftc -O -swift-version 6 -framework llama -F "$frameworks" \
   -Xlinker -rpath -Xlinker "$frameworks" -module-cache-path "$work/modules" \
-  Sources/HotelCore/ActionClassifier.swift Sources/HotelCore/ReservationStore.swift Sources/Concierge/ApertusEngine.swift Sources/Concierge/ApertusFlowCheck.swift \
+  Sources/HotelCore/*.swift Sources/Concierge/ApertusEngine.swift Sources/Concierge/ApertusFlowCheck.swift \
   Tests/ModelChecks/LocalModelChecks.swift -o "$work/model-checks"
 "$work/model-checks" "$model"

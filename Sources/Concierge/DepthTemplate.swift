@@ -1,5 +1,4 @@
 import Foundation
-import Security
 import simd
 
 struct DepthTemplate: Codable {
@@ -36,39 +35,5 @@ struct DepthTemplate: Codable {
             return $0 + delta * delta
         }
         return sqrt(sum / Float(coordinates.count))
-    }
-}
-
-enum GuestTemplateStore {
-    private static var query: [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: (Bundle.main.bundleIdentifier ?? "Concierge") + ".depth.v1",
-         kSecAttrAccount as String: "demo-guest"]
-    }
-
-    enum StorageError: Error { case unavailable }
-
-    static func read() throws -> DepthTemplate? {
-        var request = query
-        request[kSecReturnData as String] = true
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(request as CFDictionary, &item)
-        if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = item as? Data else { throw StorageError.unavailable }
-        let template = try JSONDecoder().decode(DepthTemplate.self, from: data)
-        guard template.isValid else { throw StorageError.unavailable }
-        return template
-    }
-
-    static func enroll(_ template: DepthTemplate) throws {
-        var request = query
-        request[kSecValueData as String] = try JSONEncoder().encode(template)
-        request[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        guard SecItemAdd(request as CFDictionary, nil) == errSecSuccess else { throw StorageError.unavailable }
-    }
-
-    static func erase() throws {
-        let status = SecItemDelete(query as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else { throw StorageError.unavailable }
     }
 }
