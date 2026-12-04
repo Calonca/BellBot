@@ -2,6 +2,25 @@
 
 A native hotel demo for a physical TrueDepth iPad. On first check-in the guest presents a fictional passport, confirms the matched stay and enrolls their face. A separate TrueDepth scan unlocks the concierge. Apertus Mini v1.1 1.5B Instruct interprets short requests on the iPad by default. After verification, the guest can select CSCS-hosted Apertus v1.5 via Keera. The app confirms and saves sample booking changes and car reservations in local storage.
 
+## Try the local concierge on a Mac
+
+On an Apple silicon Mac with the Swift 6 compiler, prepare the pinned runtime and model once. These commands download the assets on the first run.
+
+```sh
+scripts/prepare-runtime.sh
+scripts/prepare-model.sh
+```
+
+Run the walkthrough from the repository. After setup it works offline, without an API key or an iPad.
+
+```sh
+scripts/demo-local.sh --walkthrough
+```
+
+BellBot uses Apertus Mini for conversation and its bundled Zürich guide for maps, nearby places and walking directions. The walkthrough uses a fictional stay, reviews a ride and reopens the local booking before and after confirmation.
+
+For interactive chat, run `scripts/demo-local.sh`. Try “Directions to Zürich HB”, “Find nearby cafés” or “Book a car to Zurich airport”. Type `confirm` to save a reviewed ride. Interactive bookings persist under `.build-local-demo/interactive/`. Each scripted walkthrough starts with a fresh stay. Guest check-in, TrueDepth and voice are available in the iPad app.
+
 ## Challenge context
 
 The [BellBot challenge brief](https://github.com/Calonca/BellBot/blob/main/challenge_description.md) calls for a standalone guest identity prototype, measured false accepts and rejects, and a contribution from Apertus v1.5 8B or 70B to identity verification. This iPad experiment uses its selected language model after authentication. A challenge submission still needs v1.5 in the identity workflow and a measured, consent-based evaluation of the matcher. Physical temi integration is outside the challenge scope.
