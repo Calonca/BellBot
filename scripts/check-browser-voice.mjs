@@ -17,7 +17,8 @@
 //   permission  the page starts in the "prompt" state and asks for nothing until Talk is pressed
 //   refusal     a refused microphone is reported, not silently replaced by typing
 //   capture     Talk records real input: the level meter follows the audio
-//   e2e         capture, then finish the turn, and print what the app did with the words
+//   resume      the guest only drew breath: a resume event must put the page back to listening
+//   e2e         capture, then let 400 ms of silence end the turn, and print what the app did with the words
 //
 // Exit code 0 when the chosen phase's expectations hold, 1 otherwise. --json prints the report only.
 import { existsSync } from 'node:fs';
@@ -34,8 +35,8 @@ if (!wav) {
   console.error('check-browser-voice: pass --wav <mono 16 kHz wav>; see the header for a fixture.');
   process.exit(2);
 }
-if (!['permission', 'refusal', 'capture', 'e2e'].includes(phase)) {
-  console.error('check-browser-voice: --phase must be permission, refusal, capture or e2e.');
+if (!['permission', 'refusal', 'capture', 'resume', 'e2e'].includes(phase)) {
+  console.error('check-browser-voice: --phase must be permission, refusal, capture, resume or e2e.');
   process.exit(2);
 }
 
@@ -56,7 +57,7 @@ const playwright = await import(process.env.PLAYWRIGHT_MODULE || 'playwright').t
 const origin = 'http://127.0.0.1:' + port;
 const report = {
   port, phase, wav, browser: executablePath,
-  permissionBefore: null, levelEvents: 0, peakLevel: 0, getUserMedia: 0, states: [],
+  permissionBefore: null, levelEvents: 0, peakLevel: 0, getUserMedia: 0, states: [], endpoints: 0, resumes: 0,
   typedNote: null, screen: null, errors: [],
 };
 const failures = [];
@@ -104,6 +105,8 @@ const waitFor = async (test, seconds) => {
 await page.addInitScript(() => {
   window.__levels = [];
   window.__states = [];
+  window.__endpoints = [];
+  window.__resumes = [];
   window.__gum = 0;
   const hook = () => {
     if (!window.bellbotNative || window.__voiceHooked) return;
@@ -111,6 +114,9 @@ await page.addInitScript(() => {
     try {
       window.bellbotNative.on('voice.level', (p) => window.__levels.push(p.level));
       window.bellbotNative.on('voice.state', (v) => window.__states.push(v.state));
+      // The turn ends by itself now: 400 ms of silence, with a resume window after it.
+      window.bellbotNative.on('voice.endpoint', () => window.__endpoints.push(Date.now()));
+      window.bellbotNative.on('voice.resumed', () => window.__resumes.push(Date.now()));
       // Only audio counts: the arrival screen opens the camera through the same API.
       const real = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
       navigator.mediaDevices.getUserMedia = (c) => { if (c && c.audio) window.__gum++; return real(c); };
@@ -165,10 +171,25 @@ if (phase === 'permission') {
   check(report.getUserMedia > 0, 'Talk never asked for the microphone');
   check(report.states.includes('recording'), 'the app did not reach the recording state');
   check(report.peakLevel > 0.05, 'the recorded audio never reached the level meter (peak ' + report.peakLevel.toFixed(3) + ')');
-  if (phase === 'e2e') {
-    // Finish the turn: transcribe, send, answer. Fall back to the backend when the control is not on
-    // screen, which happens when a re-render or a reply has already replaced the voice zone.
-    if (!(await pressTalk())) await call('voice.finish').catch(() => {});
+  if (phase === 'resume') {
+    // The plane withdraws an endpoint when the guest speaks again inside the grace window. Drive the
+    // page's side directly: it must go back to listening without complaining and without submitting.
+    await page.evaluate(() => window.__bellbotNativeEvent('voice.resumed', {}));
+    await page.waitForTimeout(400);
+    report.screen = (await page.evaluate(() => document.body.innerText)).slice(0, 900);
+    report.states = await page.evaluate(() => window.__states || []);
+    check(/Listening|Finish recording/.test(report.screen), 'a resume did not put the page back to listening');
+    check(!/couldn.t be completed|No speech was recognized/i.test(report.screen), 'a resume left an error on screen');
+    check(!/^\s*You\b/m.test(report.screen), 'a resume submitted a turn that the guest was still speaking');
+  } else if (phase === 'e2e') {
+    // The turn ends by itself, 400 ms after the guest's last word, so the audio must not be cut by a
+    // second press: that would start a new recording of silence. Only finish explicitly if silence
+    // never ended the turn.
+    await waitFor(async () => (await page.evaluate(() => (window.__endpoints || []).length)) > 0, 20);
+    report.endpoints = await page.evaluate(() => (window.__endpoints || []).length);
+    report.resumes = await page.evaluate(() => (window.__resumes || []).length);
+    if (!report.endpoints) await call('voice.finish').catch(() => {});
+    check(report.endpoints > 0, 'the turn never ended on its own after the guest stopped speaking');
     await waitFor(async () => {                          // the words reach the composer or the chat
       const note = await page.evaluate(() => {
         const sheet = document.querySelector('.dev-typed .dev-sheet');
@@ -195,7 +216,7 @@ else {
   console.log('  microphone before Talk: ' + report.permissionBefore + ' · getUserMedia on Talk: ' + report.getUserMedia);
   if (phase === 'capture' || phase === 'e2e') {
     console.log('  states: ' + report.states.join(' → ') + ' · level events: ' + report.levelEvents +
-      ' · peak: ' + report.peakLevel.toFixed(2));
+      ' · peak: ' + report.peakLevel.toFixed(2) + ' · endpoints: ' + report.endpoints + ' · resumes: ' + report.resumes);
   }
   if (report.typedNote) console.log('  no transcriber: ' + report.typedNote.replace(/\s+/g, ' ').trim());
   // The top of the screen is where a listening agent reads the guest's line and BellBot's reply.

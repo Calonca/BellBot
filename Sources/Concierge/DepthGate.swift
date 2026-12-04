@@ -27,6 +27,7 @@ final class DepthScanner: NSObject, ObservableObject, @preconcurrency ARSessionD
     @Published private(set) var busy = false
     @Published private(set) var resetting = false
     @Published private(set) var recordUnavailable = false
+    @Published private(set) var missingIssuer = false
     @Published private(set) var deskRequired = false
     @Published private(set) var checkedInGuest: DemoGuestBinding?
     @Published private(set) var loaded = false
@@ -82,6 +83,7 @@ final class DepthScanner: NSObject, ObservableObject, @preconcurrency ARSessionD
         enrolled = false
         deskRequired = false
         recordUnavailable = false
+        missingIssuer = false
         message = "Find your booking to begin."
     }
 
@@ -146,6 +148,42 @@ final class DepthScanner: NSObject, ObservableObject, @preconcurrency ARSessionD
         message = "Demo stay: follow the head turn to enroll your face. No ID portrait is compared."
     }
 
+    private func stayReady(for guest: DemoGuestBinding) throws -> Bool {
+        let attempts = try SignedStayStore.attempts(for: guest)
+        if attempts.blocked {
+            deskRequired = true
+            message = attempts.guestText
+            return false
+        }
+        let key = try SignedStayStore.issuer()
+        guard try SignedStayStore.current(for: guest)?.identifier == record?.identifier,
+              record != nil || demoStay || (signedID?.issuerPublicKey == key && signedID?.binding == guest &&
+                                            (signedID?.expiresAt ?? .distantPast) > Date()) else {
+            throw SignedStayStore.Failure.changed
+        }
+        return true
+    }
+
+    private func showRecordError(_ error: Error) {
+        let failure = (error as? SignedStayStore.Failure) ?? .unavailable
+        recordUnavailable = true
+        missingIssuer = failure == .missingIssuer
+        message = failure.localizedDescription
+    }
+
+    func retryGuestRecord() {
+        guard !busy, !resetting else { return }
+        guard missingIssuer, let guest = checkedInGuest else { startArrival(); return }
+        do {
+            let ready = try stayReady(for: guest)
+            recordUnavailable = false
+            missingIssuer = false
+            if ready { message = "Hotel key ready. Start the face check when you are ready." }
+        } catch {
+            showRecordError(error)
+        }
+    }
+
     func begin(onAuthenticated: @escaping (DemoGuestBinding) -> Void) {
         guard !busy, !resetting, !recordUnavailable, !deskRequired, let guest = checkedInGuest else { return }
         guard ARFaceTrackingConfiguration.isSupported,
@@ -159,24 +197,11 @@ final class DepthScanner: NSObject, ObservableObject, @preconcurrency ARSessionD
                 guard guest == SelfieDemoStay.reservation.binding else { return }
                 try selfieAttempts.begin(token)
             } else {
-                let attempts = try SignedStayStore.attempts(for: guest)
-                if attempts.blocked {
-                    deskRequired = true
-                    message = attempts.guestText
-                    return
-                }
-                let key = try SignedStayStore.issuer()
-                guard try SignedStayStore.current(for: guest)?.identifier == record?.identifier,
-                      record != nil || demoStay || (signedID?.issuerPublicKey == key && signedID?.binding == guest &&
-                                        (signedID?.expiresAt ?? .distantPast) > Date()) else {
-                    startArrival()
-                    return
-                }
+                guard try stayReady(for: guest) else { return }
                 try SignedStayStore.beginAttempt(for: guest, attempt: token)
             }
         } catch {
-            recordUnavailable = true
-            message = "Guest record unavailable. Unlock the device or clear the demo enrollment."
+            showRecordError(error)
             return
         }
         busy = true
@@ -480,6 +505,7 @@ struct DepthGateView: View {
     var onCancelSelfie: () -> Void = {}
     let onAuthenticated: (DemoGuestBinding) -> Void
     @StateObject private var scanner = DepthScanner()
+    @State private var showingHotelSetup = false
     @State private var confirmingReset = false
     @State private var reloadOnReturn = false
     @Environment(\.scenePhase) private var scenePhase
@@ -503,6 +529,9 @@ struct DepthGateView: View {
             } else {
                 welcomeView
             }
+        }
+        .sheet(isPresented: $showingHotelSetup) {
+            ModelSelectionSetup(engine: engine) { showingHotelSetup = false }
         }
         .onAppear { scanner.load(mode) }
         .onDisappear { scanner.stop("Scan ended.") }
@@ -538,7 +567,7 @@ struct DepthGateView: View {
                     .font(.system(size: 56, weight: .light))
                     .foregroundStyle(Color.accentColor)
                     .accessibilityHidden(true)
-                Text(mode == .selfieDemo ? "Demo face check" : scanner.deskRequired ? "Please visit reception" : scanner.recordUnavailable ? "Guest record unavailable" : (scanner.enrolled ? "Verify your stay" : "Guest enrollment"))
+                Text(mode == .selfieDemo ? "Demo face check" : scanner.deskRequired ? "Please visit reception" : scanner.missingIssuer ? "Hotel key required" : scanner.recordUnavailable ? "Guest record unavailable" : (scanner.enrolled ? "Verify your stay" : "Guest enrollment"))
                     .font(.system(.largeTitle, design: .serif))
                     .accessibilityAddTraits(.isHeader)
                 switch mode {
@@ -586,7 +615,10 @@ struct DepthGateView: View {
         if scanner.resetting {
             ProgressView("Verifying device owner")
         } else if scanner.recordUnavailable {
-            Button("Retry guest record") { scanner.load() }
+            if scanner.missingIssuer {
+                Button("Open hotel key setup") { showingHotelSetup = true }
+            }
+            Button("Retry guest record") { scanner.retryGuestRecord() }
         } else if !scanner.deskRequired {
             Button {
                 scanner.begin(onAuthenticated: onAuthenticated)

@@ -170,7 +170,7 @@ AttemptRecord = {
 | `concierge.classify` | `{ text, model }` | `{ action: "list" \| "changeCheckout" \| "bookCar" \| "showCar" \| "cancelCar" \| null }` | `KeeraClient().classify` or `ApertusEngine.classify` |
 | `concierge.cancel` | – | – | Cancel the running route/classify task; that call rejects with `Cancelled.` |
 | `voice.status` | – | `VoiceStatus` | `WayfinderVoice` |
-| `voice.start` | – | – | `WayfinderVoice.startRecording()`: opens the audio plane (microphone and speaker together, echo-subtracted), so the first words are transcribed 400 ms after the guest stops |
+| `voice.start` | – | – | `WayfinderVoice.startRecording()`: opens the audio plane (microphone and speaker together, echo-subtracted); 400 ms after the guest stops speaking the turn ends by itself and the transcript follows |
 | `voice.finish` | – | `{ text }` | `WayfinderVoice.finishRecording()` |
 | `voice.speak` | `{ text }` | – (resolves when playback ends, the guest takes the floor, or playback stops) | `WayfinderVoice.speak(text)`: clause by clause through the audio plane (the resident Kokoro voice, else AVSpeech via OfflineSpeech). The microphone stays open while it talks, so an interruption is already being recorded when the call returns |
 | `voice.stop` | – | – | `WayfinderVoice.stop()` |
@@ -197,7 +197,7 @@ AttemptRecord = {
 | `voice.state` | `VoiceStatus` | Voice state changes |
 | `concierge.delta` | `{ text }` | While `concierge.answer` streams: the answer so far |
 | `voice.partial` | `{ text }` | While recording: the words heard so far (replaces the previous partial) |
-| `voice.endpoint` | iPad: `{ state: "recorded" }`, browser: `{}` | Ends a spoken turn after 400 ms of silence. On iPad the audio so far is ready for `voice.finish`; capture goes on for the resume window, so a guest who only drew breath can take the turn back. |
+| `voice.endpoint` | iPad: `{ state: "recorded" }`, browser: `{}` | Ends a spoken turn after 400 ms of silence. On iPad the audio so far is ready for `voice.finish`; capture goes on for the resume window, so a guest who only drew breath can take the turn back. The hotel speech service path still ends a turn on its own 1.2 s of silence and has no resume window. |
 | `voice.resumed` | `{}` | The guest spoke again inside the resume window: the turn is not over, and the `voice.finish` in flight is abandoned. Keep listening. |
 | `voice.level` | `{ level: 0...1 }` | While listening, about 20 times a second: mic volume, from the audio plane's own meter (the ears' colour follows it). |
 | `models.state` | `Models` | Catalog refreshed |
@@ -271,7 +271,7 @@ On iPad, `lobby.document` supplies its HTML when the guest first selects Third p
 The page calls `kiosk.watch` with `{ enabled: boolean, checkIn: boolean }` as the screen changes. The foreground iPad watches for visitors on BellBot’s home and concierge screens. On check-in screens it can still detect a departure while the guest enters a booking code or reviews a stay. Document capture and explicit face verification have exclusive use of the camera.
 
 - `kiosk.status` carries `{ state: "starting" | "watching" | "paused" | "unavailable" }`. Guests can still start check-in manually when the arrival camera is unavailable.
-- `face.debugState` carries `{ status, faces }` for the arrival camera. When the status is `live`, `faces` is the number of detections. Other states are `starting`, `paused`, `unavailable`, and browser-only `noModel`, where the webcam is available but detection is unavailable. The iPad renders frames and boxes natively.
+- `face.debugState` carries `{ status, faces }` for the arrival camera. When the status is `live`, `faces` is the number of detections. The iPad reports `noImage` when successive untracked frames have practically uniform near-black luma for one second. Blank frames cannot establish guest departure. The preview stays available and usable camera input restores `live`. Other states are `starting`, `paused`, `unavailable`, and browser-only `noModel`, where the webcam is available but detection is unavailable. The iPad renders frames and boxes natively.
 - `kiosk.arrival` carries `{ known: boolean }`. The native bridge ends the previous visit before publishing the new gate and arrival state. An unfamiliar visitor opens the Maison du Rhin booking-code screen automatically. The screen slides in from the right when motion is enabled. A recognized visitor sees the returning verification invitation. Recognizing the current guest keeps their session open.
 - `kiosk.departure` carries `{}` after the native bridge has ended the visit and reset its temporary guest state. The page clears its guest data and returns to full-screen BellBot. The iPad waits for approximately eight seconds of reliable, empty-scene observations. Camera interruptions suspend that decision. Leaving ends the visit while preserving the booking, enrollment and verification-attempt history.
 
