@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import Foundation
 import Security
 import SwiftUI
@@ -63,7 +64,7 @@ private final class SpeechRedirectPolicy: NSObject, URLSessionTaskDelegate {
 
 @MainActor
 final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioRecorderDelegate, @preconcurrency AVAudioPlayerDelegate, @preconcurrency AVSpeechSynthesizerDelegate {
-    enum State { case idle, recording, recorded, transcribing, speaking }
+    enum State { case idle, recording, recorded, transcribing, preparingSpeech, speaking }
     @Published private(set) var state = State.idle
     @Published var useHotelSpeech = false
     private(set) static var requestingMicrophonePermission = false
@@ -75,6 +76,23 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
     private var requestSession: URLSession?
     private var attempt = UUID()
     private var audioIsActive = false
+    private var interruptionObserver: AnyCancellable?
+
+    override init() {
+        super.init()
+        interruptionObserver = NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] notification in
+                guard let self, self.audioIsActive,
+                      let type = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                      type == AVAudioSession.InterruptionType.began.rawValue else { return }
+                if self.state == .recording {
+                    self.endCapture()
+                } else {
+                    self.stop()
+                }
+            }
+    }
 
     func startRecording() async throws {
         stop()
@@ -118,10 +136,7 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
 
     func finishRecording() async throws -> String {
         guard state == .recording || state == .recorded, let url = recordingURL else { throw VoiceError.recording }
-        recorder?.delegate = nil
-        recorder?.stop()
-        recorder = nil
-        deactivateAudio()
+        endCapture()
         state = .transcribing
         let current = attempt
         defer { if current == attempt { stop() } }
@@ -141,7 +156,7 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
     func speak(_ text: String) async throws {
         stop()
         let current = attempt
-        state = .speaking
+        state = .preparingSpeech
         do {
             let data = useHotelSpeech ? try await synthesize(text) : nil
             guard current == attempt, !Task.isCancelled else { throw CancellationError() }
@@ -162,6 +177,7 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
             player = playback
             playback.delegate = self
             guard playback.play() else { throw VoiceError.invalidAudio }
+            state = .speaking
         } catch {
             if current == attempt { stop() }
             throw error
@@ -170,12 +186,27 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
 
     func audioRecorderDidFinishRecording(_ recorder: AVAudioRecorder, successfully flag: Bool) {
         guard recorder === self.recorder, state == .recording else { return }
+        if flag { endCapture() } else { stop() }
+    }
+
+    private func endCapture() {
+        recorder?.delegate = nil
+        recorder?.stop()
+        recorder = nil
         deactivateAudio()
-        if flag { state = .recorded } else { stop() }
+        state = .recorded
     }
 
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         if player === self.player { stop() }
+    }
+
+    func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+        if player === self.player { stop() }
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
+        if synthesizer === self.synthesizer { state = .speaking }
     }
 
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {

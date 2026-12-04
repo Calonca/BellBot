@@ -42,49 +42,32 @@ struct ConciergeView: View {
                 if showingChat {
                     WayfinderChatView(model: cloudModel, localModel: localModel, engine: engine, onRide: { place in
                         destination = .carEditor(place.isEmpty ? nil : place)
-                    }, onStay: { destination = .stay })
+                    }, onStay: { destination = .stay }, onGuestServices: {
+                        cancelRequest()
+                        showingChat = false
+                    }, onLock: onLock) {
+                        modelMenu
+                    }
                 } else {
                     dashboard
                 }
             }
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        cancelRequest()
-                        showingChat.toggle()
-                    } label: {
-                        Label(showingChat ? "Guest services" : "Chat with BellBot",
-                              systemImage: showingChat ? "bed.double" : "bubble.left.and.bubble.right")
+                if !showingChat {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button {
+                            cancelRequest()
+                            showingChat = true
+                        } label: { Label("Chat with BellBot", systemImage: "bubble.left.and.bubble.right") }
                     }
-                    .tint(showingChat ? .white : hotelGreen)
-                }
-                ToolbarItem(placement: .primaryAction) {
-                    Menu {
-                        modelPicker
-                        if !localOnly {
-                            Button(catalog.refreshing ? "Refreshing Keera models…" : "Refresh Keera models") {
-                                Task { await catalog.refresh() }
-                            }
-                            .disabled(catalog.refreshing || BellBotModel.forcedOffline)
-                            if let error = catalog.error { Text(error) }
-                        }
-                        Button("Test selected model", systemImage: "play.circle") { showingModelTest = true }
-                    } label: {
-                        Label(cloudModel?.label ?? localModel.shortLabel, systemImage: cloudModel == nil ? "cpu" : "cloud")
-                            .labelStyle(.titleAndIcon)
-                            .accessibilityLabel("Model, " + (cloudModel?.label ?? localModel.displayName))
+                    ToolbarItem(placement: .primaryAction) { modelMenu }
+                    ToolbarItem(placement: .primaryAction) {
+                        Button { cancelRequest(); onLock() } label: { Label("End session", systemImage: "lock") }
                     }
-                    .disabled(checking)
-                    .tint(showingChat ? .white : hotelGreen)
-                }
-                ToolbarItem(placement: .primaryAction) {
-                    Button { cancelRequest(); onLock() } label: { Label("End session", systemImage: "lock") }
-                        .tint(showingChat ? .white : hotelGreen)
                 }
             }
-            .toolbarBackground(showingChat ? Color(red: 0.10, green: 0.19, blue: 0.16) : Color(uiColor: .systemBackground), for: .navigationBar)
-            .toolbarBackground(.visible, for: .navigationBar)
-            .toolbarColorScheme(showingChat ? .dark : nil, for: .navigationBar)
+            .toolbar(showingChat ? .hidden : .visible, for: .navigationBar)
+            .statusBarHidden(showingChat)
             .sheet(item: $destination, onDismiss: { snapshot = store.snapshot }) { screen in
                 ReservationSheet(store: store, initial: snapshot, screen: screen) {
                     snapshot = store.snapshot
@@ -100,6 +83,24 @@ struct ConciergeView: View {
         .task { await runDeviceCheck() }
         .environment(\.calendar, ReservationStore.calendar)
         .environment(\.timeZone, ReservationStore.calendar.timeZone)
+    }
+
+    private var modelMenu: some View {
+        Menu {
+            modelPicker
+            if !localOnly {
+                Button(catalog.refreshing ? "Refreshing Keera models…" : "Refresh Keera models") {
+                    Task { await catalog.refresh() }
+                }
+                .disabled(catalog.refreshing || BellBotModel.forcedOffline)
+                if let error = catalog.error { Text(error) }
+            }
+            Button("Test selected model", systemImage: "play.circle") { showingModelTest = true }
+        } label: {
+            Label(cloudModel?.label ?? localModel.shortLabel, systemImage: cloudModel == nil ? "cpu" : "cloud")
+        }
+        .accessibilityLabel("Model, " + (cloudModel?.label ?? localModel.displayName))
+        .disabled(checking)
     }
 
     private var modelPicker: some View {

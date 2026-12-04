@@ -222,6 +222,7 @@ struct PassportCheckInView: View {
                 Spacer()
                 Image(systemName: icon).accessibilityHidden(true)
             }.padding(.vertical, 8)
+                .foregroundStyle(.white)
         }.buttonStyle(.borderedProminent).controlSize(.large).accessibilityIdentifier(id)
     }
 
