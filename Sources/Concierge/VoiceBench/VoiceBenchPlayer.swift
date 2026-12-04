@@ -10,7 +10,9 @@ final class VoiceBenchPlayer: ObservableObject {
     private var attached = false
     private var generation = 0
 
-    func play(_ samples: [Float], sampleRate: Int) throws {
+    private var sessionIsActive = false
+
+    func play(_ samples: [Float], sampleRate: Int, onFinished: (@MainActor @Sendable () -> Void)? = nil) throws {
         stop()
         guard !samples.isEmpty,
               let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: Double(sampleRate),
@@ -29,6 +31,7 @@ final class VoiceBenchPlayer: ObservableObject {
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playback, mode: .spokenAudio)
         try session.setActive(true)
+        sessionIsActive = true
         if !attached {
             engine.attach(node)
             attached = true
@@ -36,13 +39,19 @@ final class VoiceBenchPlayer: ObservableObject {
         // Reconnect each time: the sample rate can differ between models.
         engine.disconnectNodeOutput(node)
         engine.connect(node, to: engine.mainMixerNode, format: format)
-        if !engine.isRunning { try engine.start() }
+        do {
+            if !engine.isRunning { try engine.start() }
+        } catch {
+            stop()
+            throw error
+        }
         generation += 1
         let current = generation
         node.scheduleBuffer(buffer, at: nil, options: [], completionCallbackType: .dataPlayedBack) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.generation == current else { return }
                 self.stop()
+                onFinished?()
             }
         }
         node.play()
@@ -53,9 +62,10 @@ final class VoiceBenchPlayer: ObservableObject {
         generation += 1
         if attached { node.stop() }
         if engine.isRunning { engine.stop() }
-        if isPlaying {
+        if sessionIsActive {
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
+        sessionIsActive = false
         isPlaying = false
     }
 }

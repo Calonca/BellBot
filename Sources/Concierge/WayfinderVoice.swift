@@ -80,6 +80,8 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
     private var onEndpoint: (() -> Void)?
     private var recordingURL: URL?
     private var player: AVAudioPlayer?
+    private var kokoroPlayer: VoiceBenchPlayer?
+    private var kokoroPreparation: Task<SynthesisOutput?, Error>?
     private var requestSession: URLSession?
     private var attempt = UUID()
     private var audioIsActive = false
@@ -90,7 +92,7 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
         interruptionObserver = NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] notification in
-                guard let self, self.audioIsActive,
+                guard let self, self.audioIsActive || self.state == .preparingSpeech || self.kokoroPlayer?.isPlaying == true,
                       let type = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                       type == AVAudioSession.InterruptionType.began.rawValue else { return }
                 if self.state == .recording {
@@ -177,7 +179,34 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
         let current = attempt
         state = .preparingSpeech
         do {
-            let data = useHotelSpeech ? try await synthesize(text) : nil
+            let data: Data?
+            if useHotelSpeech {
+                data = try await synthesize(text)
+            } else {
+                let preparation = Task { try await VoiceBenchWorker.guestVoice.synthesizeGuestReply(text) }
+                kokoroPreparation = preparation
+                let output = try? await withTaskCancellationHandler {
+                    try await preparation.value
+                } onCancel: {
+                    preparation.cancel()
+                }
+                guard current == attempt, !Task.isCancelled else { throw CancellationError() }
+                kokoroPreparation = nil
+                if let output {
+                    let playback = VoiceBenchPlayer()
+                    kokoroPlayer = playback
+                    try playback.play(output.samples, sampleRate: output.sampleRate) { [weak self] in
+                        guard let self, self.attempt == current else { return }
+                        #if BELLBOT_TEST_GUEST
+                        if self.playingTranscriptReply { self.journey?.record(.replyPlaybackFinished) }
+                        #endif
+                        self.stop()
+                    }
+                    state = .speaking
+                    return
+                }
+                data = nil
+            }
             guard current == attempt, !Task.isCancelled else { throw CancellationError() }
             let audio = AVAudioSession.sharedInstance()
             try audio.setCategory(.playback, mode: .spokenAudio)
@@ -288,6 +317,10 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
     func stop() {
         clearEndpointMonitor()
         attempt = UUID()
+        kokoroPreparation?.cancel()
+        kokoroPreparation = nil
+        kokoroPlayer?.stop()
+        kokoroPlayer = nil
         requestSession?.invalidateAndCancel()
         requestSession = nil
         recorder?.delegate = nil

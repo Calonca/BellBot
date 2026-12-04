@@ -47,7 +47,8 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     private var inferenceID: UUID?
     private var voice: WayfinderVoice?
     private var voiceObserver: AnyCancellable?
-    private let arrivalSpeech = AVSpeechSynthesizer()
+    private let arrivalSpeech = WayfinderVoice()
+    private var scanPromptTask: Task<Void, Never>?
 
     init(engine: ApertusEngine) {
         self.engine = engine
@@ -131,11 +132,10 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         decisionHandler(allowed ? .allow : .cancel)
     }
 
-    private func speakArrivalPrompt(_ text: String) throws {
-        let utterance = try OfflineSpeech.utterance(for: text)
-        arrivalSpeech.stopSpeaking(at: .immediate)
-        arrivalSpeech.usesApplicationAudioSession = false
-        arrivalSpeech.speak(utterance)
+    private func stopArrivalPrompt() {
+        scanPromptTask?.cancel()
+        scanPromptTask = nil
+        arrivalSpeech.stop()
     }
 
     // MARK: Methods
@@ -155,12 +155,13 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             while scanner.busy { try? await Task.sleep(for: .milliseconds(200)) }
             return nil
         case "face.cancel": scanner.stop("Scan cancelled. Access stays locked."); return nil
-        case "arrival.promptAvailable": return (try? OfflineSpeech.utterance(for: "Welcome.")) != nil
+        case "arrival.promptAvailable": return VoiceBenchWorker.hasInstalledGuestVoice || (try? OfflineSpeech.utterance(for: "Welcome.")) != nil
         case "arrival.speakPrompt":
             guard store == nil, !scanner.busy, UIApplication.shared.applicationState == .active else { return nil }
-            try speakArrivalPrompt(string(args["text"]))
+            stopArrivalPrompt()
+            try await arrivalSpeech.speak(string(args["text"]))
             return nil
-        case "arrival.stopPrompt": arrivalSpeech.stopSpeaking(at: .immediate); return nil
+        case "arrival.stopPrompt": stopArrivalPrompt(); return nil
         case "face.preview":
             if let r = args["rect"] as? [String: Any], let x = number(r["x"]), let y = number(r["y"]),
                let w = number(r["width"]), let h = number(r["height"]), w > 0, h > 0 {
@@ -173,9 +174,14 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         case "arrival.lookup": return ["returning": try arrival.lookup(string(args["reference"]), scanner: scanner)]
         case "arrival.scanID":
             let spoken = args["spokenGuidance"] as? Bool == true
-            defer { arrivalSpeech.stopSpeaking(at: .immediate) }
+            defer { stopArrivalPrompt() }
             return try await arrival.scanID(scanner: scanner, presenter: presenter()) { [weak self] text in
-                if spoken { try? self?.speakArrivalPrompt(text) }
+                guard spoken, let self else { return }
+                self.stopArrivalPrompt()
+                self.scanPromptTask = Task {
+                    guard !Task.isCancelled else { return }
+                    try? await self.arrivalSpeech.speak(text)
+                }
             }
         case "arrival.chooseSignedID": return try await arrival.chooseSignedID(presenter: presenter())
         case "arrival.presentStagedID": try arrival.importID(DemoIDImport.staged("bellbot-demo-guest.bellbotid")); return ["status": "accepted"]
@@ -386,7 +392,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     }
 
     private func endSession() {
-        arrivalSpeech.stopSpeaking(at: .immediate)
+        stopArrivalPrompt()
         panel = nil
         routeDestination = nil
         cancelSelfie?()
@@ -414,7 +420,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             reloadOnReturn = true
             endSession()
         case .inactive:
-            arrivalSpeech.stopSpeaking(at: .immediate)
+            stopArrivalPrompt()
             scanner.pauseIfCapturing()
             guard !WayfinderVoice.requestingMicrophonePermission else { return }
             emit("app.phase", ["phase": "inactive"])

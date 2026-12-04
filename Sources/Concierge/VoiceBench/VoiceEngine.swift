@@ -97,6 +97,29 @@ actor VoiceBenchWorker {
     private var engine: VoiceEngine?
     private(set) var loaded: VoiceModelID?
 
+    // Shared by guest screens so a new reply can reuse the resident CPU model.
+    static let guestVoice = VoiceBenchWorker()
+
+    private static var installedGuestModel: VoiceModelSpec? {
+        [VoiceModelCatalog.kokoroInt8, VoiceModelCatalog.kokoroFP32].first { spec in
+            spec.isAvailable && spec.files.allSatisfy { VoiceBenchStorage.isComplete($0, for: spec.id) }
+        }
+    }
+
+    static var hasInstalledGuestVoice: Bool { installedGuestModel != nil }
+
+    func synthesizeGuestReply(_ text: String) throws -> SynthesisOutput? {
+        try Task.checkCancellation()
+        guard let spec = Self.installedGuestModel,
+              let voice = spec.voices.first(where: { $0.key == "3" && $0.languages.contains(.en) }) else {
+            unload()
+            return nil
+        }
+        if loaded != spec.id { _ = try load(spec, compute: .cpu) }
+        try Task.checkCancellation()
+        return try engine?.synthesize(text: text, language: .en, voice: voice)
+    }
+
     func load(_ spec: VoiceModelSpec, compute: VoiceCompute) throws -> LoadReport {
         unload()
         guard let make = spec.makeEngine else { throw VoiceBenchError(spec.unavailableReason ?? "This model has no on-device engine.") }

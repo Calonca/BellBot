@@ -799,14 +799,15 @@
     render();
     try {
       // Apertus writes a free answer (streamed) while it also picks an action; open questions get the answer.
-      const answer = call('concierge.answer', { text, history }).catch((e) => ({ error: e }));
+      // The iPad's router supplies its final reply. The browser backend also streams a separate answer.
+      const answer = N.backend === 'dev' ? call('concierge.answer', { text, history }).catch((e) => ({ error: e })) : null;
       const action = await call('concierge.route', { text, history, model: S.models && S.models.selected });
       if (token !== c.token) return;
       const indoor = indoorTarget(action, text);
       if (indoor) {
-        call('concierge.dropAnswer').catch(() => {});
+        if (answer) call('concierge.dropAnswer').catch(() => {});
         offerIndoor(indoor, readAloud);
-      } else if (action.kind === 'clarify' && !(await Promise.race([answer, Promise.resolve(null)]))?.error) {
+      } else if (answer && action.kind === 'clarify' && !(await Promise.race([answer, Promise.resolve(null)]))?.error) {
         const ln = line(false, '');
         c.lines.push(ln);
         c.streamLine = ln;
@@ -818,7 +819,7 @@
         ln.text = res.error || !res.text ? (action.value || ln.text) : res.text;
         if (res.error && readAloud) play(ln.text);
       } else {
-        call('concierge.dropAnswer').catch(() => {});
+        if (answer) call('concierge.dropAnswer').catch(() => {});
         respond(action);
         if (readAloud) play(c.lines[c.lines.length - 1].text);
       }
@@ -835,7 +836,7 @@
     const c = S.chat;
     const text = c.draft.trim();
     if (!canSubmit() || !text) return;
-    const speak = c.voiceDraft && c.readVoiceReplies;
+    const speak = c.readVoiceReplies && (c.voiceDraft || N.backend === 'native');
     c.draft = '';
     c.voiceDraft = false;
     submit(text, speak, true);
@@ -1303,7 +1304,7 @@
         + item('prepare', 'car', 'Arrange a ride', `${dis} data-kind="ride"`)
         + item('viewStay', 'bed-double', 'View stay', dis)
         + '<div class="sep"></div>'
-        + `<button data-act="toggleRead"><span class="grow">Read voice replies aloud</span><span class="switch ${c.readVoiceReplies ? 'on' : ''}"></span></button>`
+        + `<button data-act="toggleRead"><span class="grow">${N.backend === 'native' ? 'Read replies aloud' : 'Read voice replies aloud'}</span><span class="switch ${c.readVoiceReplies ? 'on' : ''}"></span></button>`
         + (localOnly() || S.info.forcedOffline ? '' : `<button data-act="toggleHotelSpeech" ${dis}><span class="grow">Send audio and reply text to hotel speech service</span><span class="switch ${c.voice.useHotelSpeech ? 'on' : ''}"></span></button>`)
         + '<div class="sep"></div>'
         + item('endSession', 'lock', 'End session');
@@ -1647,6 +1648,7 @@
         const action = { kind: el.dataset.kind, value: el.dataset.value };
         c.lines.push(line(true, el.dataset.text));
         respond(action);
+        if (N.backend === 'native' && c.readVoiceReplies) play(c.lines[c.lines.length - 1].text);
         return openAction(action);
       }
       case 'voice':
