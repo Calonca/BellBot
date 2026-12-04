@@ -7,6 +7,8 @@ import UIKit
 @MainActor
 final class ScanPreviewFeed {
     fileprivate weak var view: ScanCameraView?
+    /// Debug labels by face anchor, drawn above each detection box.
+    var labels: [UUID: String] = [:]
 
     func update(frame: ARFrame, face: ARFaceAnchor?) {
         view?.display(frame: frame, faces: face.map { [$0] } ?? [])
@@ -67,6 +69,8 @@ final class ScanCameraView: UIView {
     private let guide = CAShapeLayer()
     private var lastTimestamp = -TimeInterval.infinity
     private var boundaryEdges: [SIMD2<Int>]?
+    private var nameTags = [(box: CALayer, text: CATextLayer)]()
+    private static let tagFont = UIFont.systemFont(ofSize: 13, weight: .semibold)
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -125,6 +129,7 @@ final class ScanCameraView: UIView {
         camera.contents = nil
         contour.path = nil
         guide.isHidden = showsDetectionBoxes
+        for tag in nameTags { tag.box.isHidden = true }
         CATransaction.commit()
         lastTimestamp = -.infinity
     }
@@ -154,10 +159,12 @@ final class ScanCameraView: UIView {
         }
         placement = placement.concatenating(CGAffineTransform(scaleX: bounds.width, y: bounds.height))
         let path = CGMutablePath()
+        var tags = [(CGRect, String)]()
         for face in faces where face.isTracked {
             let shape = outline(face, camera: frame.camera, orientation: orientation, reflect: addReflection)
             if showsDetectionBoxes {
                 path.addRect(shape.boundingBoxOfPath)
+                if let label = feed?.labels[face.identifier] { tags.append((shape.boundingBoxOfPath, label)) }
             } else {
                 path.addPath(shape)
             }
@@ -169,7 +176,38 @@ final class ScanCameraView: UIView {
         camera.contents = image
         contour.path = path
         guide.isHidden = showsDetectionBoxes || !path.isEmpty
+        placeNameTags(tags)
         CATransaction.commit()
+    }
+
+    /// A dark pill with the label above each box, kept inside the view.
+    private func placeNameTags(_ tags: [(CGRect, String)]) {
+        while nameTags.count < tags.count {
+            let box = CALayer()
+            box.backgroundColor = UIColor.black.withAlphaComponent(0.7).cgColor
+            box.cornerRadius = 6
+            let text = CATextLayer()
+            text.contentsScale = traitCollection.displayScale
+            text.alignmentMode = .center
+            text.truncationMode = .end
+            box.addSublayer(text)
+            layer.addSublayer(box)
+            nameTags.append((box, text))
+        }
+        for (index, tag) in nameTags.enumerated() {
+            guard index < tags.count else { tag.box.isHidden = true; continue }
+            let (face, label) = tags[index]
+            let attributed = NSAttributedString(string: label, attributes: [.font: Self.tagFont, .foregroundColor: UIColor.white])
+            let width = min(ceil(attributed.size().width) + 12, bounds.width - 4)
+            let height: CGFloat = 20
+            var y = face.minY - height - 4
+            if y < 2 { y = min(face.maxY + 4, bounds.height - height - 2) }
+            let x = min(max(2, face.midX - width / 2), bounds.width - width - 2)
+            tag.box.frame = CGRect(x: x, y: y, width: width, height: height)
+            tag.text.frame = CGRect(x: 6, y: 2, width: width - 12, height: height - 2)
+            tag.text.string = attributed
+            tag.box.isHidden = false
+        }
     }
 
     private func outline(_ face: ARFaceAnchor, camera: ARCamera,
