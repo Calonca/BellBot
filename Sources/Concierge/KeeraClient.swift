@@ -38,6 +38,13 @@ struct KeeraClient: Sendable {
         guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               message.count <= 1200 else { return nil }
         let request = try Self.request(message, model: model, apiKey: apiKey)
+        return try Self.action(from: await Self.send(request))
+    }
+
+    static func send(_ request: URLRequest) async throws -> Data {
+        guard ProcessInfo.processInfo.environment["BELLBOT_FORCE_OFFLINE"] != "1" else {
+            throw URLError(.notConnectedToInternet)
+        }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpShouldSetCookies = false
         configuration.urlCredentialStorage = nil
@@ -48,7 +55,7 @@ struct KeeraClient: Sendable {
         try Task.checkCancellation()
         guard let http = response as? HTTPURLResponse, http.url == Self.endpoint else { throw Failure.response }
         guard http.statusCode == 200 else { throw Failure.http(http.statusCode) }
-        return try Self.action(from: data)
+        return data
     }
 
     static func request(_ message: String, model: KeeraModel, apiKey: String) throws -> URLRequest {

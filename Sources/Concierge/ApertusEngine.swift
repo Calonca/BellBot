@@ -4,6 +4,11 @@ import llama
 import HotelCore
 #endif
 
+struct WayfinderTurn: Sendable {
+    let guest: Bool
+    let text: String
+}
+
 /// Runs one independent turn at a time. Only the read-only weights survive across turns.
 actor ApertusEngine {
     private static let backend: Void = llama_backend_init()
@@ -25,7 +30,7 @@ actor ApertusEngine {
         return request.action(for: summary)
     }
 
-    private func reply(to prompt: String, grammar: String) async throws -> String {
+    func reply(to prompt: String, grammar: String? = nil, system: String = "", history: [WayfinderTurn] = []) async throws -> String {
         try Task.checkCancellation()
         guard !prompt.isEmpty, prompt.utf8.count <= 24_576 else { throw Failure.inputSize }
         guard let modelURL else { throw Failure.missingModel }
@@ -38,14 +43,26 @@ actor ApertusEngine {
         }
         try Task.checkCancellation()
 
-        // The model's official chat_template.jinja, single user turn with default
-        // developer settings. Special tokens are recognized only in the fixed template.
-        let prefix = "<s><SPECIAL_61><SPECIAL_62><SPECIAL_63>Deliberation: disabled\nTool Capabilities: disabled<SPECIAL_64><SPECIAL_65>"
-        let suffix = "<SPECIAL_66><SPECIAL_67>"
+        // Encode guest text separately so it cannot introduce model role delimiters.
+        let prefix = "<s><SPECIAL_61>" + system + "<SPECIAL_62><SPECIAL_63>Deliberation: disabled\nTool Capabilities: disabled<SPECIAL_64>"
         var input = try tokenize(prefix, vocab: vocab, special: true)
-        input += try tokenize(prompt, vocab: vocab, special: false)
-        input += try tokenize(suffix, vocab: vocab, special: true)
-        guard input.count + Self.outputLimit <= Self.contextSize else { throw Failure.inputSize }
+        let userStart = try tokenize("<SPECIAL_65>", vocab: vocab, special: true)
+        let userEnd = try tokenize("<SPECIAL_66>", vocab: vocab, special: true)
+        let assistantStart = try tokenize("<SPECIAL_67>", vocab: vocab, special: true)
+        let assistantEnd = try tokenize("<SPECIAL_68>", vocab: vocab, special: true)
+        let current = userStart + (try tokenize(prompt, vocab: vocab, special: false)) + userEnd + assistantStart
+        var remaining = Self.contextSize - Self.outputLimit - input.count - current.count
+        guard remaining >= 0 else { throw Failure.inputSize }
+        var recent: [[llama_token]] = []
+        for turn in history.suffix(8).reversed() {
+            guard !turn.text.isEmpty, let content = try? tokenize(turn.text, vocab: vocab, special: false) else { break }
+            let tokens = turn.guest ? userStart + content + userEnd : assistantStart + content + assistantEnd
+            guard tokens.count <= remaining else { break }
+            recent.append(tokens)
+            remaining -= tokens.count
+        }
+        input += recent.reversed().flatMap { $0 }
+        input += current
 
         var params = llama_context_default_params()
         params.n_ctx = UInt32(Self.contextSize)
@@ -60,8 +77,10 @@ actor ApertusEngine {
         guard let sampler = llama_sampler_chain_init(llama_sampler_chain_default_params()) else { throw Failure.memory }
         defer { llama_sampler_free(sampler) }
 
-        guard let constraint = llama_sampler_init_grammar(vocab, grammar, "root") else { throw Failure.inference }
-        llama_sampler_chain_add(sampler, constraint)
+        if let grammar {
+            guard let constraint = llama_sampler_init_grammar(vocab, grammar, "root") else { throw Failure.inference }
+            llama_sampler_chain_add(sampler, constraint)
+        }
         guard let greedy = llama_sampler_init_greedy() else { throw Failure.memory }
         llama_sampler_chain_add(sampler, greedy)
 
@@ -89,17 +108,18 @@ actor ApertusEngine {
             try Task.checkCancellation()
             let token = llama_sampler_sample(sampler, context, -1)
             if llama_vocab_is_eog(vocab, token) {
-                guard !output.isEmpty else { throw Failure.inference }
-                var buffer = [CChar](repeating: 0, count: 16_384)
-                let length = llama_detokenize(vocab, output, Int32(output.count), &buffer, Int32(buffer.count), false, false)
-                guard length > 0 else { throw Failure.inference }
-                let bytes = buffer.prefix(Int(length)).map { UInt8(bitPattern: $0) }
-                return String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                break
             }
             output.append(token)
             try decode([token][...], requestLastLogits: true)
         }
-        throw Failure.outputSize
+        if output.count == Self.outputLimit, grammar != nil { throw Failure.outputSize }
+        guard !output.isEmpty else { throw Failure.inference }
+        var buffer = [CChar](repeating: 0, count: 16_384)
+        let length = llama_detokenize(vocab, output, Int32(output.count), &buffer, Int32(buffer.count), false, false)
+        guard length > 0 else { throw Failure.inference }
+        let bytes = buffer.prefix(Int(length)).map { UInt8(bitPattern: $0) }
+        return String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func tokenize(_ text: String, vocab: OpaquePointer, special: Bool) throws -> [llama_token] {

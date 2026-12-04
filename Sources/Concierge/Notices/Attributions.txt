@@ -5,3 +5,10 @@ Quantized model: https://huggingface.co/mradermacher/Apertus-v1.1-1.5B-Instruct-
 Quantized revision: cec44a8c27def2fad9785a3c6a8209f8d6fbda30
 The app uses llama.cpp release b12977, distributed under the MIT License.
 https://github.com/ggml-org/llama.cpp/releases/tag/b12977
+
+Offline English dictation uses OpenAI Whisper tiny.en (MIT License).
+Model and license: https://github.com/openai/whisper
+The Q5_1 weights were converted for whisper.cpp by ggerganov.
+Quantized model: https://huggingface.co/ggerganov/whisper.cpp/blob/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny.en-q5_1.bin
+The app bundles whisper.cpp v1.8.2, distributed under the MIT License.
+Runtime: https://github.com/ggml-org/whisper.cpp/releases/tag/v1.8.2

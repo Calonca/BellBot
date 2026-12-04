@@ -8,6 +8,9 @@ struct ModelSelectionSetup: View {
     @State private var status: String?
     @State private var confirmation = false
     @State private var authentication: LAContext?
+    @State private var speechAddress = ""
+    @State private var speechToken = ""
+    @State private var speechHost: String?
 
     var body: some View {
         NavigationStack {
@@ -27,6 +30,16 @@ struct ModelSelectionSetup: View {
                     }
                 }
                 .disabled(authentication != nil)
+                Section("Hotel speech service") {
+                    if let speechHost { Label("Saved service · \(speechHost)", systemImage: "waveform") }
+                    TextField("HTTPS service address", text: $speechAddress)
+                        .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    SecureField("Speech service access key", text: $speechToken)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled().privacySensitive()
+                    Button("Save speech service", action: saveSpeech)
+                        .disabled(speechAddress.isEmpty || speechToken.isEmpty)
+                }
+                .disabled(authentication != nil)
                 if let status { Text(status) }
             }
             .navigationTitle("Operator setup")
@@ -36,6 +49,10 @@ struct ModelSelectionSetup: View {
             .onAppear {
                 do { configured = try KeeraKeyStore.isConfigured() }
                 catch { status = error.localizedDescription }
+                if let service = try? HotelSpeechService.configured() {
+                    speechHost = service.baseURL.host
+                    speechAddress = service.baseURL.absoluteString
+                }
             }
             .confirmationDialog("Remove the saved Keera key?", isPresented: $confirmation) {
                 Button("Remove key", role: .destructive) { update(removing: true) }
@@ -44,7 +61,29 @@ struct ModelSelectionSetup: View {
                 authentication?.invalidate()
                 authentication = nil
                 key = ""
+                speechToken = ""
             }
+        }
+    }
+
+    private func saveSpeech() {
+        guard authentication == nil,
+              let url = URL(string: speechAddress.trimmingCharacters(in: .whitespacesAndNewlines)) else { return }
+        let service = HotelSpeechService(baseURL: url, token: speechToken.trimmingCharacters(in: .whitespacesAndNewlines))
+        let context = LAContext()
+        authentication = context
+        Task { @MainActor in
+            defer { if authentication === context { authentication = nil } }
+            let allowed = (try? await context.evaluatePolicy(.deviceOwnerAuthentication,
+                localizedReason: "Authorize the service that processes the hotel’s guest audio.")) == true
+            guard authentication === context else { return }
+            guard allowed else { status = "Device owner verification is required to change the speech service."; return }
+            do {
+                try service.save()
+                speechHost = url.host
+                speechToken = ""
+                status = "Speech service saved."
+            } catch { status = error.localizedDescription }
         }
     }
 

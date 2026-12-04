@@ -3,15 +3,20 @@ import UIKit
 
 @main
 struct HotelConciergeApp: App {
-    private let bootstrapError = KeeraKeyStore.bootstrapError
+    private let bootstrapError = [KeeraKeyStore.bootstrapError, HotelSpeechService.bootstrapError].compactMap { $0 }.first
+    private let engine = ApertusEngine()
 
     var body: some Scene {
-        WindowGroup { GuestSessionView(bootstrapError: bootstrapError) }
+        WindowGroup {
+            GuestSessionView(bootstrapError: bootstrapError, engine: engine)
+                .task { _ = await OfflineDemoCheck.runIfRequested(engine: engine) }
+        }
     }
 }
 
 private struct GuestSessionView: View {
     let bootstrapError: String?
+    let engine: ApertusEngine
     @State private var showingSetup = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
@@ -21,7 +26,7 @@ private struct GuestSessionView: View {
     var body: some View {
         Group {
             if let store {
-                ConciergeView(store: store, onLock: { self.store = nil })
+                ConciergeView(store: store, engine: engine, onLock: { self.store = nil })
                     .privacySensitive()
             } else if showingSetup {
                 ModelSelectionSetup { showingSetup = false }
@@ -38,7 +43,7 @@ private struct GuestSessionView: View {
         .onAppear { if let bootstrapError { error = bootstrapError } }
         .tint(colorScheme == .dark ? .accentColor : Color(red: 0.13, green: 0.37, blue: 0.31))
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active { store = nil }
+            if phase == .background || (phase == .inactive && !WayfinderVoice.requestingMicrophonePermission) { store = nil }
             if phase == .background { showingSetup = false }
         }
         .alert("BellBot", isPresented: Binding(get: { error != nil },

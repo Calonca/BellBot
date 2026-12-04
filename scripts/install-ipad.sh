@@ -15,6 +15,7 @@ if ! xcrun --sdk iphoneos --show-sdk-path >/dev/null; then
 fi
 scripts/prepare-model.sh
 scripts/prepare-runtime.sh
+scripts/prepare-speech.sh
 
 team=${DEVELOPMENT_TEAM:-}
 if [[ -z "$team" ]]; then
@@ -53,11 +54,19 @@ xcodebuild -project Concierge.xcodeproj -scheme Concierge -configuration Release
   DEVELOPMENT_TEAM="$team" PRODUCT_BUNDLE_IDENTIFIER="$bundle_id" build
 app="$build_dir/Build/Products/Release-iphoneos/Concierge.app"
 test -s "$app/ApertusMini.gguf"
+test -s "$app/ggml-tiny.en-q5_1.bin"
 test -f "$app/Frameworks/llama.framework/llama"
+test -f "$app/Frameworks/whisper.framework/whisper"
 codesign --verify --deep --strict "$app"
 xcrun devicectl device install app --device "$device" "$app"
 check_id=$(uuidgen)
 launch=(xcrun devicectl device process launch --quiet --device "$device" --terminate-existing "$bundle_id")
+if [[ -n ${BELLBOT_SPEECH_CONFIG_FILE:-} ]]; then
+  export DEVICECTL_CHILD_BELLBOT_SPEECH_BOOTSTRAP
+  DEVICECTL_CHILD_BELLBOT_SPEECH_BOOTSTRAP=$(cat "$BELLBOT_SPEECH_CONFIG_FILE")
+fi
+export DEVICECTL_CHILD_BELLBOT_FORCE_OFFLINE=1
+export DEVICECTL_CHILD_BELLBOT_OFFLINE_CHECK="$check_id"
 if [[ ${1:-} == --configure-keera ]]; then
   if [[ -t 0 ]]; then
     IFS= read -rs -p "Keera API key for this iPad: " gateway_key
@@ -71,8 +80,10 @@ if [[ ${1:-} == --configure-keera ]]; then
 else
   DEVICECTL_CHILD_CONCIERGE_FLOW_CHECK="$check_id" "${launch[@]}"
 fi
+unset DEVICECTL_CHILD_BELLBOT_SPEECH_BOOTSTRAP
 echo "On first check-in, present the demo passport and confirm the stay. Enroll if prompted, then verify your face."
 echo "Waiting for the on-device booking and car test (Ctrl-C leaves the app installed)."
+echo "The independent hardware check is saved to Documents/offline-$check_id.txt."
 report="$build_dir/check-$check_id.txt"
 deadline=$((SECONDS + 600))
 while ! xcrun devicectl device copy from --quiet --timeout 10 --device "$device" \

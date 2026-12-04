@@ -14,13 +14,18 @@ Use a Mac with full Xcode 16.3 or later, an installed iOS SDK, an Apple developm
 scripts/install-ipad.sh
 ```
 
-The script downloads checksum-pinned llama.cpp and Q4_K_M model files when needed, builds and signs the app, installs it, and launches an on-device flow check. It picks a single wired iPad and an Apple development certificate. Set `IPAD_UDID` or `DEVELOPMENT_TEAM` to select a different device or team. A release build includes the entire model, so the app can run offline. For a regular launch without the automatic check, open BellBot from the iPad Home Screen, or run the Concierge scheme in Xcode after preparing the model and runtime.
+The Mac downloads checksum-pinned llama.cpp, Apertus Mini, whisper.cpp and English Whisper weights when needed. The installer embeds them, signs the app and launches a hardware check with cloud connections disabled. The iPad needs no model downloads or API keys for the demo. Set `IPAD_UDID` or `DEVELOPMENT_TEAM` to select a different device or team. Open BellBot from the Home Screen for a regular launch.
 
 1. On **Guest check-in**, select **Guest with a booking** and tap **Read demo passport**. The mock reader finds Alex Morgan’s booking, ML-2048. Tap **Confirm and continue**. Choose **Guest without a booking** to test a mismatch and retry. Both documents are built-in fictional examples. This step works offline.
 2. Tap **Agree and enroll** and allow camera access. Center your face in the live preview, turn slightly to either side, then face the camera again. The outline follows your face and the counter fills as TrueDepth captures 12 samples. The device-only Keychain holds the face template and a link to the sample stay.
 3. Tap **Verify guest** and complete a separate scan. Later visits go straight to verification. If you enrolled with an earlier build, the app asks you to present the demo passport once and match the previously enrolled face before it links the stay.
-4. During a check launched by the install script, the concierge tests the booking and car flows in a fresh sample record. A receipt appears on the iPad and the Mac. To try the forms yourself, ask “I’d like to extend my stay.” Select a checkout date, review the room total and confirm. Ask “Book a car to Zurich airport.” Enter the destination and pickup time, review the fare and confirm. Review or cancel the ride under **Your car**.
-5. **End session** locks the concierge. Moving the app out of the active state also locks the guest session. To return to first-time check-in, use **Clear demo enrollment** at the locked gate and authenticate as the iPad owner.
+4. After verification, BellBot opens the chat. Tap **Record voice**, say “Directions to Zürich HB,” and tap **Finish recording**. Review the transcript, tap **Send**, then **View directions**. The offline guide includes a schematic of central Zürich, nearby places and estimated walks from the hotel. For a spoken chat reply, try “How do you say thank you in German?”
+5. Say or type “Book a car to Zurich airport.” Tap **Review ride**, choose a pickup time, review the fare and tap **Confirm change**. Under **Guest services**, you can check the saved ride or change checkout. Ride confirmations are stored on this iPad.
+6. **End session** or backgrounding the app locks the concierge. To return to first-time check-in, use **Clear demo enrollment** at the locked gate and authenticate as the iPad owner.
+
+During an installer launch, BellBot also synthesizes and transcribes a sample locally, runs the bundled chat model, checks the Zürich guide and confirms a checkout and car in a disposable reservation. That hardware receipt is independent of guest identity. A separate receipt becomes available to the installer when the enrolled guest verifies and the checks pass.
+
+![BellBot’s landscape iPad chat with the 3D concierge and offline voice controls](docs/bellbot-ipad.jpg)
 
 The sample stay, prices and rides are fictional. The mock passport reader compares three fixture fields. Anyone holding the iPad at first enrollment can select the matching card and enroll their own face. Later verification compares the live guest with that enrollment. Establishing the passport holder’s identity at check-in would require an independent check of the document and its holder.
 
@@ -30,7 +35,7 @@ The matcher uses ARKit face geometry, depth frames and a guided head turn. Its t
 
 ## Choose an inference model
 
-Use **Model** under **Ask the concierge** to select on-device Mini or a Keera-hosted Apertus v1.5 model. Keera offers 8B and 70B in standard and Thinking modes. Pressing **Send to Keera** transmits the typed request and a routing instruction to the gateway. The app keeps depth frames, face templates and stored reservations on the iPad. All five models open the same local forms for review and confirmation.
+Every guest session starts with local Mini and local English voice. On a regular launch, **Model** can switch to Keera-hosted Apertus v1.5 (8B or 70B, standard or Thinking). **Send to Keera** shares the current message with the gateway. Under **Voice options**, the guest can separately opt into the operator-configured hotel speech service. Depth frames, enrollment and reservations stay on the iPad. [Optional speech service](src/speech/README.md) · [BellBot decision map](https://github.com/Calonca/BellBot/issues/1)
 
 To configure the API key, tap **Operator setup** on the welcome screen. The iPad owner authorizes key changes. The key is kept in the device-only Keychain. For USB setup, run `scripts/install-ipad.sh --configure-keera` and enter the key at the private prompt after signing and installation. The installer’s automatic check always exercises local Mini.
 
@@ -42,6 +47,9 @@ scripts/prepare-model.sh
 scripts/prepare-runtime.sh
 scripts/test-local-model.sh
 scripts/test-keera.sh
+scripts/test-wayfinder.sh --local
+scripts/prepare-speech.sh
+scripts/test-offline-speech.sh
 swiftc Sources/Concierge/DepthTemplate.swift Sources/Concierge/GuestEnrollmentStore.swift Sources/HotelCore/DemoPassportCheckIn.swift Tests/DepthChecks/GuestEnrollmentChecks.swift -o .build/guest-enrollment-checks
 .build/guest-enrollment-checks
 ```

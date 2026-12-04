@@ -1,0 +1,63 @@
+import Foundation
+
+/// USB acceptance check. Uses synthetic audio and a temporary reservation, even at the locked gate.
+@MainActor
+enum OfflineDemoCheck {
+    static let id = ProcessInfo.processInfo.environment["BELLBOT_OFFLINE_CHECK"].flatMap(UUID.init(uuidString:))
+    private static var run: Task<String, Never>?
+
+    static func runIfRequested(engine: ApertusEngine) async -> String? {
+        guard let id else { return nil }
+        if let run { return await run.value }
+        let task = Task { @MainActor in
+            var steps: [String] = []
+            let report: String
+            do {
+                guard ProcessInfo.processInfo.environment["BELLBOT_FORCE_OFFLINE"] == "1" else {
+                    throw CheckFailure("Cloud connections must be disabled for this test.")
+                }
+                let speech = try await WayfinderVoice().checkService()
+                steps.append("Local synthesis and Whisper transcription: " + speech)
+                let router = WayfinderRouter()
+                let answer = try await router.route("How do you say thank you in German?", model: nil, engine: engine)
+                guard case .reply(let reply) = answer, reply.localizedCaseInsensitiveContains("danke") else {
+                    throw CheckFailure("The bundled chat model did not return the expected German greeting.")
+                }
+                steps.append("Apertus Mini: " + reply)
+                let requests: [(String, WayfinderAction)] = [
+                    ("Show me a map of Zürich HB", .map("Zürich HB")),
+                    ("Find nearby cafés", .nearby("cafés")),
+                    ("Directions to Zürich HB", .navigate("Zürich HB")),
+                    ("Book a car to Zurich airport", .ride("Zurich airport"))
+                ]
+                for (message, expected) in requests {
+                    guard try await router.route(message, model: nil, engine: engine) == expected else {
+                        throw CheckFailure("Unexpected action for the synthetic request “\(message)”.")
+                    }
+                }
+                try ZurichWalkingGuide.checkOfflineRoute()
+                steps.append("Bundled station map, nearby cafés, walking directions and ride proposal passed.")
+                steps.append(try await ApertusFlowCheck.run(engine: engine))
+                report = (["PASS · Offline iPad demo"] + steps).joined(separator: "\n")
+            } catch {
+                report = (["FAIL · " + error.localizedDescription] + steps).joined(separator: "\n")
+            }
+            do {
+                let documents = try FileManager.default.url(for: .documentDirectory, in: .userDomainMask,
+                                                             appropriateFor: nil, create: true)
+                let url = documents.appendingPathComponent("offline-\(id.uuidString).txt")
+                try Data(report.utf8).write(to: url, options: .atomic)
+            } catch {
+                return "FAIL · Could not save the offline test receipt."
+            }
+            return report
+        }
+        run = task
+        return await task.value
+    }
+
+    private struct CheckFailure: LocalizedError {
+        let errorDescription: String?
+        init(_ message: String) { errorDescription = message }
+    }
+}

@@ -8,28 +8,91 @@ struct ConciergeView: View {
     let onLock: () -> Void
 
     @State private var snapshot: ReservationSnapshot
-    @State private var engine = ApertusEngine()
+    let engine: ApertusEngine
     @State private var message = ""
     @State private var result = ""
-    @AppStorage("concierge.model") private var modelID = localModelID
+    @State private var modelID = localModelID
     @State private var requestID: UUID?
     private var isThinking: Bool { requestID != nil }
     private var cloudModel: KeeraModel? { KeeraModel(rawValue: modelID) }
     @State private var inference: Task<Void, Never>?
     @State private var destination: HotelScreen?
+    @State private var rideDestination: String?
+    @State private var showingChat = true
     @State private var checkStatus: String?
     @State private var checking = false
     private let checkID = ProcessInfo.processInfo.environment["CONCIERGE_FLOW_CHECK"].flatMap(UUID.init(uuidString:))
 
-    init(store: ReservationStore, onLock: @escaping () -> Void) {
+    init(store: ReservationStore, engine: ApertusEngine, onLock: @escaping () -> Void) {
         self.store = store
+        self.engine = engine
         self.onLock = onLock
         _snapshot = State(initialValue: store.snapshot)
     }
 
     var body: some View {
         NavigationStack {
-            ScrollView {
+            VStack(spacing: 0) {
+                if let checkStatus {
+                    Label(checkStatus, systemImage: "checklist")
+                        .font(.callout).padding(8)
+                }
+                if showingChat {
+                    WayfinderChatView(model: cloudModel, engine: engine, onRide: { place in
+                        rideDestination = place.isEmpty ? nil : place
+                        destination = .carEditor
+                    }, onStay: { destination = .stay })
+                } else {
+                    dashboard
+                }
+            }
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        cancelRequest()
+                        showingChat.toggle()
+                    } label: {
+                        Label(showingChat ? "Guest services" : "Chat with BellBot",
+                              systemImage: showingChat ? "bed.double" : "bubble.left.and.bubble.right")
+                    }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Menu {
+                        modelPicker
+                    } label: { Label("Model", systemImage: "cpu") }
+                    .disabled(checking)
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button { cancelRequest(); onLock() } label: { Label("End session", systemImage: "lock") }
+                }
+            }
+            .sheet(item: $destination, onDismiss: { snapshot = store.snapshot; rideDestination = nil }) { screen in
+                ReservationSheet(store: store, initial: snapshot, screen: screen, suggestedDropoff: rideDestination) {
+                    snapshot = store.snapshot
+                }
+            }
+            .onChange(of: modelID) { _, _ in cancelRequest(); result = "" }
+            .onAppear { if cloudModel == nil { modelID = localModelID } }
+            .onDisappear { cancelRequest() }
+        }
+        .task { await runDeviceCheck() }
+        .environment(\.calendar, ReservationStore.calendar)
+        .environment(\.timeZone, ReservationStore.calendar.timeZone)
+    }
+
+    private var modelPicker: some View {
+        Picker("Model", selection: $modelID) {
+            Text("Apertus Mini 1.5B · On this iPad").tag(localModelID)
+            if ProcessInfo.processInfo.environment["BELLBOT_FORCE_OFFLINE"] != "1" {
+                ForEach(KeeraModel.allCases) { model in
+                    Text("\(model.label) · Keera cloud").tag(model.rawValue)
+                }
+            }
+        }
+    }
+
+    private var dashboard: some View {
+        ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(snapshot.stay.hotelName).font(.system(.largeTitle, design: .serif))
@@ -39,18 +102,9 @@ struct ConciergeView: View {
                         HStack(alignment: .top, spacing: 18) { stayCard; carCard }.frame(minWidth: 630)
                         VStack(spacing: 18) { stayCard; carCard }
                     }
-                    if let checkStatus {
-                        Label(checkStatus, systemImage: "checklist").font(.callout).hotelCard()
-                    }
                     VStack(alignment: .leading, spacing: 12) {
                         Label("Ask the concierge", systemImage: "text.bubble").font(.headline)
-                        Picker("Model", selection: $modelID) {
-                            Text("Apertus Mini 1.5B · On this iPad").tag(localModelID)
-                            ForEach(KeeraModel.allCases) { model in
-                                Text("\(model.label) · Keera cloud").tag(model.rawValue)
-                            }
-                        }
-                        .disabled(checking)
+                        modelPicker.disabled(checking)
                         if cloudModel != nil {
                             Label("Sending shares the text you type below with Keera.", systemImage: "cloud")
                                 .font(.callout)
@@ -71,24 +125,7 @@ struct ConciergeView: View {
                     }.hotelCard()
                 }
                 .padding(24).frame(maxWidth: 940).frame(maxWidth: .infinity)
-            }
-            .toolbar {
-                ToolbarItem(placement: .primaryAction) {
-                    Button { cancelRequest(); onLock() } label: { Label("End session", systemImage: "lock") }
-                }
-            }
-            .sheet(item: $destination, onDismiss: { snapshot = store.snapshot }) { screen in
-                ReservationSheet(store: store, initial: snapshot, screen: screen) {
-                    snapshot = store.snapshot
-                }
-            }
-            .onChange(of: modelID) { _, _ in cancelRequest(); result = "" }
-            .onAppear { if cloudModel == nil { modelID = localModelID } }
-            .onDisappear { cancelRequest() }
         }
-        .task { await runDeviceCheck() }
-        .environment(\.calendar, ReservationStore.calendar)
-        .environment(\.timeZone, ReservationStore.calendar.timeZone)
     }
 
     private func runDeviceCheck() async {
@@ -99,14 +136,17 @@ struct ConciergeView: View {
         let report: String
         do {
             try Task.checkCancellation()
-            let details = try await ApertusFlowCheck.run(engine: engine)
-            report = "PASS · " + details
+            if let offline = await OfflineDemoCheck.runIfRequested(engine: engine) {
+                report = offline.hasPrefix("PASS") ? "PASS · Guest verified. " + offline : offline
+            } else {
+                report = "PASS · " + (try await ApertusFlowCheck.run(engine: engine))
+            }
         } catch {
             guard !Task.isCancelled else { return }
             report = "FAIL · " + error.localizedDescription
         }
         guard !Task.isCancelled else { return }
-        checkStatus = report
+        checkStatus = report.hasPrefix("PASS") ? "Guest verified. The sample booking and car checks passed." : report
         do {
             let documents = try FileManager.default.url(for: .documentDirectory, in: .userDomainMask,
                                                          appropriateFor: nil, create: true)
@@ -200,14 +240,14 @@ private struct ReservationSheet: View {
     @State private var error: String?
     @State private var receipt: String?
 
-    init(store: ReservationStore, initial: ReservationSnapshot, screen: HotelScreen, onChange: @escaping () -> Void) {
+    init(store: ReservationStore, initial: ReservationSnapshot, screen: HotelScreen, suggestedDropoff: String? = nil, onChange: @escaping () -> Void) {
         self.store = store
         self.onChange = onChange
         _snapshot = State(initialValue: initial)
         _screen = State(initialValue: screen)
         _checkout = State(initialValue: ReservationStore.calendar.date(byAdding: .day, value: 1, to: initial.stay.checkOut) ?? initial.stay.checkOut)
         _pickup = State(initialValue: initial.car?.pickup ?? Date.now.addingTimeInterval(3600))
-        _dropoff = State(initialValue: initial.car?.destination ?? "")
+        _dropoff = State(initialValue: suggestedDropoff ?? initial.car?.destination ?? "")
     }
 
     var body: some View {
