@@ -8,6 +8,8 @@
   const G = window.BaselGuide;
   const REDUCED = matchMedia('(prefers-reduced-motion: reduce)').matches;
   const app = document.getElementById('app');
+  const tabletPreview = N.backend === 'dev' && new URLSearchParams(location.search).has('tablet');
+  document.body.classList.toggle('guest-tablet-preview', tabletPreview);
 
   /* ------------------------------------------------------------ helpers */
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -47,7 +49,7 @@
   function initialView() {
     const v = new URLSearchParams(location.search).get('view');
     if (v === '2d' || v === '3d') return v;
-    return N.backend === 'native' || REDUCED ? '2d' : '3d';
+    return N.backend === 'native' || REDUCED || tabletPreview ? '2d' : '3d';
   }
   const viewBar = document.createElement('div');
   viewBar.className = 'view-toggle';
@@ -213,7 +215,8 @@
     view: initialView(), // 2d: the guest's screen full size · 3d: the lobby seen by an observer, the screen on the robot
     screen: 'gate', // gate | setup | concierge
     gate: { loaded: false }, arrival: { reservation: null, check: { state: 'idle' } },
-    reference: '', note: '', showingHelp: false, confirmingReset: false,
+    reference: '', note: '', enterReference: false, showingOptions: false, arrivalPending: null,
+    showingHelp: false, confirmingReset: false,
     setup: null, chat: null, dash: null, sheet: null, models: null, menu: null, dialog: null, devSheet: null,
     downloads: { models: [] },
     info: { localOnly: false, backend: N.backend },
@@ -377,11 +380,15 @@
     tablet.root.classList.toggle('roomy', false);
     tablet.root.classList.toggle('full', false);
     const fit = screenLayout();
-    const w = SCREEN_W, h = SCREEN_H;
+    // Give the guest the full device viewport. The observer's projected tablet keeps the robot screen aspect.
+    const deviceCheckIn = !in3d && S.screen === 'gate' && !flight;
+    document.body.classList.toggle('device-check-in', deviceCheckIn);
+    document.body.classList.toggle('native-check-in', deviceCheckIn && N.backend === 'native');
+    const w = deviceCheckIn ? W : SCREEN_W, h = deviceCheckIn ? H : SCREEN_H;
     tablet.root.style.width = w + 'px';
     tablet.root.style.height = h + 'px';
     if (!in3d) {
-      const t = `translate(${fit.x}px, ${fit.y}px) scale(${fit.scale})`;
+      const t = deviceCheckIn ? 'translate(0px, 0px)' : `translate(${fit.x}px, ${fit.y}px) scale(${fit.scale})`;
       if (tablet.root.style.transform !== t) tablet.root.style.transform = t;
       // letterbox in the screen's own background
       const first = tablet.content.firstElementChild;
@@ -424,14 +431,16 @@
         tablet.content.querySelector('.dashboard').innerHTML = dashboard(w);
       }
     } else {
-      setKind('gate', '<div class="session"><div class="gate"></div><button class="btn btn-plain body" data-act="openSample" id="chatAsAlexMorgan">Chat as Alex Morgan</button><button class="operator-link body" data-act="openSetup" id="operatorSetup">Operator setup</button></div>');
-      tablet.content.querySelector('.gate').innerHTML = gateView(w, h - 104);
+      setKind('gate', '<div class="session"><div class="gate"></div></div>');
+      tablet.content.querySelector('.gate').innerHTML = gateView(w, h);
     }
     syncDownloads();
     // Overlays: menus, sheets, dialogs, browser-only dev sheets.
     let layer = tablet.content.querySelector(':scope > .layers');
     if (!layer) { layer = document.createElement('div'); layer.className = 'layers'; tablet.content.appendChild(layer); }
     layer.innerHTML = overlays();
+    const gateSection = tablet.content.querySelector('.session');
+    if (gateSection) gateSection.inert = !!layer.childElementCount;
     const slot = layer.querySelector('#googleMapSlot');
     if (slot) {
       const sheet = S.chat.map;
@@ -441,6 +450,13 @@
         render, (id) => { sheet.selection = id; render(); });
     } else window.BellBotMaps.close();
     if (layer.querySelector('#planCanvas')) drawPlan();
+    const guide = tablet.content.querySelector('[data-guide-key]');
+    const cameraPrompt = layer.querySelector('.scan-camera .scan-prompt h2');
+    if (cameraPrompt) {
+      window.CheckInVoice.prompt(cameraPrompt.textContent, cameraPrompt.textContent);
+    } else if (guide && !S.arrivalPending && !S.showingOptions && !S.showingHelp && !S.devSheet && !S.confirmingReset) {
+      window.CheckInVoice.prompt(guide.dataset.guideKey, guide.dataset.guideSpeech);
+    } else window.CheckInVoice.stop();
   }
 
   /* ------------------------------------------------------------ gate: DepthGateView */
@@ -449,7 +465,7 @@
     if (!g.loaded) return '<div class="loading-center"><div class="progress-label"><span class="spinner"></span><span class="body">Loading check-in</span></div></div>';
     if (g.busy) return scanningView(w, h);
     if (!g.recordUnavailable && !g.checkedInGuest) return arrivalView();
-    return `<div class="scroll" data-keep-scroll="welcome">${welcomeView()}</div>`;
+    return welcomeView();
   }
 
   // The default models the iPad fetches on its own while the hotel sets up and the guest registers.
@@ -499,26 +515,17 @@
 
   function welcomeView() {
     const g = S.gate;
-    const title = g.deskRequired ? 'Please visit reception' : g.recordUnavailable ? 'Guest record unavailable' : (g.enrolled ? 'Verify your stay' : 'Guest enrollment');
-    const guest = g.checkedInGuest;
-    let controls = '';
-    if (!g.recordUnavailable && !g.deskRequired && guest) {
-      controls += `<p class="body">${g.enrolled ? 'Verify your face to open the hotel concierge.'
-        : `Enroll your face for ${esc(guest.guestName)}’s demo stay, booking ${esc(guest.bookingReference)}.`}</p>`;
+    if (g.recordUnavailable || g.deskRequired || g.resetting) {
+      return guidedScreen({ key: 'reception', title: g.resetting ? 'One moment.' : g.deskRequired ? 'Let’s get you some help.' : 'Your stay is unavailable.',
+        speech: 'Please follow the instructions on screen.', body: `<p class="guide-caption" id="depthStatus" role="status">${esc(g.message)}</p>`,
+        actions: g.resetting ? '' : g.recordUnavailable ? guideAction('Retry guest record', 'rotate-cw', 'gateRetry', 'gateRetry') : guideAction('Ask the front desk', 'messages-square', 'askDesk', 'help') });
     }
-    controls += '<hr class="hr">';
-    controls += `<p class="headline" id="depthStatus" aria-live="polite">${esc(g.message)}</p>`;
-    if (g.resetting) controls += '<div class="progress-label left"><span class="spinner"></span><span class="body">Verifying device owner</span></div>';
-    else if (g.recordUnavailable) controls += '<button class="btn btn-plain" data-act="gateRetry">Retry guest record</button>';
-    else if (!g.deskRequired) controls += `<button class="btn-prominent" data-act="faceBegin" id="faceEnrollmentAction">${icon('scan-face')}<span>${g.enrolled ? 'Verify guest' : 'Agree and enroll'}</span></button>`;
-    controls += `<p class="footnote">The first scan matches your face to the signed ID photo. For return visits, the iPad checks a face-shape template in its Keychain. Access expires with the ID. Camera images stay in memory. The device owner can clear the enrollment.</p>
-      <p class="footnote">Demo matching can accept another person or reject the guest. It opens a sample stay on this device.</p>
-      <button class="btn-bordered" data-act="newArrival" ${g.busy || g.resetting ? 'disabled' : ''}>Check in another guest</button>`;
-    controls += '<div data-download-line></div>';
-    if (g.enrolled || g.recordUnavailable || g.deskRequired) {
-      controls += `<button class="btn btn-danger footnote" data-act="askReset" ${g.busy || g.resetting ? 'disabled' : ''}>Clear demo enrollment</button>`;
-    }
-    return `<div class="welcome">${icon('scan-face', 'face-icon')}<h1 class="large-title">${title}</h1>${controls}</div>`;
+    const title = g.enrolled ? 'Welcome back.' : 'Ready for a face check?';
+    const caption = g.enrolled ? 'Look at the iPad so I can open your stay.' : 'With your permission, I’ll match your face to the photo on your signed ID.';
+    const status = g.message && !g.message.startsWith('Match your live face') ? `<p class="guide-status" id="depthStatus" role="status">${esc(g.message)}</p>` : '';
+    const privacy = `<details class="guide-privacy"><summary>How the face check works</summary><p>The iPad keeps a face template in its Keychain until the signed ID expires. Camera images stay in memory. The device owner can clear the enrollment. This demo can accept another person or reject the guest.</p></details>`;
+    return guidedScreen({ key: g.enrolled ? 'verify' : 'enroll', title, caption, speech: caption, body: status,
+      actions: guideAction(g.enrolled ? 'Verify my face' : 'Agree and scan my face', 'scan-face', 'faceEnrollmentAction', 'faceBegin') + privacy });
   }
 
   const STAGES = {
@@ -567,86 +574,95 @@
   }
 
   /* ------------------------------------------------------------ arrival: PassportCheckInView */
-  function arrivalStep() {
-    const a = S.arrival;
-    if (!a.reservation) return 1;
-    return a.check.state === 'assessed' ? 3 : 2;
+
+  function guideAction(label, glyph, id, act, disabled = false) {
+    return `<button type="button" class="guide-primary" data-act="${act}" id="${id}" ${disabled || S.arrivalPending ? 'disabled' : ''}>
+      ${icon(glyph)}<span>${esc(label)}</span>${icon('arrow-right', 'guide-arrow')}</button>`;
   }
 
-  function primary(label, iconName, id, act, disabled) {
-    return `<button class="btn-prominent" data-act="${act}" id="${id}" ${disabled ? 'disabled' : ''}><span class="grow">${esc(label)}</span>${icon(iconName)}</button>`;
+  function guideLink(label, act, id = '') {
+    return `<button type="button" class="guide-link" data-act="${act}" ${id ? `id="${id}"` : ''} ${S.arrivalPending ? 'disabled' : ''}>${esc(label)}</button>`;
   }
 
-  function modelSummary(check) {
-    if (check.verdict === 'consistent') return 'Apertus found the name and document ending consistent.';
-    const fields = (check.issues || []).map((i) => (i === 'nameMismatch' ? 'guest name' : 'document ending')).join(' and ');
-    return check.verdict === 'needsReview' ? `Apertus flagged the ${fields} for review.` : `Apertus found a mismatch in the ${fields}.`;
+  function guidedScreen({ key, step, title, caption = '', speech, body = '', actions = '', footer = '', headingId = 'checkInHeading' }) {
+    const voice = window.CheckInVoice;
+    const note = S.note ? `<p class="guide-notice" id="checkInNotice" role="alert">${icon('circle-alert')}${esc(S.note)}</p>` : '';
+    const stepNames = ['Welcome', 'Identification', 'Your stay'];
+    const voiceButton = voice.available() ? `<button class="guide-sound" data-act="guideVoice" aria-pressed="${voice.enabled}" aria-label="${voice.enabled ? 'Mute BellBot' : 'Read BellBot’s guidance aloud'}">
+      ${icon('volume-2')}<span>Sound ${voice.enabled ? 'on' : 'off'}</span></button>` : '';
+    return `<div class="guide scroll" data-keep-scroll="guide-${key}" data-guide-key="${key}" data-guide-speech="${esc(speech)}">
+      <div class="guide-page">
+        <header class="guide-header">
+          <div class="guide-brand"><span class="guide-monogram" aria-hidden="true">${icon('waves')}</span><span>Maison du Rhin</span></div>
+          <span class="guide-header-divider" aria-hidden="true"></span><span class="guide-context">Guest check-in</span>
+          <div class="guide-utilities">${voiceButton}<button class="guide-help" data-act="help" id="checkInHelp">${icon('messages-square')}Help</button>
+          <button class="guide-more" data-act="guideOptions" aria-label="More check-in options" aria-haspopup="dialog">${icon('ellipsis')}</button></div>
+        </header>
+        <main class="guide-main">
+          <figure class="guide-scene"><img src="images/bellbot-welcome.webp" alt="BellBot, your robot concierge, in the hotel lobby" draggable="false">
+            <figcaption><span class="guide-dot" aria-hidden="true"></span>BellBot <span class="guide-role">Your concierge</span></figcaption>
+          </figure>
+          <section class="guide-panel" aria-labelledby="${headingId}">
+            ${step ? `<div class="guide-progress" aria-label="Step ${step} of 3, ${stepNames[step - 1]}">
+              <span class="guide-tracks" aria-hidden="true">${[1,2,3].map(n => `<i class="${n <= step ? 'on' : ''}"></i>`).join('')}</span>
+              <span>${step} of 3 <b>·</b> ${stepNames[step - 1]}</span></div>` : ''}
+            <h1 id="${headingId}">${esc(title)}</h1>
+            ${caption ? `<p class="guide-caption">${esc(caption)}</p>` : ''}
+            ${body}${note}
+            ${actions ? `<div class="guide-actions">${actions}</div>` : ''}
+            ${footer ? `<p class="guide-foot">${footer}</p>` : ''}
+            <div data-download-line></div>
+          </section>
+        </main>
+      </div></div>`;
   }
 
   function arrivalView() {
-    const a = S.arrival;
-    const step = arrivalStep();
-    let body = '';
-    const title = (t, result) => `<h1 class="large-title medium" id="${result ? 'passportVerdict' : 'checkInHeading'}">${esc(t)}</h1>`;
-    const restart = '<button class="btn btn-plain plain-row" data-act="startOver" id="changeBooking">Change booking</button>';
-    const stagedID = a.stagedIDAvailable ? '<button class="btn btn-plain plain-row" data-act="stagedID" id="signedIDFromUSB">Present demo ID from this iPad</button>' : '';
-    if (a.reservation) {
-      const r = a.reservation, c = a.check;
-      if (c.state === 'reading') {
-        body = `${title('Checking your details')}
-          <p class="body">Keep this screen open while Apertus compares the specimen with your booking on this iPad.</p>
-          <div class="progress-label" id="passportProgress"><span class="spinner"></span><span class="body">${esc(c.progressText || 'Preparing the on-device model…')}</span></div>
-          <button class="btn btn-plain plain-row" data-act="rescan" id="passportCancel">Cancel check</button>`;
-      } else if (c.state === 'failed') {
-        body = `${title('Check unavailable', true)}<p class="body">${esc(c.message)}</p>
-          ${primary('Scan again', 'rotate-cw', 'passportRetry', 'rescan')}${restart}`;
-      } else if (c.state === 'assessed') {
-        const eligible = c.eligible;
-        body = title(eligible ? 'Stay found' : 'No matching stay', true);
-        if (eligible) {
-          body += `<div class="stay-card"><p class="title2 medium">${esc(c.guestName)}</p>
-            <p class="mono">Booking ${esc(r.reference)}</p>
-            <p class="body">${esc(r.room)}  ·  ${r.nights} ${r.nights === 1 ? 'night' : 'nights'}</p></div>`;
-        } else {
-          body += '<p class="body">Check that your specimen belongs to this booking, or ask the front desk for help.</p>';
-        }
-        body += `<p class="callout" id="passportModelVerdict">${esc(modelSummary(c))}</p>`;
-        if (eligible && a.signedID) {
-          body += primary('Confirm and continue', 'check', 'passportConfirm', 'confirm');
-        } else if (eligible) {
-          body += `<p class="body">Add your hotel-signed portrait to continue to face verification.</p>
-            ${primary('Choose signed demo ID', 'id-card', 'signedIDImport', 'chooseID')}${stagedID}`;
-        }
-        body += `<button class="btn btn-plain plain-row" data-act="rescan" id="passportChooseAnother">Scan another specimen</button>${restart}`;
-      } else {
-        body = `<div class="stack">${title('Present your hotel demo ID')}
-          <p class="body">Choose the signed ID for booking ${esc(r.reference)}. The iPad will compare its photo with your face.</p>
-          ${primary('Choose signed demo ID', 'id-card', 'signedIDImport', 'chooseID')}${stagedID}
-          <p class="body">Hold the specimen up to the front camera. Capture the front, then the back. For a passport, show the photo page and the facing page.</p>
-          ${primary('Open camera', 'scan', 'passportScan', 'scanID')}${restart}</div>`;
-      }
-    } else {
-      const empty = !S.reference.trim();
-      body = `${title('Welcome to Basel.')}
-        <p class="body">${N.backend === 'dev' ? 'Try a simulated selfie with Mira Rhein’s specimen ID.' : 'Take a selfie to create your specimen ID on this iPad.'}</p>
-        ${primary('Take a selfie', 'scan-face', 'startSelfieID', 'startSelfie')}
-        <hr class="hr">
-        <p class="body">For an existing booking, enter your reference or scan your ID to find your stay.</p>
-        <label class="field"><span class="headline">Booking reference</span>
-          <input class="text-input mono" id="bookingReference" placeholder="e.g. ML-2048" autocomplete="off" autocapitalize="characters" spellcheck="false" enterkeyhint="go" value="${esc(S.reference)}" aria-label="Booking reference"></label>
-        ${primary('Find my booking', 'arrow-right', 'bookingLookup', 'lookup', empty)}
-        <button class="btn btn-plain plain-row" data-act="scanID" id="scanToFindBooking">Scan ID to find my booking</button>
-        <button class="btn btn-plain plain-row" data-act="sampleBooking" id="skipBookingNumber">Skip typing and use ML-2048</button>
-        <div data-download-line></div>`;
+    const { reservation: room, check, signedID, stagedIDAvailable } = S.arrival;
+    const scan = guideAction('Scan my ID', 'scan', room ? 'passportScan' : 'scanToFindBooking', 'scanID');
+    const change = guideLink('Use a different booking', 'startOver', 'changeBooking');
+    if (check.state === 'reading') {
+      return guidedScreen({ key: 'reading', step: 2, title: 'One moment.', speech: 'One moment while I check your ID against your booking.',
+        caption: 'I’m checking your ID against your booking.', body: `<p id="passportProgress" class="guide-working" role="status"><span class="spinner small"></span>${esc(check.progressText || 'Checking on this iPad…')}</p>`,
+        actions: guideLink('Cancel check', 'rescan', 'passportCancel') });
     }
-    const note = S.note ? `<p class="note callout" id="checkInNotice">${icon('circle-alert')}<span>${esc(S.note)}</span></p>` : '';
-    return `<div class="arrival scroll" data-keep-scroll="arrival"><div class="frame"><div class="form">
-      <div class="steps" aria-hidden="true">${[1, 2, 3].map((i) => `<i class="${i <= step ? 'on' : ''}"></i>`).join('')}</div>
-      <p class="step-label">Guest arrival  ·  Step ${step} of 3</p>
-      ${body}${note}
-      <hr class="hr" style="margin-top:4px">
-      <button class="btn btn-plain plain-row callout semibold" data-act="help" id="checkInHelp">${icon('bell')}<span>Front desk assistance</span></button>
-    </div></div></div>`;
+    if (check.state === 'failed') {
+      return guidedScreen({ key: 'unavailable', step: 2, title: 'I couldn’t finish the check.', speech: 'I couldn’t finish the check. Please follow the instructions on screen.',
+        caption: check.message, actions: guideAction('Try again', 'rotate-cw', 'passportRetry', 'rescan') + guideLink('Ask the front desk', 'help') });
+    }
+    if (room && check.state === 'assessed') {
+      if (!check.eligible) {
+        return guidedScreen({ key: 'mismatch', step: 2, title: 'Let’s try that again.', headingId: 'passportVerdict',
+          speech: 'I couldn’t match that ID with this booking. Scan another ID or change the booking.',
+          caption: 'I couldn’t match that ID with this booking. Is there another ID you’d like to use?',
+          actions: guideAction('Scan another ID', 'scan', 'passportChooseAnother', 'scanID') + change });
+      }
+      if (!signedID) {
+        return guidedScreen({ key: 'portrait', step: 2, title: 'One more thing.', speech: 'Please add your hotel-signed ID so I can verify your portrait.',
+          caption: 'I found your booking. Please add your hotel-signed ID so I can verify your portrait.',
+          actions: guideAction('Choose signed ID', 'id-card', 'signedIDImport', 'chooseID')
+            + (stagedIDAvailable ? guideLink('Use the ID on this iPad', 'stagedID', 'signedIDFromUSB') : '') });
+      }
+      return guidedScreen({ key: 'stay', step: 3, title: 'Is this your stay?', headingId: 'passportVerdict',
+        speech: 'I found a match. Is this your stay?',
+        body: `<div class="guide-stay"><div class="guide-stay-name">${icon('bed-double')}<strong>${esc(check.guestName)}</strong></div>
+          <p>${esc(room.room)} <span aria-hidden="true">·</span> ${esc(room.nights)} ${room.nights === 1 ? 'night' : 'nights'}</p>
+          <p class="guide-reference">Booking ${esc(room.reference)}</p></div>`,
+        actions: guideAction('Yes, that’s my stay', 'check', 'passportConfirm', 'confirm') + guideLink('That’s not my stay', 'startOver', 'changeBooking') });
+    }
+    if (room) {
+      return guidedScreen({ key: 'identify', step: 2, title: 'Let’s check your ID.', speech: 'I found your booking. Have your ID ready and open the camera.',
+        caption: `I found booking ${room.reference}. Show me the photo side of your ID first.`,
+        actions: scan + guideLink('Choose a signed ID instead', 'chooseID', 'signedIDImport') });
+    }
+    if (S.enterReference) {
+      return guidedScreen({ key: 'reference', step: 1, title: 'What’s your booking reference?', speech: 'What’s your booking reference? You can find it in your confirmation.',
+        body: `<label class="guide-field" for="bookingReference">Booking reference</label><input class="text-input mono" id="bookingReference" placeholder="e.g. ML-2048" autocomplete="off" autocapitalize="characters" spellcheck="false" enterkeyhint="go" value="${esc(S.reference)}">`,
+        actions: guideAction('Find my booking', 'key-round', 'bookingLookup', 'lookup', !S.reference.trim()) + guideLink('Back to welcome', 'guideWelcome') });
+    }
+    return guidedScreen({ key: 'welcome', step: 1, title: 'Welcome to Basel.', speech: 'Welcome to Basel. I’m BellBot. May I scan your ID to find your stay?',
+      caption: 'May I scan your ID to find your stay?', actions: scan + guideLink('Use a booking reference', 'guideReference'),
+      footer: icon('lock') + 'Your ID is checked on this iPad.' });
   }
 
   /* ------------------------------------------------------------ concierge chat: WayfinderChatView */
@@ -1313,6 +1329,25 @@
 
   function overlays() {
     let out = '';
+    if (S.screen === 'gate' && S.showingOptions) {
+      const entry = (label, act, id) => `<button data-act="${act}" ${id ? `id="${id}"` : ''}>${label}</button>`;
+      const arrival = !S.gate.checkedInGuest && !S.gate.recordUnavailable;
+      let choices = '';
+      if (arrival && !S.arrival.reservation) {
+        choices += entry('Use demo booking ML-2048', 'sampleBooking', 'skipBookingNumber') + entry('Start a selfie demo', 'startSelfie', 'startSelfieID');
+      }
+      if (arrival && S.arrival.reservation) {
+        choices += entry('Change booking', 'startOver');
+        if (S.arrival.stagedIDAvailable && !S.arrival.signedID) choices += entry('Use the signed ID on this iPad', 'stagedID');
+      }
+      if (!arrival && !S.gate.resetting) {
+        choices += entry('Check in another guest', 'newArrival');
+        if (S.gate.enrolled || S.gate.recordUnavailable || S.gate.deskRequired) choices += entry('Clear demo enrollment', 'askReset');
+      }
+      if (tabletPreview) choices += entry('Toggle browser preview tools', 'togglePreviewTools');
+      choices += entry('Chat as Alex Morgan', 'openSample', 'chatAsAlexMorgan') + entry('Operator setup', 'openSetup', 'operatorSetup') + entry('Close', 'closeGuideOptions');
+      out += dialog('Check-in options', '', choices);
+    }
     if (S.screen === 'gate' && S.showingHelp) {
       out += dialog('Front desk assistance', 'Please bring your booking reference and fictional specimen card to reception. A member of the hotel team can help you check in.',
         '<button data-act="closeHelp">Return to check-in</button>');
@@ -1417,13 +1452,16 @@
     S.session = null; S.chat = null; S.dash = null; S.sheet = null; S.menu = null; S.dialog = null; S.devSheet = null;
     S.models = null; S.setup = null; S.showingHelp = false; S.confirmingReset = false;
     S.screen = 'gate';
-    S.reference = ''; S.note = '';
+    S.reference = ''; S.note = ''; S.enterReference = false; S.showingOptions = false; S.arrivalPending = null;
+    window.CheckInVoice.stop();
+    if (window.CheckInVoice.enabled) window.CheckInVoice.toggle();
     if (close) closeTablet(); else render();
   }
 
   /* ------------------------------------------------------------ events from the backend */
   N.on('gate.state', (g) => { S.gate = g; renderViewBar(); if (S.screen === 'gate') render(); });
-  N.on('arrival.state', (a) => { S.arrival = a; if (S.screen === 'gate') render(); });
+  N.on('arrival.state', (a) => { S.arrival = a; if (a.reservation) S.enterReference = false; if (S.screen === 'gate') render(); });
+  window.addEventListener('checkinvoicechange', () => { if (S.screen === 'gate') render(); });
   N.on('session.opened', (p) => openConcierge(p));
   N.on('voice.state', (v) => { if (S.chat) { Object.assign(S.chat.voice, v); render(); } });
   N.on('concierge.delta', (p) => { if (S.chat && S.chat.streamLine) { S.chat.streamLine.text = String(p && p.text || ''); render(); } });
@@ -1459,7 +1497,7 @@
     if (t.id === 'bookingReference') {
       S.reference = t.value;
       const b = document.getElementById('bookingLookup');
-      if (b) b.disabled = !S.reference.trim();
+      if (b) b.disabled = !S.reference.trim() || !!S.arrivalPending;
     } else if (t.id === 'guestDraft') {
       S.chat.draft = t.value;
       const b = document.getElementById('guestSend');
@@ -1474,6 +1512,7 @@
   app.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && e.target.id === 'bookingReference') { e.preventDefault(); act('lookup', e.target); }
     if (e.key === 'Enter' && !e.shiftKey && e.target.id === 'dashMessage') { e.preventDefault(); if (S.dash.message.trim()) ask(); }
+    if (e.key === 'Escape' && (S.showingOptions || S.showingHelp)) { S.showingOptions = false; S.showingHelp = false; render(); }
     if (e.key === 'Escape' && S.menu) { S.menu = null; render(); }
   });
   app.addEventListener('click', (e) => {
@@ -1484,8 +1523,22 @@
     act(el.dataset.act, el);
   });
 
+  async function runArrival(method, args) {
+    if (S.arrivalPending) return;
+    const attempt = {};
+    S.arrivalPending = attempt;
+    S.note = '';
+    render();
+    try { await call(method, args); }
+    catch (e) { if (S.arrivalPending === attempt && errorText(e) !== 'Cancelled.') S.note = errorText(e); }
+    finally {
+      if (S.arrivalPending === attempt) { S.arrivalPending = null; render(); }
+    }
+  }
+
   async function act(name, el) {
     const a = S.arrival, c = S.chat;
+    if (S.showingOptions && name !== 'guideOptions') { S.showingOptions = false; render(); }
     const guard = async (fn) => { try { await fn(); } catch (e) { S.note = errorText(e); render(); } };
     switch (name) {
       // lobby
@@ -1499,26 +1552,37 @@
       case 'openSetup':
         if (N.backend === 'native') return guard(() => call('native.present', { screen: 'operatorSetup' }));
         S.screen = 'setup'; S.setup = { speechAddress: '' }; render(); return loadSetup();
+      case 'guideVoice': window.CheckInVoice.toggle(); return;
+      case 'guideOptions': S.showingOptions = true; return render();
+      case 'closeGuideOptions': return render();
+      case 'togglePreviewTools': document.body.classList.toggle('show-preview-tools'); return render();
+      case 'guideReference': S.enterReference = true; S.note = ''; render(); return document.getElementById('bookingReference')?.focus();
+      case 'guideWelcome': S.enterReference = false; S.note = ''; return render();
       case 'sampleBooking':
       case 'lookup': {
+        if (name === 'lookup' && !S.reference.trim()) return;
         const input = document.getElementById('bookingReference');
         if (input) input.blur();
-        return guard(async () => { await call('arrival.lookup', { reference: name === 'sampleBooking' ? 'ML-2048' : S.reference }); S.note = ''; render(); });
+        return runArrival('arrival.lookup', { reference: name === 'sampleBooking' ? 'ML-2048' : S.reference.trim() });
       }
-      case 'startSelfie': S.note = ''; return guard(() => call('arrival.startSelfie'));
-      case 'scanID': S.note = ''; return guard(async () => { await call('arrival.scanID'); });
-      case 'chooseID': return guard(async () => { const r = await call('arrival.chooseSignedID'); if (r && r.status === 'accepted') { S.note = ''; render(); } });
-      case 'stagedID': return guard(async () => { await call('arrival.presentStagedID'); S.note = ''; render(); });
-      case 'rescan': S.note = ''; render(); return guard(() => call('arrival.rescan'));
-      case 'startOver': S.note = ''; S.reference = ''; render(); return guard(() => call('arrival.startOver'));
-      case 'confirm': return guard(() => call('arrival.confirm'));
+      case 'startSelfie': return runArrival('arrival.startSelfie');
+      case 'scanID': return runArrival('arrival.scanID', { spokenGuidance: window.CheckInVoice.enabled });
+      case 'chooseID': return runArrival('arrival.chooseSignedID');
+      case 'stagedID': return runArrival('arrival.presentStagedID');
+      case 'rescan': return runArrival('arrival.rescan');
+      case 'startOver':
+        S.reference = ''; S.enterReference = true; return runArrival('arrival.startOver');
+      case 'confirm':
+        if (a.check.eligible && a.signedID) return runArrival('arrival.confirm');
+        return;
       case 'help': S.showingHelp = true; return render();
       case 'closeHelp': S.showingHelp = false; return render();
       case 'faceBegin':
+        window.CheckInVoice.stop();
         if (N.backend === 'native') setView('2d', true);
         return call('face.begin').catch((e) => { if (errorText(e) !== 'Cancelled.') { S.gate.message = errorText(e); render(); } });
       case 'faceCancel': return call('face.cancel').catch(() => {});
-      case 'newArrival': S.reference = ''; S.note = ''; return call('gate.startNewArrival').catch(() => {});
+      case 'newArrival': S.reference = ''; S.note = ''; S.enterReference = false; return call('gate.startNewArrival').catch(() => {});
       case 'gateRetry': return call('gate.retry').catch(() => {});
       case 'askReset': S.confirmingReset = true; return render();
       case 'cancelReset': S.confirmingReset = false; return render();
