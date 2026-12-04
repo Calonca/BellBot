@@ -1,0 +1,783 @@
+/* BellBot dev backend: runs the web UI in a desktop browser, without the iPad.
+   Real through dev_server.py: Apertus on Keera (arrival check, concierge, classify), Kokoro voice, whisper.
+   Faked here: ID reading, signed IDs, TrueDepth enrollment/verification, Keychain records, reservations.
+   Dev controls: press ` (backquote) or the "Dev controls" button to force sensor outcomes.
+   Contract: BRIDGE.md. The Keera key stays in the dev server; this file never sees it. */
+(() => {
+  'use strict';
+  const N = window.bellbotNative;
+  if (!N || N.backend !== 'dev') return;
+  let emit = () => {};
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const fail = (msg) => { throw new Error(msg); };
+  const OFFLINE = 'The Internet connection appears to be offline.';
+
+  /* ------------------------------------------------------------ settings (non-secret, per browser) */
+  const store = {
+    get(k, d) { try { const v = localStorage.getItem('bellbot-dev.' + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
+    set(k, v) { try { localStorage.setItem('bellbot-dev.' + k, JSON.stringify(v)); } catch (e) { /* private window */ } },
+  };
+  const ctl = Object.assign({ face: 'pass', id: 'normal', check: 'normal', offline: false, mic: 'auto' }, store.get('controls', {}));
+  const saveCtl = () => store.set('controls', ctl);
+
+  /* ------------------------------------------------------------ server */
+  let server = { llm: false, tts: false, stt: false, defaultModel: 'apertus-v1-5-70b' };
+  const ready = fetch('/api/dev/status').then((r) => r.json()).then((s) => { server = s; }).catch(() => {});
+  const aborts = new Set();
+  async function api(path, body, { cloud = true, signal } = {}) {
+    if (cloud && ctl.offline) fail(OFFLINE);
+    let r;
+    try {
+      r = await fetch(path, { method: body ? 'POST' : 'GET', headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined, signal });
+    } catch (e) {
+      if (e.name === 'AbortError') throw e;
+      fail('The dev server is not reachable. Start src/web-app/dev_server.py.');
+    }
+    const data = await r.json().catch(() => ({ ok: false, error: 'The dev server returned an invalid response.' }));
+    return data;
+  }
+
+  /* ------------------------------------------------------------ fixtures (HotelCore) */
+  const DIRECTORY = [ // src/robot-sim/GuestDirectory.json, as AppGuestDirectory loads it
+    { reference: 'ML-2048', guestName: 'Alex Morgan', documentEnding: '2048', room: 'River View King', nights: 3, nightlyRateCHF: 260 },
+    { reference: 'ML-3176', guestName: 'Noa Keller', documentEnding: '7316', room: 'Garden Twin', nights: 2, nightlyRateCHF: 210 },
+  ];
+  const HOTEL = 'Maison du Rhin';
+  const lookup = (ref) => DIRECTORY.find((r) => r.reference === String(ref || '').trim().toUpperCase()) || null;
+  const binding = (r) => ({ guestName: r.guestName, bookingReference: r.reference });
+  const passportName = (p) => [p.givenName, p.surname].filter(Boolean).join(' ');
+  const matches = (r, p) => r.guestName.toLowerCase() === passportName(p).toLowerCase() && p.documentEnding === r.documentEnding;
+  const samePassport = (a, b) => !!a && !!b && a.givenName === b.givenName && a.surname === b.surname && a.documentEnding === b.documentEnding;
+  const uniqueMatch = (p) => { const m = DIRECTORY.filter((r) => matches(r, p)); return m.length === 1 ? m[0] : null; };
+  // Specimen cards the mock camera can "read" (HelblingSpecimen / DemoPassport fixtures).
+  const SPECIMENS = {
+    alex: { label: 'Alex Morgan · specimen TST002048', passport: { givenName: 'Alex', surname: 'Morgan', documentEnding: '2048' } },
+    noa: { label: 'Noa Keller · specimen TST007316', passport: { givenName: 'Noa', surname: 'Keller', documentEnding: '7316' } },
+    sam: { label: 'Sam River · no booking', passport: { givenName: 'Sam', surname: 'River', documentEnding: '2048' } },
+    alexSpelling: { label: 'Alex Morgen · name misspelt', passport: { givenName: 'Alex', surname: 'Morgen', documentEnding: '2048' } },
+  };
+  const SCAN_ERRORS = {
+    unreadable: 'The image was unreadable. Please scan the specimen again.',
+    notSpecimen: 'Scan a fictional hotel card with the SPECIMEN label visible.',
+    expired: 'The specimen dates are invalid or expired.',
+  };
+  // Hotel-signed IDs (SignedHotelID): valid for 24 h, bound to a reservation, with a portrait.
+  const SIGNED_IDS = {
+    alex: { label: 'Alex Morgan · ML-2048 · valid', reference: 'ML-2048', valid: true },
+    noa: { label: 'Noa Keller · ML-3176 · valid', reference: 'ML-3176', valid: true },
+    expired: { label: 'Alex Morgan · ML-2048 · expired', reference: 'ML-2048', valid: false },
+    forged: { label: 'Alex Morgan · ML-2048 · other issuer', reference: 'ML-2048', valid: false },
+  };
+  const ID_REJECTED = 'This ID could not be verified for this booking. Choose a current hotel-signed ID or ask reception.';
+
+  /* ------------------------------------------------------------ Keychain stand-in: enrollments and attempts
+     Only flags and counters (no face data exists in the browser). */
+  const records = () => store.get('records', {});
+  function record(ref) { const r = records()[ref]; return r && r.expiresAt > Date.now() ? r : null; }
+  function saveRecord(ref, value) { const all = records(); if (value) all[ref] = value; else delete all[ref]; store.set('records', all); }
+  const attemptsAll = () => store.get('attempts', {});
+  function attempts(ref) { return attemptsAll()[ref] || { quality: 0, result: null }; }
+  function saveAttempts(ref, a) { const all = attemptsAll(); if (a) all[ref] = a; else delete all[ref]; store.set('attempts', all); }
+  const blocked = (a) => a.quality >= 3 || a.result === 'noMatch';
+  function guestText(a) { // IdentityAttempts.guestText
+    if (a.result === 'noMatch') return 'Your face did not match the guest identity. Please visit reception with your ID.';
+    if (a.result && a.result.quality) {
+      if (blocked(a)) return `${a.result.quality} Three scans could not be completed. Please visit reception with your ID.`;
+      const left = 3 - a.quality;
+      return `${a.result.quality} You have ${left} more ${left === 1 ? 'attempt' : 'attempts'}.`;
+    }
+    return '';
+  }
+  function recordOutcome(ref, outcome) {
+    const a = attempts(ref);
+    if (outcome === 'matched') { a.quality = 0; a.result = 'matched'; }
+    else if (outcome === 'noMatch') a.result = 'noMatch';
+    else { a.quality += 1; a.result = { quality: outcome.quality }; }
+    saveAttempts(ref, a);
+    return a;
+  }
+
+  /* ------------------------------------------------------------ gate (DepthScanner) */
+  const gate = {
+    loaded: false, busy: false, enrolled: false, resetting: false, recordUnavailable: false, deskRequired: false,
+    checkedInGuest: null, message: 'Register the demo guest to begin.', stage: 'center', stepPercent: 0, progress: 0,
+    tracking: false, depthVisible: false,
+  };
+  let gateQueued = false;
+  function pushGate() {
+    if (gateQueued) return;
+    gateQueued = true;
+    queueMicrotask(() => { gateQueued = false; emit('gate.state', { ...gate, checkedInGuest: gate.checkedInGuest && { ...gate.checkedInGuest } }); });
+  }
+  let signedForGate = null; // the verified signed ID handed over by arrival.confirm
+  let scanToken = 0;
+  function startArrival() {
+    Object.assign(gate, { checkedInGuest: null, enrolled: false, deskRequired: false, recordUnavailable: false, message: 'Find your booking to begin.' });
+    signedForGate = null;
+    resetArrival(true);
+    pushGate();
+  }
+  function resetTracking() { Object.assign(gate, { stage: 'center', stepPercent: 0, progress: 0, tracking: false, depthVisible: false }); }
+  function stop(message) {
+    scanToken++;
+    gate.resetting = false;
+    gate.busy = false;
+    resetTracking();
+    gate.message = message;
+    camera.scanning(false);
+    pushGate();
+  }
+  function returning(r) { // DepthScanner.returning
+    if (gate.busy || gate.resetting || gate.checkedInGuest) return false;
+    const a = attempts(r.reference);
+    if (blocked(a)) { Object.assign(gate, { checkedInGuest: binding(r), deskRequired: true, message: guestText(a) }); pushGate(); return true; }
+    if (!record(r.reference)) return false;
+    Object.assign(gate, { checkedInGuest: binding(r), enrolled: true, message: 'Verify your enrolled face to open your stay.' });
+    pushGate();
+    return true;
+  }
+  function failAttempt(outcome) {
+    const a = recordOutcome(gate.checkedInGuest.bookingReference, outcome);
+    gate.deskRequired = blocked(a);
+    stop(guestText(a));
+  }
+
+  async function faceBegin() {
+    const guest = gate.checkedInGuest;
+    if (gate.busy || gate.resetting || gate.recordUnavailable || gate.deskRequired || !guest) return;
+    const ref = guest.bookingReference;
+    const a = attempts(ref);
+    if (blocked(a)) { gate.deskRequired = true; gate.message = guestText(a); pushGate(); return; }
+    const enrolledRecord = record(ref);
+    if (!enrolledRecord && !(signedForGate && signedForGate.reference === ref && signedForGate.expiresAt > Date.now())) { startArrival(); return; }
+    const token = ++scanToken;
+    const live = () => token === scanToken && gate.busy;
+    gate.busy = true;
+    resetTracking();
+    gate.message = 'Waiting for camera permission.';
+    pushGate();
+    camera.scanning(true);
+    await sleep(350); if (!live()) return;
+    gate.message = 'Opening the front camera…'; pushGate();
+    await sleep(450); if (!live()) return;
+    // Simulated ARKit frames: the head-turn guide with the native instructions.
+    const outcome = () => camera.outcome || ctl.face;
+    gate.tracking = true;
+    gate.message = 'Face the camera and hold still for a moment.';
+    for (let p = 0; p <= 25; p += 5) { gate.stepPercent = p; pushGate(); await sleep(90); if (!live()) return; }
+    gate.stage = 'turn'; gate.message = 'Slowly turn your head a little to either side.';
+    for (let p = 25; p <= 65; p += 5) { gate.stepPercent = p; pushGate(); await sleep(90); if (!live()) return; }
+    gate.stage = 'returnToCenter'; gate.message = 'Turn back to face the camera.';
+    for (let p = 65; p <= 100; p += 5) { gate.stepPercent = p; pushGate(); await sleep(80); if (!live()) return; }
+    gate.stage = 'complete';
+    if (outcome() === 'liveness') { // no depth: the 35 s deadline (shortened) records a quality failure
+      gate.message = 'Face tracked. Waiting for TrueDepth. Keep the front sensor clear.'; pushGate();
+      await sleep(2500); if (!live()) return;
+      return failAttempt({ quality: gate.message });
+    }
+    gate.depthVisible = true;
+    gate.message = 'Hold still with a relaxed expression while the depth samples fill in.';
+    for (let s = 1; s <= 12; s++) { gate.progress = s; pushGate(); await sleep(110); if (!live()) return; }
+    const result = outcome();
+    if (enrolledRecord) { // returning guest: depth template check
+      if (result === 'fail') return failAttempt('noMatch');
+      if (result === 'unsure') return failAttempt({ quality: 'Hold still after the head turn so the depth samples agree.' });
+      recordOutcome(ref, 'matched');
+      stop('Guest verified.');
+      return openSession(ref);
+    }
+    camera.scanning(false);
+    gate.message = 'Comparing your live face with the ID portrait on this iPad…'; pushGate();
+    await sleep(700); if (!live()) return;
+    if (result === 'fail') return failAttempt('noMatch');
+    if (result === 'unsure') return failAttempt({ quality: 'The photos were too close to call. Face the camera in even light.' });
+    recordOutcome(ref, 'matched');
+    saveRecord(ref, { expiresAt: signedForGate.expiresAt });
+    stop('Signed portrait matched. Guest checked in.');
+    signedForGate = null;
+    gate.enrolled = true;
+    pushGate();
+    openSession(ref);
+  }
+
+  /* ------------------------------------------------------------ arrival (PassportCheckInView) */
+  let arrival = null;
+  function resetArrival(clearReservation) {
+    if (arrival && arrival.task) arrival.task.abort();
+    const reservation = clearReservation || !arrival ? null : arrival.reservation;
+    arrival = { reservation, check: { state: 'idle' }, passport: null, signedID: null, scanned: null, task: null };
+    pushArrival();
+  }
+  function pushArrival() {
+    const a = arrival, r = a.reservation, c = a.check;
+    const out = { state: c.state };
+    if (c.state === 'reading') out.progressText = c.progressText;
+    if (c.state === 'failed') out.message = c.message;
+    if (c.state === 'assessed') {
+      out.verdict = c.verdict; out.issues = c.issues.slice();
+      const eligible = confirmable();
+      out.eligible = !!eligible;
+      if (eligible) out.guestName = r.guestName;
+    }
+    emit('arrival.state', {
+      reservation: r ? { reference: r.reference, room: r.room, nights: r.nights } : null, check: out,
+      signedID: !!(a.signedID && r && a.signedID.reference === r.reference), stagedIDAvailable: !!r,
+    });
+  }
+  function confirmable() {
+    const a = arrival, c = a.check;
+    return c.state === 'assessed' && c.verdict === 'consistent' && !c.issues.length && a.reservation && matches(a.reservation, a.passport) ? a.reservation : null;
+  }
+  function deterministicCheck(p, r) { // used only when the dev server has no Keera key
+    const issues = [];
+    if (passportName(p).toLowerCase() !== r.guestName.toLowerCase()) issues.push('nameMismatch');
+    if (p.documentEnding !== r.documentEnding) issues.push('docNumberMismatch');
+    return { verdict: issues.length ? 'inconsistent' : 'consistent', issues };
+  }
+  async function readPassport(passport) { // PassportAssessmentSession.read
+    const r = arrival.reservation;
+    if (arrival.task) arrival.task.abort();
+    const task = new AbortController();
+    arrival.task = task;
+    arrival.passport = passport;
+    const step = (text) => { if (arrival.task === task) { arrival.check = { state: 'reading', progressText: text }; pushArrival(); } };
+    step('Preparing the on-device model…');
+    await sleep(400);
+    step('Reading booking details…');
+    let result;
+    try {
+      if (ctl.check === 'missing') await sleep(300), fail('Ask the operator to import the offline Apertus 8B model in Operator setup, then retry.');
+      if (ctl.check === 'fail') await sleep(300), fail('The on-device check could not finish. Retry or ask the operator for help.');
+      await ready;
+      setTimeout(() => step('Comparing the specimen…'), 600);
+      // The iPad runs this on device, so the dev controls' "offline" does not apply.
+      const res = await api('/api/dev/checkin', { passport, booking: { guestName: r.guestName, documentEnding: r.documentEnding } }, { cloud: false, signal: task.signal });
+      if (res.ok) result = { verdict: res.verdict, issues: res.issues };
+      else if (res.code === 'noKey') { console.info('[dev] no Keera key: deterministic arrival check'); result = deterministicCheck(passport, r); }
+      else fail('The on-device check could not finish. Retry or ask the operator for help.');
+    } catch (e) {
+      if (arrival.task !== task || e.name === 'AbortError') return;
+      arrival.task = null;
+      arrival.check = { state: 'failed', message: e.message };
+      return pushArrival();
+    }
+    if (arrival.task !== task) return;
+    arrival.task = null;
+    arrival.check = { state: 'assessed', ...result };
+    pushArrival();
+  }
+
+  function chooser(title, text, items) { // a dev.sheet with one button per item; resolves the chosen key or null
+    return new Promise((resolve) => {
+      const html = `<div class="overlay"><div class="dev-sheet" role="dialog" aria-label="${esc(title)}"><h3>${esc(title)}</h3>
+        ${text ? `<p>${esc(text)}</p>` : ''}
+        ${items.map(([k, label]) => `<button data-act="dev:pick" data-key="${esc(k)}">${esc(label)}</button>`).join('')}
+        <button class="cancel" data-act="dev:pick" data-key="">Cancel</button></div></div>`;
+      pendingChooser = (key) => { pendingChooser = null; emit('dev.sheet', null); resolve(key || null); };
+      emit('dev.sheet', html);
+    });
+  }
+  let pendingChooser = null;
+  window.addEventListener('bellbot-dev', (e) => {
+    const { name, el } = e.detail || {};
+    if (name === 'pick' && pendingChooser) pendingChooser(el && el.dataset.key);
+    if (name === 'close') emit('dev.sheet', null);
+  });
+
+  async function scanID() {
+    const a = arrival;
+    const forced = ctl.id !== 'normal' ? ctl.id : null;
+    const key = await chooser('Mock ID camera', forced ? `Dev controls force: ${SCAN_ERRORS[forced]}` : 'Which card does the guest hold up?',
+      Object.entries(SPECIMENS).map(([k, v]) => [k, v.label]).concat([['unreadable', 'Blurry photo (unreadable)'], ['notSpecimen', 'Real-looking ID without SPECIMEN'], ['expired', 'Expired specimen']]));
+    if (!key) return { status: 'cancelled' };
+    if (forced || SCAN_ERRORS[key]) fail(SCAN_ERRORS[forced || key]);
+    const passport = SPECIMENS[key].passport;
+    const stay = a.reservation || uniqueMatch(passport);
+    if (!stay) fail('We couldn’t identify a single booking from this ID. Enter your booking reference or ask the front desk.');
+    if (!a.reservation) {
+      if (returning(stay)) return { status: 'returning' };
+      a.reservation = stay;
+    }
+    a.scanned = passport;
+    // The staged demo ID on the iPad is used when it matches the scanned card (bellbot-demo-guest.bellbotid = Alex Morgan).
+    if (stay.reference === 'ML-2048' && samePassport(passport, SPECIMENS.alex.passport)) a.signedID = signed('alex');
+    readPassport(passport);
+    return { status: 'read' };
+  }
+  function signed(key) {
+    const s = SIGNED_IDS[key], r = lookup(s.reference);
+    return { reference: r.reference, passport: { givenName: r.guestName.split(' ')[0], surname: r.guestName.split(' ').slice(1).join(' '), documentEnding: r.documentEnding }, expiresAt: Date.now() + 24 * 3600e3 };
+  }
+  function importID(key) {
+    const a = arrival, stay = a.reservation;
+    if (!stay) return;
+    a.signedID = null;
+    const s = SIGNED_IDS[key];
+    if (!s.valid || s.reference !== stay.reference) { pushArrival(); fail(ID_REJECTED); }
+    const verified = signed(key);
+    if (a.scanned && !samePassport(a.scanned, verified.passport)) { pushArrival(); fail('The scanned document details differ from the signed ID. Please visit reception.'); }
+    a.signedID = verified;
+    if (a.check.state === 'assessed' && samePassport(a.passport, verified.passport)) return pushArrival();
+    readPassport(verified.passport);
+  }
+
+  /* ------------------------------------------------------------ reservations (ReservationStore, in memory) */
+  const ZONE = 'Europe/Zurich';
+  const parts = (ms) => Object.fromEntries(new Intl.DateTimeFormat('en-GB', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23', timeZone: ZONE }).formatToParts(new Date(ms)).map((x) => [x.type, x.value]));
+  const offset = (ms) => { const p = parts(ms); return Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second) - Math.floor(ms / 1000) * 1000; };
+  function zurichMidnight(y, m, d) { const wall = Date.UTC(y, m - 1, d); let t = wall - offset(wall); return wall - offset(t); }
+  function startOfDay(ms) { const p = parts(ms); return zurichMidnight(+p.year, +p.month, +p.day); }
+  function addDays(ms, n) { const p = parts(ms); return zurichMidnight(+p.year, +p.month, +p.day + n); }
+  const fmtDate = new Intl.DateTimeFormat('en-CH', { dateStyle: 'medium', timeZone: ZONE });
+  const fmtTime = new Intl.DateTimeFormat('en-CH', { dateStyle: 'medium', timeStyle: 'short', timeZone: ZONE });
+  const fmt = (ms, time) => (time ? fmtTime : fmtDate).format(new Date(ms));
+  const ERR = {
+    invalidCheckout: 'Choose a future checkout after check-in, within a 28-night stay.', sameCheckout: 'That is already your checkout date.',
+    invalidPickup: 'Choose a future pickup during your stay, including checkout day.', invalidDestination: 'Enter a destination of 1 to 100 characters on one line.',
+    carOutsideStay: 'Your car pickup falls after this checkout. Change or cancel the car first.', missingCar: 'There is no car reservation to cancel.',
+    sameCar: 'This pickup and destination are already booked.', staleProposal: 'Your reservation has changed. Review the current details and try again.',
+    unavailable: 'The reservation file is unavailable. Please try again.',
+  };
+  const ledgers = new Map(); // by booking reference: survives "End session", not a page reload
+  let ledger = null; // the open session's { snap, revision }
+  const proposals = new Map();
+  function openLedger(r) {
+    if (!ledgers.has(r.reference)) {
+      const day = startOfDay(Date.now());
+      ledgers.set(r.reference, { revision: 1, stay: { guestName: r.guestName, hotelName: HOTEL, roomName: r.room, confirmationCode: r.reference, checkIn: day, checkOut: addDays(day, r.nights), nightlyRateCHF: r.nightlyRateCHF }, car: null });
+    }
+    return ledgers.get(r.reference);
+  }
+  const iso = (ms) => new Date(ms).toISOString();
+  function snapshot() {
+    if (!ledger) fail(ERR.unavailable);
+    const { stay, car } = ledger;
+    return { stay: { ...stay, checkIn: iso(stay.checkIn), checkOut: iso(stay.checkOut) }, car: car && { pickup: iso(car.pickup), destination: car.destination, fareCHF: car.fareCHF } };
+  }
+  function validate(change, cur) {
+    const now = Date.now();
+    if (change.kind === 'checkout') {
+      const d = change.date;
+      if (!(d > startOfDay(now) && d > cur.stay.checkIn && d <= addDays(cur.stay.checkIn, 28))) fail(ERR.invalidCheckout);
+      if (d === cur.stay.checkOut) fail(ERR.sameCheckout);
+      if (cur.car && cur.car.pickup >= addDays(d, 1)) fail(ERR.carOutsideStay);
+    } else if (change.kind === 'car') {
+      const c = change.car;
+      if (!c.destination || [...c.destination].length > 100 || new RegExp('[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]').test(c.destination)) fail(ERR.invalidDestination);
+      if (!(c.pickup > now && c.pickup >= cur.stay.checkIn && c.pickup < addDays(cur.stay.checkOut, 1))) fail(ERR.invalidPickup);
+      if (cur.car && cur.car.pickup === c.pickup && cur.car.destination === c.destination && cur.car.fareCHF === c.fareCHF) fail(ERR.sameCar);
+    } else if (!cur.car) fail(ERR.missingCar);
+  }
+  function propose(args) {
+    if (!ledger) fail(ERR.unavailable);
+    const cur = ledger, stay = cur.stay;
+    let change, title, detail;
+    if (args.kind === 'checkout') {
+      const t = Date.parse(args.date);
+      if (!Number.isFinite(t)) fail(ERR.invalidCheckout);
+      change = { kind: 'checkout', date: startOfDay(t) };
+      validate(change, cur);
+      const nights = Math.round((change.date - stay.checkIn) / 86400e3);
+      title = 'Change checkout';
+      detail = `${fmt(stay.checkOut)} → ${fmt(change.date)}. ${nights} nights at CHF ${stay.nightlyRateCHF} per night. Room total CHF ${nights * stay.nightlyRateCHF}.`;
+    } else if (args.kind === 'car') {
+      const pickup = Date.parse(args.pickup);
+      if (!Number.isFinite(pickup)) fail(ERR.invalidPickup);
+      change = { kind: 'car', car: { pickup, destination: String(args.destination || '').trim(), fareCHF: 85 } };
+      validate(change, cur);
+      title = cur.car ? 'Change car reservation' : 'Book a car';
+      detail = `From ${stay.hotelName} to ${change.car.destination} on ${fmt(pickup, true)} (Basel time). Fixed fare CHF 85.`;
+    } else if (args.kind === 'cancelCar') {
+      if (!cur.car) fail(ERR.missingCar);
+      change = { kind: 'cancelCar' };
+      title = 'Cancel car reservation';
+      detail = `Cancel the pickup to ${cur.car.destination} on ${fmt(cur.car.pickup, true)} (Basel time). Cancellation fee CHF 0.`;
+    } else fail('Unknown change.');
+    const id = crypto.randomUUID();
+    proposals.set(id, { change, revision: cur.revision });
+    return { id, title, detail };
+  }
+  function confirm({ id }) {
+    const p = proposals.get(id);
+    if (!ledger || !p) fail(ERR.staleProposal);
+    proposals.delete(id);
+    if (p.revision !== ledger.revision) fail(ERR.staleProposal);
+    validate(p.change, ledger);
+    if (p.change.kind === 'checkout') ledger.stay.checkOut = p.change.date;
+    else if (p.change.kind === 'car') ledger.car = { ...p.change.car };
+    else ledger.car = null;
+    ledger.revision++;
+    return snapshot();
+  }
+  let sessionModel = null;
+  function openSession(ref) {
+    const r = lookup(ref);
+    ledger = openLedger(r);
+    proposals.clear();
+    emit('session.opened', { snapshot: snapshot(), guest: binding(r) });
+  }
+
+  /* ------------------------------------------------------------ models (BellBotModel, BellBotCatalog) */
+  const KEERA = ['apertus-v1-5-8b', 'apertus-v1-5-70b', 'apertus-v1-5-8b-thinking', 'apertus-v1-5-70b-thinking'];
+  let catalog = KEERA.slice();
+  const models = { refreshing: false, error: null };
+  function keeraLabel(id) {
+    if (!KEERA.includes(id)) return id;
+    return `Apertus 1.5 ${/(^|-)8b/.test(id) ? '8B' : '70B'}${id.includes('thinking') ? ' Thinking' : ''}`;
+  }
+  function modelsState() {
+    const local = [
+      { id: 'local:mini', name: 'Apertus Mini', short: 'Mini', label: 'Apertus Mini', pickerLabel: 'Apertus Mini · On the iPad only', available: false, cloud: false },
+      { id: 'local:eightB', name: 'Apertus v1.5 8B', short: '8B', label: 'Apertus v1.5 8B', pickerLabel: 'Apertus v1.5 8B · On the iPad only', available: false, cloud: false },
+    ];
+    const cloud = catalog.map((id) => ({ id: 'cloud:' + id, name: keeraLabel(id), short: keeraLabel(id), label: keeraLabel(id), pickerLabel: keeraLabel(id) + (ctl.offline ? ' · Cloud offline' : ' · Keera cloud'), available: !ctl.offline, cloud: true }));
+    const all = local.concat(cloud);
+    if (!sessionModel || !all.some((m) => m.id === sessionModel)) sessionModel = server.llm && catalog.includes(server.defaultModel) ? 'cloud:' + server.defaultModel : 'local:mini';
+    return { models: all, selected: sessionModel, refreshing: models.refreshing, error: models.error, forcedOffline: ctl.offline };
+  }
+  function cloudModel(id) {
+    const m = String(id || sessionModel || '');
+    if (!m.startsWith('cloud:')) fail('On-device Apertus runs only on the iPad. Choose a Keera model.');
+    if (ctl.offline) fail(OFFLINE);
+    return m.slice(6);
+  }
+
+  /* ------------------------------------------------------------ concierge */
+  function cancelConcierge() { for (const c of aborts) c.abort(); aborts.clear(); }
+  async function keeraCall(path, body) {
+    const c = new AbortController();
+    aborts.add(c);
+    try {
+      await ready;
+      const res = await api(path, body, { signal: c.signal });
+      if (!res.ok) fail(res.error || 'Keera returned an invalid response.');
+      return res;
+    } catch (e) {
+      if (e.name === 'AbortError') fail('Cancelled.');
+      throw e;
+    } finally { aborts.delete(c); }
+  }
+
+  /* ------------------------------------------------------------ voice (WayfinderVoice) */
+  const voice = { state: 'idle', useHotelSpeech: false };
+  const voiceStatus = () => ({ state: voice.state, useHotelSpeech: voice.useHotelSpeech, hotelSpeechAvailable: !!(server.tts && server.stt) });
+  function setVoice(state) { voice.state = state; emit('voice.state', voiceStatus()); }
+  let rec = null, playback = null, voiceAttempt = 0;
+  function voiceStop() {
+    voiceAttempt++;
+    if (rec) { try { rec.recorder && rec.recorder.state !== 'inactive' && rec.recorder.stop(); } catch (e) { /* stopped */ } rec.stream && rec.stream.getTracks().forEach((t) => t.stop()); clearTimeout(rec.timer); rec = null; }
+    if (playback) { playback.stop(); playback = null; }
+    try { speechSynthesis.cancel(); } catch (e) { /* none */ }
+    if (voice.state !== 'idle') setVoice('idle');
+  }
+  async function voiceStart() {
+    voiceStop();
+    if (voice.useHotelSpeech && ctl.offline) fail('This session is running in offline-only mode.');
+    await ready;
+    const current = voiceAttempt;
+    const useMic = ctl.mic !== 'typed' && server.stt && navigator.mediaDevices && window.MediaRecorder;
+    rec = { chunks: [], typed: !useMic };
+    if (useMic) {
+      let stream;
+      try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); } catch (e) {
+        if (ctl.mic === 'mic') fail('Allow microphone access for BellBot in Settings, or type your message.');
+        stream = null;
+      }
+      if (current !== voiceAttempt) { stream && stream.getTracks().forEach((t) => t.stop()); fail('Cancelled.'); }
+      if (stream) {
+        rec.stream = stream;
+        rec.recorder = new MediaRecorder(stream);
+        rec.recorder.ondataavailable = (e) => e.data.size && rec && rec.chunks.push(e.data);
+        rec.recorder.start();
+        rec.timer = setTimeout(() => { if (rec && voice.state === 'recording') { rec.recorder.stop(); setVoice('recorded'); } }, 30000);
+      } else rec.typed = true;
+    }
+    setVoice('recording');
+  }
+  async function voiceFinish() {
+    if (!rec || !['recording', 'recorded'].includes(voice.state)) fail('The microphone couldn’t record. Try again or type your message.');
+    const r = rec;
+    const current = voiceAttempt;
+    clearTimeout(r.timer);
+    let text;
+    if (r.typed) {
+      setVoice('recorded');
+      text = await typedTranscript();
+      if (current !== voiceAttempt) fail('Cancelled.');
+      setVoice('transcribing');
+      await sleep(300);
+    } else {
+      const done = new Promise((res) => { r.recorder.onstop = res; });
+      if (r.recorder.state !== 'inactive') r.recorder.stop();
+      await done;
+      r.stream.getTracks().forEach((t) => t.stop());
+      setVoice('transcribing');
+      const blob = new Blob(r.chunks, { type: r.recorder.mimeType || 'audio/webm' });
+      let res;
+      try { res = await (await fetch('/api/stt?lang=en', { method: 'POST', body: blob })).json(); } catch (e) { res = { ok: false }; }
+      if (current !== voiceAttempt) fail('Cancelled.');
+      if (!res.ok) { voiceStop(); fail('The microphone couldn’t record. Try again or type your message.'); }
+      text = res.text;
+    }
+    rec = null;
+    voiceStop();
+    if (!text || !text.trim()) fail('No speech was recognized. Try again or type your message.');
+    return { text: text.trim() };
+  }
+  function typedTranscript() { // the mic stand-in: lives outside #app so the UI's re-renders keep the text
+    return new Promise((resolve) => {
+      const box = document.createElement('div');
+      box.className = 'dev-typed';
+      box.style.cssText = 'position:fixed;inset:0;z-index:250;display:grid;place-items:center;background:rgba(0,0,0,.35)';
+      box.innerHTML = `<div class="dev-sheet" role="dialog" aria-label="Mock microphone"><h3>Mock microphone</h3><p>Type what the guest said.</p>
+        <input id="devTranscript" class="text-input" placeholder="e.g. Directions to Basel SBB" autocomplete="off">
+        <button data-k="ok">Use transcript</button><button class="cancel" data-k="">Say nothing</button></div>`;
+      document.body.appendChild(box);
+      const input = box.querySelector('input');
+      const done = (v) => { box.remove(); resolve(v); };
+      box.addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) done(b.dataset.k ? input.value : ''); });
+      input.addEventListener('keydown', (e) => { if (e.key === 'Enter') done(input.value); });
+      setTimeout(() => input.focus(), 0);
+    });
+  }
+  async function voiceSpeak({ text }) {
+    voiceStop();
+    if (voice.useHotelSpeech && ctl.offline) fail('This session is running in offline-only mode.');
+    const current = voiceAttempt;
+    setVoice('preparingSpeech');
+    await ready;
+    let url = null;
+    if (server.tts) {
+      try {
+        const r = await fetch('/api/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: String(text || '').slice(0, 600), lang: 'en' }) });
+        if (r.ok) url = URL.createObjectURL(await r.blob());
+      } catch (e) { /* browser voice below */ }
+    }
+    if (current !== voiceAttempt) return;
+    await new Promise((resolve, reject) => {
+      const finish = (err) => { if (playback && playback.id === current) playback = null; if (url) URL.revokeObjectURL(url); if (current === voiceAttempt) setVoice('idle'); err ? reject(err) : resolve(); };
+      if (url) {
+        const audio = new Audio(url);
+        playback = { id: current, stop: () => { audio.pause(); finish(); } };
+        audio.onended = () => finish();
+        audio.onerror = () => finish(new Error('The reply could not be played. Its text is available in the chat.'));
+        audio.play().then(() => { if (current === voiceAttempt) setVoice('speaking'); }).catch(() => finish(new Error('The reply could not be played. Its text is available in the chat.')));
+      } else if (window.speechSynthesis) {
+        const u = new SpeechSynthesisUtterance(text);
+        u.lang = 'en-US';
+        playback = { id: current, stop: () => finish() };
+        u.onstart = () => { if (current === voiceAttempt) setVoice('speaking'); };
+        u.onend = () => finish();
+        u.onerror = () => finish();
+        speechSynthesis.speak(u);
+        setTimeout(() => { if (voice.state === 'preparingSpeech' && current === voiceAttempt) finish(); }, 4000); // headless: no voices
+      } else finish(new Error('No system voice is installed for English.'));
+    });
+  }
+
+  /* ------------------------------------------------------------ mock camera at the face.preview rect */
+  const camera = (() => {
+    let el = null, video = null, stream = null, active = false;
+    const api = { outcome: null };
+    function ensure() {
+      if (el) return;
+      el = document.createElement('div');
+      el.className = 'dev-camera-host';
+      el.style.cssText = 'position:fixed;z-index:60;overflow:hidden;background:#171717;display:none';
+      el.innerHTML = `<div class="dev-camera"><svg viewBox="0 0 200 200" aria-hidden="true"><ellipse cx="100" cy="92" rx="42" ry="54" fill="none" stroke="#5b6b66" stroke-width="3"/>
+        <circle cx="84" cy="84" r="4" fill="#5b6b66"/><circle cx="116" cy="84" r="4" fill="#5b6b66"/><path d="M84 116q16 10 32 0" fill="none" stroke="#5b6b66" stroke-width="3"/></svg></div>
+        <video muted playsinline style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1);display:none"></video>
+        <div class="dev-camera" style="pointer-events:none"><span class="dev-tag">Simulated TrueDepth</span></div>
+        <div class="dev-camera" style="pointer-events:none"><div class="dev-tools" style="pointer-events:auto">
+          <button data-o="pass">The guest</button><button data-o="unsure">Too close to call</button><button data-o="fail">Another person</button><button data-o="liveness">No depth (photo)</button></div></div>`;
+      video = el.querySelector('video');
+      el.addEventListener('click', (e) => {
+        const b = e.target.closest('button[data-o]');
+        if (!b) return;
+        api.outcome = b.dataset.o;
+        el.querySelectorAll('button[data-o]').forEach((x) => { x.style.outline = x === b ? '2px solid #fff' : ''; });
+      });
+      document.body.appendChild(el);
+    }
+    async function startVideo() {
+      if (stream || !navigator.mediaDevices || ctl.webcam === false) return;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } });
+        if (!el || el.style.display === 'none') { stopVideo(); return; }
+        video.srcObject = stream; video.style.display = 'block'; await video.play();
+      } catch (e) { stream = null; }
+    }
+    function stopVideo() { if (stream) stream.getTracks().forEach((t) => t.stop()); stream = null; if (video) { video.srcObject = null; video.style.display = 'none'; } }
+    api.place = (rect) => {
+      ensure();
+      if (!rect) { el.style.display = 'none'; stopVideo(); return; }
+      Object.assign(el.style, { display: 'block', left: rect.x + 'px', top: rect.y + 'px', width: rect.width + 'px', height: rect.height + 'px', borderRadius: (rect.radius || 0) + 'px' });
+      startVideo();
+    };
+    api.scanning = (on) => { active = on; if (on) api.outcome = null; if (el) el.querySelectorAll('button[data-o]').forEach((x) => { x.style.outline = ''; x.disabled = !on; }); };
+    // Keep the overlay over the preview while the page scrolls or resizes (the UI only reports on render).
+    addEventListener('scroll', () => { const p = document.getElementById('scanPreview'); if (p && el && el.style.display !== 'none') { const r = p.getBoundingClientRect(); el.style.left = r.left + 'px'; el.style.top = r.top + 'px'; } }, true);
+    return api;
+  })();
+
+  /* ------------------------------------------------------------ dev controls panel */
+  function panel() {
+    const box = document.createElement('div');
+    box.id = 'devControls';
+    box.style.cssText = 'position:fixed;right:10px;bottom:10px;z-index:200;font:13px/1.35 system-ui,sans-serif;color:#0b1220';
+    const opt = (k, v, label) => `<label style="display:block"><input type="radio" name="dc-${k}" value="${v}" ${String(ctl[k]) === v ? 'checked' : ''}> ${label}</label>`;
+    box.innerHTML = `<button id="devControlsToggle" style="background:#ffd166;border-radius:8px;padding:6px 10px;font-weight:600">Dev controls</button>
+      <div id="devControlsBody" hidden style="margin-top:6px;width:250px;max-height:70vh;overflow:auto;background:#fffdf5;border-radius:12px;padding:12px;box-shadow:0 0 0 2px #ffd166,0 12px 40px rgba(0,0,0,.3)">
+        <b>Face scan result</b>${opt('face', 'pass', 'Pass (the guest)')}${opt('face', 'unsure', 'Unsure (quality)')}${opt('face', 'fail', 'Fail (another person)')}${opt('face', 'liveness', 'Liveness fail (no depth)')}
+        <b>ID camera</b>${opt('id', 'normal', 'Choose a card')}${opt('id', 'unreadable', 'Unreadable')}${opt('id', 'notSpecimen', 'No SPECIMEN marking')}${opt('id', 'expired', 'Expired')}
+        <b>Arrival check (on-device model)</b>${opt('check', 'normal', 'Apertus via dev server')}${opt('check', 'fail', 'Check fails')}${opt('check', 'missing', '8B not installed')}
+        <b>Microphone</b>${opt('mic', 'auto', 'Mic + whisper, else typed')}${opt('mic', 'typed', 'Always typed')}
+        <label style="display:block;margin-top:6px"><input type="checkbox" id="dcOffline" ${ctl.offline ? 'checked' : ''}> Offline (no Keera)</label>
+        <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">
+          <button id="dcBackground" style="background:#fff;box-shadow:inset 0 0 0 1px #ccc;border-radius:6px;padding:4px 8px">App to background</button>
+          <button id="dcForget" style="background:#fff;box-shadow:inset 0 0 0 1px #ccc;border-radius:6px;padding:4px 8px">Forget enrollments</button>
+        </div>
+        <p id="dcStatus" style="margin-top:8px;color:#555"></p>
+      </div>`;
+    document.body.appendChild(box);
+    const body = box.querySelector('#devControlsBody');
+    const toggle = () => { body.hidden = !body.hidden; status(); };
+    const status = () => { box.querySelector('#dcStatus').textContent = `Server: Apertus ${server.llm ? 'on' : 'off (no key)'} · Kokoro ${server.tts ? 'on' : 'off'} · whisper ${server.stt ? 'on' : 'off'}`; };
+    box.querySelector('#devControlsToggle').addEventListener('click', toggle);
+    addEventListener('keydown', (e) => { if (e.key === '`' && !/INPUT|TEXTAREA/.test((e.target.tagName || ''))) toggle(); });
+    body.addEventListener('change', (e) => {
+      const t = e.target;
+      if (t.type === 'radio') ctl[t.name.slice(3)] = t.value;
+      if (t.id === 'dcOffline') { ctl.offline = t.checked; emit('models.state', modelsState()); emit('voice.state', voiceStatus()); }
+      saveCtl();
+    });
+    box.querySelector('#dcBackground').addEventListener('click', () => { emit('app.phase', { phase: 'background' }); voiceStop(); });
+    box.querySelector('#dcForget').addEventListener('click', () => { store.set('records', {}); store.set('attempts', {}); ledgers.clear(); if (!gate.busy) startArrival(); });
+  }
+  if (document.body) panel(); else addEventListener('DOMContentLoaded', panel);
+
+  /* ------------------------------------------------------------ dev sheets for native screens */
+  async function present({ screen, model }) {
+    if (screen === 'voiceModels') {
+      await ready;
+      const html = `<div class="overlay"><div class="dev-sheet" role="dialog" aria-label="Voice models"><h3>Voice models (dev)</h3>
+        <p>Kokoro on the dev server: ${server.tts ? 'ready' : 'not configured'}. whisper: ${server.stt ? 'ready' : 'not configured'}. Browser voice: ${'speechSynthesis' in window ? 'available' : 'none'}.</p>
+        <p>The iPad's voice bench (Chatterbox, system voices) is native only.</p><button class="cancel" data-act="dev:close">Close</button></div></div>`;
+      return emit('dev.sheet', html);
+    }
+    if (screen !== 'modelTest') fail('Unknown screen.');
+    const id = model || sessionModel;
+    emit('dev.sheet', `<div class="overlay"><div class="dev-sheet" role="dialog" aria-label="Model test"><h3>Test selected model</h3><p>Asking ${esc(id)}…</p></div></div>`);
+    let out;
+    try { const res = await keeraCall('/api/dev/test', { model: cloudModel(id) }); out = `<p>${esc(res.prompt)}</p><p><b>${esc(res.reply)}</b></p>`; } catch (e) { out = `<p>${esc(e.message)}</p>`; }
+    emit('dev.sheet', `<div class="overlay"><div class="dev-sheet" role="dialog" aria-label="Model test"><h3>Test selected model</h3>${out}<button class="cancel" data-act="dev:close">Close</button></div></div>`);
+  }
+
+  /* ------------------------------------------------------------ methods */
+  const methods = {
+    'app.info': async () => { await ready; return { backend: 'dev', localOnly: false, forcedOffline: !!ctl.offline, version: 'dev', openTablet: new URLSearchParams(location.search).has('tablet') }; },
+    'gate.load': () => { gate.loaded = true; if (!gate.busy) startArrival(); return { ...gate }; },
+    'gate.startNewArrival': () => { if (gate.loaded && !gate.busy && !gate.resetting) startArrival(); },
+    'gate.retry': () => { gate.loaded = true; startArrival(); },
+    'gate.erase': async () => {
+      if (gate.busy || gate.resetting) return;
+      gate.resetting = true; gate.message = 'The device owner must authenticate to clear enrollment.'; pushGate();
+      const ok = await chooser('Device owner authentication', 'Delete the hotel demo guest’s face template from this device.', [['yes', 'Authenticate as device owner']]);
+      stop('Enrollment reset cancelled. Access stays locked.');
+      if (!ok || !gate.checkedInGuest) return;
+      saveRecord(gate.checkedInGuest.bookingReference, null);
+      saveAttempts(gate.checkedInGuest.bookingReference, null);
+      startArrival();
+    },
+    'face.begin': () => { faceBegin(); },
+    'face.cancel': () => { if (gate.busy) stop('Scan cancelled. Access stays locked.'); },
+    'face.preview': ({ rect }) => { camera.place(rect && Number.isFinite(rect.x) ? rect : null); },
+    'arrival.lookup': ({ reference }) => {
+      const found = lookup(reference);
+      if (!found) fail('We couldn’t find that reference. Check your confirmation and try again.');
+      if (returning(found)) return { returning: true };
+      arrival.reservation = found;
+      pushArrival();
+      return { returning: false };
+    },
+    'arrival.scanID': () => scanID(),
+    'arrival.chooseSignedID': async () => {
+      if (!arrival.reservation) return { status: 'cancelled' };
+      const key = await chooser('Choose a signed demo ID', 'Files on this iPad (mock).', Object.entries(SIGNED_IDS).map(([k, v]) => [k, v.label + '.bellbotid']));
+      if (!key) return { status: 'cancelled' };
+      importID(key);
+      return { status: 'accepted' };
+    },
+    'arrival.presentStagedID': () => { importID('alex'); return { status: 'accepted' }; },
+    'arrival.rescan': () => resetArrival(false),
+    'arrival.startOver': () => resetArrival(true),
+    'arrival.confirm': () => {
+      const stay = confirmable(), a = arrival;
+      if (!stay || !a.signedID || a.signedID.reference !== stay.reference || !samePassport(a.signedID.passport, a.passport)) return;
+      if (gate.busy || gate.resetting || gate.recordUnavailable || gate.checkedInGuest) return;
+      signedForGate = a.signedID;
+      gate.checkedInGuest = binding(stay);
+      gate.message = 'Match your live face to the signed portrait to enroll for this stay.';
+      resetArrival(true);
+      pushGate();
+    },
+    'session.end': () => {
+      cancelConcierge(); voiceStop(); ledger = null; proposals.clear(); sessionModel = null;
+      emit('dev.sheet', null);
+      gate.enrolled = false; startArrival();
+    },
+    'stay.snapshot': () => snapshot(),
+    'stay.propose': (args) => propose(args),
+    'stay.confirm': (args) => confirm(args),
+    'models.list': async () => { await ready; return modelsState(); },
+    'models.select': ({ id }) => { sessionModel = String(id); },
+    'models.refresh': async () => {
+      if (ctl.offline || models.refreshing) return modelsState();
+      models.refreshing = true; emit('models.state', modelsState());
+      try {
+        const res = await api('/api/dev/models');
+        if (res.ok) { catalog = res.models; models.error = null; } else models.error = res.error;
+      } catch (e) { models.error = e.message; }
+      models.refreshing = false;
+      const state = modelsState();
+      emit('models.state', state);
+      return state;
+    },
+    'concierge.route': async ({ text, history, model }) => {
+      const res = await keeraCall('/api/dev/route', { text, history: (history || []).slice(-6), model: cloudModel(model) });
+      return res.action;
+    },
+    'concierge.classify': async ({ text, model }) => {
+      const res = await keeraCall('/api/dev/classify', { text, model: cloudModel(model) });
+      return { action: res.action };
+    },
+    'concierge.cancel': () => cancelConcierge(),
+    'voice.status': async () => { await ready; return voiceStatus(); },
+    'voice.start': () => voiceStart(),
+    'voice.finish': () => voiceFinish(),
+    'voice.speak': (args) => voiceSpeak(args),
+    'voice.stop': () => voiceStop(),
+    'voice.setHotelSpeech': ({ on }) => { voice.useHotelSpeech = !!on; emit('voice.state', voiceStatus()); return voiceStatus(); },
+    'native.present': (args) => present(args),
+    'operator.status': async () => { await ready; return { issuerInstalled: true, issuerStaged: false, eightBInstalled: false, eightBFile: 'apertus-v1.5-8b-text-q4_k_m.gguf', keeraConfigured: !!server.llm, speechHost: server.tts ? 'dev server (Kokoro, whisper)' : null, speechAddress: '', webUI: true }; },
+    'operator.chooseIssuerKey': () => ({ message: 'The browser uses a built-in demo issuer. Hotel public key installed.' }),
+    'operator.importEightB': () => fail('The offline 8B model runs only on the iPad. In a browser, Apertus runs on Keera through the dev server.'),
+    'operator.cancelImport': () => {},
+    'operator.saveKeeraKey': () => fail('In a browser the Keera key stays in the dev server (LLM_API_KEY or the git-ignored .env).'),
+    'operator.removeKeeraKey': () => fail('In a browser the Keera key stays in the dev server (LLM_API_KEY or the git-ignored .env).'),
+    'operator.saveSpeech': () => fail('In a browser the dev server provides speech (Kokoro and whisper).'),
+    'operator.setWebUI': () => fail('The native SwiftUI screens exist only on the iPad.'),
+    'lobby.call': () => {},
+  };
+
+  N.useDevBackend({
+    attach(fn) { emit = fn; },
+    async call(method, args) {
+      const fn = Object.prototype.hasOwnProperty.call(methods, method) ? methods[method] : null;
+      if (!fn) throw new Error(`Unknown method ${method}.`);
+      return fn(args || {});
+    },
+  });
+  resetArrival(true);
+})();
