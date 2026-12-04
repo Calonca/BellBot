@@ -7,4 +7,7 @@ mkdir -p "$build"
 xcrun --sdk macosx swiftc -module-cache-path "$build/modules" \
   Sources/HotelCore/{CheckInAssessment,DemoPassportCheckIn,GuestDirectory,HelblingSpecimen,PassportMRZ}.swift \
   Sources/Concierge/PassportDocumentScanner.swift Tests/HelblingScanner/main.swift -o "$build/check"
-"$build/check" Tests/HelblingScanner/alex-morgan.png
+for specimen in Tests/HelblingScanner/alex-morgan.png Tests/HelblingScanner/alex-morgan-tilted.jpg; do
+  echo "Reading $specimen"
+  "$build/check" "$specimen"
+done

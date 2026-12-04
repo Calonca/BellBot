@@ -1,30 +1,50 @@
 import Foundation
 import CoreImage
 import ImageIO
+import OSLog
 import Vision
 
 enum SpecimenPassportOCR {
+    private static let log = Logger(subsystem: "ch.maisonlimmat.concierge", category: "specimen-ocr")
+
     static func read(_ image: CGImage, orientation: CGImagePropertyOrientation = .up) throws -> PassportMRZ {
-        // Fast recognition preserves repeated MRZ filler glyphs on the printed specimens.
-        // Retry with the neural recognizer when the first pass cannot validate a record.
-        do {
-            return try recognize(image, orientation: orientation, level: .fast)
-        } catch {
-            return try recognize(image, orientation: orientation, level: .accurate)
+        let context = CIContext()
+        let upright = CIImage(cgImage: image).oriented(orientation)
+        var lastError: Error = PassportMRZ.ReadError.specimenRequired
+        // Some document-camera captures describe the page orientation but leave the card sideways.
+        for rotation: CGImagePropertyOrientation in [.up, .right, .left, .down] {
+            let page = upright.oriented(rotation)
+            let observations = try recognize(page, level: .fast)
+            if let transform = try cardTransform(observations, page: page.extent) {
+                return try readEventCard(page, transform: transform, context: context)
+            }
+            do { return try PassportMRZ.parse(lines: rows(observations)) }
+            catch PassportMRZ.ReadError.invalidDates { throw PassportMRZ.ReadError.invalidDates }
+            catch { if rotation == .up { lastError = error } }
         }
+        log.notice("Fast read found no verified card masthead or TD3 record")
+        // Fast recognition preserves repeated MRZ filler glyphs. Keep the original neural
+        // fallback for a text-poor page or a TD3 that failed its checks.
+        let observations = try recognize(upright, level: .accurate)
+        if let transform = try cardTransform(observations, page: upright.extent) {
+            return try readEventCard(upright, transform: transform, context: context)
+        }
+        do { return try PassportMRZ.parse(lines: rows(observations)) }
+        catch PassportMRZ.ReadError.specimenRequired { throw lastError }
     }
 
-    private static func recognize(_ image: CGImage, orientation: CGImagePropertyOrientation,
-                                  level: VNRequestTextRecognitionLevel) throws -> PassportMRZ {
+    private static func recognize(_ page: CIImage, level: VNRequestTextRecognitionLevel) throws -> [VNRecognizedTextObservation] {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = level
         request.recognitionLanguages = ["en-US"]
         request.usesLanguageCorrection = false
-        try VNImageRequestHandler(cgImage: image, orientation: orientation).perform([request])
-        let observations = (request.results ?? []).sorted { $0.boundingBox.midY > $1.boundingBox.midY }
-        // Vision may return separate words for one printed row. Join only horizontally aligned fragments.
+        try VNImageRequestHandler(ciImage: page).perform([request])
+        return request.results ?? []
+    }
+
+    private static func rows(_ observations: [VNRecognizedTextObservation]) -> [String] {
         var rows: [[VNRecognizedTextObservation]] = []
-        for item in observations {
+        for item in observations.sorted(by: { $0.boundingBox.midY > $1.boundingBox.midY }) {
             if let previous = rows.last?.first,
                abs(previous.boundingBox.midY - item.boundingBox.midY) < 0.45 * min(previous.boundingBox.height, item.boundingBox.height) {
                 rows[rows.count - 1].append(item)
@@ -32,61 +52,145 @@ enum SpecimenPassportOCR {
                 rows.append([item])
             }
         }
-        let lines = rows.map { row in
+        return rows.map { row in
             row.sorted { $0.boundingBox.minX < $1.boundingBox.minX }
                 .compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ")
         }
-        if let header = observations.first(where: {
-            $0.topCandidates(1).first?.string.uppercased().split(whereSeparator: \.isWhitespace)
-                == ["SCHWEIZ", "SUISSE", "SVIZZERA", "SVIZRA", "SWITZERLAND"]
-        }) {
-            return try readEventCard(image, orientation: orientation, header: header.boundingBox)
-        }
-        return try PassportMRZ.parse(lines: lines)
     }
-    // VNDocumentCamera deskews the page. The multilingual masthead supplies both scale and
-    // origin so a margin around the scanned card doesn't shift the field rectangles.
-    private static func readEventCard(_ image: CGImage, orientation: CGImagePropertyOrientation,
-                                      header: CGRect) throws -> PassportMRZ {
-        let upright = CIImage(cgImage: image).oriented(orientation)
-        guard let page = CIContext().createCGImage(upright, from: upright.extent) else { throw PassportMRZ.ReadError.unreadable }
-        let pageWidth = CGFloat(page.width), pageHeight = CGFloat(page.height)
-        let width = header.width * pageWidth / 0.91
-        let height = width * 644 / 1017
-        let x = header.minX * pageWidth - 0.045 * width
-        let y = (1 - header.maxY) * pageHeight - 0.037 * height
-        func field(_ left: CGFloat, _ top: CGFloat, _ right: CGFloat, _ bottom: CGFloat, cutoff: UInt8) throws -> String {
-            let rect = CGRect(x: x + left * width, y: y + top * height, width: (right-left) * width, height: (bottom-top) * height).integral
-            guard CGRect(x: 0, y: 0, width: pageWidth, height: pageHeight).contains(rect),
-                  let crop = page.cropping(to: rect) else { throw PassportMRZ.ReadError.unreadable }
-            // Dark print on the fine security pattern benefits from grayscale thresholding.
-            // Add a white margin around the individual line to stabilize Vision's segmentation.
-            let w = crop.width + 16, h = crop.height + 16
-            guard let context = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
-                                          space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue),
-                  let data = context.data?.assumingMemoryBound(to: UInt8.self) else { throw PassportMRZ.ReadError.unreadable }
-            context.setFillColor(gray: 1, alpha: 1)
-            context.fill(CGRect(x: 0, y: 0, width: w, height: h))
-            context.draw(crop, in: CGRect(x: 8, y: 8, width: crop.width, height: crop.height))
-            for i in 0..<(w*h) { data[i] = data[i] > cutoff ? 255 : 0 }
-            guard let binary = context.makeImage() else { throw PassportMRZ.ReadError.unreadable }
-            let request = VNRecognizeTextRequest()
-            request.recognitionLevel = .fast
-            request.usesLanguageCorrection = false
-            try VNImageRequestHandler(cgImage: binary).perform([request])
-            let words = (request.results ?? []).sorted { $0.boundingBox.minX < $1.boundingBox.minX }
-            guard !words.isEmpty else { throw PassportMRZ.ReadError.unreadable }
-            return try words.map {
-                guard let text = $0.topCandidates(1).first, text.confidence >= 0.5 else { throw PassportMRZ.ReadError.unreadable }
-                return text.string
-            }.joined(separator: " ")
+
+    // Word centers on the generator's 1017 × 644 template, in bottom-left image coordinates.
+    // Each anchor can come from a different Vision observation. Dates, names and the
+    // document number never participate in template selection.
+    private static let masthead: [String: CGPoint] = [
+        "SCHWEIZ": CGPoint(x: 127, y: 606), "SUISSE": CGPoint(x: 298, y: 604.5),
+        "SVIZZERA": CGPoint(x: 472, y: 603.5), "SVIZRA": CGPoint(x: 646, y: 603),
+        "SWITZERLAND": CGPoint(x: 850, y: 602.5)
+    ]
+
+    private static func cardTransform(_ observations: [VNRecognizedTextObservation], page: CGRect) throws -> CGAffineTransform? {
+        var anchors: [(reference: CGPoint, observed: CGPoint)] = []
+        for observation in observations {
+            guard let text = observation.topCandidates(1).first else { continue }
+            for word in text.string.split(whereSeparator: { !$0.isLetter }) {
+                guard let reference = masthead[word.uppercased()],
+                      let box = try text.boundingBox(for: word.startIndex..<word.endIndex)?.boundingBox else { continue }
+                anchors.append((reference, CGPoint(x: page.minX + box.midX * page.width,
+                                                   y: page.minY + box.midY * page.height)))
+            }
         }
-        return try HelblingSpecimen.parse(watermark: field(0.025, 0.904, 0.342, 0.968, cutoff: 150),
-                                          surname: field(0.37, 0.495, 0.77, 0.56, cutoff: 105),
-                                          givenName: field(0.37, 0.623, 0.77, 0.685, cutoff: 105),
-                                          number: field(0.755, 0.12, 0.96, 0.182, cutoff: 105),
-                                          birth: field(0.37, 0.898, 0.66, 0.97, cutoff: 110),
-                                          expiry: field(0.685, 0.898, 0.94, 0.97, cutoff: 150))
+        guard anchors.count >= 3 else { return nil }
+        anchors.sort { $0.reference.x < $1.reference.x }
+        guard Set(anchors.map { $0.reference.x }).count == anchors.count else {
+            log.notice("Rejected ambiguous card masthead")
+            throw PassportMRZ.ReadError.unreadable
+        }
+        let first = anchors[0], last = anchors[anchors.count - 1]
+        let dx = last.reference.x - first.reference.x, dy = last.reference.y - first.reference.y
+        let ox = last.observed.x - first.observed.x, oy = last.observed.y - first.observed.y
+        let lengthSquared = dx * dx + dy * dy
+        let a = (dx * ox + dy * oy) / lengthSquared, b = (dx * oy - dy * ox) / lengthSquared
+        guard a > 0, abs(b) < 0.25 * a else { return nil }
+        let transform = CGAffineTransform(a: a, b: b, c: -b, d: a,
+                                          tx: first.observed.x - a * first.reference.x + b * first.reference.y,
+                                          ty: first.observed.y - b * first.reference.x - a * first.reference.y)
+        guard anchors.allSatisfy({ anchor in
+            let point = anchor.observed.applying(transform.inverted())
+            return hypot(point.x - anchor.reference.x, point.y - anchor.reference.y) < 10
+        }) else { return nil }
+        return transform
+    }
+
+    private struct Field {
+        let name: String
+        let crop: CGRect
+        let inkFraction: Double
+        var isName: Bool { name == "surname" || name == "givenName" }
+        init(_ name: String, _ left: CGFloat, _ top: CGFloat, _ right: CGFloat, _ bottom: CGFloat, _ inkFraction: Double) {
+            self.name = name
+            crop = CGRect(x: 1017 * left, y: 644 * (1 - bottom), width: 1017 * (right-left), height: 644 * (bottom-top)).integral
+            self.inkFraction = inkFraction
+        }
+    }
+    private static let fields = [
+        Field("watermark", 0.025, 0.904, 0.342, 0.968, 0.50), Field("surname", 0.37, 0.495, 0.77, 0.56, 0.46),
+        Field("givenName", 0.37, 0.623, 0.77, 0.685, 0.46), Field("number", 0.755, 0.12, 0.96, 0.182, 0.47),
+        Field("birth", 0.37, 0.898, 0.66, 0.97, 0.48), Field("expiry", 0.685, 0.898, 0.94, 0.97, 0.59)
+    ]
+
+    private static func readEventCard(_ page: CIImage, transform: CGAffineTransform, context: CIContext) throws -> PassportMRZ {
+        let card = page.transformed(by: transform.inverted())
+        let sharpened = card.clampedToExtent().applyingFilter("CIUnsharpMask", parameters: [kCIInputRadiusKey: 3, kCIInputIntensityKey: 2])
+        let crops = try fields.map { field -> (original: CGImage, sharpened: CGImage) in
+            guard page.extent.contains(field.crop.applying(transform)),
+                  let crop = context.createCGImage(card, from: field.crop),
+                  let sharp = context.createCGImage(sharpened, from: field.crop) else {
+                log.notice("Missing card crop: \(field.name, privacy: .public)")
+                throw PassportMRZ.ReadError.unreadable
+            }
+            return (crop, sharp)
+        }
+        var lastError: Error = PassportMRZ.ReadError.unreadable
+        var attempts: [(sharpen: Bool, adjustment: Double, level: VNRequestTextRecognitionLevel)] = [(false, 0, .fast), (true, -0.10, .fast)]
+        #if os(iOS)
+        attempts.append((false, 0, .accurate))
+        #endif
+        for attempt in attempts {
+            do {
+                let values = try zip(fields, crops).map { field, crop in
+                    // Sharpen thin digits and the specimen stamp. It also accents the security
+                    // pattern behind the names, so keep the original pixels for those lines.
+                    try fieldText(attempt.sharpen && !field.isName ? crop.sharpened : crop.original,
+                                  field: field, adjustment: attempt.adjustment, level: attempt.level)
+                }
+                return try HelblingSpecimen.parse(watermark: values[0], surname: values[1], givenName: values[2],
+                                                  number: values[3], birth: values[4], expiry: values[5])
+            } catch { lastError = error }
+        }
+        switch lastError {
+        case PassportMRZ.ReadError.specimenRequired: log.notice("Specimen watermark failed validation")
+        case PassportMRZ.ReadError.invalidDates: log.notice("Birth or expiry date failed validation")
+        default: log.notice("Card fields could not be verified")
+        }
+        throw lastError
+    }
+
+    private static func fieldText(_ crop: CGImage, field: Field, adjustment: Double,
+                                  level: VNRequestTextRecognitionLevel) throws -> String {
+        let w = crop.width + 16, h = crop.height + 16
+        guard let canvas = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+                                     space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue),
+              let data = canvas.data?.assumingMemoryBound(to: UInt8.self) else { throw PassportMRZ.ReadError.unreadable }
+        canvas.setFillColor(gray: 1, alpha: 1)
+        canvas.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        canvas.draw(crop, in: CGRect(x: 8, y: 8, width: crop.width, height: crop.height))
+        // Estimate ink and paper locally. Both shift with camera exposure and the foil under each line.
+        var counts = [Int](repeating: 0, count: 256)
+        for y in 8..<(h - 8) {
+            for x in 8..<(w - 8) { counts[Int(data[y*w + x])] += 1 }
+        }
+        func percentile(_ percent: Int) -> Double {
+            let target = crop.width * crop.height * percent / 100
+            var total = 0
+            for (gray, count) in counts.enumerated() {
+                total += count
+                if total >= target { return Double(gray) }
+            }
+            return 255
+        }
+        let ink = percentile(2), paper = percentile(80)
+        let threshold = UInt8(ink + (paper - ink) * (field.inkFraction + adjustment))
+        for i in 0..<(w*h) { data[i] = data[i] > threshold ? 255 : 0 }
+        guard let binary = canvas.makeImage() else { throw PassportMRZ.ReadError.unreadable }
+        let words = try recognize(CIImage(cgImage: binary), level: level).sorted { $0.boundingBox.minX < $1.boundingBox.minX }
+        let strings = words.compactMap { observation -> String? in
+            guard let text = observation.topCandidates(1).first, text.confidence >= 0.5 else { return nil }
+            return text.string
+        }
+        guard !strings.isEmpty, strings.count == words.count else {
+            log.notice("Unreadable card field: \(field.name, privacy: .public)")
+            throw field.name == "watermark" ? PassportMRZ.ReadError.specimenRequired : .unreadable
+        }
+        return strings.joined(separator: " ")
     }
 }
 
