@@ -36,8 +36,6 @@ struct ModelSelectionSetup: View {
                             showingImporter = true
                         }
                     }
-                    Button("Test Apertus 8B") { showingModelTest = true }
-                        .disabled(!eightBInstalled || importTask != nil)
                     if let importError { Text(importError) }
                 } header: {
                     Text("Offline Apertus 8B")
@@ -45,6 +43,10 @@ struct ModelSelectionSetup: View {
                     Text("Choose \(LocalApertusModel.eightBModelURL.lastPathComponent) from Files.")
                 }
                 .disabled(authentication != nil)
+                Section("Model tests") {
+                    Button("Choose a model to test") { showingModelTest = true }
+                        .disabled(importTask != nil || authentication != nil)
+                }
                 Section("Keera API key") {
                     if let configured {
                         Label(configured ? "Key saved on this iPad" : "No key configured",
@@ -91,7 +93,7 @@ struct ModelSelectionSetup: View {
             .fileImporter(isPresented: $showingImporter, allowedContentTypes: [.data],
                           onCompletion: importModel)
             .sheet(isPresented: $showingModelTest) {
-                LocalModelTestView(model: .eightB, engine: engine)
+                LocalModelTestView(selection: .localDefault, engine: engine)
             }
             .onDisappear {
                 importTask?.cancel()

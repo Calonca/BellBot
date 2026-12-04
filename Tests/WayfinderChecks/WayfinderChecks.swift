@@ -2,11 +2,12 @@ import Foundation
 
 @main enum WayfinderChecks {
     static func main() async throws {
-        for model in KeeraModel.allCases {
+        let discovered = KeeraModel(rawValue: "catalog/new-chat-model")!
+        for model in KeeraModel.allCases + [discovered] {
             let request = try WayfinderRouter.request("Find coffee", model: model, apiKey: "test-only")
             let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
             precondition(body["model"] as? String == model.rawValue)
-            if model.isThinking {
+            if !model.usesNativeTools {
                 precondition(body["tools"] == nil)
             } else {
                 let tools = body["tools"] as! [[String: Any]]
@@ -30,7 +31,7 @@ import Foundation
                 precondition(unexpected == nil)
             }
         }
-        print("Wayfinder schemas and strict decoding passed for all four Keera selections.")
+        print("Wayfinder schemas and strict decoding passed for bundled and discovered Keera selections.")
         if CommandLine.arguments.dropFirst().first == "--live" {
             guard let key = readLine(), !key.isEmpty else { throw KeeraKeyStore.Failure.missing }
             let request = try WayfinderRouter.request("Show me a map of Basel SBB", model: .eightB, apiKey: key)
@@ -73,7 +74,7 @@ import Foundation
 
     static func response(_ model: KeeraModel, _ tool: String, _ fields: [String: String]) throws -> Data {
         var message: [String: Any] = ["role": "assistant"]
-        if model.isThinking {
+        if !model.usesNativeTools {
             let envelope: [String: Any] = ["name": tool, "arguments": fields]
             message["content"] = String(decoding: try JSONSerialization.data(withJSONObject: envelope), as: UTF8.self)
         } else {
@@ -81,7 +82,7 @@ import Foundation
             message["tool_calls"] = [["type": "function", "function": ["name": tool, "arguments": encoded]]]
         }
         return try JSONSerialization.data(withJSONObject: ["choices": [[
-            "finish_reason": model.isThinking ? "stop" : "tool_calls", "message": message
+            "finish_reason": model.usesNativeTools ? "tool_calls" : "stop", "message": message
         ]]])
     }
 }
