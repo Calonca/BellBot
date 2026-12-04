@@ -20,7 +20,7 @@ if [ -f scripts/prepare-voice-bench.sh ]; then bash scripts/prepare-voice-bench.
 scripts/start-ipad-build-server.sh
 ```
 
-Keep the Mac awake and connected to the team network. To keep the server running after closing Terminal, start it in a detached session with `screen -dmS bellbot-ipad scripts/start-ipad-build-server.sh`. After a logout or restart, run the same command again. To stop it, use `screen -S bellbot-ipad -X quit`.
+Keep the Mac awake and connected to the team network. To keep the server running after closing Terminal, start it in a detached session with `screen -dmS bellbot-ipad "$PWD/scripts/start-ipad-build-server.sh"`. After a logout or restart, run the same command again. To stop it, use `screen -S bellbot-ipad -X quit`.
 
 The server binds to the current LAN IPv4 address on port 8767. Set `BUILD_HOST` or `BUILD_PORT` to override these. After a network change, restart the server and use the Mac’s `.local` hostname. Networks with client isolation can block connections between devices.
 
