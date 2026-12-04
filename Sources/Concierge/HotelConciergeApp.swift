@@ -41,6 +41,7 @@ private struct GuestSessionView: View {
                     Button { showingSetup = true } label: {
                         Text("Operator setup").frame(minHeight: 44)
                     }
+                    .accessibilityIdentifier("operatorSetup")
                     .padding(.bottom)
                 }
             }
@@ -58,7 +59,7 @@ private struct GuestSessionView: View {
     }
 
     private var gate: some View {
-        DepthGateView { guest in
+        DepthGateView(engine: engine) { guest in
             guard !showingSetup, scenePhase == .active, UIApplication.shared.applicationState == .active else { return }
             do {
                 let support = try FileManager.default.url(for: .applicationSupportDirectory,

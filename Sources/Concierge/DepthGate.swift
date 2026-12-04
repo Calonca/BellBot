@@ -278,6 +278,7 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
 }
 
 struct DepthGateView: View {
+    let engine: ApertusEngine
     let onAuthenticated: (DemoGuestBinding) -> Void
     @StateObject private var scanner = DepthScanner()
     @State private var confirmingReset = false
@@ -293,7 +294,7 @@ struct DepthGateView: View {
             } else if scanner.busy {
                 scanningView
             } else if !scanner.recordUnavailable && scanner.checkedInGuest == nil {
-                PassportCheckInView(onConfirm: scanner.confirmCheckIn)
+                PassportCheckInView(engine: engine, onConfirm: scanner.confirmCheckIn)
             } else {
                 welcomeView
             }
@@ -359,6 +360,7 @@ struct DepthGateView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
+                    .accessibilityIdentifier("faceEnrollmentAction")
                 }
                 Text("TrueDepth measures your face shape. The template and its link to your demo stay are saved in this device’s Keychain. Camera images stay in memory. The device owner can delete the enrollment.")
                     .font(.footnote)
