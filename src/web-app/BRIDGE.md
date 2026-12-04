@@ -81,6 +81,7 @@ VoiceStatus = { state: "idle" | "recording" | "recorded" | "transcribing" | "pre
 | `face.begin` | – | – | `DepthScanner.begin { guest in … }`; on success opens the stay and emits `session.opened` |
 | `face.cancel` | – | – | `DepthScanner.stop("Scan cancelled. Access stays locked.")`; a pending call for that scan rejects with `Cancelled.` |
 | `face.preview` | `{ rect: { x, y, width, height, radius } \| null }` | – | Positions the native camera preview (`ScanPreview`) over the page, in CSS px = points of the web view. `null` hides it. Dev: positions the mock camera. |
+| `arrival.startSelfie` | – | `{ status: "verified" \| "cancelled" }` | Presents the native selfie specimen, local ID assessment, and TrueDepth check. A verified Mira Rhein binding opens a fresh disposable local stay and emits `session.opened`. Images remain native. The browser offers an explicitly simulated specimen and face-check result. |
 | `arrival.lookup` | `{ reference }` | `{ returning: bool }` | `PassportCheckInView.lookup()`: `AppGuestDirectory.lookup`, then `DepthScanner.returning`. Not found → reject "We couldn’t find that reference. Check your confirmation and try again." |
 | `arrival.scanID` | – | `{ status: "read" \| "returning" \| "cancelled" }` | Presents `FrontDocumentCamera` natively; then `readScannedPassport` logic. Failure → reject with the scanner's or the lookup's message. |
 | `arrival.chooseSignedID` | – | `{ status: "accepted" \| "cancelled" }` | Document picker + `importID` logic (`SignedHotelID.verify`); starts the assessment. Reject "This ID could not be verified for this booking. Choose a current hotel-signed ID or ask reception." |
@@ -88,7 +89,8 @@ VoiceStatus = { state: "idle" | "recording" | "recorded" | "transcribing" | "pre
 | `arrival.rescan` | – | – | `rescan()`: reset the assessment and the signed ID |
 | `arrival.startOver` | – | – | `startOver()`: also clears the reservation |
 | `arrival.confirm` | – | – | `session.confirm(passport)` → `DepthScanner.confirmCheckIn(binding, id: signedID, mode: .enrolledGuest)` |
-| `session.end` | – | – | Drop the `ReservationStore`, fresh `DepthScanner`, arrival reset, stop voice |
+| `session.openSample` | – | – | Open Alex Morgan’s ML-2048 chat in a fresh local-only sample stay and emit `session.opened`. |
+| `session.end` | – | – | Stop voice and scanning, reset arrival, and drop the open stay. Discard the temporary ledger for a sample chat or selfie stay. |
 | `stay.snapshot` | – | `Snapshot` | `ReservationStore.snapshot` |
 | `stay.propose` | `{ kind: "checkout", date }` \| `{ kind: "car", pickup, destination }` \| `{ kind: "cancelCar" }` | `{ id, title, detail }` | `proposeCheckout` / `proposeCar` / `proposeCarCancellation`; keep the proposal by `id`. Reject with `ReservationError` text. `date` is noon UTC of the chosen Zurich day. |
 | `stay.confirm` | `{ id }` | `Snapshot` | `ReservationStore.confirm(proposal)` |
@@ -104,7 +106,7 @@ VoiceStatus = { state: "idle" | "recording" | "recorded" | "transcribing" | "pre
 | `voice.speak` | `{ text }` | – (resolves when playback ends or stops) | `WayfinderVoice.speak(text)` (AVSpeech via OfflineSpeech, or the hotel speech service) |
 | `voice.stop` | – | – | `WayfinderVoice.stop()` |
 | `voice.setHotelSpeech` | `{ on }` | `VoiceStatus` | `WayfinderVoice.useHotelSpeech` |
-| `native.present` | `{ screen: "modelTest" \| "voiceModels", model }` | – | Presents `LocalModelTestView` / `VoiceBenchView` (Kokoro, Chatterbox, system voice) natively as a sheet. Dev: a dev sheet. |
+| `native.present` | `{ screen: "operatorSetup" \| "modelTest" \| "voiceModels", model? }` | – | On iPad, presents the native operator form at arrival or the selected model test / voice bench during a guest session. The browser emulator uses its own operator form and test sheets. |
 | `operator.status` | – | `{ issuerInstalled, issuerStaged, eightBInstalled, eightBFile, keeraConfigured, speechHost, speechAddress, webUI }` | `SignedStayStore.issuer()`, `LocalEightBWeights`, `KeeraKeyStore.isConfigured()`, `HotelSpeechService.configured()` |
 | `operator.chooseIssuerKey` | `{ staged: bool }` | `{ message }` | `SignedIssuerSetupSection.authorize` logic (picker or staged key, device-owner auth) |
 | `operator.importEightB` | – | – (progress as `operator.import`) | Document picker + `LocalEightBWeights.shared.install(from:)` |
@@ -121,7 +123,7 @@ VoiceStatus = { state: "idle" | "recording" | "recorded" | "transcribing" | "pre
 |---|---|---|
 | `gate.state` | `GateState` | Any change of the scanner state (coalesce to one per run loop) |
 | `arrival.state` | `ArrivalState` | Any change of reservation, assessment or signed ID |
-| `session.opened` | `{ snapshot: Snapshot, guest: { guestName, bookingReference } }` | Face verified or enrolled, stay opened |
+| `session.opened` | `{ snapshot: Snapshot, guest: { guestName, bookingReference }, localOnly, sampleChat }` | A verified stay, selfie stay or Alex Morgan sample chat opened. Sample chat displays the demo guest banner and returns to the lobby when locked. |
 | `voice.state` | `VoiceStatus` | Voice state changes |
 | `models.state` | `Models` | Catalog refreshed |
 | `operator.import` | `{ progress: 0...100, done: bool, error?: string }` | 8B import progress |

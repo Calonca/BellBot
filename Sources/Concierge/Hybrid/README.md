@@ -1,7 +1,7 @@
 # Hybrid web UI (native side)
 
 The web UI (`src/web-app/`) runs in a `WKWebView` and calls the app through `window.bellbotNative`.
-Contract: `src/web-app/BRIDGE.md`. Default stays the native SwiftUI UI.
+Contract: `src/web-app/BRIDGE.md`. The shared build page lets the operator select the initial interface.
 
 ## Files
 
@@ -12,8 +12,8 @@ Contract: `src/web-app/BRIDGE.md`. Default stays the native SwiftUI UI.
 
 ## Enable
 
-- Launch argument `-BellBotWebUI YES` (Xcode scheme → Arguments), or user default `BellBotWebUI = true`.
-- The web UI's Operator setup → "Use web UI" off writes `false` and returns to SwiftUI (until the next launch with the argument).
+- Choose **Build with web UI** on the shared build page. A regular Xcode build defaults to SwiftUI.
+- **Operator setup → Use web UI** switches the interface and saves the choice for future launches. The Xcode launch argument `-BellBotWebUI YES` overrides the saved choice for that launch.
 
 ## Mapping
 
@@ -31,6 +31,7 @@ Contract: `src/web-app/BRIDGE.md`. Default stays the native SwiftUI UI.
 | `concierge.classify` | `KeeraClient().classify` or `ApertusEngine.classify` |
 | `voice.*` | `WayfinderVoice` (OfflineSpeech / Whisper, or the hotel speech service) |
 | `operator.setWebUI` | `HybridUISetting` |
+| `native.present` | `ModelSelectionSetup`, `LocalModelTestView` or `VoiceBenchView` |
 | `lobby.call` / `lobby.event` | `window.bellbot` in the robot-sim frame (allow-list) |
 
 ## Threading
@@ -57,7 +58,5 @@ Contract: `src/web-app/BRIDGE.md`. Default stays the native SwiftUI UI.
 
 ## Not done yet
 
-- `operator.*` except `setWebUI`, and `native.present`: reply "Unknown method".
-- Not compiled or run: written on Linux. First Mac build may need small fixes.
-- Untested: overlay alignment after page scroll, picker cancel, lobby frame relay, scene phase handling.
-- `src/web-app/` must exist (merge the web UI branch) or the folder reference fails the build.
+- On iPad, Operator setup uses the native form for provisioning, credentials, model imports and the interface switch. The browser emulator uses the JavaScript operator methods.
+- Verify overlay alignment, camera capture, picker cancellation and scene transitions on a physical iPad.

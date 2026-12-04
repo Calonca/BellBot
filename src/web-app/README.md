@@ -23,13 +23,13 @@ The iPad app's screens as a web page: develop in any browser, run on the iPad in
 
 ## Run in a browser
 
-- `python3 src/web-app/dev_server.py` (from the dev backend branch), then open the printed URL.
+- From the repository root, run `python3 src/web-app/dev_server.py`, then open the printed URL.
 - `?tablet=1` opens the guest tablet at start.
 
 ## Enable on the iPad
 
-- Operator setup → "Use web UI (beta)", or launch argument `-BellBotWebUI YES`.
-- Off by default: the native SwiftUI app stays the default.
+- Select **Build with web UI** on the shared iPad build server, or enable **Operator setup → Use web UI** on an existing installation. Xcode launches also accept `-BellBotWebUI YES`.
+- The native build selects SwiftUI on first launch. Both builds remember the operator's interface preference.
 - Xcode: `src/web-app` is a folder reference (blue folder) in Copy Bundle Resources, like `src/robot-sim`.
 
 ## Bridge API

@@ -35,7 +35,7 @@ class Builder:
             if receipt["derived"] == str(derived):
                 self.ready = receipt["description"]
 
-    def start(self):
+    def start(self, web_ui=False):
         with self.lock:
             if self.running or self.downloads:
                 return False
@@ -43,10 +43,10 @@ class Builder:
             self.ready = None
             self.running = True
             self.message = "Building and signing BellBot…"
-        threading.Thread(target=self.build, daemon=True).start()
+        threading.Thread(target=self.build, args=(web_ui,), daemon=True).start()
         return True
 
-    def build(self):
+    def build(self, web_ui):
         try:
             revision = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"],
                                                cwd=ROOT, text=True).strip()
@@ -54,9 +54,11 @@ class Builder:
                 revision += " with local changes"
             with self.log.open("w") as log:
                 subprocess.run([ROOT / "scripts/build-shared-ipad.sh", self.derived],
-                               cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, check=True)
+                               cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, check=True,
+                               env={**os.environ, "BELLBOT_WEB_UI_DEFAULT": "YES" if web_ui else "NO"})
             built_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-            description = f"{revision} · {built_at}"
+            interface = "Web UI" if web_ui else "Native UI"
+            description = f"{revision} · {interface} · {built_at}"
             tmp = self.receipt.with_suffix(".tmp")
             tmp.write_text(json.dumps({"description": description, "derived": str(self.derived)}))
             tmp.replace(self.receipt)
@@ -115,21 +117,22 @@ class Handler(BaseHTTPRequestHandler):
 body{{font:1.1rem/1.5 -apple-system,system-ui,sans-serif;max-width:38rem;margin:12vh auto;padding:0 1.5rem;color:#202830}}
 button{{font:inherit;padding:.5em 1em}}small{{color:#53606c}}</style></head>
 <body><main><h1>BellBot iPad builds</h1><p>{message}</p>
-<form method="post" action="/build"><button{disabled}>Build from this Mac’s checkout</button></form>
+<form method="post" action="/build"><button{disabled}>Build with native UI</button>
+<button formaction="/build/web"{disabled}>Build with web UI</button></form>
 {artifact}</main></body></html>"""
         self.reply(200, page.encode(), "text/html; charset=utf-8")
 
     def do_POST(self):
         if not self.authenticated():
             return
-        if self.path != "/build":
+        if self.path not in ("/build", "/build/web"):
             self.reply(404)
             return
         if (self.headers.get("Origin") != "https://" + self.headers.get("Host", "")
                 and self.headers.get("X-BellBot-Build") != "1"):
             self.reply(403, b"Submit the build form on this server.\n")
             return
-        if not self.server.builder.start():
+        if not self.server.builder.start(web_ui=self.path == "/build/web"):
             self.reply(409, b"A build or download is in progress. Try again when it finishes.\n")
             return
         self.reply(303, headers=[("Location", "/")])

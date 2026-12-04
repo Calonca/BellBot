@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 struct ModelSelectionSetup: View {
     let engine: ApertusEngine
     let close: () -> Void
+    @ObservedObject private var webUI = HybridUISetting.shared
     @State private var key = ""
     @State private var configured: Bool?
     @State private var status: String?
@@ -23,6 +24,13 @@ struct ModelSelectionSetup: View {
     var body: some View {
         NavigationStack {
             Form {
+                if HybridBundle.index != nil {
+                    Section("Guest interface") {
+                        Toggle("Use web UI", isOn: Binding(get: { webUI.enabled }, set: webUI.set))
+                            .accessibilityIdentifier("useWebUI")
+                    }
+                    .disabled(authentication != nil || importTask != nil)
+                }
                 SignedIssuerSetupSection()
                 Section {
                     Label(eightBInstalled ? "Installed on this iPad" : "Not installed · 5.06 GB",

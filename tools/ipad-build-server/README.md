@@ -2,8 +2,8 @@
 
 On the same Wi-Fi as the build Mac, open the HTTPS address printed by `scripts/start-ipad-build-server.sh`. The operator supplies the certificate fingerprint and team password privately. Compare the certificate’s SHA-256 fingerprint before accepting the self-signed certificate, then sign in as **team**.
 
-1. Select **Build from this Mac’s checkout**. The server builds the existing Concierge app, including local edits, and signs it with the Mac’s Apple Development identity. The page refreshes during the build.
-2. Select **Download signed IPA**. The page lists the commit and build time. The download is about 1 GB because it includes the offline models.
+1. Select **Build with web UI** or **Build with native UI**. Both build the Concierge app from this checkout and sign it with the Mac’s Apple Development identity. The choice sets the initial guest interface. A preference saved in **Operator setup → Use web UI** takes priority on subsequent installs. The page refreshes during the build.
+2. Select **Download signed IPA**. The page lists the commit, interface and build time. The download is about 1 GB because it includes the offline models.
 3. Connect a registered iPad to a Mac, unlock it, and enable Developer Mode. Open Apple Configurator, select the iPad, and drag `BellBot.ipa` onto it.
 
 ## Run the build Mac

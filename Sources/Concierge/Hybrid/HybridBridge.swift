@@ -15,20 +15,28 @@ struct HybridFailure: LocalizedError {
 /// never face templates, depth data, camera frames, portraits, keys or tokens.
 @MainActor
 final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMessageHandlerWithReply, @preconcurrency WKNavigationDelegate {
+    enum Panel: String, Identifiable {
+        case operatorSetup, modelTest, voiceModels
+        var id: String { rawValue }
+    }
+    @Published var panel: Panel?
     @Published private(set) var previewRect: HybridPreviewRect?
     @Published var alert: String?
     let scanner = DepthScanner()
     let lobby = HybridLobbyRelay()
-    private let engine: ApertusEngine
+    let engine: ApertusEngine
     private let arrival: HybridArrival
     private weak var webView: WKWebView?
     private var observers = Set<AnyCancellable>()
     private var gatePending = false
     private var reloadOnReturn = false
+    private var cancelSelfie: (() -> Void)?
 
     private var store: ReservationStore?
+    private var disposableDirectory: URL?
+    var localOnly: Bool { disposableDirectory != nil }
     private var proposals = [String: ReservationProposal]()
-    private var selection = BellBotModel.localDefault
+    private(set) var selection = BellBotModel.localDefault
     private var cancelRunning: (() -> Void)?
     private var inferenceID: UUID?
     private var voice: WayfinderVoice?
@@ -118,6 +126,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
                 previewRect = nil
             }
             return nil
+        case "arrival.startSelfie": return try await startSelfie()
         case "arrival.lookup": return ["returning": try arrival.lookup(string(args["reference"]), scanner: scanner)]
         case "arrival.scanID": return try await arrival.scanID(scanner: scanner, presenter: presenter())
         case "arrival.chooseSignedID": return try await arrival.chooseSignedID(presenter: presenter())
@@ -130,6 +139,9 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             scanner.confirmCheckIn(binding, id: id, portrait: portrait, mode: .enrolledGuest)
             arrival.rescan()
             return nil
+        case "session.openSample":
+            try openDisposableStay(.sample, sampleChat: true)
+            return nil
         case "session.end": endSession(); return nil
         case "stay.snapshot": return try snapshot()
         case "stay.propose": return try propose(args)
@@ -141,6 +153,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         case "models.list": return models()
         case "models.select": if let model = model(string(args["id"])) { selection = model }; return nil
         case "models.refresh":
+            guard !localOnly else { return models() }
             await BellBotCatalog.shared.refresh()
             let state = models()
             emit("models.state", state)
@@ -158,9 +171,16 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             return nil
         case "voice.stop": voice?.stop(); return nil
         case "voice.setHotelSpeech":
-            guard !BellBotModel.forcedOffline else { throw VoiceError.offlineOnly }
+            guard !localOnly, !BellBotModel.forcedOffline else { throw VoiceError.offlineOnly }
             currentVoice().useHotelSpeech = args["on"] as? Bool ?? false
             return voiceStatus()
+        case "native.present":
+            guard let requested = Panel(rawValue: string(args["screen"])), panel == nil,
+                  !scanner.busy, (requested == .operatorSetup) == (store == nil) else {
+                throw HybridFailure("This screen is unavailable right now.")
+            }
+            panel = requested
+            return nil
         case "operator.setWebUI":
             HybridUISetting.shared.set(args["on"] as? Bool ?? false)
             return nil
@@ -201,9 +221,79 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
 
     private func emitArrival() { emit("arrival.state", arrival.state()) }
 
+    private func startSelfie() async throws -> [String: String] {
+        guard cancelSelfie == nil, store == nil, scanner.checkedInGuest == nil, !scanner.busy,
+              UIApplication.shared.applicationState == .active else {
+            throw HybridFailure("Return to guest arrival to start a selfie.")
+        }
+        let parent = try presenter()
+        return try await withCheckedThrowingContinuation { continuation in
+            weak var host: UIViewController?
+            var finished = false
+            @MainActor func finish(_ guest: DemoGuestBinding?) {
+                guard !finished else { return }
+                finished = true
+                cancelSelfie = nil
+                host?.dismiss(animated: true)
+                guard let guest else {
+                    continuation.resume(returning: ["status": "cancelled"])
+                    return
+                }
+                let booking = SelfieDemoStay.reservation
+                guard guest == booking.binding, store == nil, UIApplication.shared.applicationState == .active else {
+                    continuation.resume(throwing: HybridFailure("The selfie could not be verified for this demo stay."))
+                    return
+                }
+                do {
+                    try openDisposableStay(booking, sampleChat: false)
+                    continuation.resume(returning: ["status": "verified"])
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+            let gate = DepthGateView(engine: engine, mode: .selfieDemo, onCancelSelfie: { finish(nil) },
+                                     onAuthenticated: { finish($0) })
+            let controller = UIHostingController(rootView: gate)
+            controller.modalPresentationStyle = .overFullScreen
+            controller.isModalInPresentation = true
+            host = controller
+            cancelSelfie = { finish(nil) }
+            parent.present(controller, animated: true)
+        }
+    }
+
+    func openDisposableStay(_ booking: GuestReservation, sampleChat: Bool) throws {
+        guard store == nil, UIApplication.shared.applicationState == .active else { return }
+        let prefix = sampleChat ? "BellBot-sample-" : "BellBot-demo-"
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(prefix + UUID().uuidString, isDirectory: true)
+        let filename = sampleChat ? "stay.json" : booking.reference + ".json"
+        do {
+            let sample = try ReservationStore(fileURL: directory.appendingPathComponent(filename), reservation: booking)
+            voice?.stop()
+            voice?.useHotelSpeech = false
+            scanner.stop("Scan ended.")
+            arrival.startOver()
+            disposableDirectory = directory
+            try beginSession(sample, booking: booking, sampleChat: sampleChat)
+        } catch {
+            try? FileManager.default.removeItem(at: directory)
+            store = nil
+            disposableDirectory = nil
+            throw HybridFailure("BellBot could not open the sample stay. Return to the lobby and try again.")
+        }
+    }
+
+    private func beginSession(_ opened: ReservationStore, booking: GuestReservation, sampleChat: Bool = false) throws {
+        store = opened
+        proposals.removeAll()
+        selection = .localDefault
+        emit("session.opened", ["snapshot": try snapshot(), "sampleChat": sampleChat, "localOnly": localOnly,
+                                "guest": ["guestName": booking.guestName, "bookingReference": booking.reference]] as [String: Any])
+    }
+
     // Same checks and ledger location as the native guest session, so both UIs share one stay file.
     private func openStay(_ guest: DemoGuestBinding) {
-        guard UIApplication.shared.applicationState == .active else { return }
+        guard store == nil, UIApplication.shared.applicationState == .active else { return }
         do {
             guard let booking = try AppGuestDirectory.load().lookup(reference: guest.bookingReference), booking.binding == guest else {
                 alert = "The checked-in guest does not match this reservation."
@@ -217,26 +307,29 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             properties.isExcludedFromBackup = true
             try directory.setResourceValues(properties)
             let filename = guest == .sample ? "basel-stay.json" : booking.reference + ".json"
-            store = try ReservationStore(fileURL: directory.appendingPathComponent(filename), reservation: booking)
-            selection = .localDefault
-            let opened: [String: Any] = ["snapshot": try snapshot(),
-                                         "guest": ["guestName": guest.guestName, "bookingReference": guest.bookingReference]]
-            emit("session.opened", opened)
+            try beginSession(ReservationStore(fileURL: directory.appendingPathComponent(filename), reservation: booking), booking: booking)
         } catch {
             alert = "The local reservation could not be opened. Unlock the iPad and try again."
         }
     }
 
     private func endSession() {
+        panel = nil
+        cancelSelfie?()
         cancelInference()
         voice?.stop()
         voice = nil
         voiceObserver = nil
         store = nil
+        if let disposableDirectory {
+            try? FileManager.default.removeItem(at: disposableDirectory)
+            self.disposableDirectory = nil
+        }
         proposals.removeAll()
         previewRect = nil
         arrival.startOver()
-        if !scanner.busy { scanner.load() }
+        if scanner.busy || scanner.resetting { scanner.stop("Scan ended.") }
+        scanner.load()
     }
 
     func scenePhaseChanged(_ phase: ScenePhase) {
@@ -319,7 +412,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         case "local:mini": return .local(.mini)
         case "local:eightB": return .local(.eightB)
         default:
-            guard id.hasPrefix("cloud:"), let cloud = KeeraModel(rawValue: String(id.dropFirst(6))) else { return nil }
+            guard !localOnly, id.hasPrefix("cloud:"), let cloud = KeeraModel(rawValue: String(id.dropFirst(6))) else { return nil }
             return .cloud(cloud)
         }
     }
@@ -335,7 +428,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
              "label": LocalApertusModel.eightB.displayName, "cloud": false, "available": LocalEightBWeights.isInstalled,
              "pickerLabel": LocalEightBWeights.isInstalled ? "Apertus v1.5 8B · On this iPad" : "Apertus v1.5 8B · Import in Operator setup"]
         ]
-        for cloud in catalog.models {
+        for cloud in catalog.models where !localOnly {
             rows.append(["id": "cloud:" + cloud.rawValue, "name": cloud.label, "short": cloud.label, "label": cloud.label,
                          "cloud": true, "available": !offline,
                          "pickerLabel": cloud.label + (offline ? " · Cloud offline" : " · Keera cloud")])
@@ -419,7 +512,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         case .preparingSpeech: state = "preparingSpeech"
         case .speaking: state = "speaking"
         }
-        let available = !BellBotModel.forcedOffline && (try? HotelSpeechService.configured()) != nil
+        let available = !localOnly && !BellBotModel.forcedOffline && (try? HotelSpeechService.configured()) != nil
         return ["state": state, "useHotelSpeech": voice?.useHotelSpeech ?? false, "hotelSpeechAvailable": available]
     }
 

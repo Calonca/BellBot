@@ -29,6 +29,20 @@ struct HybridRootView: View {
         .statusBarHidden(true)
         .onChange(of: phase) { _, next in bridge.scenePhaseChanged(next) }
         .onDisappear { bridge.shutdown() }
+        .sheet(item: $bridge.panel) { panel in
+            switch panel {
+            case .operatorSetup:
+                ModelSelectionSetup(engine: bridge.engine) { bridge.panel = nil }
+            case .modelTest:
+                LocalModelTestView(selection: bridge.selection, engine: bridge.engine)
+                    .environment(\.localGuestServicesOnly, bridge.localOnly)
+            case .voiceModels:
+                NavigationStack {
+                    VoiceBenchView()
+                        .toolbar { Button("Done") { bridge.panel = nil } }
+                }
+            }
+        }
         .alert("BellBot", isPresented: Binding(get: { bridge.alert != nil }, set: { if !$0 { bridge.alert = nil } })) {
             Button("Close") { bridge.alert = nil }
         } message: { Text(bridge.alert ?? "") }

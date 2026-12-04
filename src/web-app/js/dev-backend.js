@@ -285,6 +285,20 @@
     if (name === 'close') emit('dev.sheet', null);
   });
 
+  async function startSelfie() {
+    if (pendingChooser || ledger || gate.checkedInGuest || gate.busy) fail('Return to guest arrival to start a selfie.');
+    const specimen = await chooser('Simulated selfie', 'Use the fictional Mira Rhein specimen for this browser demo. The camera stays off.',
+      [['mira', 'Use Mira’s specimen ID']]);
+    if (specimen !== 'mira') return { status: 'cancelled' };
+    const outcome = await chooser('Simulated face check', 'Choose the result of the demo face check.',
+      [['match', 'Simulate a match'], ['mismatch', 'Simulate a mismatch']]);
+    if (!outcome) return { status: 'cancelled' };
+    if (outcome !== 'match') fail('The simulated face did not match Mira’s specimen. Try the selfie demo again.');
+    if (ledger || gate.checkedInGuest || gate.busy) fail('Return to guest arrival to start a selfie.');
+    openDisposableStay({ guestName: 'Mira Rhein', reference: 'ML-9901', room: 'Basel demo room', nights: 1, nightlyRateCHF: 180 }, false);
+    return { status: 'verified' };
+  }
+
   async function scanID() {
     const a = arrival;
     const forced = ctl.id !== 'normal' ? ctl.id : null;
@@ -341,13 +355,11 @@
   };
   const ledgers = new Map(); // by booking reference: survives "End session", not a page reload
   let ledger = null; // the open session's { snap, revision }
+  let localOnly = false;
   const proposals = new Map();
-  function openLedger(r) {
-    if (!ledgers.has(r.reference)) {
-      const day = startOfDay(Date.now());
-      ledgers.set(r.reference, { revision: 1, stay: { guestName: r.guestName, hotelName: HOTEL, roomName: r.room, confirmationCode: r.reference, checkIn: day, checkOut: addDays(day, r.nights), nightlyRateCHF: r.nightlyRateCHF }, car: null });
-    }
-    return ledgers.get(r.reference);
+  function freshLedger(r) {
+    const day = startOfDay(Date.now());
+    return { revision: 1, stay: { guestName: r.guestName, hotelName: HOTEL, roomName: r.room, confirmationCode: r.reference, checkIn: day, checkOut: addDays(day, r.nights), nightlyRateCHF: r.nightlyRateCHF }, car: null };
   }
   const iso = (ms) => new Date(ms).toISOString();
   function snapshot() {
@@ -412,10 +424,24 @@
   }
   let sessionModel = null;
   function openSession(ref) {
+    if (ledger) return;
     const r = lookup(ref);
-    ledger = openLedger(r);
+    if (!ledgers.has(ref)) ledgers.set(ref, freshLedger(r));
+    ledger = ledgers.get(ref);
     proposals.clear();
-    emit('session.opened', { snapshot: snapshot(), guest: binding(r) });
+    emit('session.opened', { snapshot: snapshot(), guest: binding(r), localOnly: false, sampleChat: false });
+  }
+  function openDisposableStay(r, sampleChat) {
+    if (ledger) return;
+    if (gate.busy || gate.resetting) stop('Scan ended.');
+    resetArrival(true);
+    ledger = freshLedger(r);
+    localOnly = true;
+    sessionModel = 'local:mini';
+    voiceStop();
+    voice.useHotelSpeech = false;
+    proposals.clear();
+    emit('session.opened', { snapshot: snapshot(), guest: binding(r), localOnly, sampleChat });
   }
 
   /* ------------------------------------------------------------ models (BellBotModel, BellBotCatalog) */
@@ -432,11 +458,12 @@
       { id: 'local:eightB', name: 'Apertus v1.5 8B', short: '8B', label: 'Apertus v1.5 8B', pickerLabel: 'Apertus v1.5 8B · On the iPad only', available: false, cloud: false },
     ];
     const cloud = catalog.map((id) => ({ id: 'cloud:' + id, name: keeraLabel(id), short: keeraLabel(id), label: keeraLabel(id), pickerLabel: keeraLabel(id) + (ctl.offline ? ' · Cloud offline' : ' · Keera cloud'), available: !ctl.offline, cloud: true }));
-    const all = local.concat(cloud);
-    if (!sessionModel || !all.some((m) => m.id === sessionModel)) sessionModel = server.llm && catalog.includes(server.defaultModel) ? 'cloud:' + server.defaultModel : 'local:mini';
+    const all = localOnly ? local : local.concat(cloud);
+    if (!sessionModel || !all.some((m) => m.id === sessionModel)) sessionModel = !localOnly && server.llm && catalog.includes(server.defaultModel) ? 'cloud:' + server.defaultModel : 'local:mini';
     return { models: all, selected: sessionModel, refreshing: models.refreshing, error: models.error, forcedOffline: ctl.offline };
   }
   function cloudModel(id) {
+    if (localOnly) fail('Demo guest chat uses on-device Apertus on the iPad. In this browser, open Guest services to explore the map, stay or rides.');
     const m = String(id || sessionModel || '');
     if (!m.startsWith('cloud:')) fail('On-device Apertus runs only on the iPad. Choose a Keera model.');
     if (ctl.offline) fail(OFFLINE);
@@ -461,11 +488,12 @@
 
   /* ------------------------------------------------------------ voice (WayfinderVoice) */
   const voice = { state: 'idle', useHotelSpeech: false };
-  const voiceStatus = () => ({ state: voice.state, useHotelSpeech: voice.useHotelSpeech, hotelSpeechAvailable: !!(server.tts && server.stt) });
+  const voiceStatus = () => ({ state: voice.state, useHotelSpeech: voice.useHotelSpeech, hotelSpeechAvailable: !localOnly && !!(server.tts && server.stt) });
   function setVoice(state) { voice.state = state; emit('voice.state', voiceStatus()); }
   let rec = null, playback = null, voiceAttempt = 0;
   function voiceStop() {
     voiceAttempt++;
+    if (rec?.cancelTranscript) rec.cancelTranscript();
     if (rec) { try { rec.recorder && rec.recorder.state !== 'inactive' && rec.recorder.stop(); } catch (e) { /* stopped */ } rec.stream && rec.stream.getTracks().forEach((t) => t.stop()); clearTimeout(rec.timer); rec = null; }
     if (playback) { playback.stop(); playback = null; }
     try { speechSynthesis.cancel(); } catch (e) { /* none */ }
@@ -474,9 +502,10 @@
   async function voiceStart() {
     voiceStop();
     if (voice.useHotelSpeech && ctl.offline) fail('This session is running in offline-only mode.');
-    await ready;
     const current = voiceAttempt;
-    const useMic = ctl.mic !== 'typed' && server.stt && navigator.mediaDevices && window.MediaRecorder;
+    await ready;
+    if (current !== voiceAttempt) fail('Cancelled.');
+    const useMic = !localOnly && ctl.mic !== 'typed' && server.stt && navigator.mediaDevices && window.MediaRecorder;
     rec = { chunks: [], typed: !useMic };
     if (useMic) {
       let stream;
@@ -503,15 +532,18 @@
     let text;
     if (r.typed) {
       setVoice('recorded');
-      text = await typedTranscript();
+      text = await typedTranscript(r);
       if (current !== voiceAttempt) fail('Cancelled.');
       setVoice('transcribing');
       await sleep(300);
     } else {
-      const done = new Promise((res) => { r.recorder.onstop = res; });
-      if (r.recorder.state !== 'inactive') r.recorder.stop();
-      await done;
+      if (r.recorder.state !== 'inactive') {
+        const done = new Promise((res) => { r.recorder.onstop = res; });
+        r.recorder.stop();
+        await done;
+      }
       r.stream.getTracks().forEach((t) => t.stop());
+      if (current !== voiceAttempt) fail('Cancelled.');
       setVoice('transcribing');
       const blob = new Blob(r.chunks, { type: r.recorder.mimeType || 'audio/webm' });
       let res;
@@ -520,12 +552,13 @@
       if (!res.ok) { voiceStop(); fail('The microphone couldn’t record. Try again or type your message.'); }
       text = res.text;
     }
+    if (current !== voiceAttempt) fail('Cancelled.');
     rec = null;
     voiceStop();
     if (!text || !text.trim()) fail('No speech was recognized. Try again or type your message.');
     return { text: text.trim() };
   }
-  function typedTranscript() { // the mic stand-in: lives outside #app so the UI's re-renders keep the text
+  function typedTranscript(recording) { // the mic stand-in: lives outside #app so the UI's re-renders keep the text
     return new Promise((resolve) => {
       const box = document.createElement('div');
       box.className = 'dev-typed';
@@ -535,7 +568,8 @@
         <button data-k="ok">Use transcript</button><button class="cancel" data-k="">Say nothing</button></div>`;
       document.body.appendChild(box);
       const input = box.querySelector('input');
-      const done = (v) => { box.remove(); resolve(v); };
+      const done = (v) => { recording.cancelTranscript = null; box.remove(); resolve(v); };
+      recording.cancelTranscript = () => done('');
       box.addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) done(b.dataset.k ? input.value : ''); });
       input.addEventListener('keydown', (e) => { if (e.key === 'Enter') done(input.value); });
       setTimeout(() => input.focus(), 0);
@@ -547,8 +581,9 @@
     const current = voiceAttempt;
     setVoice('preparingSpeech');
     await ready;
+    if (current !== voiceAttempt) return;
     let url = null;
-    if (server.tts) {
+    if (server.tts && !localOnly) {
       try {
         const r = await fetch('/api/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: String(text || '').slice(0, 600), lang: 'en' }) });
         if (r.ok) url = URL.createObjectURL(await r.blob());
@@ -565,6 +600,11 @@
         audio.play().then(() => { if (current === voiceAttempt) setVoice('speaking'); }).catch(() => finish(new Error('The reply could not be played. Its text is available in the chat.')));
       } else if (window.speechSynthesis) {
         const u = new SpeechSynthesisUtterance(text);
+        if (localOnly) {
+          const localVoice = speechSynthesis.getVoices().find((v) => v.localService && /^en\b/i.test(v.lang));
+          if (!localVoice) return finish(new Error('No local English voice is installed. Read the reply in the chat.'));
+          u.voice = localVoice;
+        }
         u.lang = 'en-US';
         playback = { id: current, stop: () => finish() };
         u.onstart = () => { if (current === voiceAttempt) setVoice('speaking'); };
@@ -701,6 +741,7 @@
       pushArrival();
       return { returning: false };
     },
+    'arrival.startSelfie': () => startSelfie(),
     'arrival.scanID': () => scanID(),
     'arrival.chooseSignedID': async () => {
       if (!arrival.reservation) return { status: 'cancelled' };
@@ -722,8 +763,12 @@
       resetArrival(true);
       pushGate();
     },
+    'session.openSample': () => openDisposableStay(lookup('ML-2048'), true),
     'session.end': () => {
-      cancelConcierge(); voiceStop(); ledger = null; proposals.clear(); sessionModel = null;
+      if (pendingChooser) pendingChooser(null);
+      if (gate.busy || gate.resetting) stop('Scan ended.');
+      cancelConcierge(); voiceStop(); ledger = null; localOnly = false; proposals.clear(); sessionModel = null;
+      voice.useHotelSpeech = false;
       emit('dev.sheet', null);
       gate.enrolled = false; startArrival();
     },
@@ -731,9 +776,9 @@
     'stay.propose': (args) => propose(args),
     'stay.confirm': (args) => confirm(args),
     'models.list': async () => { await ready; return modelsState(); },
-    'models.select': ({ id }) => { sessionModel = String(id); },
+    'models.select': ({ id }) => { if (!localOnly || String(id).startsWith('local:')) sessionModel = String(id); },
     'models.refresh': async () => {
-      if (ctl.offline || models.refreshing) return modelsState();
+      if (localOnly || ctl.offline || models.refreshing) return modelsState();
       models.refreshing = true; emit('models.state', modelsState());
       try {
         const res = await api('/api/dev/models');
@@ -758,7 +803,7 @@
     'voice.finish': () => voiceFinish(),
     'voice.speak': (args) => voiceSpeak(args),
     'voice.stop': () => voiceStop(),
-    'voice.setHotelSpeech': ({ on }) => { voice.useHotelSpeech = !!on; emit('voice.state', voiceStatus()); return voiceStatus(); },
+    'voice.setHotelSpeech': ({ on }) => { voice.useHotelSpeech = !localOnly && !!on; emit('voice.state', voiceStatus()); return voiceStatus(); },
     'native.present': (args) => present(args),
     'operator.status': async () => { await ready; return { issuerInstalled: true, issuerStaged: false, eightBInstalled: false, eightBFile: 'apertus-v1.5-8b-text-q4_k_m.gguf', keeraConfigured: !!server.llm, speechHost: server.tts ? 'dev server (Kokoro, whisper)' : null, speechAddress: '', webUI: true }; },
     'operator.chooseIssuerKey': () => ({ message: 'The browser uses a built-in demo issuer. Hotel public key installed.' }),
@@ -778,6 +823,9 @@
       if (!fn) throw new Error(`Unknown method ${method}.`);
       return fn(args || {});
     },
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) emit('app.phase', { phase: 'background' });
   });
   resetArrival(true);
 })();
