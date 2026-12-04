@@ -69,6 +69,38 @@ VoiceStatus = { state: "idle" | "recording" | "recorded" | "transcribing" | "pre
                 useHotelSpeech: bool, hotelSpeechAvailable: bool }
 ```
 
+## Guest verification attempts
+
+One record per stay, keyed by booking reference. It is durable and belongs to the stay, never to the page or the view: a reload, a new scan, `gate.retry` and `gate.startNewArrival` all leave it as it is. Native stores it in the Keychain stay record, dev in `localStorage`; `js/attempts.js` is the shared rule set.
+
+```
+AttemptRecord = {
+  qualityFailures: number,        // strikes: unusable frames since the stay was last matched (a matched attempt resets it to 0)
+  result: null | "matched" | "noMatch" | { kind: "quality", cause: string },
+                                  // the last outcome; cause is the instruction the guest was shown
+  active: string | null,          // requestId of the scan in flight
+  completed: string | null        // requestId of the last recorded outcome
+}
+```
+
+- `blocked = qualityFailures >= 3 || result === "noMatch"`. A blocked stay sets `GateState.deskRequired` and shows the guest text.
+- Outcomes: `matched` (opens the stay and zeroes `qualityFailures`), `{ kind: "quality", cause }` (one strike), `noMatch` (one strike and sticky).
+- **Sticky `noMatch` never clears on retry**: no match, reload, new scan or new arrival removes it.
+- Guest text (`IdentityAttempts.guestText`): `noMatch` → "Your face did not match the guest identity. Please visit reception with your ID."; a quality failure → "<cause> You have N more attempt(s).", and once blocked → "<cause> Three scans could not be completed. Please visit reception with your ID."; otherwise "".
+- Every mutation carries a `requestId`: `begin(requestId)` when a scan starts, `record(outcome, requestId)` when it ends. Applying a `requestId` twice is a no-op that returns the state it produced; an outcome for a scan that was not begun, or any outcome once `blocked`, is refused and changes nothing. The bridge takes no `requestId` argument: the backend mints one per scan.
+- Clearing: no bridge method does it, and none should be invented. The record goes away only with the stay record — `gate.erase` (device owner) — or, in the web twin, through its explicit new-visit operator action (`new_visit`). `gate.startNewArrival` starts a new arrival for the guest, not a new visit for the stay. A different booking reference has its own record: it inherits nothing and clears nothing. (The twin serves one guest at a time and retires other references' counters; the bridge's backends do not.)
+
+| Method | Attempt record |
+|---|---|
+| `gate.load` | reads it into `GateState` (`deskRequired`, `message`) |
+| `arrival.lookup`, `arrival.scanID` | reads it; answers `{ returning: true }` / `{ status: "returning" }` when blocked |
+| `face.begin` | `begin`, then `record` once for that scan's outcome |
+| `arrival.scanID` | `record`s a capture-quality failure as one strike |
+| `gate.erase` | deletes the stay's record |
+| `gate.retry`, `gate.startNewArrival` | never touch it: they reset the gate, not the stay |
+
+`arrival.startSelfie` is the exception that proves the rule: the browser demo has no attempt state, and the iPad keeps that one in memory (`DepthScanner.selfieAttempts`), cleared by `gate.startNewArrival`.
+
 ## Methods
 
 | Method | Args | Result | Native implementation (reuse) |

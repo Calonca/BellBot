@@ -1,5 +1,8 @@
 """Durable three-strike attempt store for the BellBot web twin.
 
+The semantics are declared once in src/web-app/BRIDGE.md ("Guest verification attempts");
+this module implements them for the twin, which serves one guest at a time.
+
 The strike counter belongs to the stay (keyed by booking reference), not to the page
 and not to the server process: every mutation is written to disk atomically (temp file
 in the same directory, flush + fsync, then os.replace) and reloaded on startup.

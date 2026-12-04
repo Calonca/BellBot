@@ -7,6 +7,7 @@
   'use strict';
   const N = window.bellbotNative;
   if (!N || N.backend !== 'dev') return;
+  const A = window.BellBotAttempts; // the three-strike rules, shared with the native app: BRIDGE.md
   let emit = () => {};
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -77,25 +78,19 @@
   function record(ref) { const r = records()[ref]; return r && r.expiresAt > Date.now() ? r : null; }
   function saveRecord(ref, value) { const all = records(); if (value) all[ref] = value; else delete all[ref]; store.set('records', all); }
   const attemptsAll = () => store.get('attempts', {});
-  function attempts(ref) { return attemptsAll()[ref] || { quality: 0, result: null }; }
-  function saveAttempts(ref, a) { const all = attemptsAll(); if (a) all[ref] = a; else delete all[ref]; store.set('attempts', all); }
-  const blocked = (a) => a.quality >= 3 || a.result === 'noMatch';
-  function guestText(a) { // IdentityAttempts.guestText
-    if (a.result === 'noMatch') return 'Your face did not match the guest identity. Please visit reception with your ID.';
-    if (a.result && a.result.quality) {
-      if (blocked(a)) return `${a.result.quality} Three scans could not be completed. Please visit reception with your ID.`;
-      const left = 3 - a.quality;
-      return `${a.result.quality} You have ${left} more ${left === 1 ? 'attempt' : 'attempts'}.`;
+  const attempts = (ref) => A.read(attemptsAll(), ref); // { qualityFailures, result, active, completed }
+  const saveAttempts = (ref, a) => store.set('attempts', A.write(attemptsAll(), ref, a || null));
+  const blocked = (a) => A.blocked(a);
+  const guestText = (a) => A.guestText(a);
+  // Exactly-once: a duplicated reply, or a refused attempt, leaves the stored record as it is.
+  function recordOutcome(ref, outcome, requestId) {
+    try {
+      const next = A.record(attempts(ref), outcome, requestId).record;
+      saveAttempts(ref, next);
+      return next;
+    } catch (e) {
+      return attempts(ref);
     }
-    return '';
-  }
-  function recordOutcome(ref, outcome) {
-    const a = attempts(ref);
-    if (outcome === 'matched') { a.quality = 0; a.result = 'matched'; }
-    else if (outcome === 'noMatch') a.result = 'noMatch';
-    else { a.quality += 1; a.result = { quality: outcome.quality }; }
-    saveAttempts(ref, a);
-    return a;
   }
 
   /* ------------------------------------------------------------ gate (DepthScanner) */
@@ -137,8 +132,8 @@
     pushGate();
     return true;
   }
-  function failAttempt(outcome) {
-    const a = recordOutcome(gate.checkedInGuest.bookingReference, outcome);
+  function failAttempt(outcome, requestId) {
+    const a = recordOutcome(gate.checkedInGuest.bookingReference, outcome, requestId);
     gate.deskRequired = blocked(a);
     stop(guestText(a));
   }
@@ -151,6 +146,9 @@
     if (blocked(a)) { gate.deskRequired = true; gate.message = guestText(a); pushGate(); return; }
     const enrolledRecord = record(ref);
     if (!enrolledRecord && !(signedForGate && signedForGate.reference === ref && signedForGate.expiresAt > Date.now())) { startArrival(); return; }
+    const requestId = crypto.randomUUID(); // this scan's attempt: every mutation carries it (exactly-once)
+    try { saveAttempts(ref, A.begin(a, requestId)); }
+    catch (e) { gate.deskRequired = blocked(a); gate.message = guestText(a); pushGate(); return; }
     const token = ++scanToken;
     const live = () => token === scanToken && gate.busy;
     gate.busy = true;
@@ -174,25 +172,25 @@
     if (outcome() === 'liveness') { // no depth: the 35 s deadline (shortened) records a quality failure
       gate.message = 'Face tracked. Waiting for TrueDepth. Keep the front sensor clear.'; pushGate();
       await sleep(2500); if (!live()) return;
-      return failAttempt({ quality: gate.message });
+      return failAttempt(A.quality(gate.message), requestId);
     }
     gate.depthVisible = true;
     gate.message = 'Hold still with a relaxed expression while the depth samples fill in.';
     for (let s = 1; s <= 12; s++) { gate.progress = s; pushGate(); await sleep(110); if (!live()) return; }
     const result = outcome();
     if (enrolledRecord) { // returning guest: depth template check
-      if (result === 'fail') return failAttempt('noMatch');
-      if (result === 'unsure') return failAttempt({ quality: 'Hold still after the head turn so the depth samples agree.' });
-      recordOutcome(ref, 'matched');
+      if (result === 'fail') return failAttempt('noMatch', requestId);
+      if (result === 'unsure') return failAttempt(A.quality('Hold still after the head turn so the depth samples agree.'), requestId);
+      recordOutcome(ref, 'matched', requestId);
       stop('Guest verified.');
       return openSession(ref);
     }
     camera.scanning(false);
     gate.message = 'Comparing your live face with the ID portrait on this iPad…'; pushGate();
     await sleep(700); if (!live()) return;
-    if (result === 'fail') return failAttempt('noMatch');
-    if (result === 'unsure') return failAttempt({ quality: 'The photos were too close to call. Face the camera in even light.' });
-    recordOutcome(ref, 'matched');
+    if (result === 'fail') return failAttempt('noMatch', requestId);
+    if (result === 'unsure') return failAttempt(A.quality('The photos were too close to call. Face the camera in even light.'), requestId);
+    recordOutcome(ref, 'matched', requestId);
     saveRecord(ref, { expiresAt: signedForGate.expiresAt });
     stop('Signed portrait matched. Guest checked in.');
     signedForGate = null;
@@ -305,7 +303,18 @@
     const key = await chooser('Mock ID camera', forced ? `Dev controls force: ${SCAN_ERRORS[forced]}` : 'Which card does the guest hold up?',
       Object.entries(SPECIMENS).map(([k, v]) => [k, v.label]).concat([['unreadable', 'Blurry photo (unreadable)'], ['notSpecimen', 'Real-looking ID without SPECIMEN'], ['expired', 'Expired specimen']]));
     if (!key) return { status: 'cancelled' };
-    if (forced || SCAN_ERRORS[key]) fail(SCAN_ERRORS[forced || key]);
+    const error = forced || (SCAN_ERRORS[key] ? key : null);
+    if (error) {
+      const stay = a.reservation;
+      if (stay && error === 'unreadable') { // HybridArrival.scanID: an unusable capture is one attempt on the stay
+        const requestId = crypto.randomUUID();
+        try { saveAttempts(stay.reference, A.begin(attempts(stay.reference), requestId)); } catch (e) { /* already blocked */ }
+        const at = recordOutcome(stay.reference, A.quality(SCAN_ERRORS[error]), requestId);
+        if (blocked(at) && returning(stay)) return { status: 'returning' };
+        fail(guestText(at) || SCAN_ERRORS[error]);
+      }
+      fail(SCAN_ERRORS[error]);
+    }
     const passport = SPECIMENS[key].passport;
     const stay = a.reservation || uniqueMatch(passport);
     if (!stay) fail('We couldn’t identify a single booking from this ID. Enter your booking reference or ask the front desk.');
