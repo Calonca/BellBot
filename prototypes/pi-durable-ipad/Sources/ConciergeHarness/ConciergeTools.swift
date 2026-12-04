@@ -87,13 +87,13 @@ public enum ConciergeTools {
     public static func make(envelope: RouteEnvelope) -> Extension {
         Extension(extensionName) {
             ConciergeTool.allCases.map { proposal($0) }
-            PromptSection("concierge.router", tag: false, text: ConciergePrompt.instructions(for: envelope))
+            PromptSection("concierge-router", tag: false, text: ConciergePrompt.instructions(for: envelope))
         }
     }
 
     private static func proposal(_ tool: ConciergeTool) -> Tool {
         if tool == .stay {
-            return Tool(tool.rawValue, description: tool.summary, parameters: tool.parameters, replay: .safe) { _ in
+            return Tool(tool.rawValue, description: tool.summary, parameters: tool.parameters, replay: .safe) { (_: JSONValue, _: ToolCallContext) in
                 try result(tool, fields: [:])
             }
             .returningStructuredOutput(ConciergeAction.schema)

@@ -286,6 +286,77 @@
     }
     if (debugStatus.textContent !== label) debugStatus.textContent = label;
   });
+  /* Debug info: who the camera sees, the gate/session state, and one-tap re-verify for any enrolled guest. */
+  const debugFacesEl = document.getElementById('cameraDebugFaces');
+  const debugStateEl = document.getElementById('cameraDebugState');
+  const debugGuestsEl = document.getElementById('cameraDebugGuests');
+  const debugNoteEl = document.getElementById('cameraDebugNote');
+  let debugFacesAt = 0;
+  N.on('face.debugLabels', ({ faces }) => {
+    debugFacesAt = Date.now();
+    debugFacesEl.innerHTML = (faces || []).map((f) => {
+      const score = typeof f.score === 'number' ? `<b class="score">${f.score.toFixed(2)}${f.threshold ? ` / ${Number(f.threshold).toFixed(2)}` : ''}</b>` : '';
+      const name = f.matched ? f.guestName : f.guestName ? `Unknown · closest ${f.guestName}` : f.label;
+      return `<li class="${f.matched ? 'matched' : 'unknown'}"><span>${esc(name || 'Face')}</span>${score}</li>`;
+    }).join('');
+  });
+  function renderDebugState() {
+    if (debugPanel.hidden || !debugPanel.open) return;
+    if (Date.now() - debugFacesAt > 2500 && debugFacesEl.childElementCount) debugFacesEl.innerHTML = '';
+    const g = S.gate || {};
+    const who = S.session?.guest ? `${S.session.guest.guestName} (${S.session.guest.bookingReference})` : S.session?.visitor ? 'Visitor' : '—';
+    const rows = [
+      ['Backend', N.backend], ['Screen', S.screen], ['Arrival cam', kioskState], ['Session', who],
+      ['Gate guest', g.checkedInGuest ? `${g.checkedInGuest.guestName} (${g.checkedInGuest.bookingReference})` : '—'],
+      ['Gate', [g.busy && 'scanning', g.enrolled && 'enrolled', g.deskRequired && 'desk required', g.recordUnavailable && 'record unavailable'].filter(Boolean).join(', ') || 'idle'],
+      ['Message', g.message || '—'],
+    ];
+    const html = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(String(v))}</dd>`).join('');
+    if (debugStateEl.innerHTML !== html) debugStateEl.innerHTML = html;
+  }
+  let debugGuestsBusy = false;
+  async function loadDebugGuests() {
+    if (debugGuestsBusy || debugPanel.hidden || !debugPanel.open) return;
+    debugGuestsBusy = true;
+    try {
+      const guests = await call('debug.guests');
+      debugGuestsEl.innerHTML = (guests || []).map((g) => {
+        const bits = [g.reference, g.room, g.enrolled ? (g.hasFace ? 'enrolled + face' : 'enrolled') : 'not enrolled',
+          g.inSession && 'in session', g.atGate && 'at gate'].filter(Boolean).join(' · ');
+        const warn = g.blocked ? `<small class="warn">Blocked: ${esc(g.attemptText || 'needs reception')}</small>`
+          : g.qualityFailures ? `<small class="warn">${g.qualityFailures} failed scan(s)</small>` : '';
+        return `<li><button type="button" data-reverify="${esc(g.reference)}" ${g.enrolled ? '' : 'disabled'}>
+          <span>${esc(g.guestName)}</span><small>${esc(bits)}</small>${warn}</button></li>`;
+      }).join('') || '<li><small>No bookings</small></li>';
+    } catch (e) {
+      debugNoteEl.textContent = errorText(e);
+    } finally { debugGuestsBusy = false; }
+  }
+  debugGuestsEl.addEventListener('click', async (ev) => {
+    const btn = ev.target.closest('[data-reverify]');
+    if (!btn) return;
+    const reference = btn.dataset.reverify;
+    debugNoteEl.textContent = `Starting verify for ${reference}…`;
+    try {
+      if (S.gate?.busy) await call('face.cancel').catch(() => {});
+      clearGuestUI();
+      await call('debug.reverify', { reference });
+      S.automaticArrival = false;
+      S.screen = 'gate';
+      S.note = '';
+      if (!S.tabletOpen) openTablet();
+      render();
+      debugNoteEl.textContent = '';
+    } catch (e) {
+      debugNoteEl.textContent = errorText(e);
+      render();
+    }
+    loadDebugGuests();
+  });
+  document.getElementById('cameraDebugRefresh').addEventListener('click', (ev) => { ev.preventDefault(); loadDebugGuests(); });
+  setInterval(renderDebugState, 700);
+  setInterval(loadDebugGuests, 4000);
+  debugPanel.addEventListener('toggle', () => { renderDebugState(); loadDebugGuests(); });
   debugPanel.addEventListener('toggle', placeDebugPreview);
   const debugLayout = new ResizeObserver(placeDebugPreview);
   debugLayout.observe(debugViewport);
@@ -618,12 +689,10 @@
   function syncDownloads() {
     const line = downloadLine();
     for (const slot of document.querySelectorAll('[data-download-line]')) slot.innerHTML = line;
-    // The default set's first row is the one Operator setup shows; the page names no model id.
-    const row = (S.downloads.models || [])[0] || null;
-    for (const slot of document.querySelectorAll('[data-download-row]')) {
-      slot.innerHTML = row ? downloadRow(row) : '';
-      slot.style.display = row ? '' : 'none';
-    }
+    // Every row of the default set, not just the first: the guest voice downloads through the same
+    // machinery, so its row is shown in the same style with the same states.
+    const rows = (S.downloads.models || []).map((row) => `<div class="row" data-download-row>${downloadRow(row)}</div>`).join('');
+    for (const slot of document.querySelectorAll('[data-download-rows]')) slot.innerHTML = rows;
     const percent = modelProgressText();
     for (const badge of document.querySelectorAll('[data-model-progress]')) badge.textContent = percent;
   }
@@ -636,7 +705,8 @@
         : guideAction('Retry guest record', 'rotate-cw', 'gateRetry', 'gateRetry');
       return guidedScreen({ key: 'reception', title: g.resetting ? 'One moment.' : g.deskRequired ? 'Let’s get you some help.' : g.missingIssuer ? 'This iPad needs the hotel key.' : 'Your stay is unavailable.',
         speech: 'Please follow the instructions on screen.', body: `<p class="guide-caption" id="depthStatus" role="status">${esc(g.message)}</p>`,
-        actions: g.resetting ? '' : g.recordUnavailable ? retry : guideAction('Call the hotel', 'phone', 'askDesk', 'help') });
+        actions: g.resetting ? '' : g.recordUnavailable ? retry
+          : (g.deskRequired && g.checkedInGuest ? guideAction('Try again', 'rotate-cw', 'faceRetry', 'faceRetry') + guideLink('Call the hotel', 'help', 'askDesk') : guideAction('Call the hotel', 'phone', 'askDesk', 'help')) });
     }
     const title = g.enrolled ? 'Welcome back.' : 'Ready for a face check?';
     const caption = g.enrolled ? 'Look at the iPad so I can open your stay.' : 'With your permission, I’ll match your face to the photo on your signed ID.';
@@ -827,7 +897,7 @@
     // Check in sits top right; anyone (no booking needed) can ask BellBot from the big mic at the bottom.
     return `${line}<div class="home-top">${dot}<span class="grow"></span>
       <button class="capsule home-checkin ${S.recognize.invite ? 'invite' : ''}" data-act="goCheckIn" id="homeCheckIn">${icon('key-round')}Check in</button></div>
-      ${ask ? `<div class="home-bar"><div class="voice" style="pointer-events:auto"><button class="voice-btn" data-act="askBellBot" id="homeAsk">${icon('mic')}Talk to BellBot</button><div class="voice-state"><i></i>On-device voice</div></div></div>` : ''}`;
+      ${ask ? `<div class="home-bar"><div class="voice"><div class="voice-state" id="homeListen"><i></i>Listening — say hello whenever you are ready</div></div></div>` : ''}`;
   }
   // Visitor chat: hotel info and wayfinding without a stay. Shown only when the backend says it has it (app.info).
   const visitorChat = () => !!S.info.visitorChat;
@@ -1065,10 +1135,11 @@
   }
   function voiceStatus() {
     const c = S.chat;
-    return { recording: 'Listening', recorded: 'Recording ready', transcribing: 'Transcribing', preparingSpeech: 'Preparing voice', speaking: 'Speaking' }[c.voice.state]
+    return { recording: 'Listening', standby: 'Standing by', recorded: 'Recording ready', transcribing: 'Transcribing', preparingSpeech: 'Preparing voice', speaking: 'Speaking' }[c.voice.state]
       || (c.working ? 'Thinking' : 'Ready to help');
   }
-  const canSubmit = () => !S.chat.working && S.chat.voice.state === 'idle' && !S.chat.audio;
+  // Standby counts as free: the guest may type and send while the microphone waits for them.
+  const canSubmit = () => !S.chat.working && ['idle', 'standby'].includes(S.chat.voice.state) && !S.chat.audio;
   const isPlayback = () => ['preparingSpeech', 'speaking'].includes(S.chat.voice.state);
 
   function selectedModel() {
@@ -1127,18 +1198,25 @@
     const suggestions = showSuggestions ? `<div class="suggestions">${suggestion('Directions to Basel SBB', 'tram-front', 'guestStation', 'navigate', 'Basel SBB')}<span class="spacer"></span>${suggestion('Find a nearby café', 'coffee', 'guestCafe', 'nearby', 'café')}</div>` : '';
 
     const st = c.voice.state;
-    const symbol = st === 'idle' && !c.working ? 'mic' : st === 'recorded' ? 'audio-waveform' : 'square';
-    const vtitle = { idle: c.working ? 'Cancel response' : 'Talk to BellBot', preparingSpeech: 'Stop playback', speaking: 'Stop playback', recording: 'Finish recording', recorded: 'Transcribe recording', transcribing: 'Cancel transcription' }[st];
+    // There is no Talk button: the screen always listens, and standby is where it rests. What is left
+    // is the control a live turn needs — stop the playback, cancel the transcription, discard a clip.
+    const symbol = st === 'recorded' ? 'audio-waveform' : 'square';
+    const vtitle = { preparingSpeech: 'Stop playback', speaking: 'Stop playback', recorded: 'Transcribe recording', transcribing: 'Cancel transcription' }[st];
     const round = portrait && !compact;
-    const voiceBtn = round
-      ? `<button class="voice-btn round" data-act="voice" id="guestVoice" ${c.audio && st === 'idle' ? 'disabled' : ''}><span class="disc">${icon(symbol, symbol === 'square' ? 'fill' : '')}</span><span class="headline">${vtitle}</span></button>`
-      : `<button class="voice-btn" data-act="voice" id="guestVoice" ${c.audio && st === 'idle' ? 'disabled' : ''}>${icon(symbol, symbol === 'square' ? 'fill' : '')}${vtitle}</button>`;
+    const voiceBtn = vtitle ? round
+      ? `<button class="voice-btn round" data-act="voice" id="guestVoice"><span class="disc">${icon(symbol, symbol === 'square' ? 'fill' : '')}</span><span class="headline">${vtitle}</span></button>`
+      : `<button class="voice-btn" data-act="voice" id="guestVoice">${icon(symbol, symbol === 'square' ? 'fill' : '')}${vtitle}</button>` : '';
     const stateLine = `<div class="voice-state" id="guestState" aria-label="${esc(voiceStatus())}"><i class="${st === 'recording' ? 'rec' : ''}"></i>${esc(st === 'idle' && !c.working ? (c.voice.useHotelSpeech ? 'Hotel speech service' : 'On-device voice') : voiceStatus())}</div>`;
     const guestTurn = last?.guest ? last : c.lines[c.lines.length - 2];
     const capturing = st === 'recording' || st === 'recorded' || st === 'transcribing';
     const caption = capturing ? c.partial : (guestTurn?.spoken ? guestTurn.text : '');
     const live = caption ? `<div class="live-caption" aria-live="polite">${esc(caption)}</div>` : '';
-    const voice = `<div class="voice">${live}${voiceBtn}${stateLine}</div>`;
+    // Nothing is transcribed while the turn stands by, so the guest is told the microphone is still
+    // theirs rather than being asked to say it again (the iPad draws the same line).
+    const hint = st === 'standby'
+      ? `<div class="voice-hint caption" id="guestStandby" style="color:var(--muted);text-align:center;display:flex;gap:10px;align-items:center;justify-content:center">Listening — speak whenever you are ready.<button class="guide-link" data-act="stopListening" id="guestListenStop" aria-label="Stop listening">Stop</button></div>`
+      : '';
+    const voice = `<div class="voice">${live}${voiceBtn}${stateLine}${hint}</div>`;
     let zone;
     if (round) zone = `<div class="voice-zone portrait">${showSuggestions ? `<div style="width:100%;padding-bottom:18px">${suggestions}</div>` : ''}${voice}</div>`;
     else if (!compact && !short) zone = `<div class="voice-zone">${suggestions}${voice}</div>`;
@@ -1182,6 +1260,14 @@
     chatActiveAt = Date.now();
     const c = S.chat;
     if (!canSubmit()) return;
+    // A turn sent out of standby ends it: the microphone must not stay open behind a typed line, and
+    // the stop takes the nudge that would follow with it. A guest who speaks instead goes back to
+    // recording first, which canSubmit then refuses, so their words still get a spoken turn.
+    if (c.voice.state === 'standby') {
+      c.voice.state = 'idle';
+      c.partial = '';
+      call('voice.stop').catch(() => {});
+    }
     c.notice = '';
     c.showingEditor = false;
     c.working = true;
@@ -1204,7 +1290,7 @@
       if (indoor) {
         if (answer) call('concierge.dropAnswer').catch(() => {});
         offerIndoor(indoor, readAloud && c.readVoiceReplies);
-      } else if (answer && action.kind === 'clarify' && !(await Promise.race([answer, Promise.resolve(null)]))?.error) {
+      } else if (answer && (action.kind === 'clarify' || action.kind === 'chat') && !(await Promise.race([answer, Promise.resolve(null)]))?.error) {
         const ln = line(false, '');
         c.lines.push(ln);
         c.streamLine = ln;
@@ -1213,7 +1299,7 @@
         const res = await answer;
         c.streamLine = null;
         if (token !== c.token) return;
-        ln.text = res.error || !res.text ? (action.value || ln.text) : res.text;
+        ln.text = res.error || !res.text ? (action.value || ln.text || 'I’m here. Ask me for directions, a ride, or your stay.') : res.text;
         if (res.error && readAloud) play(ln.text);
       } else {
         if (answer) call('concierge.dropAnswer').catch(() => {});
@@ -1807,7 +1893,7 @@
     const c = S.chat;
     const m = selectedModel();
     const sendLabel = c.working ? 'Cancel' : (m && m.cloud ? 'Send to Keera' : 'Send');
-    const disabled = !c.working && (!c.draft.trim() || c.voice.state !== 'idle');
+    const disabled = !c.working && (!c.draft.trim() || !['idle', 'standby'].includes(c.voice.state));
     return `<div class="overlay" style="align-items:flex-end"><div class="sheet paper" role="dialog" aria-label="${c.voiceDraft ? 'Review transcript' : 'Type a message'}" style="margin-bottom:24px">
       <div class="sheet-head"><button class="btn btn-plain left" data-act="closeEditor">Close</button><span class="sheet-title">${c.voiceDraft ? 'Review transcript' : 'Type a message'}</span><span></span></div>
       <div class="sheet-body" style="display:flex;flex-direction:column;gap:16px;align-items:flex-start;padding-top:12px">
@@ -1946,7 +2032,7 @@
       + rowEl(`<span class="footnote">${esc(s.issuerStatus || (st.issuerInstalled ? 'Hotel public key installed. Replacing it invalidates existing stays.' : "Import the public.bellbotkey file from the hotel's issuer."))}</span>`));
     const eightB = group('Offline Apertus 8B',
       rowEl(`${icon(st.eightBInstalled ? 'circle-check' : 'hard-drive')}<span>${st.eightBInstalled ? 'Installed on this iPad' : st.eightBNote ? esc(st.eightBNote) : 'Not installed · 5.06 GB'}</span>`)
-      + '<div class="row" data-download-row></div>'
+      + '<div data-download-rows></div>'
       + (s.importing ? rowEl(`<div style="flex:1;display:flex;flex-direction:column;gap:6px"><span>Importing and verifying · ${s.importProgress || 0}%</span><div class="bar"><i style="width:${s.importProgress || 0}%"></i></div></div>`) + rowEl('<button class="btn-plain" data-act="cancelImport">Cancel import</button>')
         : rowEl(`<button class="btn-plain" data-act="importEightB" ${busy ? 'disabled' : ''}>${st.eightBInstalled ? 'Replace GGUF from Files' : 'Import GGUF from Files'}</button>`))
       + (s.importError ? rowEl(`<span>${esc(s.importError)}</span>`) : ''),
@@ -2169,7 +2255,7 @@
     } else if (t.id === 'guestDraft') {
       S.chat.draft = t.value;
       const b = document.getElementById('guestSend');
-      if (b && !S.chat.working) b.disabled = !S.chat.draft.trim() || S.chat.voice.state !== 'idle';
+      if (b && !S.chat.working) b.disabled = !S.chat.draft.trim() || !['idle', 'standby'].includes(S.chat.voice.state);
     } else if (t.id === 'dashMessage') {
       S.dash.message = t.value;
       const b = document.getElementById('dashAsk');
@@ -2199,6 +2285,21 @@
     e.preventDefault();
     act(home ? 'askBellBot' : 'voice'); // the mic button's own action: start, finish, or stop a reply in progress
   }
+  // The guest screen always listens. The first gesture anywhere arms the microphone — the browser
+  // will not open one without one — so there is no Talk button to press: on BellBot's face the same
+  // gesture opens the visitor chat, which starts listening, and a live chat goes to standby.
+  let armedByGesture = false;
+  function armOnGesture() {
+    if (armedByGesture) return;
+    if (S.devSheet || S.screen === 'gate' || S.screen === 'arrival' || S.screen === 'setup') return;
+    const home = S.screen === 'home' && !S.session && visitorChat();
+    if (!home && !(S.chat && S.screen === 'concierge')) return;
+    armedByGesture = true;
+    if (home) { openVisitor(); return; }
+    if (S.chat.voice.state === 'idle') call('voice.start').then(render).catch(() => {});
+  }
+  document.addEventListener('pointerdown', armOnGesture, { capture: true, passive: true });
+  document.addEventListener('keydown', armOnGesture, { capture: true });
   app.addEventListener('click', (e) => {
     const el = e.target.closest('[data-act]');
     if (!el || el.disabled) return;
@@ -2278,6 +2379,9 @@
       case 'erase': S.confirmingReset = false; return runArrival('gate.erase');
       // operator setup
       case 'closeSetup': S.screen = S.setupFrom === 'home' ? 'home' : 'gate'; S.setup = null; return render();
+      case 'faceRetry':
+        S.note = '';
+        return call('gate.retryFace').then((g) => { if (g) { S.gate = g; render(); } }, (e) => { S.note = errorText(e); render(); });
       case 'goCheckIn': S.automaticArrival = false; S.screen = 'gate'; S.recognize.invite = ''; return render();
       case 'goHome': return endSession(false);
       case 'askBellBot': return openVisitor();
@@ -2364,6 +2468,11 @@
       case 'voice':
         if (c.working || isPlayback() || c.voice.state === 'transcribing') return cancelChat();
         return toggleRecording();
+      case 'stopListening':
+        c.voice.state = 'idle';
+        c.partial = '';
+        call('voice.stop').catch(() => {});
+        return render();
       case 'cancel': return cancelChat();
       case 'compose': c.showingEditor = true; render(); { const t = document.getElementById('guestDraft'); if (t && !c.voiceDraft) t.focus(); } return;
       case 'closeEditor': c.showingEditor = false; return render();

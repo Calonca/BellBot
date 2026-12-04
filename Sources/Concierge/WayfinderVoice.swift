@@ -64,7 +64,7 @@ private final class SpeechRedirectPolicy: NSObject, URLSessionTaskDelegate {
 
 @MainActor
 final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioRecorderDelegate, @preconcurrency AVAudioPlayerDelegate, @preconcurrency AVSpeechSynthesizerDelegate {
-    enum State { case idle, recording, recorded, transcribing, preparingSpeech, speaking }
+    enum State { case idle, recording, recorded, transcribing, standby, preparingSpeech, speaking }
     @Published private(set) var state = State.idle
     @Published var useHotelSpeech = false
     private(set) static var requestingMicrophonePermission = false
@@ -92,6 +92,8 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
     var onResume: (() -> Void)?
     private var requestSession: URLSession?
     private var attempt = UUID()
+    /// The one line spoken into dead air. Cancelled the moment the guest, the screen or the clock moves.
+    private var nudge: Task<Void, Never>?
     private var audioIsActive = false
     private var interruptionObserver: AnyCancellable?
 
@@ -191,6 +193,8 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
                 guard let url = plane.endTurn() else { throw VoiceError.empty }
                 defer { try? FileManager.default.removeItem(at: url) }
                 text = try await OfflineSpeech.transcribe(url)
+                // The one-line turn trace needs the words the turn produced.
+                plane.recordTranscript(text)
             }
             guard current == attempt, !Task.isCancelled else { throw CancellationError() }
             #if BELLBOT_TEST_GUEST
@@ -229,7 +233,14 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
                 #if BELLBOT_TEST_GUEST
                 if playingTranscriptReply { journey?.record(.replyPlaybackFinished) }
                 #endif
-                stop()
+                if Self.standbyAfterReply {
+                    // The guest may simply answer: the microphone stays open on the same clock.
+                    plane.holdStandby()
+                    state = .standby
+                    scheduleNudge()
+                } else {
+                    stop()
+                }
                 return
             }
             let data = try await synthesize(text)
@@ -249,6 +260,25 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
         }
     }
 
+    /// One nudge, one line, a quarter of the way into the guest's patience. The text claims nothing
+    /// and asks nothing, because it is not a reply.
+    private static let nudgeAfter: TimeInterval = 15
+    private static let nudgeLine = "No rush — I'm still here whenever you're ready."
+    /// Whether a reply that finished uninterrupted leaves the microphone open on standby, so the
+    /// guest can simply answer. Typing ends it, so the keyboard is never held shut. One line to stop.
+    private static let standbyAfterReply = true
+
+    /// Opens the microphone without opening a turn: presence puts the plane into standby and the
+    /// guest's first word takes it from there, through the same path a barge-in uses. Idempotent, and
+    /// it leaves the screen's `turnHandler` alone: nothing here may start a recording.
+    func arm() throws {
+        guard state == .idle else { return }
+        configurePlane()
+        try plane.start()
+        plane.holdStandby()
+        state = .standby
+    }
+
     /// Ends the conversation's audio completely: no microphone, no echo cancellation, no engine.
     func shutdown() {
         stop()
@@ -261,6 +291,13 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
         plane.onLevel = { [weak self] level in self?.onLevel?(level) }
         plane.onSpeechStarted = { [weak self] _ in
             guard let self else { return }
+            // Standing by, the guest's first word simply opens their turn: the plane already holds the
+            // pre-roll, so nothing they said before the gate noticed is lost.
+            if self.state == .standby {
+                self.cancelNudge()
+                self.state = .recording
+                return
+            }
             // The microphone can only open a turn that a screen asked for; anything else is discarded.
             guard self.state == .recording || self.state == .speaking || self.state == .preparingSpeech else {
                 self.plane.cancelTurn()
@@ -278,6 +315,21 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
             self.state = .recorded
             handler()
         }
+        plane.onStandby = { [weak self] in
+            guard let self else { return }
+            // Five seconds of a turn nobody spoke into: the microphone stays open, and the screen only
+            // says that we are waiting. Nothing is transcribed, announced or asked for.
+            self.state = .standby
+            self.scheduleNudge()
+        }
+        plane.onSilence = { [weak self] in
+            guard let self else { return }
+            // A minute of dead air: the microphone goes cold, with no goodbye. Silence is not a
+            // failed turn, so nothing is said about it.
+            self.cancelNudge()
+            self.state = .idle
+            self.plane.suspend()
+        }
         plane.onResumed = { [weak self] in
             guard let self, self.state == .transcribing || self.state == .recorded else { return }
             // The guest only paused. A transcribing read is already in flight and is abandoned;
@@ -285,6 +337,36 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
             if self.state == .transcribing { self.attempt = UUID() }
             self.state = .recording
             self.onResume?()
+        }
+    }
+
+    private func scheduleNudge() {
+        cancelNudge()
+        nudge = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(Self.nudgeAfter))
+            guard !Task.isCancelled, let self, self.state == .standby else { return }
+            await self.speakNudge()
+        }
+    }
+
+    private func cancelNudge() {
+        nudge?.cancel()
+        nudge = nil
+    }
+
+    /// Played through the plane as clauses, the same way a reply is, but the state stays `.standby`: the
+    /// nudge is not an answer, opens no turn, and its own audio never reaches the gate.
+    private func speakNudge() async {
+        nudge = nil
+        guard state == .standby else { return }
+        do {
+            configurePlane()
+            try plane.start()
+            try await plane.nudge(clauses: SpokenReply.clauses(Self.nudgeLine)) { clause in
+                try await Self.synthesizeClause(clause)
+            }
+        } catch {
+            // A nudge that could not be spoken is not something the guest needs to be told about.
         }
     }
 
@@ -401,6 +483,7 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
 
     func stop() {
         clearEndpointMonitor()
+        cancelNudge()
         attempt = UUID()
         // The plane keeps its engine for a moment, so the next turn needs no session setup.
         plane.suspend()

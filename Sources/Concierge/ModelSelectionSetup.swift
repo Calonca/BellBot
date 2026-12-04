@@ -1,3 +1,4 @@
+import AVFoundation
 import LocalAuthentication
 import SwiftUI
 import UniformTypeIdentifiers
@@ -54,10 +55,12 @@ struct ModelSelectionSetup: View {
                     Text("BellBot downloads this model on its own while the hotel sets up and the first guest registers. " + LocalApertusModel.eightBModelURL.lastPathComponent + " can also come from Files.")
                 }
                 .disabled(authentication != nil)
+                SpeechModelsSection()
                 Section("Model tests") {
                     Button("Choose a model to test") { showingModelTest = true }
                         .disabled(importTask != nil || authentication != nil)
                 }
+                VoiceNoiseProbe()
                 Section("Keera API key") {
                     if let configured {
                         Label(configured ? "Key saved on this iPad" : "No key configured",
@@ -188,5 +191,91 @@ struct ModelSelectionSetup: View {
                 status = removing ? "Key removed." : "Key saved."
             } catch { status = error.localizedDescription }
         }
+    }
+}
+
+/// The room’s own noise, read by the same on-device model the guest microphone uses.
+///
+/// Host experiments showed Whisper tiny.en turning ordinary room noise into the single word “You”
+/// with a no-speech probability so low that the wrapper’s 0.85 guard never fires. The guest flow now
+/// refuses a turn nobody spoke into; this is the operator’s way to judge the transcription itself on
+/// the iPad. It records three seconds with the operator silent and prints the words that come back.
+private struct VoiceNoiseProbe: View {
+    @State private var running = false
+    @State private var outcome: String?
+    @State private var error: String?
+    @State private var task: Task<Void, Never>?
+
+    var body: some View {
+        Section {
+            Button(running ? "Recording 3 s — stay silent" : "Run noise probe") { run() }
+                .disabled(running)
+                .accessibilityIdentifier("runNoiseProbe")
+            if let outcome {
+                Text(outcome)
+                    .accessibilityIdentifier("noiseProbeOutcome")
+                    .privacySensitive()
+            }
+            if let error {
+                Text(error)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("noiseProbeError")
+            }
+        } header: {
+            Text("Noise probe")
+        } footer: {
+            Text("Records three seconds with nobody talking and shows what the guest microphone’s speech model returns. A single word here is the room being heard as speech. Nothing leaves the iPad.")
+        }
+        .onDisappear {
+            task?.cancel()
+            task = nil
+        }
+    }
+
+    private func run() {
+        guard task == nil else { return }
+        error = nil
+        outcome = nil
+        running = true
+        task = Task { @MainActor in
+            defer {
+                running = false
+                task = nil
+            }
+            let session = AVAudioSession.sharedInstance()
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("noise-probe-" + UUID().uuidString + ".wav")
+            defer { try? FileManager.default.removeItem(at: url) }
+            do {
+                try session.setCategory(.record, mode: .measurement)
+                try session.setActive(true)
+                // The guest path’s own container: 16 kHz mono 16-bit PCM, the same input for Whisper.
+                let recorder = try AVAudioRecorder(url: url, settings: [
+                    AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16_000,
+                    AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16,
+                    AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false
+                ])
+                guard recorder.record(forDuration: 3) else { throw VoiceError.recording }
+                try await Task.sleep(for: .milliseconds(3_200))
+                recorder.stop()
+                try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                let text = try await OfflineSpeech.transcribe(url)
+                outcome = "“" + text + "” — " + verdict(for: text)
+            } catch is CancellationError {
+                try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            } catch {
+                try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    private func verdict(for text: String) -> String {
+        let words = text.split { !$0.isLetter && !$0.isNumber }
+        if words.isEmpty { return "no words: the guard held." }
+        if words.count == 1 {
+            return "one word from silence. This is the reported bug: the 0.85 no-speech guard did not fire."
+        }
+        return String(words.count) + " words from silence. The turn must not be sent anywhere."
     }
 }

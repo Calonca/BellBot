@@ -45,7 +45,11 @@ struct WayfinderRouter {
         Ride requests only open a proposal. Never claim a booking or invent a destination.
         """
 
-    func route(_ message: String, model: KeeraModel?, engine: ApertusEngine, history: [WayfinderTurn] = [], localModel: LocalApertusModel = .mini) async throws -> WayfinderAction {
+    /// A durable tool-choice turn for the local path: `(kind, value)`, or `nil` when the reply was not a proposal.
+    typealias HarnessTurn = @Sendable (String) async throws -> (kind: String, value: String)?
+
+    func route(_ message: String, model: KeeraModel?, engine: ApertusEngine, history: [WayfinderTurn] = [], localModel: LocalApertusModel = .mini,
+               harness: HarnessTurn? = nil) async throws -> WayfinderAction {
         let input = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !input.isEmpty, input.count <= 1200 else { throw Failure.input }
         try Task.checkCancellation()
@@ -71,6 +75,19 @@ struct WayfinderRouter {
             input.range(of: pattern, options: [.regularExpression, .caseInsensitive]) == nil ? nil : (summary, tool)
         }
         guard !summaries.isEmpty else { return try await conversation() }
+        // The durable harness picks the tool in one turn, as the web server does. Its value must still be the
+        // guest's own words; on any harness failure the two-step on-device selection below runs instead.
+        if let harness, let chosen = try? await harness(input), let tool = Tool(rawValue: chosen.kind) {
+            switch tool {
+            case .stay: return .stay
+            case .clarify: return try await conversation()
+            default:
+                if input.localizedCaseInsensitiveContains(chosen.value) {
+                    return try Self.action(tool.rawValue, fields: ["value": chosen.value])
+                }
+            }
+        }
+        try Task.checkCancellation()
         summaries.append(("ask about something else", .clarify))
         let json = try JSONEncoder().encode(input)
         let quoted = String(decoding: json, as: UTF8.self)

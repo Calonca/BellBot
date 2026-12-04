@@ -56,6 +56,8 @@ public final class LocalModelServer: @unchecked Sendable {
         }
         let parameters = NWParameters.tcp
         parameters.allowLocalEndpointReuse = true
+        // Loopback only: the on-device model must not be reachable from the hotel network.
+        parameters.requiredInterfaceType = .loopback
         listener = try NWListener(using: parameters, on: endpointPort)
     }
 
@@ -110,7 +112,7 @@ public final class LocalModelServer: @unchecked Sendable {
     }
 
     private func respond(to request: HTTPRequest, on connection: NWConnection) async {
-        lock.lock(); servedRequests += 1; lock.unlock()
+        lock.withLock { servedRequests += 1 }
 
         guard request.path.hasSuffix("/chat/completions") else {
             send(connection, status: "404 Not Found", contentType: "application/json", body: Data("{\"error\":\"not found\"}".utf8))

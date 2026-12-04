@@ -46,17 +46,21 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     private var debugStatus = "paused"
     private var debugFaces = 0
     var debugFeed: ScanPreviewFeed { kioskWatcher.preview }
-    private lazy var kioskWatcher = KioskFaceWatcher(onFrameState: { [weak self] state, count in
-        self?.updateDebugState(state, faces: count)
-    }, onDecision: { [weak self] guest in
-        self?.handleVisitor(guest)
-    }, onDeparture: { [weak self] in
-        self?.handleDeparture()
-    }, onStatus: { [weak self] state in
-        self?.kioskStatus = state
-        self?.updateDebugState(state == "watching" ? "starting" : state, faces: 0)
-        self?.emit("kiosk.status", ["state": state])
-    })
+    private lazy var kioskWatcher: KioskFaceWatcher = {
+        let watcher = KioskFaceWatcher(onFrameState: { [weak self] state, count in
+            self?.updateDebugState(state, faces: count)
+        }, onDecision: { [weak self] guest in
+            self?.handleVisitor(guest)
+        }, onDeparture: { [weak self] in
+            self?.handleDeparture()
+        }, onStatus: { [weak self] state in
+            self?.kioskStatus = state
+            self?.updateDebugState(state == "watching" ? "starting" : state, faces: 0)
+            self?.emit("kiosk.status", ["state": state])
+        })
+        watcher.onPresence = { [weak self] present, faces in self?.handlePresence(present, faces: faces) }
+        return watcher
+    }()
 
     private var store: ReservationStore?
     private var sessionGuest: DemoGuestBinding?
@@ -88,6 +92,10 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             if followed { self.emit("models.state", self.models()) }
         }
         scanner.objectWillChange.sink { [weak self] _ in self?.scheduleGateState() }.store(in: &observers)
+        kioskWatcher.onLabels = { [weak self] faces in
+            guard let self, self.kioskPageReady else { return }
+            self.emit("face.debugLabels", ["faces": faces])
+        }
         scanner.load()
     }
 
@@ -171,9 +179,28 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         emit("kiosk.arrival", ["known": returning])
     }
 
+    /// Presence, not identity: a face at the kiosk arms the microphone into standby and its departure
+    /// lets the standby clock close it. Nothing here ends a stay.
+    private func handlePresence(_ present: Bool, faces: Int) {
+        guard mayWatch else { return }
+        emit("presence.state", ["present": present, "faces": faces])
+        guard let voice else { return }
+        if present {
+            // The stay owes the page a session before the microphone opens: no stay, no microphone.
+            guard store != nil else { return }
+            try? voice.arm()
+        } else if voice.state == .standby {
+            // Standby is by definition a guest who has not started a turn, so closing it here cannot cut
+            // a sentence. A recording or a reply is left alone and runs out its own clock.
+            voice.stop()
+        }
+    }
+
+    /// A lost presence no longer ends the stay: the page closes the session itself with `session.end`.
+    /// Without a stay open the check-in flow still resets exactly as before.
     private func handleDeparture() {
         guard mayWatch, UIApplication.shared.applicationState == .active else { return }
-        endSession()
+        if store == nil { endSession() }
         emit("gate.state", gateState())
         emitArrival()
         emit("kiosk.departure", [String: Any]())
@@ -258,6 +285,25 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             while scanner.busy { try? await Task.sleep(for: .milliseconds(200)) }
             return nil
         case "face.cancel": scanner.stop("Scan cancelled. Access stays locked."); return nil
+        case "gate.retryFace":
+            try scanner.retryAfterFailure()
+            if scanner.checkedInGuest == nil { arrival.startOver() }
+            emit("gate.state", gateState())
+            return gateState()
+        case "debug.guests": return debugGuests()
+        case "debug.reverify":
+            let reference = string(args["reference"])
+            guard let booking = try AppGuestDirectory.load().lookup(reference: reference) else {
+                throw HybridFailure("No booking \(reference) on this iPad.")
+            }
+            guard !scanner.busy else { throw HybridFailure("A face scan is running. Cancel it first.") }
+            endSession()
+            arrival.startOver()
+            let returning = try scanner.reverify(booking.binding)
+            emit("gate.state", gateState())
+            emitArrival()
+            guard returning else { throw HybridFailure("\(booking.guestName) has no current face enrollment on this iPad. Check them in first.") }
+            return ["returning": true]
         case "arrival.promptAvailable": return VoiceBenchWorker.hasInstalledGuestVoice || (try? OfflineSpeech.utterance(for: "Welcome.")) != nil
         case "arrival.speakPrompt":
             guard store == nil, !scanner.busy, UIApplication.shared.applicationState == .active else { return false }
@@ -434,6 +480,20 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
                 "tracking": scanner.tracking, "depthVisible": scanner.depthVisible]
     }
 
+    private func debugGuests() -> [[String: Any]] {
+        guard let directory = try? AppGuestDirectory.load() else { return [] }
+        return directory.all.map { r in
+            let guest = r.binding
+            let stay = try? SignedStayStore.current(for: guest)
+            let attempts = try? SignedStayStore.attempts(for: guest)
+            return ["reference": r.reference, "guestName": r.guestName, "room": r.room,
+                    "enrolled": stay != nil, "hasFace": stay?.faceEmbedding != nil,
+                    "blocked": attempts?.blocked ?? false, "qualityFailures": attempts?.qualityFailures ?? 0,
+                    "attemptText": attempts?.guestText ?? "", "inSession": guest == sessionGuest,
+                    "atGate": guest == scanner.checkedInGuest] as [String: Any]
+        }
+    }
+
     private func emitArrival() { emit("arrival.state", arrival.state()) }
 
     private func startSelfie() async throws -> [String: String] {
@@ -563,6 +623,8 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         switch phase {
         case .background:
             emit("app.phase", ["phase": "background"])
+            // The microphone is foreground-only: nothing may keep listening behind the kiosk page.
+            voice?.shutdown()
             scanner.stop("Camera paused. Start a fresh scan.")
             reloadOnReturn = true
             endSession()
@@ -570,6 +632,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             stopArrivalPrompt()
             scanner.pauseIfCapturing()
             guard !WayfinderVoice.requestingMicrophonePermission else { return }
+            voice?.shutdown()
             emit("app.phase", ["phase": "inactive"])
             if store != nil { endSession() }
         case .active:
@@ -757,9 +820,19 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             WayfinderTurn(guest: $0["guest"] as? Bool ?? false, text: $0["text"] as? String ?? "")
         }
         let engine = engine
+        let localModel = (chosen.local ?? .mini).runnable
+        let reference = sessionGuest?.bookingReference ?? ""
+        // On by default; `defaults write <bundle id> BellBotConciergeHarness -bool NO` turns the harness off.
+        let harnessOn = UserDefaults.standard.object(forKey: "BellBotConciergeHarness") as? Bool ?? true
+        let turn: WayfinderRouter.HarnessTurn = { text in
+            guard let action = try await ConciergeHarnessRoute.shared.route(
+                text, reference: reference, engine: engine, localModel: localModel) else { return nil }
+            return (kind: action.kind, value: action.value)
+        }
+        let harness = harnessOn ? turn : nil
         let action = try await runInference {
             try await WayfinderRouter().route(text, model: chosen.cloud, engine: engine, history: Array(history),
-                                              localModel: (chosen.local ?? .mini).runnable)
+                                              localModel: localModel, harness: harness)
         }
         switch action {
         case .map(let v): return ["kind": "map", "value": v]
@@ -813,6 +886,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         case .recording: state = "recording"
         case .recorded: state = "recorded"
         case .transcribing: state = "transcribing"
+        case .standby: state = "standby"
         case .preparingSpeech: state = "preparingSpeech"
         case .speaking: state = "speaking"
         }

@@ -15,6 +15,8 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
     private let onDecision: (DemoGuestBinding?) -> Void
     private let onDeparture: () -> Void
     private let onStatus: (String) -> Void
+    /// A face at the kiosk is presence. Identity stays with `onDecision`.
+    var onPresence: ((_ present: Bool, _ faces: Int) -> Void)?
     private var runID: UUID?
     private var capture: ARSession?
     private var interrupted = false
@@ -32,6 +34,8 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
     var labelsFaces = false {
         didSet { if !labelsFaces { preview.labels = [:] } }
     }
+    /// Debug: each labelled face, for the page's debug panel (name, reference, score, matched).
+    var onLabels: (([[String: Any]]) -> Void)?
     private let labeler = FaceLabeler()
     private var labeling = false
     private var lastLabelTime: TimeInterval = -.infinity
@@ -41,6 +45,7 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
     private var appearanceStreak = 0
     private var knownFacesLoadedAt: TimeInterval = -.infinity
 
+    private var lastPresence: Bool?
     private var departureArmed = false
     private var emptySince: TimeInterval?
     private var lastEmptyCheck: TimeInterval?
@@ -82,7 +87,17 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
         guard runID != nil else { return }
         runID = nil
         closeCamera()
+        // No camera, no presence: the microphone must not wait for a face nobody can see.
+        reportPresence(false, faces: 0)
         onStatus("paused")
+    }
+
+    /// Presence is edge-triggered: an unchanged frame says nothing new, and a watcher that is already
+    /// waiting for someone has nothing to add.
+    private func reportPresence(_ present: Bool, faces: Int) {
+        guard lastPresence != present else { return }
+        lastPresence = present
+        onPresence?(present, faces)
     }
 
     private func closeCamera() {
@@ -189,6 +204,7 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
             self.emptySince = start
             guard now - start >= 8 else { return }
             self.setDepartureArmed(false)
+            self.reportPresence(false, faces: 0)
             self.onDeparture()
         }
     }
@@ -250,7 +266,10 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
             let start = blankSince ?? now
             blankSince = start
             if now - start >= 1 { noImage = true }
-            if noImage { onFrameState("noImage", 0) }
+            if noImage {
+                onFrameState("noImage", 0)
+                reportPresence(false, faces: 0)
+            }
         } else {
             blankSince = nil
             noImage = false
@@ -269,6 +288,7 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
             resetImageEvidence()
             onFrameState("live", faces.count)
             setDepartureArmed(true)
+            reportPresence(true, faces: faces.count)
             labelFaces(frame, faces)
         }
         guard faces.count == 1, let face = faces.first else {
@@ -368,6 +388,7 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
                 var labels = [UUID: String]()
                 for (id, vector) in zip(ids, vectors) { labels[id] = Self.label(vector, known: known) }
                 self.preview.labels = labels
+                self.onLabels?(vectors.map { Self.debugEntry($0, known: known) })
             }
             if vectors.count == 1, let vector = vectors[0] { self.noteAppearance(vector, known: known) }
         }
@@ -376,6 +397,15 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
     private static func closest(_ vector: [Double], known: [(guest: DemoGuestBinding, embedding: [Double])])
         -> (guest: DemoGuestBinding, score: Double)? {
         known.map { ($0.guest, zip($0.embedding, vector).reduce(0.0) { $0 + $1.0 * $1.1 }) }.max { $0.1 < $1.1 }
+    }
+
+    private static func debugEntry(_ vector: [Double]?, known: [(guest: DemoGuestBinding, embedding: [Double])]) -> [String: Any] {
+        guard let vector else { return ["label": "Face not clear", "matched": false] }
+        guard let best = closest(vector, known: known) else { return ["label": "Unknown", "matched": false, "enrolledFaces": known.count] }
+        let matched = best.score >= PortraitFaceMatcher.Result.threshold
+        return ["label": label(vector, known: known), "matched": matched, "guestName": best.guest.guestName,
+                "reference": best.guest.bookingReference, "score": best.score,
+                "threshold": PortraitFaceMatcher.Result.threshold, "enrolledFaces": known.count]
     }
 
     private static func label(_ vector: [Double]?, known: [(guest: DemoGuestBinding, embedding: [Double])]) -> String {
