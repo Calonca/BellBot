@@ -88,11 +88,34 @@ The assessment does not care where the document image came from. It receives par
 
 A document portrait is a printed photograph. It has no depth field, so the ARKit mesh template in `DepthTemplate.swift` provably cannot match against it: that template is 300 floats of face *geometry* and is only valid live-to-live. Matching the document to the person in front of the sensor is photometric — an RGB embedding of both faces, compared by cosine distance.
 
-**The embedder is not decided yet.** The binding constraint is the licence on the pretrained weights, not the architecture: InsightFace's weights are research-only and cannot ship here. The recipe note prefers SFace (Apache-2.0) as a candidate; treat that as a candidate until the licensing and document-portrait accuracy check completes. Everything below is independent of the choice.
-
 ### Order of operations
 
 **Liveness gates the comparison, never the reverse.** `DepthGate` already refuses unless `frame.capturedDepthData` is present, so C1b consumes only frames that have already passed. A frame that did not pass liveness must never be scored — otherwise a printed photograph of the enrolled guest defeats the whole stage.
+
+### The embedder: SFace
+
+**SFace**, from OpenCV Zoo. It is the only candidate whose *model files* carry a permissive licence — that directory states Apache-2.0 — where the alternatives do not:
+
+| Candidate | Weights licence | Verdict |
+|---|---|---|
+| **SFace** | Apache-2.0 on the model files | **chosen** — about 9.7M parameters, 37 MB fp32 or 9.5 MB int8, 112x112, official ONNX |
+| EdgeFace | CC BY-NC-SA 4.0 | non-commercial, excluded |
+| AdaFace | commercial licence required from the authors | excluded |
+| ArcFace / InsightFace | non-commercial research only | cannot ship here |
+| MobileFaceNet, GhostFaceNets, FaceNet/dlib | unverified | no clearance, excluded |
+
+Training-data lineage for SFace is **unverified**, so this is a licence reading and not a legal opinion. If the submission is judged on provenance, get it reviewed rather than relying on this table.
+
+Expect roughly **18-20 MB fp16** committed as a Core ML `.mlpackage`. No official Core ML artifact exists, and coremltools dropped direct ONNX import in version 6, so conversion runs ONNX through `onnx2torch` first. Put the exact command in the README: a committed binary nobody can regenerate is a liability, and this one must be regenerated whenever the model or the deployment target changes.
+
+### Alignment
+
+SFace, like the ArcFace family it descends from, expects the five-point template — eye centres, nose tip, mouth corners. Apple Vision provides enough to derive them: pupils and eye regions, nose crest, lips. But it does not emit a canonical five-point result, so the derivation is ours, and two details are silent when wrong:
+
+- Vision landmark coordinates are **normalised to the face bounding box and y-up**, not image pixels.
+- Re-sort left and right **by image x**. The front camera mirrors by default, so getting this backwards swaps the eyes.
+
+Misalignment raises no error. It lowers genuine and impostor scores together, and reads exactly like a model that is not good enough.
 
 ### Output
 
@@ -109,6 +132,22 @@ Note the asymmetry with the name-order correction above: there we hand the model
 | at or below `T_reject` | `noMatch` | `refuse` |
 
 The band between them is deliberate. An unattended door wants false rejects, not false accepts, and a document portrait is a poor probe: about 35x45 mm, studio-lit, often JPEG-compressed, sometimes greyscale or scan-damaged. Calibrate the operating point on this device with this fixture, and report FAR and FRR at the chosen threshold rather than a single accuracy number.
+
+### Where the threshold comes from
+
+**Do not ship 0.363.** SFace's demo code uses cosine at or above 0.363, but its derivation is undocumented, and the 99.40% LFW figure quoted alongside it is at per-fold best thresholds — it is not the accuracy at 0.363. Treat 0.363 as the starting point of a sweep and nothing more.
+
+**The domain shift is the actual risk, and it is measured.** On matched-domain pairs this class of model verifies near 99.6% TAR at FAR 0.1%. On chip-read ID-to-selfie pairs, DocFace reports the same base model at **82.06% TAR** — a **17.5-point** drop, recovered to 92.77% only with domain adaptation. An adolescent ID-to-selfie study put ArcFace at 85.13% TAR at FAR 0.01%, falling to **62.92%** for portraits taken near age ten.
+
+None of that is a measurement of SFace on document portraits, which is unverified. It is a proxy, and it sets two expectations: this stage is a **continuity aid, not identity proof**, and the honest deliverable is a false non-match rate measured at a fixed false match rate on our own fixture, not a borrowed accuracy figure.
+
+Calibrate on genuine and impostor document-to-live pairs from the fixture. Fix the false-match rate you will tolerate, then report the false non-match rate at that point.
+
+### Before trusting any of this
+
+Build at least 30 fixture identities, each with a document crop and two or three live frames. Include JPEG, greyscale and print-then-scan copies next to the clean ones, and impostor pairs that are not trivially different. Align, embed, record the genuine and impostor cosine distributions separately, sweep the thresholds, and report FNMR at the fixed FMR.
+
+If the two distributions overlap materially, stop and fix alignment or adapt the domain. A bigger benchmark model will not rescue a misaligned probe, and the published numbers will not tell you it is misaligned.
 
 Everything else that can go wrong resolves to `inconclusive`, never to `match`:
 
@@ -318,6 +357,8 @@ Mirror `KeeraClient` exactly: `URLSessionConfiguration.ephemeral`, no cookies, n
 - **Apertus v1.5 has no biometric capability.** The v1.5 technical report contains no mention of face, facial, biometric, passport, MRZ, liveness or spoof. No verification head, no embedding space. This is requirement 2, answered with evidence, not an apology.
 - **It should not read documents.** No upstream mmproj (PR #33438 open), and DocVQA 84.8 vs Qwen3-VL-8B's 95.7; one documented run turned IBANs into other plausible IBANs.
 - **It is not an agent.** BFCL v3 single-turn 61.2 trails Llama-3.1-8B (64.5); the paper says it is not designed for agentic use.
+- **The portrait comparison is a continuity aid, not identity proof.** No published figure exists for SFace on document portraits; the nearest measured evidence is that 17.5-point TAR drop between matched-domain verification and chip-read ID-to-selfie pairs. Report an FNMR measured at a fixed FMR on our own fixture, and never quote a benchmark number as if it were this device's accuracy.
+- **Neither the depth gate nor a texture PAD model addresses camera-feed injection.** Depth is sufficient against a printed or on-screen portrait because those are flat, so the gate holds for the stated attack. If the capture pipeline itself is compromised, liveness is bypassed underneath it and no face model repairs that. Neither approach is ISO 30107-3 certified.
 - **Where it is strong:** instruction following (IFEval 87.1, Multi-IF 83.7) and DE/FR/IT (LTBv1 1.32%, ahead of GPT-OSS-20B, Haiku 4.5 and Google Translate). Emitting a closed-set verdict from verified inputs is exactly that shape, and writing the staff question in the guest's language is a real Basel need.
 
 ## Checking it
