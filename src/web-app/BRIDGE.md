@@ -1,0 +1,132 @@
+# BellBot web UI bridge (`window.bellbotNative`)
+
+The contract between the web UI (`js/app.js`) and its two backends:
+
+- **Native** (iPad): `WKScriptMessageHandlerWithReply` named `bellbotNative`, in `Sources/Concierge/Hybrid/`.
+- **Dev** (browser): `js/dev-backend.js`, registered with `bellbotNative.useDevBackend(impl)`.
+
+## Transport
+
+- JS → backend: `bellbotNative.call(method, args)` returns a Promise.
+  - Native: `webkit.messageHandlers.bellbotNative.postMessage({ method, args })`.
+    Reply `{ ok: true, result }` or `{ ok: false, error: "<user-facing message>" }`.
+  - Dev: `impl.call(method, args)` resolves with `result` or rejects with `Error(<user-facing message>)`.
+- Backend → JS events: `bellbotNative.on(name, fn)`.
+  - Native: `window.__bellbotNativeEvent(name, payload)` via `callAsyncJavaScript` with arguments (never string-built script).
+  - Dev: `impl.attach(emit)` gives the backend `emit(name, payload)`.
+- Error messages are shown to the guest as they are: write them like the SwiftUI app's texts.
+- Unknown method: reject with `Unknown method <name>.`
+- Native accepts messages only from the main frame of the bundled `file://` page (`message.frameInfo.isMainFrame`, `securityOrigin.protocol == "file"`).
+- Never send to the web layer: face templates, depth data, camera frames, portraits, API keys, speech tokens.
+
+## Types
+
+```
+GateState = {
+  loaded: bool, busy: bool,          // busy = a scan is running (DepthScanner.busy)
+  enrolled: bool, resetting: bool, recordUnavailable: bool,
+  checkedInGuest: { guestName, bookingReference } | null,
+  message: string,                   // DepthScanner.message, shown as-is
+  stage: "center" | "turn" | "returnToCenter" | "complete",
+  stepPercent: 0...100, progress: 0...12,
+  tracking: bool, depthVisible: bool
+}
+ArrivalState = {
+  reservation: { reference, room, nights } | null,   // set after lookup or a scan found the booking
+  check: {
+    state: "idle" | "reading" | "failed" | "assessed",
+    progressText?: string,           // reading: "Preparing the on-device model…" | "Reading booking details…" | "Comparing the specimen…" | "Finishing the check…"
+    message?: string,                // failed: the instruction from PassportAssessmentSession
+    verdict?: "consistent" | "needsReview" | "inconsistent",   // assessed
+    issues?: ["nameMismatch" | "docNumberMismatch"],
+    eligible?: bool,                 // session.confirmableBinding(for: passport) != nil
+    guestName?: string               // binding.guestName when eligible
+  },
+  signedID: bool,                    // a verified signed ID for this reservation's binding is held
+  stagedIDAvailable: bool            // Documents/bellbot-demo-guest.bellbotid exists (native only)
+}
+Snapshot = {
+  stay: { guestName, hotelName, roomName, confirmationCode, checkIn, checkOut, nightlyRateCHF },
+  car: { pickup, destination, fareCHF } | null
+}                                    // dates: ISO 8601 instants; the UI formats them in Europe/Zurich
+Model = {
+  id: "local:mini" | "local:eightB" | "cloud:<Keera model id>",
+  name: string,          // "Apertus Mini" | "Apertus v1.5 8B" | "Apertus 1.5 70B" (KeeraModel.label)
+  short: string,         // "Mini" | "8B" (local) | label (cloud)
+  label: string,         // KeeraModel.label for cloud, displayName for local
+  pickerLabel: string,   // the BellBotModelPicker row text, e.g. "Apertus v1.5 8B · On this iPad", "Apertus 1.5 70B · Keera cloud"
+  available: bool, cloud: bool
+}
+Models = { models: [Model], selected: id, refreshing: bool, error: string | null, forcedOffline: bool }
+Action = { kind: "map" | "navigate" | "nearby" | "ride" | "stay" | "clarify" | "reply", value: string }   // value "" for stay
+VoiceStatus = { state: "idle" | "recording" | "recorded" | "transcribing" | "preparingSpeech" | "speaking",
+                useHotelSpeech: bool, hotelSpeechAvailable: bool }
+```
+
+## Methods
+
+| Method | Args | Result | Native implementation (reuse) |
+|---|---|---|---|
+| `app.info` | – | `{ backend, localOnly, forcedOffline, version, openTablet? }` | Bundle version; `BELLBOT_FORCE_OFFLINE`. `openTablet: true` opens the tablet at start (dev: `?tablet=1`). |
+| `gate.load` | – | `GateState` | `DepthScanner.load()` |
+| `gate.startNewArrival` | – | – | `DepthScanner.startNewArrival()`; also resets the arrival state |
+| `gate.retry` | – | – | `DepthScanner.load()` |
+| `gate.erase` | – | – | `DepthScanner.erase()` (device-owner authentication) |
+| `face.begin` | – | – | `DepthScanner.begin { guest in … }`; on success opens the stay and emits `session.opened` |
+| `face.cancel` | – | – | `DepthScanner.stop("Scan cancelled. Access stays locked.")` |
+| `face.preview` | `{ rect: { x, y, width, height, radius } \| null }` | – | Positions the native camera preview (`ScanPreview`) over the page, in CSS px = points of the web view. `null` hides it. Dev: positions the mock camera. |
+| `arrival.lookup` | `{ reference }` | `{ returning: bool }` | `PassportCheckInView.lookup()`: `AppGuestDirectory.lookup`, then `DepthScanner.returning`. Not found → reject "We couldn’t find that reference. Check your confirmation and try again." |
+| `arrival.scanID` | – | `{ status: "read" \| "returning" \| "cancelled" }` | Presents `PassportDocumentScanner` natively; then `readScannedPassport` logic. Failure → reject with the scanner's or the lookup's message. |
+| `arrival.chooseSignedID` | – | `{ status: "accepted" \| "cancelled" }` | Document picker + `importID` logic (`SignedHotelID.verify`); starts the assessment. Reject "This ID could not be verified for this booking. Choose a current hotel-signed ID or ask reception." |
+| `arrival.presentStagedID` | – | `{ status: "accepted" }` | `importID(DemoIDImport.staged("bellbot-demo-guest.bellbotid"))` |
+| `arrival.rescan` | – | – | `rescan()`: reset the assessment and the signed ID |
+| `arrival.startOver` | – | – | `startOver()`: also clears the reservation |
+| `arrival.confirm` | – | – | `session.confirm(passport)` → `DepthScanner.confirmCheckIn(binding, id: signedID, mode: .enrolledGuest)` |
+| `session.end` | – | – | Drop the `ReservationStore`, fresh `DepthScanner`, arrival reset, stop voice |
+| `stay.snapshot` | – | `Snapshot` | `ReservationStore.snapshot` |
+| `stay.propose` | `{ kind: "checkout", date }` \| `{ kind: "car", pickup, destination }` \| `{ kind: "cancelCar" }` | `{ id, title, detail }` | `proposeCheckout` / `proposeCar` / `proposeCarCancellation`; keep the proposal by `id`. Reject with `ReservationError` text. `date` is noon UTC of the chosen Zurich day. |
+| `stay.confirm` | `{ id }` | `Snapshot` | `ReservationStore.confirm(proposal)` |
+| `models.list` | – | `Models` | `BellBotModel`, `BellBotCatalog.shared`, default `BellBotModel.localDefault` |
+| `models.select` | `{ id }` | – | Remembered for the session |
+| `models.refresh` | – | `Models` | `BellBotCatalog.shared.refresh()` |
+| `concierge.route` | `{ text, history: [{ guest, text }], model }` | `Action` | `WayfinderRouter().route(text, model:, engine:, history:, localModel:)` |
+| `concierge.classify` | `{ text, model }` | `{ action: "list" \| "changeCheckout" \| "bookCar" \| "showCar" \| "cancelCar" \| null }` | `KeeraClient().classify` or `ApertusEngine.classify` |
+| `concierge.cancel` | – | – | Cancel the running route/classify task |
+| `voice.status` | – | `VoiceStatus` | `WayfinderVoice` |
+| `voice.start` | – | – | `WayfinderVoice.startRecording()` |
+| `voice.finish` | – | `{ text }` | `WayfinderVoice.finishRecording()` |
+| `voice.speak` | `{ text }` | – (resolves when playback ends or stops) | `WayfinderVoice.speak(text)` (AVSpeech via OfflineSpeech, or the hotel speech service) |
+| `voice.stop` | – | – | `WayfinderVoice.stop()` |
+| `voice.setHotelSpeech` | `{ on }` | `VoiceStatus` | `WayfinderVoice.useHotelSpeech` |
+| `native.present` | `{ screen: "modelTest" \| "voiceModels", model }` | – | Presents `LocalModelTestView` / `VoiceBenchView` (Kokoro, Chatterbox, system voice) natively as a sheet. Dev: a dev sheet. |
+| `operator.status` | – | `{ issuerInstalled, issuerStaged, eightBInstalled, eightBFile, keeraConfigured, speechHost, speechAddress, webUI }` | `SignedStayStore.issuer()`, `LocalEightBWeights`, `KeeraKeyStore.isConfigured()`, `HotelSpeechService.configured()` |
+| `operator.chooseIssuerKey` | `{ staged: bool }` | `{ message }` | `SignedIssuerSetupSection.authorize` logic (picker or staged key, device-owner auth) |
+| `operator.importEightB` | – | – (progress as `operator.import`) | Document picker + `LocalEightBWeights.shared.install(from:)` |
+| `operator.cancelImport` | – | – | Cancel the import task |
+| `operator.saveKeeraKey` | `{ key }` | `{ message }` | Device-owner auth, `KeeraKeyStore.save`. The key is never sent back. |
+| `operator.removeKeeraKey` | – | `{ message }` | Device-owner auth, `KeeraKeyStore.remove` |
+| `operator.saveSpeech` | `{ address, token }` | `{ message }` | Device-owner auth, `HotelSpeechService.save()` |
+| `operator.setWebUI` | `{ on }` | – | Writes the `BellBotWebUI` user default; `false` returns to the native SwiftUI root |
+| `lobby.call` | `{ fn, args: [] }` | – | Native only: runs `window.bellbot[fn](...args)` in the robot-sim frame when the page cannot reach it directly (`fn` from a fixed allow-list: focusTablet, leaveTablet, pause, resume, face, say, listen, goTo) |
+
+## Events
+
+| Event | Payload | When |
+|---|---|---|
+| `gate.state` | `GateState` | Any change of the scanner state (coalesce to one per run loop) |
+| `arrival.state` | `ArrivalState` | Any change of reservation, assessment or signed ID |
+| `session.opened` | `{ snapshot: Snapshot, guest: { guestName, bookingReference } }` | Face verified or enrolled, stay opened |
+| `voice.state` | `VoiceStatus` | Voice state changes |
+| `models.state` | `Models` | Catalog refreshed |
+| `operator.import` | `{ progress: 0...100, done: bool, error?: string }` | 8B import progress |
+| `app.phase` | `{ phase: "active" \| "inactive" \| "background" }` | Scene phase (native). Background ends the session and closes the tablet. |
+| `lobby.event` | robot-sim event, e.g. `{ type: "ready" }`, `{ type: "openCheckIn" }` | Native only: forwards the robot-sim frame's `bellbot` messages |
+| `dev.sheet` | HTML string, or `null` to close | Dev only: a mock chooser (ID scan result, signed ID file, model test). Buttons use `data-act="dev:<name>"`; the app then dispatches `window` event `bellbot-dev` with `detail: { name, el }`. |
+
+## Notes for the dev backend
+
+- Mirror the native texts (DepthScanner messages, PassportAssessmentSession failures, ReservationError, scanner errors).
+- `face.begin` runs a simulated scan (stages center → turn → returnToCenter → complete, 12 samples) with mock controls
+  in a camera overlay placed at the `face.preview` rect; controls for "the guest" and "another person".
+- The check-in assessment (`CheckInAssessment.systemPrompt`, `prompt`, `grammar`) runs on Keera through the dev server.
+- Local models (`local:*`) are not available in a browser: `available: false`.

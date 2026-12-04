@@ -1,0 +1,1154 @@
+/* BellBot web UI: the SwiftUI app's screens re-created in HTML.
+   Lobby (LobbyGuestExperience) → guest tablet → arrival (PassportCheckInView) → face enrollment or
+   verification (DepthGateView) → concierge (WayfinderChatView, ConciergeView dashboard, sheets).
+   All device work goes through window.bellbotNative (js/bridge.js). */
+(() => {
+  'use strict';
+  const N = window.bellbotNative;
+  const G = window.BaselGuide;
+  const REDUCED = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const app = document.getElementById('app');
+
+  /* ------------------------------------------------------------ helpers */
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const icon = (name, cls = '') => `<svg class="i ${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${window.LUCIDE[name] || ''}</svg>`;
+  const ZONE = 'Europe/Zurich';
+  const dateFmt = new Intl.DateTimeFormat('en-CH', { dateStyle: 'medium', timeZone: ZONE });
+  const dateTimeFmt = new Intl.DateTimeFormat('en-CH', { dateStyle: 'medium', timeStyle: 'short', timeZone: ZONE });
+  const hotelDate = (iso, time) => (time ? dateTimeFmt : dateFmt).format(new Date(iso));
+  const dayFmt = new Intl.DateTimeFormat('en-CA', { year: 'numeric', month: '2-digit', day: '2-digit', timeZone: ZONE });
+  const partsFmt = new Intl.DateTimeFormat('en-GB', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: ZONE });
+  const zurichDay = (iso) => dayFmt.format(new Date(iso));
+  function zurichMinutes(iso) {
+    const p = Object.fromEntries(partsFmt.formatToParts(new Date(iso)).map((x) => [x.type, x.value]));
+    return +p.hour * 60 + +p.minute;
+  }
+  function zurichOffset(ms) {
+    const p = Object.fromEntries(partsFmt.formatToParts(new Date(ms)).map((x) => [x.type, x.value]));
+    return Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute) - Math.floor(ms / 60000) * 60000;
+  }
+  function zurichInstant(day, minutes) {
+    const [y, m, d] = day.split('-').map(Number);
+    const wall = Date.UTC(y, m - 1, d, Math.floor(minutes / 60), minutes % 60);
+    let t = wall - zurichOffset(wall);
+    t = wall - zurichOffset(t);
+    return new Date(t).toISOString();
+  }
+  function addDays(day, n) {
+    const [y, m, d] = day.split('-').map(Number);
+    return new Date(Date.UTC(y, m - 1, d + n)).toISOString().slice(0, 10);
+  }
+  const dayLabel = (day) => dateFmt.format(new Date(day + 'T12:00:00Z'));
+  const timeLabel = (min) => String(Math.floor(min / 60)).padStart(2, '0') + ':' + String(min % 60).padStart(2, '0');
+  const errorText = (e) => (e && e.message) || String(e || 'Something went wrong.');
+  const call = (method, args) => N.call(method, args);
+
+  /* ------------------------------------------------------------ state */
+  const S = {
+    tabletOpen: false, expanded: false, sceneReady: false,
+    screen: 'gate', // gate | setup | concierge
+    gate: { loaded: false }, arrival: { reservation: null, check: { state: 'idle' } },
+    reference: '', note: '', showingHelp: false, confirmingReset: false,
+    setup: null, chat: null, dash: null, sheet: null, models: null, menu: null, dialog: null, devSheet: null,
+    info: { localOnly: false, backend: N.backend },
+  };
+
+  function newChat() {
+    return {
+      showingChat: true, lines: [], draft: '', working: false, notice: '', showingHistory: false, showingEditor: false,
+      voiceDraft: false, dismissedReply: null, readVoiceReplies: true, map: null, audio: false, token: 0,
+      voice: { state: 'idle', useHotelSpeech: false, hotelSpeechAvailable: false },
+    };
+  }
+
+  /* ------------------------------------------------------------ lobby scene (src/robot-sim in a frame) */
+  const lobby = document.createElement('div');
+  lobby.className = 'lobby';
+  lobby.innerHTML = `<img class="lobby-image" src="../render_lobby.png" alt="" aria-hidden="true">
+    <iframe class="lobby-scene" title="BellBot in the hotel lobby" aria-hidden="true" tabindex="-1"></iframe>
+    <div class="lobby-ui"></div>`;
+  app.appendChild(lobby);
+  const scene = lobby.querySelector('iframe');
+  const lobbyUI = lobby.querySelector('.lobby-ui');
+
+  function sceneCall(fn, ...args) {
+    try {
+      const api = scene.contentWindow && scene.contentWindow.bellbot;
+      if (api && typeof api[fn] === 'function') { api[fn](...args); return; }
+    } catch (e) { /* cross-origin frame inside the app: use the bridge */ }
+    if (N.backend === 'native') call('lobby.call', { fn, args }).catch(() => {});
+  }
+  function onSceneEvent(msg) {
+    if (!msg || typeof msg.type !== 'string') return;
+    if (msg.type === 'ready') { S.sceneReady = true; scene.classList.add('ready'); render(); }
+    if (msg.type === 'openCheckIn' && !S.tabletOpen) openTablet();
+  }
+  async function loadScene() {
+    if (REDUCED) return;
+    if (N.backend === 'native') {
+      // The app injects the embed flags into this frame and forwards its events as `lobby.event`.
+      N.on('lobby.event', onSceneEvent);
+      scene.src = '../robot-sim/index.html?embed=1';
+      return;
+    }
+    // Browser: same-origin srcdoc so the page can set the host flags before the scene script runs.
+    try {
+      const html = await (await fetch('../robot-sim/index.html')).text();
+      const head = '<head><base href="../robot-sim/"><script>window.bellbotEmbed=true;window.bellbotCheckInHost=true;' +
+        'addEventListener("bellbot",function(e){parent.postMessage({bellbotScene:e.detail},"*")});<\/script>';
+      window.addEventListener('message', (e) => { if (e.source === scene.contentWindow && e.data) onSceneEvent(e.data.bellbotScene); });
+      scene.srcdoc = html.replace('<head>', head);
+    } catch (e) { /* the lobby image stays */ }
+  }
+
+  function openTablet() {
+    S.tabletOpen = true;
+    render();
+    if (!REDUCED) {
+      sceneCall('focusTablet');
+      setTimeout(() => { if (S.tabletOpen) sceneCall('pause'); }, 350);
+    }
+  }
+  function closeTablet() {
+    S.tabletOpen = false;
+    S.expanded = false;
+    if (!REDUCED) { sceneCall('leaveTablet'); sceneCall('resume'); }
+    render();
+  }
+
+  /* ------------------------------------------------------------ render */
+  let tablet = null; // { root, header, content, kind, avatar }
+
+  function render() {
+    const active = document.activeElement;
+    const focusId = active && active.id;
+    const sel = focusId && 'selectionStart' in active ? [active.selectionStart, active.selectionEnd] : null;
+    const scroll = [...app.querySelectorAll('[data-keep-scroll]')].map((el) => [el.dataset.keepScroll, el.scrollTop]);
+
+    if (!S.tabletOpen) {
+      tablet = null;
+      lobbyUI.innerHTML = lobbyCard();
+    } else {
+      renderTablet();
+    }
+    for (const [key, top] of scroll) {
+      const el = app.querySelector(`[data-keep-scroll="${key}"]`);
+      if (el) el.scrollTop = top;
+    }
+    if (focusId) {
+      const el = document.getElementById(focusId);
+      if (el && el !== document.activeElement) {
+        el.focus({ preventScroll: true });
+        if (sel && el.setSelectionRange) try { el.setSelectionRange(sel[0], sel[1]); } catch (e) { /* number inputs */ }
+      }
+    }
+    requestAnimationFrame(syncPreview);
+  }
+
+  function lobbyCard() {
+    const live = !REDUCED && S.sceneReady;
+    return `<div class="lobby-card-wrap"><div class="lobby-card">
+      <h1 class="large-title" id="checkInLobby">Maison du Rhin</h1>
+      <p class="body">${live ? 'Explore the lobby. Tap BellBot’s tablet to check in.' : 'Welcome to Basel. Open the guest tablet to check in.'}</p>
+      <button class="btn-prominent" data-act="openTablet" id="openGuestTablet">${icon('tablet')}<span class="headline">Open guest tablet</span></button>
+    </div></div>`;
+  }
+
+  function faceVisible() { return S.screen === 'concierge' && S.chat && S.chat.showingChat; }
+
+  function renderTablet() {
+    const W = window.innerWidth, H = window.innerHeight;
+    const width = Math.min(W * 0.9, H * 1.35, 770);
+    const roomy = S.expanded || REDUCED || !S.sceneReady || H < 500;
+    const full = faceVisible();
+    if (!tablet) {
+      lobbyUI.innerHTML = '<div class="tablet-dim"></div><div class="tablet"><div class="tablet-header"></div><div class="tablet-content"></div></div>';
+      tablet = { root: lobbyUI.querySelector('.tablet'), dim: lobbyUI.querySelector('.tablet-dim'), header: lobbyUI.querySelector('.tablet-header'), content: lobbyUI.querySelector('.tablet-content'), kind: null, avatar: null };
+    }
+    tablet.dim.classList.toggle('roomy', roomy);
+    tablet.root.classList.toggle('roomy', roomy && !full);
+    tablet.root.classList.toggle('full', full);
+    const w = full ? W : roomy ? W - 12 : width;
+    const h = full ? H : roomy ? H - 12 : width * 342 / 512;
+    tablet.root.style.width = w + 'px';
+    tablet.root.style.height = h + 'px';
+    tablet.header.hidden = full;
+    if (!full) {
+      const canExpand = !REDUCED && S.sceneReady;
+      tablet.header.innerHTML = `<span class="headline" style="display:inline-flex;gap:8px;align-items:center">${icon('tablet')}Guest tablet</span><span class="grow"></span>
+        ${canExpand ? `<button class="btn icon-btn" data-act="toggleExpand" aria-label="${S.expanded ? 'Fit tablet to robot' : 'Expand tablet'}">${icon(S.expanded ? 'minimize-2' : 'maximize-2')}</button>` : ''}
+        <button class="btn" data-act="closeTablet" id="returnToLobby">${icon('undo-2')}<span>Return to lobby</span></button>`;
+    }
+    renderContent(w, full ? h : h - 44);
+  }
+
+  function setKind(kind, skeleton) {
+    if (tablet.kind === kind) return false;
+    if (tablet.avatar) { tablet.avatar.destroy(); tablet.avatar = null; }
+    tablet.kind = kind;
+    tablet.content.innerHTML = skeleton;
+    return true;
+  }
+
+  function renderContent(w, h) {
+    if (S.screen === 'setup') {
+      setKind('setup', '<div class="page"></div>');
+      tablet.content.querySelector('.page').innerHTML = setupPage();
+    } else if (S.screen === 'concierge') {
+      if (S.chat.showingChat) {
+        if (setKind('chat', '<div class="chat"><div class="avatar-host"></div><div class="chat-ui"></div></div>')) {
+          tablet.avatar = window.BellBotAvatar(tablet.content.querySelector('.avatar-host'), mood());
+        }
+        tablet.avatar.setMood(mood());
+        tablet.content.querySelector('.chat-ui').outerHTML = chatUI(w, h);
+      } else {
+        setKind('dashboard', '<div class="dashboard"></div>');
+        tablet.content.querySelector('.dashboard').innerHTML = dashboard(w);
+      }
+    } else {
+      setKind('gate', '<div class="session"><div class="gate"></div><button class="operator-link body" data-act="openSetup" id="operatorSetup">Operator setup</button></div>');
+      tablet.content.querySelector('.gate').innerHTML = gateView(w, h - 60);
+    }
+    // Overlays: menus, sheets, dialogs, browser-only dev sheets.
+    let layer = tablet.content.querySelector(':scope > .layers');
+    if (!layer) { layer = document.createElement('div'); layer.className = 'layers'; tablet.content.appendChild(layer); }
+    layer.innerHTML = overlays();
+  }
+
+  /* ------------------------------------------------------------ gate: DepthGateView */
+  function gateView(w, h) {
+    const g = S.gate;
+    if (!g.loaded) return '<div class="loading-center"><div class="progress-label"><span class="spinner"></span><span class="body">Loading check-in</span></div></div>';
+    if (g.busy) return scanningView(w, h);
+    if (!g.recordUnavailable && !g.checkedInGuest) return arrivalView();
+    return `<div class="scroll" data-keep-scroll="welcome">${welcomeView()}</div>`;
+  }
+
+  function welcomeView() {
+    const g = S.gate;
+    const title = g.recordUnavailable ? 'Guest record unavailable' : (g.enrolled ? 'Verify your stay' : 'Guest enrollment');
+    const guest = g.checkedInGuest;
+    let controls = '';
+    if (!g.recordUnavailable && guest) {
+      controls += `<p class="body">${g.enrolled ? 'Verify your face to open the hotel concierge.'
+        : `Enroll your face for ${esc(guest.guestName)}’s demo stay, booking ${esc(guest.bookingReference)}.`}</p>`;
+    }
+    controls += '<hr class="hr">';
+    controls += `<p class="headline" id="depthStatus" aria-live="polite">${esc(g.message)}</p>`;
+    if (g.resetting) controls += '<div class="progress-label left"><span class="spinner"></span><span class="body">Verifying device owner</span></div>';
+    else if (g.recordUnavailable) controls += '<button class="btn btn-plain" data-act="gateRetry">Retry guest record</button>';
+    else controls += `<button class="btn-prominent" data-act="faceBegin" id="faceEnrollmentAction">${icon('scan-face')}<span>${g.enrolled ? 'Verify guest' : 'Agree and enroll'}</span></button>`;
+    controls += `<p class="footnote">The first scan matches your face to the signed ID photo. For return visits, the iPad checks a face-shape template in its Keychain. Access expires with the ID. Camera images stay in memory. The device owner can clear the enrollment.</p>
+      <p class="footnote">Demo matching can accept another person or reject the guest. It opens a sample stay on this device.</p>
+      <button class="btn-bordered" data-act="newArrival" ${g.busy || g.resetting ? 'disabled' : ''}>Check in another guest</button>`;
+    if (g.enrolled || g.recordUnavailable) {
+      controls += `<button class="btn btn-danger footnote" data-act="askReset" ${g.busy || g.resetting ? 'disabled' : ''}>Clear demo enrollment</button>`;
+    }
+    return `<div class="welcome">${icon('scan-face', 'face-icon')}<h1 class="large-title">${title}</h1>${controls}</div>`;
+  }
+
+  const STAGES = {
+    center: ['Center your face', 'scan'], turn: ['Turn to either side', 'move-horizontal'],
+    returnToCenter: ['Return to center', 'undo-2'], complete: ['Capture depth', 'focus'],
+  };
+
+  function scanningView(w, h) {
+    const g = S.gate;
+    const wide = w > 700 && w > h;
+    const previewH = Math.max(175, Math.min(wide ? 460 : 430, h * (wide ? 0.73 : 0.48)));
+    const [title, stageIcon] = STAGES[g.stage] || STAGES.center;
+    const value = 0.65 * (g.stepPercent || 0) / 100 + 0.35 * (g.progress || 0) / 12;
+    return `<div class="scroll" data-keep-scroll="scan"><div class="scanning ${wide ? 'wide' : ''}">
+      <h1 class="large-title">${g.enrolled ? 'Verify your face' : 'Enroll your face'}</h1>
+      <div class="scan-layout">
+        <div class="scan-preview" id="scanPreview" style="height:${previewH}px" aria-hidden="true"></div>
+        <div class="scan-feedback">
+          <h2 class="title3" style="display:flex;gap:8px;align-items:center">${icon(stageIcon)}${title}</h2>
+          <p class="headline" id="depthStatus" aria-live="polite">${esc(g.message)}</p>
+          <div class="bar" role="progressbar" aria-label="Face scan progress" aria-valuenow="${Math.round(value * 100)}"><i style="width:${Math.min(100, value * 100)}%"></i></div>
+          ${g.stage === 'complete' ? `<p class="body tabular">${g.progress || 0} of 12 depth samples</p>` : ''}
+          <div class="scan-checks callout">
+            <span>${icon(g.tracking ? 'circle-check' : 'scan')}${g.tracking ? 'Face tracked' : 'Looking for one face'}</span>
+            <span>${icon(g.depthVisible ? 'circle-check' : 'radar')}${g.depthVisible ? 'Depth detected' : 'Waiting for depth'}</span>
+          </div>
+          <button class="btn-bordered large" data-act="faceCancel">Cancel scan</button>
+        </div>
+      </div>
+    </div></div>`;
+  }
+
+  // The camera preview is native (ARKit) on the iPad: report where it goes.
+  let lastRect = null;
+  function syncPreview() {
+    const el = tablet && tablet.content.querySelector('#scanPreview');
+    let rect = null;
+    if (el) {
+      const r = el.getBoundingClientRect();
+      rect = { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height), radius: 18 };
+    }
+    const key = JSON.stringify(rect);
+    if (key === lastRect) return;
+    lastRect = key;
+    call('face.preview', { rect }).catch(() => {});
+  }
+
+  /* ------------------------------------------------------------ arrival: PassportCheckInView */
+  function arrivalStep() {
+    const a = S.arrival;
+    if (!a.reservation) return 1;
+    return a.check.state === 'assessed' ? 3 : 2;
+  }
+
+  function primary(label, iconName, id, act, disabled) {
+    return `<button class="btn-prominent" data-act="${act}" id="${id}" ${disabled ? 'disabled' : ''}><span class="grow">${esc(label)}</span>${icon(iconName)}</button>`;
+  }
+
+  function modelSummary(check) {
+    if (check.verdict === 'consistent') return 'Apertus found the name and document ending consistent.';
+    const fields = (check.issues || []).map((i) => (i === 'nameMismatch' ? 'guest name' : 'document ending')).join(' and ');
+    return check.verdict === 'needsReview' ? `Apertus flagged the ${fields} for review.` : `Apertus found a mismatch in the ${fields}.`;
+  }
+
+  function arrivalView() {
+    const a = S.arrival;
+    const step = arrivalStep();
+    let body = '';
+    const title = (t, result) => `<h1 class="large-title medium" id="${result ? 'passportVerdict' : 'checkInHeading'}">${esc(t)}</h1>`;
+    const restart = '<button class="btn btn-plain plain-row" data-act="startOver" id="changeBooking">Change booking</button>';
+    const stagedID = a.stagedIDAvailable ? '<button class="btn btn-plain plain-row" data-act="stagedID" id="signedIDFromUSB">Present demo ID from this iPad</button>' : '';
+    if (a.reservation) {
+      const r = a.reservation, c = a.check;
+      if (c.state === 'reading') {
+        body = `${title('Checking your details')}
+          <p class="body">Keep this screen open while Apertus compares the specimen with your booking on this iPad.</p>
+          <div class="progress-label" id="passportProgress"><span class="spinner"></span><span class="body">${esc(c.progressText || 'Preparing the on-device model…')}</span></div>
+          <button class="btn btn-plain plain-row" data-act="rescan" id="passportCancel">Cancel check</button>`;
+      } else if (c.state === 'failed') {
+        body = `${title('Check unavailable', true)}<p class="body">${esc(c.message)}</p>
+          ${primary('Scan again', 'rotate-cw', 'passportRetry', 'rescan')}${restart}`;
+      } else if (c.state === 'assessed') {
+        const eligible = c.eligible;
+        body = title(eligible ? 'Stay found' : 'No matching stay', true);
+        if (eligible) {
+          body += `<div class="stay-card"><p class="title2 medium">${esc(c.guestName)}</p>
+            <p class="mono">Booking ${esc(r.reference)}</p>
+            <p class="body">${esc(r.room)}  ·  ${r.nights} ${r.nights === 1 ? 'night' : 'nights'}</p></div>`;
+        } else {
+          body += '<p class="body">Check that your specimen belongs to this booking, or ask the front desk for help.</p>';
+        }
+        body += `<p class="callout" id="passportModelVerdict">${esc(modelSummary(c))}</p>`;
+        if (eligible && a.signedID) {
+          body += primary('Confirm and continue', 'check', 'passportConfirm', 'confirm');
+        } else if (eligible) {
+          body += `<p class="body">Add your hotel-signed portrait to continue to face verification.</p>
+            ${primary('Choose signed demo ID', 'id-card', 'signedIDImport', 'chooseID')}${stagedID}`;
+        }
+        body += `<button class="btn btn-plain plain-row" data-act="rescan" id="passportChooseAnother">Scan another specimen</button>${restart}`;
+      } else {
+        body = `<div class="stack">${title('Present your hotel demo ID')}
+          <p class="body">Choose the signed ID for booking ${esc(r.reference)}. The iPad will compare its photo with your face.</p>
+          ${primary('Choose signed demo ID', 'id-card', 'signedIDImport', 'chooseID')}${stagedID}
+          <p class="body">Frame the whole Helbling specimen ID or demo passport, including the SPECIMEN marking. Capture one page, then tap Save.</p>
+          ${primary('Open camera', 'scan', 'passportScan', 'scanID')}${restart}</div>`;
+      }
+    } else {
+      const empty = !S.reference.trim();
+      body = `${title('Welcome to Basel.')}
+        <p class="body">Enter your booking reference or scan your ID to find your stay.</p>
+        <label class="field"><span class="headline">Booking reference</span>
+          <input class="text-input mono" id="bookingReference" placeholder="e.g. ML-2048" autocomplete="off" autocapitalize="characters" spellcheck="false" enterkeyhint="go" value="${esc(S.reference)}" aria-label="Booking reference"></label>
+        ${primary('Find my booking', 'arrow-right', 'bookingLookup', 'lookup', empty)}
+        <button class="btn btn-plain plain-row" data-act="scanID" id="skipBookingNumber">Skip booking number and scan ID</button>`;
+    }
+    const note = S.note ? `<p class="note callout" id="checkInNotice">${icon('circle-alert')}<span>${esc(S.note)}</span></p>` : '';
+    return `<div class="arrival scroll" data-keep-scroll="arrival"><div class="frame"><div class="form">
+      <div class="steps" aria-hidden="true">${[1, 2, 3].map((i) => `<i class="${i <= step ? 'on' : ''}"></i>`).join('')}</div>
+      <p class="step-label">Guest arrival  ·  Step ${step} of 3</p>
+      ${body}${note}
+      <hr class="hr" style="margin-top:4px">
+      <button class="btn btn-plain plain-row callout semibold" data-act="help" id="checkInHelp">${icon('bell')}<span>Front desk assistance</span></button>
+    </div></div></div>`;
+  }
+
+  /* ------------------------------------------------------------ concierge chat: WayfinderChatView */
+  function mood() {
+    const c = S.chat;
+    if (!c) return 'ready';
+    switch (c.voice.state) {
+      case 'recording': return 'listening';
+      case 'speaking': return 'speaking';
+      case 'transcribing': case 'preparingSpeech': return 'thinking';
+      default: return c.working ? 'thinking' : 'ready';
+    }
+  }
+  function voiceStatus() {
+    const c = S.chat;
+    return { recording: 'Listening', recorded: 'Recording ready', transcribing: 'Transcribing', preparingSpeech: 'Preparing voice', speaking: 'Speaking' }[c.voice.state]
+      || (c.working ? 'Thinking' : 'Ready to help');
+  }
+  const canSubmit = () => !S.chat.working && S.chat.voice.state === 'idle' && !S.chat.audio;
+  const isPlayback = () => ['preparingSpeech', 'speaking'].includes(S.chat.voice.state);
+
+  function selectedModel() {
+    const m = S.models;
+    if (!m) return null;
+    return m.models.find((x) => x.id === m.selected) || m.models[0];
+  }
+  function modelControl(compact) {
+    const m = selectedModel();
+    if (!m) return '';
+    const label = m.cloud ? m.label : m.short;
+    return `<button class="capsule model-capsule ${compact ? 'icon-capsule' : ''}" data-act="modelMenu" aria-label="Model, ${esc(m.cloud ? m.label : m.name)}">${icon(m.cloud ? 'cloud' : 'cpu')}${compact ? '' : esc(label)}</button>`;
+  }
+
+  function buttonTitle(a) {
+    return { map: 'Open map', nearby: 'See nearby places', navigate: 'View directions', ride: 'Review ride', stay: 'View stay' }[a.kind] || 'Reply';
+  }
+
+  function chatUI(w, h) {
+    const c = S.chat;
+    const compact = w < 760;
+    const portrait = h > w, short = h < 530;
+    const last = c.lines[c.lines.length - 1];
+    const reply = last && !last.guest && last.id !== c.dismissedReply ? last : null;
+    const showSuggestions = !reply && !c.notice && canSubmit();
+    const brand = `<div class="stage-brand"><span class="bell-badge">${icon('bell')}</span>
+      <div><div class="brand-name">BellBot</div>${compact ? '' : `<div class="brand-sub">${G.hotelName} · Basel</div>`}</div></div>`;
+    const header = `<div class="stage-header">${brand}${modelControl(compact)}
+      <button class="capsule icon-capsule" data-act="guestMenu" aria-label="Guest services">${icon('ellipsis')}</button></div>`;
+
+    let top = '';
+    if (c.notice) {
+      top = `<div class="notice capsule"><p>${esc(c.notice)}</p><button data-act="dismissNotice" aria-label="Dismiss notice">${icon('x')}</button></div>`;
+    } else if (reply) {
+      top = `<div class="reply-bar"><button class="reply-text" data-act="history">${esc(reply.text)}</button>
+        <div class="reply-actions">
+          ${reply.action ? `<button data-act="openReplyAction" id="guestReplyAction">${esc(buttonTitle(reply.action))}${icon('arrow-up-right')}</button>` : ''}
+          ${isPlayback() ? '' : `<button data-act="readReply" aria-label="Read aloud" id="guestReadAloud" ${canSubmit() ? '' : 'disabled'}>${icon('volume-2')}</button>`}
+          <button data-act="dismissReply" aria-label="Dismiss reply">${icon('x')}</button>
+        </div></div>`;
+    }
+    const suggestion = (title, ic, id) => `<button class="suggestion capsule" data-act="suggest" data-text="${esc(title)}" id="${id}">
+      <span class="lead">${icon(ic)}</span>${esc(title)}${icon('arrow-up-right', 'trail')}</button>`;
+    const suggestions = showSuggestions ? `<div class="suggestions">${suggestion('Directions to Basel SBB', 'tram-front', 'guestStation')}<span class="spacer"></span>${suggestion('Find a nearby café', 'coffee', 'guestCafe')}</div>` : '';
+
+    const st = c.voice.state;
+    const symbol = st === 'idle' && !c.working ? 'mic' : st === 'recorded' ? 'audio-waveform' : 'square';
+    const vtitle = { idle: c.working ? 'Cancel response' : 'Talk to BellBot', preparingSpeech: 'Stop playback', speaking: 'Stop playback', recording: 'Finish recording', recorded: 'Transcribe recording', transcribing: 'Cancel transcription' }[st];
+    const round = portrait && !compact;
+    const voiceBtn = round
+      ? `<button class="voice-btn round" data-act="voice" id="guestVoice" ${c.audio && st === 'idle' ? 'disabled' : ''}><span class="disc">${icon(symbol, symbol === 'square' ? 'fill' : '')}</span><span class="headline">${vtitle}</span></button>`
+      : `<button class="voice-btn" data-act="voice" id="guestVoice" ${c.audio && st === 'idle' ? 'disabled' : ''}>${icon(symbol, symbol === 'square' ? 'fill' : '')}${vtitle}</button>`;
+    const stateLine = `<div class="voice-state" id="guestState" aria-label="${esc(voiceStatus())}"><i class="${st === 'recording' ? 'rec' : ''}"></i>${esc(st === 'idle' && !c.working ? (c.voice.useHotelSpeech ? 'Hotel speech service' : 'On-device voice') : voiceStatus())}</div>`;
+    const voice = `<div class="voice">${voiceBtn}${stateLine}</div>`;
+    let zone;
+    if (round) zone = `<div class="voice-zone portrait">${showSuggestions ? `<div style="width:100%;padding-bottom:18px">${suggestions}</div>` : ''}${voice}</div>`;
+    else if (!compact && !short) zone = `<div class="voice-zone">${suggestions}${voice}</div>`;
+    else zone = `${showSuggestions ? `<div style="overflow-x:auto">${suggestions}</div>` : ''}<div class="voice-zone" style="min-height:0">${voice}</div>`;
+
+    const recording = st === 'recording' || st === 'recorded';
+    const bottom = `<div class="bottom-row">
+      <button data-act="compose" id="guestCompose" ${canSubmit() ? '' : 'disabled'}>${icon('keyboard')}${c.draft ? 'Edit draft' : 'Type a message'}</button>
+      <span class="grow"></span>${recording ? '<button data-act="cancel" aria-label="Discard recording">Discard</button>' : ''}<span class="grow"></span>
+      <button data-act="history" id="guestHistory" aria-label="Conversation history" ${st === 'recording' || st === 'transcribing' ? 'disabled' : ''}>${icon('history')}History</button></div>`;
+    return `<div class="chat-ui ${w < 600 ? 'narrow' : ''}">${header}<div class="stage-spacer"></div>
+      <div class="stage-controls ${short ? 'short' : ''}">${top}${zone}${bottom}</div></div>`;
+  }
+
+  function respond(action) {
+    const c = S.chat;
+    const v = action.value || '';
+    let text;
+    switch (action.kind) {
+      case 'map': text = v ? `Open the map to look for ${v}.` : 'Open the map to explore the area.'; break;
+      case 'nearby': text = `Search the map for ${v} nearby.`; break;
+      case 'navigate': text = `View directions to ${v}.`; break;
+      case 'ride': text = `Review your ride to ${v} and choose a pickup time.`; break;
+      case 'stay': text = 'Open your stay details to review your reservation.'; break;
+      default:
+        c.lines.push(line(false, v));
+        return;
+    }
+    c.lines.push(line(false, text, action));
+  }
+  let lineSeq = 0;
+  const line = (guest, text, action) => ({ id: ++lineSeq, guest, text, action: action || null });
+
+  async function submit(text, readAloud, restoreDraft) {
+    const c = S.chat;
+    if (!canSubmit()) return;
+    c.notice = '';
+    c.showingEditor = false;
+    c.working = true;
+    const history = c.lines.slice(-6).map((l) => ({ guest: l.guest, text: l.text }));
+    c.lines.push(line(true, text));
+    const token = ++c.token;
+    render();
+    try {
+      const action = await call('concierge.route', { text, history, model: S.models && S.models.selected });
+      if (token !== c.token) return;
+      respond(action);
+      if (readAloud) play(c.lines[c.lines.length - 1].text);
+    } catch (e) {
+      if (token !== c.token) return;
+      c.notice = errorText(e);
+      if (restoreDraft && !c.draft) c.draft = text;
+    }
+    c.working = false;
+    render();
+  }
+
+  function sendDraft() {
+    const c = S.chat;
+    const text = c.draft.trim();
+    if (!canSubmit() || !text) return;
+    const speak = c.voiceDraft && c.readVoiceReplies;
+    c.draft = '';
+    c.voiceDraft = false;
+    submit(text, speak, true);
+  }
+
+  function openAction(a) {
+    const c = S.chat;
+    if (a.kind === 'ride') openSheet({ kind: 'carEditor', place: a.value || '' });
+    else if (a.kind === 'stay') openSheet({ kind: 'stay' });
+    else if (['map', 'nearby', 'navigate'].includes(a.kind)) { c.map = { action: a, selection: null, walking: false }; render(); }
+    else { c.showingEditor = true; render(); }
+  }
+
+  async function toggleRecording() {
+    const c = S.chat;
+    const finish = c.voice.state === 'recording' || c.voice.state === 'recorded';
+    c.notice = '';
+    c.audio = true;
+    render();
+    try {
+      if (finish) {
+        const { text } = await call('voice.finish');
+        c.draft += (!c.draft || /\s$/.test(c.draft) ? '' : ' ') + text;
+        c.voiceDraft = true;
+        c.showingEditor = true;
+      } else {
+        await call('voice.start');
+      }
+    } catch (e) { c.notice = errorText(e); }
+    c.audio = false;
+    render();
+  }
+
+  async function play(text) {
+    const c = S.chat;
+    if (c.voice.state === 'speaking') { c.audio = false; call('voice.stop'); return; }
+    if (c.audio) return;
+    c.notice = '';
+    c.audio = true;
+    render();
+    try { await call('voice.speak', { text }); } catch (e) { if (c.audio) c.notice = errorText(e); }
+    c.audio = false;
+    render();
+  }
+
+  function cancelChat() {
+    const c = S.chat;
+    c.token++;
+    c.working = false;
+    c.audio = false;
+    call('concierge.cancel').catch(() => {});
+    call('voice.stop').catch(() => {});
+    render();
+  }
+
+  function prepare(title, question, prefix) {
+    const c = S.chat;
+    c.lines.push(line(true, title), line(false, question));
+    c.draft = prefix;
+    c.voiceDraft = false;
+    c.showingEditor = true;
+    S.menu = null;
+    render();
+  }
+
+  /* ------------------------------------------------------------ dashboard: ConciergeView */
+  function dashboard(w) {
+    const d = S.dash, snap = S.session.snapshot;
+    const m = selectedModel();
+    const cloud = m && m.cloud;
+    const stayCard = `<div class="hotel-card"><span class="label body">${icon('bed-double')}Your stay</span>
+      <p class="title2">${esc(snap.stay.roomName)}</p><p class="body">Checkout ${hotelDate(snap.stay.checkOut)}</p>
+      <button class="btn-bordered" data-act="sheet" data-kind="stay">View booking</button></div>`;
+    const carCard = `<div class="hotel-card"><span class="label body">${icon('car')}Your car</span>
+      <p class="title2">${esc(snap.car ? snap.car.destination : 'No car booked')}</p>
+      <p class="body">${snap.car ? hotelDate(snap.car.pickup, true) : 'Pickup from the hotel lobby'}</p>
+      <button class="btn-bordered" data-act="sheet" data-kind="${snap.car ? 'car' : 'carEditor'}">${snap.car ? 'View car reservation' : 'Arrange a car'}</button></div>`;
+    const empty = !d.message.trim();
+    return `<div class="bar-top">
+        <button class="btn" data-act="showChat">${icon('messages-square')}<span>Chat with BellBot</span></button><span class="grow"></span>
+        <button class="btn" data-act="modelMenu">${icon(cloud ? 'cloud' : 'cpu')}<span>${esc(m ? (cloud ? m.label : m.short) : '')}</span></button>
+        <button class="btn" data-act="endSession">${icon('lock')}<span>End session</span></button></div>
+      <div class="dash-body" data-keep-scroll="dash"><div class="dash">
+        <div style="display:flex;flex-direction:column;gap:6px"><h1 class="large-title">${esc(snap.stay.hotelName)}</h1><p class="body secondary">Guest concierge</p></div>
+        <div class="cards ${w < 660 ? 'stacked' : ''}">${stayCard}${carCard}</div>
+        <div class="hotel-card ask">
+          <span class="headline" style="display:inline-flex;gap:8px;align-items:center">${icon('message-square-text')}Ask the concierge</span>
+          <button class="select-btn body" data-act="modelPicker">${esc(m ? m.pickerLabel : '')}${icon('chevrons-up-down')}</button>
+          ${cloud ? `<p class="callout" style="display:flex;gap:8px;align-items:center">${icon('cloud')}Sending shares the text you type below with Keera.</p>` : ''}
+          <textarea class="rounded-input" id="dashMessage" rows="1" placeholder="For example, “I’d like to extend my stay”" ${d.thinking ? 'disabled' : ''}>${esc(d.message)}</textarea>
+          <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+            <button class="btn-prominent fit" data-act="ask" id="dashAsk" style="min-height:34px;padding:7px 14px;border-radius:9px;font-weight:400" ${d.thinking || empty ? 'disabled' : ''}>${cloud ? 'Send to Keera' : 'Ask ' + esc(m ? m.name : '')}</button>
+            ${d.thinking ? `<span class="inline-progress"><span class="spinner small"></span><span class="caption">${cloud ? 'Waiting for Keera…' : 'Reading on this iPad…'}</span></span><button class="btn btn-plain" data-act="dashCancel">Cancel</button>` : ''}
+          </div>
+          ${d.result ? `<p class="callout" id="modelStatus">${esc(d.result)}</p>` : ''}
+        </div>
+      </div></div>`;
+  }
+
+  async function ask() {
+    const d = S.dash;
+    if (d.thinking) return;
+    const m = selectedModel();
+    const token = ++d.token;
+    d.thinking = true;
+    d.result = '';
+    render();
+    try {
+      const { action } = await call('concierge.classify', { text: d.message, model: m.id });
+      if (token !== d.token) return;
+      if (!action) d.result = 'Try asking about your checkout or a car pickup. You can also use the buttons above.';
+      else {
+        const kind = { list: 'stay', changeCheckout: 'checkout', bookCar: 'carEditor', showCar: 'car', cancelCar: 'cancelCar' }[action];
+        d.message = '';
+        d.result = '';
+        d.thinking = false;
+        openSheet({ kind });
+        return;
+      }
+    } catch (e) {
+      if (token !== d.token) return;
+      d.result = `${m.cloud ? 'Keera' : m.name} could not process that request. ${errorText(e)}`;
+    }
+    d.thinking = false;
+    render();
+  }
+
+  /* ------------------------------------------------------------ reservation sheet: ReservationSheet */
+  function openSheet({ kind, place }) {
+    const snap = S.session.snapshot;
+    const pickup = snap.car ? snap.car.pickup : new Date(Date.now() + 3600e3).toISOString();
+    S.sheet = {
+      screen: kind, snapshot: snap, proposal: null, error: null, receipt: null,
+      checkout: addDays(zurichDay(snap.stay.checkOut), 1),
+      pickupDay: zurichDay(pickup), pickupMin: Math.ceil(zurichMinutes(pickup) / 5) * 5 % 1440,
+      dropoff: kind === 'carEditor' && place ? place : (snap.car ? snap.car.destination : ''),
+    };
+    S.menu = null;
+    render();
+  }
+
+  function row(label, value) { return `<div class="row"><span class="grow">${esc(label)}</span><span class="value">${esc(value)}</span></div>`; }
+
+  function reservationSheet() {
+    const s = S.sheet, snap = s.snapshot;
+    let body = '';
+    if (s.receipt) {
+      body = `<div class="group-card"><div class="row" style="color:var(--hotel-green)">${icon('circle-check')}<span>Saved on this iPad</span></div><div class="row"><span>${esc(s.receipt)}</span></div></div>`;
+    } else if (s.proposal) {
+      body = `<div class="group"><div class="group-title">Review your change</div><div class="group-card">
+        <div class="row"><span class="headline">${esc(s.proposal.title)}</span></div>
+        <div class="row"><span class="body">${esc(s.proposal.detail)}</span></div>
+        <div class="row"><span class="footnote secondary">Demo reservation. No payment or dispatch.</span></div>
+        <div class="row"><button class="btn-prominent fit" data-act="confirmProposal" style="min-height:34px;padding:7px 14px;border-radius:9px;font-weight:400">Confirm change</button></div>
+        <div class="row"><button class="btn-plain" data-act="dropProposal">Go back</button></div></div></div>`;
+    } else if (s.screen === 'stay') {
+      body = `<div class="group"><div class="group-title">Your booking</div><div class="group-card">
+        ${row('Guest', snap.stay.guestName)}${row('Reservation', snap.stay.confirmationCode)}${row('Room', snap.stay.roomName)}
+        ${row('Check-in', hotelDate(snap.stay.checkIn))}${row('Checkout', hotelDate(snap.stay.checkOut))}${row('Nightly rate', 'CHF ' + snap.stay.nightlyRateCHF)}
+        <div class="row"><button class="btn-plain" data-act="sheetScreen" data-kind="checkout">Change checkout</button></div></div></div>`;
+    } else if (s.screen === 'checkout') {
+      body = `<div class="group"><div class="group-title">Change checkout</div><div class="group-card">
+        <div class="row"><span class="grow">New checkout</span><span class="stepper"><button data-act="checkoutStep" data-n="-1" aria-label="Earlier">−</button><output>${dayLabel(s.checkout)}</output><button data-act="checkoutStep" data-n="1" aria-label="Later">+</button></span></div>
+        <div class="row"><button class="btn-plain" data-act="propose" data-kind="checkout">Review checkout change</button></div></div></div>`;
+    } else if (s.screen === 'car' || s.screen === 'cancelCar') {
+      const car = snap.car;
+      body = `<div class="group"><div class="group-title">Car reservation</div><div class="group-card">${car
+        ? `${row('Destination', car.destination)}${row('Pickup', hotelDate(car.pickup, true))}${row('Fare', 'CHF ' + car.fareCHF)}
+          ${s.screen === 'car' ? '<div class="row"><button class="btn-plain" data-act="sheetScreen" data-kind="carEditor">Edit pickup</button></div>' : ''}
+          <div class="row"><button class="btn-danger" data-act="propose" data-kind="cancelCar">Review cancellation</button></div>`
+        : '<div class="row">You have no car booked.</div><div class="row"><button class="btn-plain" data-act="sheetScreen" data-kind="carEditor">Arrange a car</button></div>'}</div></div>`;
+    } else {
+      body = `<div class="group"><div class="group-title">Hotel car</div><div class="group-card">
+        ${row('Pickup location', `${snap.stay.hotelName}, ${G.originName}`)}
+        <div class="row"><input class="text-input" id="dropoff" placeholder="e.g. EuroAirport Basel" aria-label="Destination" value="${esc(s.dropoff)}"></div>
+        <div class="row"><span class="grow">Pickup in Basel</span><span class="stepper"><button data-act="pickupDay" data-n="-1" aria-label="Previous day">−</button><output>${dayLabel(s.pickupDay)}</output><button data-act="pickupDay" data-n="1" aria-label="Next day">+</button></span></div>
+        <div class="row"><span class="grow"></span><span class="stepper"><button data-act="pickupTime" data-n="-15" aria-label="Earlier">−</button><output>${timeLabel(s.pickupMin)}</output><button data-act="pickupTime" data-n="15" aria-label="Later">+</button></span></div>
+        <div class="row"><button class="btn-plain" data-act="propose" data-kind="car">Review car reservation</button></div></div></div>`;
+    }
+    if (s.error) body += `<div class="group-card"><div class="row error-text">${esc(s.error)}</div></div>`;
+    return `<div class="overlay"><div class="sheet paper tall" role="dialog" aria-label="Guest services" style="--tint:var(--hotel-green);color:var(--arrival-ink)">
+      <div class="sheet-head"><button class="btn btn-plain left" data-act="closeSheet">${s.receipt ? 'Done' : 'Close'}</button><span class="sheet-title">Guest services</span><span></span></div>
+      <div class="sheet-body"><div style="display:flex;flex-direction:column;gap:22px">${body}</div></div></div></div>`;
+  }
+
+  async function propose(kind) {
+    const s = S.sheet;
+    const args = { kind };
+    if (kind === 'checkout') args.date = s.checkout + 'T12:00:00Z';
+    if (kind === 'car') { args.pickup = zurichInstant(s.pickupDay, s.pickupMin); args.destination = s.dropoff; }
+    try { s.proposal = await call('stay.propose', args); s.error = null; }
+    catch (e) { await refreshSnapshot(); s.error = errorText(e); }
+    render();
+  }
+  async function confirmProposal() {
+    const s = S.sheet;
+    const proposal = s.proposal;
+    try {
+      const snap = await call('stay.confirm', { id: proposal.id });
+      S.session.snapshot = s.snapshot = snap;
+      s.proposal = null;
+      s.receipt = proposal.detail;
+      s.error = null;
+    } catch (e) { await refreshSnapshot(); s.error = errorText(e); s.proposal = null; }
+    render();
+  }
+  async function refreshSnapshot() {
+    try { const snap = await call('stay.snapshot'); S.session.snapshot = snap; if (S.sheet) S.sheet.snapshot = snap; } catch (e) { /* keep */ }
+  }
+
+  /* ------------------------------------------------------------ map: WayfinderMap */
+  function mapSheet() {
+    const m = S.chat.map;
+    const query = m.action.value || '';
+    const matches = G.results(query);
+    const selected = matches.find((s) => s.id === m.selection) || matches[0];
+    const showsRoute = m.action.kind === 'navigate' || m.walking;
+    let details;
+    if (selected) {
+      details = `<p class="headline">${query ? `Results for “${esc(query)}”` : 'Explore nearby places'}</p>
+        <div class="chips">${matches.map((s) => `<button class="chip ${s.id === selected.id ? 'on' : ''}" data-act="pickStop" data-id="${esc(s.id)}">${icon(s.icon)}${esc(s.name)}</button>`).join('')}</div>
+        <hr class="hr"><p class="title2 bold">${esc(selected.name)}</p>
+        <p class="subheadline">${esc(selected.category)} · About ${selected.minutes} min on foot · ${selected.meters} m from the hotel</p>
+        ${showsRoute ? `<p class="headline" style="color:#1a4f40;display:flex;gap:8px;align-items:center">${icon('footprints')}Simulated walk from ${G.originName}</p>
+          <div class="steps-list">${selected.directions.map((d, i) => `<div><b>${i + 1}.</b><span>${esc(d)}</span></div>`).join('')}</div>`
+        : `<button class="btn-bordered" data-act="walk" style="--tint:#1a4f40;align-self:flex-start">${icon('footprints')}Show walking directions</button>`}`;
+    } else {
+      details = `<p class="headline">No local matches for “${esc(query)}”</p>
+        <p class="subheadline">The bundled guide covers central Basel. Try Basel SBB, Kunstmuseum Basel, cafés or pharmacies.</p>`;
+    }
+    const pins = matches.map((s) => {
+      const end = s.path[s.path.length - 1];
+      return `<button class="pin ${selected && s.id === selected.id ? 'on' : ''}" style="left:${end.x}%;top:${end.y}%" data-act="pickStop" data-id="${esc(s.id)}" aria-label="${esc(s.name)}"><span>${icon(s.icon)}</span></button>`;
+    }).join('');
+    const hotelPin = `<span class="pin hotel" style="left:${G.hotel.x}%;top:${G.hotel.y}%" aria-label="Your hotel, ${G.hotelName}, at ${G.originName}"><span>${icon('bed-double')}</span></span>`;
+    return `<div class="overlay"><div class="sheet tall" role="dialog" aria-label="Places" style="color:var(--label)">
+      <div class="sheet-head"><span></span><span class="sheet-title">Places</span><button class="btn btn-plain right" data-act="closeMap" style="font-weight:600">Done</button></div>
+      <div class="sheet-body" data-keep-scroll="map"><div style="display:flex;flex-direction:column;gap:14px">
+        <h1 class="large-title">Central Basel</h1>
+        <div class="caption secondary" style="display:flex;justify-content:space-between"><span style="display:inline-flex;gap:6px;align-items:center">${icon('map')}Offline city guide</span><span>Schematic · North up</span></div>
+        <div class="plan"><canvas id="planCanvas" data-route="${showsRoute && selected ? esc(selected.id) : ''}"></canvas>${pins}${hotelPin}</div>
+        ${details}</div></div></div></div>`;
+  }
+
+  function drawPlan() {
+    const canvas = document.getElementById('planCanvas');
+    if (!canvas) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = canvas.clientWidth, h = canvas.clientHeight;
+    canvas.width = w * dpr; canvas.height = h * dpr;
+    const ctx = canvas.getContext('2d');
+    ctx.scale(dpr, dpr);
+    const pr = (p) => [p.x * w / 100, p.y * h / 100];
+    const path = (pts) => { ctx.beginPath(); pts.forEach((p, i) => (i ? ctx.lineTo(...pr(p)) : ctx.moveTo(...pr(p)))); };
+    const stroke = (pts, color, width) => { path(pts); ctx.strokeStyle = color; ctx.lineWidth = width; ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.stroke(); };
+    const area = (pts, color) => { path(pts); ctx.closePath(); ctx.fillStyle = color; ctx.fill(); };
+    const P = (x, y) => ({ x, y });
+    const label = (name, x, y) => { ctx.fillStyle = '#454545'; ctx.font = '600 11px Inter, sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(name, ...pr(P(x, y))); };
+    const water = 'rgb(166,209,217)', park = 'rgb(194,212,181)';
+    ctx.fillStyle = 'rgb(235,230,217)'; ctx.fillRect(0, 0, w, h);
+    area([P(13, 21), P(24, 18), P(26, 24), P(17, 28)], park);
+    area([P(37, 73), P(47, 72), P(45, 83), P(38, 81)], park);
+    area([P(22, -10), P(46, 8), P(53, 13), P(66, 21), P(79, 36), P(104, 48), P(100, 55), P(75, 42), P(62, 27), P(49, 19), P(42, 14), P(19, -2)], water);
+    stroke([G.schifflaende, G.bridge, P(60, 8)], '#fff', 5);
+    stroke([P(6, 57), P(28, 53), G.barfuesserplatz, P(60, 64), P(77, 67)], '#fff', 3);
+    stroke([P(27, 94), P(43, 90), G.station, P(73, 86)], '#fff', 4);
+    for (const s of G.stops) stroke(s.path, 'rgba(255,255,255,.96)', 5);
+    const route = G.stops.find((s) => s.id === canvas.dataset.route);
+    if (route) { stroke(route.path, '#fff', 8); stroke(route.path, 'rgb(18,94,79)', 4); }
+    label('Mittlere Brücke', 51, 9); label('Schifflände', 34, 21); label('Kleinbasel', 77, 13); label('Rhine', 86, 43);
+    label('Spalentor', 11, 38); label(G.originName, 39, 39); label('Münster', 61, 46); label('Barfüsserplatz', 47, 60);
+    label('Kunstmuseum', 73, 61); label('Basel SBB', 54, 96);
+  }
+
+  /* ------------------------------------------------------------ editor + history sheets */
+  function editorSheet() {
+    const c = S.chat;
+    const m = selectedModel();
+    const sendLabel = c.working ? 'Cancel' : (m && m.cloud ? 'Send to Keera' : 'Send');
+    const disabled = !c.working && (!c.draft.trim() || c.voice.state !== 'idle');
+    return `<div class="overlay" style="align-items:flex-end"><div class="sheet paper" role="dialog" aria-label="${c.voiceDraft ? 'Review transcript' : 'Type a message'}" style="margin-bottom:24px">
+      <div class="sheet-head"><button class="btn btn-plain left" data-act="closeEditor">Close</button><span class="sheet-title">${c.voiceDraft ? 'Review transcript' : 'Type a message'}</span><span></span></div>
+      <div class="sheet-body" style="display:flex;flex-direction:column;gap:16px;align-items:flex-start;padding-top:12px">
+        <textarea class="composer" id="guestDraft" rows="3" placeholder="Message BellBot">${esc(c.draft)}</textarea>
+        <button class="btn-prominent fit" data-act="${c.working ? 'cancel' : 'send'}" id="guestSend" style="min-height:44px;padding:0 14px;border-radius:10px;font:600 15px/20px var(--sans)" ${disabled ? 'disabled' : ''}>${icon(c.working ? 'x' : 'arrow-up')}${sendLabel}</button>
+      </div></div></div>`;
+  }
+
+  function historySheet() {
+    const c = S.chat;
+    const rows = c.lines.map((l) => `<div class="msg ${l.guest ? 'guest' : ''}"><span class="who">${l.guest ? 'You' : 'BellBot'}</span><span class="body" style="user-select:text">${esc(l.text)}</span>
+      ${l.action ? `<button class="subheadline semibold" data-act="historyAction" data-id="${l.id}" style="${l.guest ? 'color:#fff' : ''}">${esc(buttonTitle(l.action))}${icon('arrow-up-right')}</button>` : ''}
+      ${!l.guest ? `<button class="caption" data-act="historyRead" data-id="${l.id}" ${!canSubmit() && !isPlayback() ? 'disabled' : ''}>${icon('volume-2')}${isPlayback() ? 'Stop playback' : 'Read aloud'}</button>` : ''}</div>`).join('');
+    return `<div class="overlay"><div class="sheet paper tall" role="dialog" aria-label="Conversation"><div class="history-body">
+      <button class="btn btn-plain" data-act="closeHistory" style="align-self:flex-start">${icon('chevron-left')}Back to BellBot</button>
+      <h1 class="title-bold">Conversation</h1>
+      ${c.lines.length ? `<div class="history-list" data-keep-scroll="history">${rows}</div>` : `<p class="body" style="color:var(--muted)">Your conversation will appear here.</p>`}
+    </div></div></div>`;
+  }
+
+  /* ------------------------------------------------------------ menus */
+  function modelPickerItems() {
+    const m = S.models;
+    return m.models.filter((x) => !x.cloud || !S.info.localOnly).map((x) => `<button data-act="pickModel" data-id="${esc(x.id)}" ${x.available ? '' : 'disabled'}>
+      <span class="check">${x.id === m.selected ? icon('check') : ''}</span><span class="grow">${esc(x.pickerLabel)}</span></button>`).join('');
+  }
+
+  function menuView() {
+    const { kind, x, y, alignRight } = S.menu;
+    let items = '';
+    if (kind === 'model' || kind === 'picker') {
+      items = modelPickerItems();
+      if (kind === 'model') {
+        const m = S.models;
+        items += '<div class="sep"></div>';
+        if (!S.info.localOnly) {
+          items += `<button data-act="refreshModels" ${m.refreshing || m.forcedOffline ? 'disabled' : ''}><span class="check"></span><span class="grow">${m.refreshing ? 'Refreshing Keera models…' : 'Refresh Keera models'}</span></button>`;
+          if (m.error) items += `<div class="menu-note">${esc(m.error)}</div>`;
+        }
+        items += `<button data-act="present" data-screen="modelTest"><span class="check">${icon('circle-play')}</span><span class="grow">Test selected model</span></button>
+          <button data-act="present" data-screen="voiceModels"><span class="check">${icon('audio-waveform')}</span><span class="grow">Voice models</span></button>`;
+      }
+    } else if (kind === 'guest') {
+      const c = S.chat;
+      const dis = canSubmit() ? '' : 'disabled';
+      const item = (act, ic, label, extra = '') => `<button data-act="${act}" ${extra}><span class="check">${icon(ic)}</span><span class="grow">${label}</span></button>`;
+      items = item('showDashboard', 'bed-double', 'Stay and car dashboard')
+        + item('exploreMap', 'map', 'Explore the map', dis)
+        + item('prepare', 'map-pin', 'Find nearby places', `${dis} data-kind="nearby"`)
+        + item('prepare', 'signpost', 'Get directions', `${dis} data-kind="directions"`)
+        + item('prepare', 'car', 'Arrange a ride', `${dis} data-kind="ride"`)
+        + item('viewStay', 'bed-double', 'View stay', dis)
+        + '<div class="sep"></div>'
+        + `<button data-act="toggleRead"><span class="grow">Read voice replies aloud</span><span class="switch ${c.readVoiceReplies ? 'on' : ''}"></span></button>`
+        + (S.info.localOnly || S.info.forcedOffline ? '' : `<button data-act="toggleHotelSpeech" ${dis}><span class="grow">Send audio and reply text to hotel speech service</span><span class="switch ${c.voice.useHotelSpeech ? 'on' : ''}"></span></button>`)
+        + '<div class="sep"></div>'
+        + item('endSession', 'lock', 'End session');
+    }
+    const pos = alignRight ? `right:${x}px;top:${y}px` : `left:${x}px;top:${y}px`;
+    return `<div class="menu-layer" data-act="closeMenu"><div class="menu" role="menu" style="${pos};--tint:var(--hotel-green)">${items}</div></div>`;
+  }
+
+  function openMenu(kind, anchor) {
+    const r = anchor.getBoundingClientRect();
+    const box = tablet.content.getBoundingClientRect();
+    const right = r.left + r.width / 2 > box.left + box.width / 2;
+    S.menu = { kind, y: r.bottom - box.top + 6, x: right ? box.right - r.right : r.left - box.left, alignRight: right };
+    render();
+  }
+
+  /* ------------------------------------------------------------ dialogs and overlays */
+  function dialog(title, message, actions) {
+    return `<div class="overlay"><div class="dialog" role="alertdialog" aria-label="${esc(title)}"><div class="dialog-text">
+      <p class="headline">${esc(title)}</p>${message ? `<p class="footnote">${esc(message)}</p>` : ''}</div>
+      <div class="dialog-actions">${actions}</div></div></div>`;
+  }
+
+  function overlays() {
+    let out = '';
+    if (S.screen === 'gate' && S.showingHelp) {
+      out += dialog('Front desk assistance', 'Please bring your booking reference and fictional specimen card to reception. A member of the hotel team can help you check in.',
+        '<button data-act="closeHelp">Return to check-in</button>');
+    }
+    if (S.screen === 'gate' && S.confirmingReset) {
+      out += dialog('Delete the enrolled guest’s face template?', '',
+        '<button class="btn-danger" data-act="erase">Delete enrollment</button><button data-act="cancelReset">Cancel</button>');
+    }
+    if (S.dialog) out += dialog(S.dialog.title, S.dialog.message, S.dialog.actions);
+    if (S.screen === 'concierge') {
+      const c = S.chat;
+      if (S.sheet) out += reservationSheet();
+      else if (c.map) out += mapSheet();
+      else if (c.showingEditor) out += editorSheet();
+      else if (c.showingHistory) out += historySheet();
+    }
+    if (S.menu) out += menuView();
+    if (S.devSheet) out += S.devSheet;
+    return out;
+  }
+
+  /* ------------------------------------------------------------ operator setup: ModelSelectionSetup */
+  function setupPage() {
+    const s = S.setup;
+    const st = s.status || {};
+    const busy = !!s.authenticating;
+    const dev = N.backend === 'dev';
+    const group = (title, rows, foot) => `<div class="group"><div class="group-title">${title}</div><div class="group-card">${rows}</div>${foot ? `<div class="group-foot">${foot}</div>` : ''}</div>`;
+    const rowEl = (inner) => `<div class="row">${inner}</div>`;
+    const issuer = group('Signed demo IDs',
+      rowEl(`<button class="btn-plain" data-act="issuerKey" ${busy ? 'disabled' : ''}>Choose hotel public key from Files</button>`)
+      + (st.issuerStaged ? rowEl(`<button class="btn-plain" data-act="issuerKey" data-staged="1" ${busy ? 'disabled' : ''}>Use hotel key staged by USB</button>`) : '')
+      + rowEl(`<span class="footnote">${esc(s.issuerStatus || (st.issuerInstalled ? 'Hotel public key installed. Replacing it invalidates existing stays.' : "Import the public.bellbotkey file from the hotel's issuer."))}</span>`));
+    const eightB = group('Offline Apertus 8B',
+      rowEl(`${icon(st.eightBInstalled ? 'circle-check' : 'hard-drive')}<span>${st.eightBInstalled ? 'Installed on this iPad' : 'Not installed · 5.06 GB'}</span>`)
+      + (s.importing ? rowEl(`<div style="flex:1;display:flex;flex-direction:column;gap:6px"><span>Importing and verifying · ${s.importProgress || 0}%</span><div class="bar"><i style="width:${s.importProgress || 0}%"></i></div></div>`) + rowEl('<button class="btn-plain" data-act="cancelImport">Cancel import</button>')
+        : rowEl(`<button class="btn-plain" data-act="importEightB" ${busy ? 'disabled' : ''}>${st.eightBInstalled ? 'Replace GGUF from Files' : 'Import GGUF from Files'}</button>`))
+      + (s.importError ? rowEl(`<span>${esc(s.importError)}</span>`) : ''),
+      `Choose ${esc(st.eightBFile || 'apertus-v1.5-8b-text-q4_k_m.gguf')} from Files.`);
+    const tests = group('Model tests', rowEl(`<button class="btn-plain" data-act="present" data-screen="modelTest" ${s.importing || busy ? 'disabled' : ''}>Choose a model to test</button>`));
+    const keera = group('Keera API key',
+      (st.keeraConfigured === undefined || st.keeraConfigured === null ? '' : rowEl(`${icon(st.keeraConfigured ? 'key-round' : 'key')}<span>${st.keeraConfigured ? (dev ? 'Key held by the dev server' : 'Key saved on this iPad') : 'No key configured'}</span>`))
+      + rowEl(`<input class="text-input" type="password" id="keeraKey" placeholder="Enter a new API key" autocomplete="off" autocapitalize="none" spellcheck="false" ${busy || dev ? 'disabled' : ''}>`)
+      + rowEl(`<button class="btn-plain" data-act="saveKey" ${busy || dev ? 'disabled' : ''}>${st.keeraConfigured ? 'Replace key' : 'Save key'}</button>`)
+      + (st.keeraConfigured && !dev ? rowEl(`<button class="btn-danger" data-act="askRemoveKey" ${busy ? 'disabled' : ''}>Remove key</button>`) : ''),
+      dev ? 'In a browser the key stays in the dev server (LLM_API_KEY or the git-ignored .env). It never reaches the page.' : '');
+    const speech = group('Hotel speech service',
+      (st.speechHost ? rowEl(`${icon('audio-waveform')}<span>Saved service · ${esc(st.speechHost)}</span>`) : '')
+      + rowEl(`<input class="text-input" id="speechAddress" placeholder="HTTPS service address" inputmode="url" autocapitalize="none" spellcheck="false" value="${esc(s.speechAddress)}" ${busy || dev ? 'disabled' : ''}>`)
+      + rowEl(`<input class="text-input" type="password" id="speechToken" placeholder="Speech service access key" autocomplete="off" autocapitalize="none" ${busy || dev ? 'disabled' : ''}>`)
+      + rowEl(`<button class="btn-plain" data-act="saveSpeech" ${busy || dev ? 'disabled' : ''}>Save speech service</button>`));
+    const ui = group('Interface',
+      `<button class="row" data-act="toggleWebUI" style="width:100%;text-align:left" ${dev ? 'disabled' : ''}><span class="grow">Use web UI (beta)</span><span class="switch ${st.webUI !== false ? 'on' : ''}"></span></button>`,
+      dev ? 'On the iPad this switches between this web UI and the native SwiftUI screens.' : 'Off returns to the native SwiftUI screens.');
+    return `<div class="page-head"><button class="btn btn-plain" data-act="closeSetup">Done</button><span class="headline">Operator setup</span><span style="width:44px"></span></div>
+      <div class="page-body" data-keep-scroll="setup"><div class="inner">${issuer}${eightB}${tests}${keera}${speech}${ui}
+      ${s.status && s.message ? `<p class="body">${esc(s.message)}</p>` : ''}</div></div>`;
+  }
+
+  async function loadSetup() {
+    S.setup = S.setup || { speechAddress: '' };
+    try {
+      S.setup.status = await call('operator.status');
+      if (S.setup.status.speechAddress) S.setup.speechAddress = S.setup.status.speechAddress;
+    } catch (e) { S.setup.status = {}; S.setup.message = errorText(e); }
+    render();
+  }
+  async function setupAction(method, args, done) {
+    const s = S.setup;
+    s.authenticating = true;
+    s.message = '';
+    render();
+    try { const r = await call(method, args); s.message = (r && r.message) || ''; if (done) done(r); }
+    catch (e) { s.message = errorText(e); }
+    s.authenticating = false;
+    await loadSetup();
+  }
+
+  /* ------------------------------------------------------------ session */
+  async function openConcierge(payload) {
+    S.session = { snapshot: payload.snapshot };
+    S.chat = newChat();
+    S.dash = { message: '', result: '', thinking: false, token: 0 };
+    S.sheet = null;
+    S.menu = null;
+    S.screen = 'concierge';
+    try { S.models = await call('models.list'); } catch (e) { S.models = null; }
+    try { Object.assign(S.chat.voice, await call('voice.status')); } catch (e) { /* defaults */ }
+    render();
+  }
+  function endSession() {
+    call('session.end').catch(() => {});
+    S.session = null; S.chat = null; S.dash = null; S.sheet = null; S.menu = null;
+    S.screen = 'gate';
+    S.reference = ''; S.note = '';
+    render();
+  }
+
+  /* ------------------------------------------------------------ events from the backend */
+  N.on('gate.state', (g) => { S.gate = g; if (S.screen === 'gate') render(); });
+  N.on('arrival.state', (a) => { S.arrival = a; if (S.screen === 'gate') render(); });
+  N.on('session.opened', (p) => openConcierge(p));
+  N.on('voice.state', (v) => { if (S.chat) { Object.assign(S.chat.voice, v); render(); } });
+  N.on('models.state', (m) => { S.models = m; render(); });
+  N.on('operator.import', (p) => {
+    if (!S.setup) return;
+    S.setup.importing = !p.done;
+    S.setup.importProgress = p.progress || 0;
+    if (p.error) S.setup.importError = p.error;
+    if (p.done) loadSetup(); else render();
+  });
+  N.on('app.phase', ({ phase }) => {
+    if (phase === 'background') {
+      if (S.session) endSession();
+      if (S.screen === 'setup') S.screen = 'gate';
+      if (S.tabletOpen) closeTablet();
+    } else if (phase === 'inactive' && S.session && !(S.chat && S.chat.voice.state === 'requestingPermission')) {
+      endSession();
+    }
+  });
+  N.on('dev.sheet', (html) => { S.devSheet = html; render(); });
+
+  /* ------------------------------------------------------------ input handling */
+  app.addEventListener('input', (e) => {
+    const t = e.target;
+    if (t.id === 'bookingReference') {
+      S.reference = t.value;
+      const b = document.getElementById('bookingLookup');
+      if (b) b.disabled = !S.reference.trim();
+    } else if (t.id === 'guestDraft') {
+      S.chat.draft = t.value;
+      const b = document.getElementById('guestSend');
+      if (b && !S.chat.working) b.disabled = !S.chat.draft.trim() || S.chat.voice.state !== 'idle';
+    } else if (t.id === 'dashMessage') {
+      S.dash.message = t.value;
+      const b = document.getElementById('dashAsk');
+      if (b) b.disabled = S.dash.thinking || !S.dash.message.trim();
+    } else if (t.id === 'dropoff') S.sheet.dropoff = t.value;
+    else if (t.id === 'speechAddress') S.setup.speechAddress = t.value;
+  });
+  app.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && e.target.id === 'bookingReference') { e.preventDefault(); act('lookup', e.target); }
+    if (e.key === 'Enter' && !e.shiftKey && e.target.id === 'dashMessage') { e.preventDefault(); if (S.dash.message.trim()) ask(); }
+    if (e.key === 'Escape' && S.menu) { S.menu = null; render(); }
+  });
+  app.addEventListener('click', (e) => {
+    const el = e.target.closest('[data-act]');
+    if (!el || el.disabled) return;
+    if (el.dataset.act === 'closeMenu' && e.target !== el) return; // clicks inside the menu panel
+    e.preventDefault();
+    act(el.dataset.act, el);
+  });
+
+  async function act(name, el) {
+    const a = S.arrival, c = S.chat;
+    const guard = async (fn) => { try { await fn(); } catch (e) { S.note = errorText(e); render(); } };
+    switch (name) {
+      // lobby
+      case 'openTablet': return openTablet();
+      case 'closeTablet': return closeTablet();
+      case 'toggleExpand': S.expanded = !S.expanded; return render();
+      // gate
+      case 'openSetup': S.screen = 'setup'; S.setup = null; render(); return loadSetup();
+      case 'lookup': {
+        const input = document.getElementById('bookingReference');
+        if (input) input.blur();
+        return guard(async () => { await call('arrival.lookup', { reference: S.reference }); S.note = ''; render(); });
+      }
+      case 'scanID': S.note = ''; return guard(async () => { await call('arrival.scanID'); });
+      case 'chooseID': return guard(async () => { const r = await call('arrival.chooseSignedID'); if (r && r.status === 'accepted') { S.note = ''; render(); } });
+      case 'stagedID': return guard(async () => { await call('arrival.presentStagedID'); S.note = ''; render(); });
+      case 'rescan': S.note = ''; render(); return guard(() => call('arrival.rescan'));
+      case 'startOver': S.note = ''; S.reference = ''; render(); return guard(() => call('arrival.startOver'));
+      case 'confirm': return guard(() => call('arrival.confirm'));
+      case 'help': S.showingHelp = true; return render();
+      case 'closeHelp': S.showingHelp = false; return render();
+      case 'faceBegin': return call('face.begin').catch((e) => { S.gate.message = errorText(e); render(); });
+      case 'faceCancel': return call('face.cancel').catch(() => {});
+      case 'newArrival': S.reference = ''; S.note = ''; return call('gate.startNewArrival').catch(() => {});
+      case 'gateRetry': return call('gate.retry').catch(() => {});
+      case 'askReset': S.confirmingReset = true; return render();
+      case 'cancelReset': S.confirmingReset = false; return render();
+      case 'erase': S.confirmingReset = false; render(); return call('gate.erase').catch(() => {});
+      // operator setup
+      case 'closeSetup': S.screen = 'gate'; S.setup = null; return render();
+      case 'issuerKey': return setupAction('operator.chooseIssuerKey', { staged: !!el.dataset.staged }, (r) => { if (r && r.message) S.setup.issuerStatus = r.message; });
+      case 'importEightB': S.setup.importError = null; return setupAction('operator.importEightB');
+      case 'cancelImport': return call('operator.cancelImport').catch(() => {});
+      case 'saveKey': {
+        const input = document.getElementById('keeraKey');
+        const key = input ? input.value.trim() : '';
+        if (input) input.value = '';
+        if (!key) return;
+        return setupAction('operator.saveKeeraKey', { key });
+      }
+      case 'askRemoveKey':
+        S.dialog = { title: 'Remove the saved Keera key?', message: '', actions: '<button class="btn-danger" data-act="removeKey">Remove key</button><button data-act="closeDialog">Cancel</button>' };
+        return render();
+      case 'removeKey': S.dialog = null; return setupAction('operator.removeKeeraKey');
+      case 'closeDialog': S.dialog = null; return render();
+      case 'saveSpeech': {
+        const token = document.getElementById('speechToken');
+        const value = token ? token.value.trim() : '';
+        if (token) token.value = '';
+        if (!S.setup.speechAddress || !value) return;
+        return setupAction('operator.saveSpeech', { address: S.setup.speechAddress.trim(), token: value });
+      }
+      case 'toggleWebUI': return setupAction('operator.setWebUI', { on: false });
+      case 'present': S.menu = null; render(); return call('native.present', { screen: el.dataset.screen, model: S.models && S.models.selected }).catch((e) => { if (c) { c.notice = errorText(e); render(); } });
+      // concierge chat
+      case 'guestMenu': return openMenu('guest', el);
+      case 'modelMenu': return openMenu('model', el);
+      case 'modelPicker': return openMenu('picker', el);
+      case 'closeMenu': S.menu = null; return render();
+      case 'pickModel': S.menu = null; S.models.selected = el.dataset.id; if (c) cancelChat(); if (S.dash) { S.dash.result = ''; S.dash.token++; S.dash.thinking = false; } render(); return call('models.select', { id: el.dataset.id }).catch(() => {});
+      case 'refreshModels': return call('models.refresh').then((m) => { if (m) S.models = m; render(); }).catch(() => {});
+      case 'showDashboard': S.menu = null; c.token++; c.working = false; call('concierge.cancel').catch(() => {}); c.showingChat = false; return render();
+      case 'showChat': S.dash.token++; S.dash.thinking = false; c.showingChat = true; return render();
+      case 'exploreMap': S.menu = null; return openAction({ kind: 'map', value: '' });
+      case 'prepare': {
+        const k = el.dataset.kind;
+        if (k === 'nearby') return prepare('Find a place nearby', 'What would you like to find nearby?', 'Find nearby ');
+        if (k === 'directions') return prepare('Get directions', 'Where would you like directions to?', 'Directions to ');
+        return prepare('Arrange a ride', 'Where would you like the ride to take you?', 'Arrange a ride to ');
+      }
+      case 'viewStay': return openSheet({ kind: 'stay' });
+      case 'toggleRead': c.readVoiceReplies = !c.readVoiceReplies; return render();
+      case 'toggleHotelSpeech': {
+        const on = !c.voice.useHotelSpeech;
+        return call('voice.setHotelSpeech', { on }).then((v) => { Object.assign(c.voice, v || { useHotelSpeech: on }); render(); }).catch((e) => { c.notice = errorText(e); S.menu = null; render(); });
+      }
+      case 'endSession': S.menu = null; return endSession();
+      case 'dismissNotice': c.notice = ''; return render();
+      case 'dismissReply': c.dismissedReply = c.lines[c.lines.length - 1].id; return render();
+      case 'readReply': return play(c.lines[c.lines.length - 1].text);
+      case 'openReplyAction': return openAction(c.lines[c.lines.length - 1].action);
+      case 'suggest': return submit(el.dataset.text);
+      case 'voice':
+        if (c.working || isPlayback() || c.voice.state === 'transcribing') return cancelChat();
+        return toggleRecording();
+      case 'cancel': return cancelChat();
+      case 'compose': c.showingEditor = true; render(); { const t = document.getElementById('guestDraft'); if (t && !c.voiceDraft) t.focus(); } return;
+      case 'closeEditor': c.showingEditor = false; return render();
+      case 'send': return sendDraft();
+      case 'history': c.showingHistory = true; return render();
+      case 'closeHistory': c.showingHistory = false; return render();
+      case 'historyAction': { const l = c.lines.find((x) => x.id === +el.dataset.id); c.showingHistory = false; return openAction(l.action); }
+      case 'historyRead': { if (isPlayback()) return cancelChat(); const l = c.lines.find((x) => x.id === +el.dataset.id); return play(l.text); }
+      case 'closeMap': c.map = null; return render();
+      case 'pickStop': c.map.selection = el.dataset.id; return render();
+      case 'walk': c.map.walking = true; return render();
+      // dashboard + reservation sheet
+      case 'ask': return ask();
+      case 'dashCancel': S.dash.token++; S.dash.thinking = false; call('concierge.cancel').catch(() => {}); return render();
+      case 'sheet': S.dash.token++; S.dash.thinking = false; return openSheet({ kind: el.dataset.kind });
+      case 'closeSheet': S.sheet = null; await refreshSnapshot(); return render();
+      case 'sheetScreen': S.sheet.screen = el.dataset.kind; return render();
+      case 'checkoutStep': S.sheet.checkout = addDays(S.sheet.checkout, +el.dataset.n); return render();
+      case 'pickupDay': S.sheet.pickupDay = addDays(S.sheet.pickupDay, +el.dataset.n); return render();
+      case 'pickupTime': {
+        let m = S.sheet.pickupMin + +el.dataset.n;
+        if (m < 0) { m += 1440; S.sheet.pickupDay = addDays(S.sheet.pickupDay, -1); }
+        if (m >= 1440) { m -= 1440; S.sheet.pickupDay = addDays(S.sheet.pickupDay, 1); }
+        S.sheet.pickupMin = m;
+        return render();
+      }
+      case 'propose': return propose(el.dataset.kind);
+      case 'confirmProposal': return confirmProposal();
+      case 'dropProposal': S.sheet.proposal = null; S.sheet.error = null; return render();
+      default:
+        if (name.startsWith('dev:')) window.dispatchEvent(new CustomEvent('bellbot-dev', { detail: { name: name.slice(4), el } }));
+    }
+  }
+
+  // The plan canvas is drawn after each render that shows it.
+  const observer = new MutationObserver(() => { if (document.getElementById('planCanvas')) drawPlan(); });
+  observer.observe(app, { childList: true, subtree: true });
+  window.addEventListener('resize', () => render());
+
+  /* ------------------------------------------------------------ start */
+  (async () => {
+    try { S.info = Object.assign(S.info, await call('app.info')); } catch (e) { /* defaults */ }
+    if (N.backend === 'dev') document.body.insertAdjacentHTML('beforeend', '<div class="dev-badge">Browser · dev backend</div>');
+    render();
+    loadScene();
+    try { S.gate = await call('gate.load'); } catch (e) { S.gate = { loaded: true, message: errorText(e), recordUnavailable: true }; }
+    render();
+    if (S.info.openTablet) openTablet();
+  })();
+})();
