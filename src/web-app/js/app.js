@@ -395,7 +395,6 @@
       <h1 class="large-title" id="checkInLobby">Maison du Rhin</h1>
       <p class="body">${live ? 'Explore the lobby. Tap BellBot’s tablet to check in.' : 'Welcome to Basel. Open the guest tablet to check in.'}</p>
       <button class="btn-prominent" data-act="openTablet" id="openGuestTablet">${icon('tablet')}<span class="headline">Open guest tablet</span></button>
-      <button class="btn" data-act="openSample" id="chatAsAlexMorgan">${icon('messages-square')}Chat as Alex Morgan</button>
     </div></div>`;
   }
 
@@ -1782,7 +1781,11 @@
   window.addEventListener('resize', () => render());
 
   /* ------------------------------------------------------------ start */
-  if (N.backend === 'dev') document.body.insertAdjacentHTML('beforeend', '<div class="dev-badge">Browser · dev backend</div>');
+  // Browser only: a dev shortcut, yellow so it reads as a developer button, not part of the guest UI.
+  if (N.backend === 'dev') {
+    document.body.insertAdjacentHTML('beforeend', '<button class="dev-badge" id="chatAsAlexMorgan">Chat as Alex Morgan</button>');
+    document.getElementById('chatAsAlexMorgan').addEventListener('click', () => act('openSample'));
+  }
   applyView();
   render();
   if (S.view === '3d' || (N.backend === 'dev' && !REDUCED)) loadScene();

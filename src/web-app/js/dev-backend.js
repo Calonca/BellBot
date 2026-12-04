@@ -1077,7 +1077,7 @@
     box.id = 'devControls';
     box.style.cssText = 'position:fixed;right:10px;bottom:10px;z-index:200;font:13px/1.35 system-ui,sans-serif;color:#0b1220';
     const opt = (k, v, label) => `<label style="display:block"><input type="radio" name="dc-${k}" value="${v}" ${String(ctl[k]) === v ? 'checked' : ''}> ${label}</label>`;
-    box.innerHTML = `<button id="devControlsToggle" style="background:#ffd166;border-radius:8px;padding:6px 10px;font-weight:600">Dev controls</button>
+    box.innerHTML = `<button id="devControlsToggle" hidden style="background:#ffd166;border-radius:8px;padding:6px 10px;font-weight:600">Dev controls</button>
       <div id="devControlsBody" hidden style="margin-top:6px;width:250px;max-height:70vh;overflow:auto;background:#fffdf5;border-radius:12px;padding:12px;box-shadow:0 0 0 2px #ffd166,0 12px 40px rgba(0,0,0,.3)">
         <b>Simulate kiosk arrival</b><div><button id="dcUnknown">Unrecognized visitor</button> <button id="dcKnown">Recognized guest</button></div>
         <small id="dcArrivalHint"></small><br>
