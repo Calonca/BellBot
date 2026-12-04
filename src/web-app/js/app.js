@@ -1177,13 +1177,16 @@
   window.addEventListener('resize', () => render());
 
   /* ------------------------------------------------------------ start */
+  if (N.backend === 'dev') document.body.insertAdjacentHTML('beforeend', '<div class="dev-badge">Browser · dev backend</div>');
+  render();
+  loadScene();
+
   (async () => {
-    try { S.info = Object.assign(S.info, await call('app.info')); } catch (e) { /* defaults */ }
-    if (N.backend === 'dev') document.body.insertAdjacentHTML('beforeend', '<div class="dev-badge">Browser · dev backend</div>');
-    render();
-    loadScene();
+    try { Object.assign(S.info, await call('app.info')); } catch (e) { /* defaults */ }
+    if (S.info.openTablet && !S.tabletOpen) openTablet();
+  })();
+  (async () => {
     try { S.gate = await call('gate.load'); } catch (e) { S.gate = { loaded: true, message: errorText(e), recordUnavailable: true }; }
     render();
-    if (S.info.openTablet) openTablet();
   })();
 })();
