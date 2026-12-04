@@ -1583,8 +1583,15 @@
         c.partial = '';
         c.audio = false;
         c.resumed = false;
-        // BellBot may still be working on the previous turn: a submit now would drop the words,
-        // so they go to the composer for the guest to send when the reply lands.
+        // The guest interrupted BellBot while it was still thinking or speaking: the new words win,
+        // the old turn is cancelled (its reply stops) and this one is answered instead.
+        if (c.working) {
+          c.token++;
+          c.working = false;
+          c.streamLine = null;
+          c.playback = null;
+          call('concierge.cancel').catch(() => {});
+        }
         if (!canSubmit()) {
           if (c.draft) c.draft += ' ';
           c.draft += text;
