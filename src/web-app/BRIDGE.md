@@ -22,7 +22,7 @@ The contract between the web UI (`js/app.js`) and its two backends:
 
 ## Assets
 
-- The page loads `../render_lobby.png`: in the app bundle it sits at the root next to `web-app/`; `dev_server.py` maps `/render_lobby.png` to `src/robot-model/render_lobby.png`.
+- The page loads `../render_lobby.png`: in the app bundle it sits at the root next to `web-app/`; `src/server` maps `/render_lobby.png` to `src/robot-model/render_lobby.png`.
 
 ## Types
 
@@ -224,14 +224,17 @@ AttemptRecord = {
   the Voice models sheet says so (the phrase filter then applies at any length). The iPad path is unchanged; it could adopt the same three steps:
   a VAD on the audio plane's frames instead of the level threshold in the TurnGate, trimming the
   leading silence before whisper, and the same segment and phrase filter on its transcripts.
-- **Durable variant (optional, `src/web-durable/`).** The dev backend may delegate the attempts
-  record and the stay ledger to a Node service that speaks this method table over HTTP
+- **Durable backend (`src/server`, same origin).** The dev backend delegates the attempts record
+  and the stay ledger to the server that serves the page, which speaks this method table over HTTP
   (`POST /durable/call {method, args}`). Same names, same payloads, with two additions: every
   delegated mutation also carries `requestId` (`face.begin`, `arrival.confirm`, `gate.startNewArrival`,
   `stay.confirm`, `session.end`), and because the sensor is in the browser `face.begin` accepts
   `{ reference, requestId, result? }` — without `result` it is `A.begin`, with it `A.record`. A service
   also needs the stay it is acting for, so `reference` is passed explicitly even where this table shows
-  no args. Extra args are ignored natively. See `src/web-durable/README.md` for what is and is not durable.
+  no args. Extra args are ignored natively. `concierge.route`, `concierge.classify` and
+  `concierge.answer` are the server's pi-durable Harness turns; `concierge.route` takes a `requestId`
+  and the reply repeats it (`requestId`, and a response header `X-Bellbot-Request-Id` on
+  `/api/dev/route`), so a retried turn is the same durable turn. See `src/server/README.md`.
 
 ## Lobby scene (robot-sim) and indoor wayfinding
 

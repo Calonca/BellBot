@@ -1,5 +1,6 @@
 /* BellBot dev backend: runs the web UI in a desktop browser, without the iPad.
-   Real through dev_server.py: Apertus on Keera (concierge, classify), Kokoro voice, whisper.
+   Real through the server in src/server (node src/index.ts): the concierge as a pi-durable Harness,
+   the durable visit state, Kokoro voice and whisper when their URLs are configured.
    Faked here: local ID reading and assessment, signed IDs, TrueDepth enrollment/verification, Keychain records, reservations.
    Dev controls: press ` (backquote) or the "Dev controls" button to force sensor outcomes.
    Contract: BRIDGE.md. The Keera key stays in the dev server; this file never sees it. */
@@ -39,21 +40,22 @@
       r = await fetch(path, { method: body ? 'POST' : 'GET', headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined, signal });
     } catch (e) {
       if (e.name === 'AbortError') throw e;
-      fail('The dev server is not reachable. Start src/web-app/dev_server.py.');
+      fail('The server is not reachable. Start it with: cd src/server && node src/index.ts');
     }
     const data = await r.json().catch(() => ({ ok: false, error: 'The dev server returned an invalid response.' }));
     return data;
   }
 
-  /* ------------------------------------------------------------ durable state (src/web-durable, optional)
-     When the Node service behind `node src/web-durable/server.mjs` answers /durable/status it owns the
-     attempt records and the stay ledger (durable in one SQLite file, exactly-once per requestId).
-     When it does not, this file keeps the same records exactly as before, in localStorage.
+  /* ------------------------------------------------------------ durable state (src/server, same origin)
+     The server in src/server answers /durable/status and /durable/call itself, on the page's own
+     origin: it owns the attempt records and the stay ledger (durable in one SQLite file,
+     exactly-once per requestId). It is the only backend there is now; when it does not answer, this
+     file keeps the same records as before, in localStorage.
      `durableBackend()` is what the dev panel and app.info report, so a stale localStorage can never
-     quietly stand in for a broken service. */
+     quietly stand in for a server that is down. */
   // Same origin by default: the page's Content Security Policy allows connect-src 'self', not an
-  // arbitrary loopback port, and src/web-app/dev_server.py proxies /durable/* to the Node service.
-  // `?durable=http://host:port` still points at a service directly, which needs that origin in the CSP.
+  // arbitrary loopback port, and the server answers /durable/* on the port it serves the page from.
+  // `?durable=http://host:port` still points at another process, which needs that origin in the CSP.
   const DURABLE_BASE = String(new URLSearchParams(location.search).get('durable') || store.get('durableUrl', '')).replace(/\/+$/, '');
   const durable = { state: 'probing', url: DURABLE_BASE || 'same origin', store: null, piDurable: null, owns: [], error: null };
   const durableUp = () => durable.state === 'up';
@@ -80,7 +82,7 @@
     })
     .catch((e) => {
       Object.assign(durable, { state: 'down', error: e.message || 'unreachable' });
-      console.info('[dev] no durable service at ' + durable.url + ' (' + durable.error + '): attempt records and the stay ledger stay in localStorage. Start it with: node src/web-durable/server.mjs');
+      console.info('[dev] no durable service at ' + durable.url + ' (' + durable.error + '): attempt records and the stay ledger stay in localStorage. Start it with: cd src/server && node src/index.ts');
     })
     .finally(() => refreshPanel());
   async function durableCall(method, args) {
@@ -91,7 +93,7 @@
       r = await fetch(DURABLE_BASE + '/durable/call', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ method, args: args || {} }) });
     } catch (e) {
       durable.state = 'down'; durable.error = e.message || 'unreachable'; refreshPanel();
-      fail('The durable service stopped answering. Start node src/web-durable/server.mjs, or reload to fall back to localStorage.');
+      fail('The durable service stopped answering. Start it with: cd src/server && node src/index.ts, or reload to fall back to localStorage.');
     }
     const body = await r.json().catch(() => null);
     if (!body) fail('The durable service returned an invalid response.');
@@ -1637,8 +1639,10 @@
       emit('models.state', state);
       return state;
     },
-    'concierge.route': async ({ text, history, model }) => {
-      const res = await keeraCall('/api/dev/route', { text, history: (history || []).slice(-6), model: cloudModel(model) });
+    'concierge.route': async ({ text, history, model, requestId }) => {
+      // The server turns this into one durable Harness turn; the same requestId is the same turn if
+      // the page retries it. The server mints one when the call carries none (X-Bellbot-Request-Id).
+      const res = await keeraCall('/api/dev/route', { text, history: (history || []).slice(-6), model: cloudModel(model), requestId: requestId || requestIdFor('concierge.route:' + String(text || '')) });
       return res.action;
     },
     'concierge.classify': async ({ text, model }) => {

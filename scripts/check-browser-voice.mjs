@@ -5,8 +5,9 @@
 //   node scripts/check-browser-voice.mjs --port 8791 --wav question.wav
 //
 // Prerequisites
-//   - a dev server from scripts/../src/web-app/dev_server.py, with whisper (STT) and a model (LLM)
-//     configured; GET /api/dev/status says "stt": true and "llm": true. See src/web-app/README.md.
+//   - the demo server (cd src/server && node src/index.ts) on that port, with a model endpoint and a
+//     transcriber (BELLBOT_STT_URL); GET /api/dev/status says "stt": true and "llm": true. See
+//     src/web-app/README.md.
 //   - a Chromium-family browser and Playwright. Point at them when they are not on the default paths:
 //       BELLBOT_BROWSER=/usr/bin/helium-browser PLAYWRIGHT_MODULE=/usr/lib/node_modules/playwright \
 //       node scripts/check-browser-voice.mjs --port 8791 --wav question.wav

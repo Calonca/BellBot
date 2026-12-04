@@ -71,10 +71,16 @@ export const appInfo = (store: DurableState): Record<string, unknown> => ({
 const conciergeCall = async (orchestrator: Orchestrator, method: string, args: Record<string, unknown>): Promise<Reply> => {
   const text = typeof args.text === "string" ? args.text : "";
   const model = typeof args.model === "string" && args.model.length > 0 ? args.model : undefined;
+  // The booking reference picks the durable router conversation, so a returning guest continues it.
+  const reference = typeof args.reference === "string" && args.reference.trim().length > 0 ? args.reference : undefined;
   try {
     if (method === "concierge.route") {
       const { id, minted } = turnRequestId(args);
-      const action = await orchestrator.route(text, { requestId: id, ...(model === undefined ? {} : { model }) });
+      const action = await orchestrator.route(text, {
+        requestId: id,
+        ...(model === undefined ? {} : { model }),
+        ...(reference === undefined ? {} : { reference }),
+      });
       return { ok: true, result: action, requestId: id, ...(minted ? { minted } : {}) };
     }
     if (method === "concierge.classify") {

@@ -25,15 +25,17 @@ Then open <http://localhost:8790/> (`--port` to change it).
   or in the `.env` named by `LLM_ENV_FILE`. It stays in the server process: never sent to the browser, never logged.
 - Optional voice (Kokoro, CPU) and push-to-talk (whisper.cpp + ffmpeg). Kokoro still needs paths
   (`twin.example.json` copied to the git-ignored `twin.local.json`); whisper does not, when this server
-  is reached through `src/web-app/dev_server.py` — see "Whisper" below. Without Kokoro: text only.
+  is reached through the demo server (`src/server`) — see "Whisper" below. Without Kokoro: text only.
 - Chrome or Firefox; the lobby needs WebGL.
 - Tests: `python3 -m unittest discover src/web-twin` (standard library, no key needed).
 - Kokoro has no German voice: German lines are shown as text.
 
 ## Whisper
 
-The web app's dev server provisions whisper.cpp by itself on first use, so a fresh clone transcribes
-with no configuration file and no environment variables:
+The web app's demo server (`src/server`) no longer provisions whisper: it proxies `POST /api/stt`
+to `BELLBOT_STT_URL`, and expects that transcriber to be there. Provisioning whisper.cpp for it by
+hand, which is what this server's own `--voice` path always did, is `voice_setup.py`. The
+provisioning itself is unchanged:
 
 - downloads whisper.cpp v1.8.2 (sha256-pinned) and builds only `whisper-server` with cmake,
 - fetches the app's own pinned `ggml-tiny.en-q5_1.bin` into `Models/` — the same file and place as
@@ -43,10 +45,10 @@ with no configuration file and no environment variables:
 The whole first run is bounded at 30 minutes (`.build-voice` holds the source, the tarball and the
 binary, so later runs only check the cache). On a slow link it is the model download that takes the time.
 
-The download and build run in the background, so the server is usable immediately: `/api/dev/status`
-says `"stt": "preparing"` until it is done, then `true`, and `POST /api/stt` answers 503 with a human
-sentence while it is still preparing. To warm the cache without starting the server, run
-`python3 src/web-twin/voice_setup.py`.
+Run it once with `python3 src/web-twin/voice_setup.py`; it downloads, builds and caches under
+`.build-voice/` and prints the paths. The `"preparing"` state, and the progress it reported, went with
+the deleted `src/web-app/dev_server.py`: the demo server answers `"stt": false` with the reason until
+`BELLBOT_STT_URL` names a running `whisper-server`.
 
 The one prerequisite set is honest: a C/C++ toolchain and `cmake` (`ffmpeg` is already needed to
 convert the browser's recording). Without them `/api/dev/status` reports `"stt": false` with the reason
@@ -54,8 +56,8 @@ in `"sttDetail"` — `cmake is not installed`, `no C/C++ compiler is installed`,
 `the compiler failed, see .build-voice/build.log` — and the page takes the guest's words by typing.
 
 `WHISPER_SERVER` and `WHISPER_MODEL` (environment or `twin.local.json`) are used as they are when both
-are set, and skip the provisioning. Running this server on its own, without the dev server, still needs
-them: `twin.example.json` stays valid but is no longer required for the web app.
+are set, and skip the provisioning. Running this server on its own needs them: `twin.example.json`
+stays valid, and the demo server reaches the same transcriber through `BELLBOT_STT_URL`.
 
 ## Use
 
