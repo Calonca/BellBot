@@ -1045,7 +1045,8 @@
     voiceStop();
     const current = voiceAttempt;
     setVoice('preparingSpeech');
-    const kokoro = server.tts && !localOnly && KOKORO_LANGS.has(guestLang);
+    // "preparing" is a string, and must not read as ready: only true means the voice is there.
+    const kokoro = server.tts === true && !localOnly && KOKORO_LANGS.has(guestLang);
     const queue = [], urls = [];
     let ended = false, playing = false, audio = null, closed = false, resolveFinished;
     const finished = new Promise((r) => { resolveFinished = r; });
@@ -1100,7 +1101,7 @@
     }, []).map((x) => x.trim()).filter(Boolean);
     const render = (sentence) => fetch('/api/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: sentence, lang: guestLang }) })
       .then((r) => (r.ok ? r.blob() : null)).then((b) => (b ? URL.createObjectURL(b) : null)).catch(() => null);
-    let first = server.tts && !localOnly && KOKORO_LANGS.has(guestLang) && sentences.length ? await render(sentences[0]) : null;
+    let first = server.tts === true && !localOnly && KOKORO_LANGS.has(guestLang) && sentences.length ? await render(sentences[0]) : null;
     if (current !== voiceAttempt) { if (first) URL.revokeObjectURL(first); return; }
     await new Promise((resolve, reject) => {
       const urls = [];
