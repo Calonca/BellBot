@@ -400,6 +400,11 @@ class WhisperSTT:
     def __init__(self, cfg):
         self.bin = cfg.get("WHISPER_SERVER")
         self.model = cfg.get("WHISPER_MODEL")
+        self.configured = bool(self.bin or self.model)
+        if not self.configured:
+            # Same fallback as Kokoro: the provisioned whisper.cpp build and the app's pinned model,
+            # so a fresh clone transcribes with no WHISPER_* set (the Python dev server is gone, #99).
+            self.bin, self.model = voice_setup.default_whisper()
         self.ffmpeg = shutil.which("ffmpeg")
         # Silero VAD, pinned beside the whisper model (scripts/prepare-speech.sh): tiny.en loops on the
         # silence and room noise after the guest's words ("Hello there." x7, "You You You"); with only
