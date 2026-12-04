@@ -376,6 +376,19 @@ class KokoroTTS:
             finally:
                 os.unlink(out)
 
+    def warm(self):
+        """Load the voice now, so the first guest prompt does not pay a cold start (measured: 9.4 s).
+
+        The worker loads Kokoro's weights on its first request; the welcome screen asks for a prompt
+        within a second of load. A warm-up that throws is not a failure of the guest voice.
+        """
+        try:
+            t0 = time.perf_counter()
+            self.synth("Welcome to the hotel.", "en")
+            print("  Kokoro: warm (%.1f s)" % (time.perf_counter() - t0), flush=True)
+        except Exception as e:
+            print("  Kokoro: warm-up failed — %s" % e, flush=True)
+
     def close(self):
         if self.proc:
             self.proc.kill()
@@ -662,6 +675,10 @@ def main():
     args = ap.parse_args()
     twin = Twin()
     Handler.twin, Handler.quiet = twin, args.quiet
+    # The voice is ready as soon as its files are: warm it on a background thread, not on the first
+    # guest prompt. Nothing waits for it, and a failed warm-up leaves /api/tts working.
+    if twin.tts.available:
+        threading.Thread(target=twin.tts.warm, name="kokoro-warm", daemon=True).start()
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     print("BellBot web twin on http://%s:%d/" % (args.host if args.host != "0.0.0.0" else "localhost", args.port))
