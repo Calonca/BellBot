@@ -246,7 +246,10 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
                     "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
                     "openTablet": ProcessInfo.processInfo.environment["CONCIERGE_FLOW_CHECK"] != nil] as [String: Any]
         case "gate.load": return gateState()
-        case "gate.retry": scanner.load(); return nil
+        case "gate.retry":
+            scanner.retryGuestRecord()
+            if scanner.checkedInGuest == nil { arrival.startOver() }
+            return nil
         case "gate.startNewArrival": scanner.startNewArrival(); arrival.startOver(); return nil
         case "gate.erase": scanner.erase(); return nil
         case "face.begin":
@@ -421,7 +424,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         }
         let guest: Any = scanner.checkedInGuest.map { ["guestName": $0.guestName, "bookingReference": $0.bookingReference] as Any } ?? NSNull()
         return ["loaded": scanner.loaded, "busy": scanner.busy, "enrolled": scanner.enrolled, "resetting": scanner.resetting,
-                "recordUnavailable": scanner.recordUnavailable, "deskRequired": scanner.deskRequired,
+                "recordUnavailable": scanner.recordUnavailable, "missingIssuer": scanner.missingIssuer, "deskRequired": scanner.deskRequired,
                 "checkedInGuest": guest, "message": scanner.message, "stage": stage,
                 "stepPercent": scanner.stepPercent, "progress": scanner.progress,
                 "tracking": scanner.tracking, "depthVisible": scanner.depthVisible]

@@ -245,16 +245,24 @@
     noImage: 'Front camera is sending a blank image',
     unavailable: 'Camera unavailable', noModel: 'Face model unavailable' };
   let lastDebugRect;
+  let sendingDebugRect = false;
   function placeDebugPreview() {
-    if (N.backend !== 'native') return;
+    if (N.backend !== 'native' || sendingDebugRect) return;
     const r = debugViewport.getBoundingClientRect();
     const visible = !document.hidden && !debugPanel.hidden && debugPanel.open && r.width > 0 && r.height > 0;
     const rect = visible ? { x: r.x, y: r.y, width: r.width, height: r.height, radius: 0 } : null;
     const key = JSON.stringify(rect);
     if (key === lastDebugRect) return;
-    lastDebugRect = key;
-    call('face.debugPreview', { rect }).catch(() => {
-      if (lastDebugRect === key) lastDebugRect = undefined;
+    // A watcher restart can hide and reopen the panel while WebKit awaits the reply.
+    // Deliver one rectangle at a time and remeasure the current layout after it lands.
+    sendingDebugRect = true;
+    call('face.debugPreview', { rect }).then(() => {
+      lastDebugRect = key;
+      sendingDebugRect = false;
+      requestAnimationFrame(placeDebugPreview);
+    }, () => {
+      sendingDebugRect = false;
+      lastDebugRect = undefined;
     });
   }
   N.on('face.debugState', ({ status, faces }) => {
@@ -262,7 +270,12 @@
       ? (faces === 0 ? 'No faces detected' : faces + (faces === 1 ? ' face detected' : ' faces detected'))
       : debugLabels[status];
     if (!label) return;
-    debugPanel.dataset.state = status;
+    if (debugPanel.dataset.state !== status) {
+      debugPanel.dataset.state = status;
+      // The paused state collapses the viewport. Restore native placement after layout.
+      lastDebugRect = undefined;
+      requestAnimationFrame(placeDebugPreview);
+    }
     if (debugStatus.textContent !== label) debugStatus.textContent = label;
   });
   debugPanel.addEventListener('toggle', placeDebugPreview);
@@ -608,9 +621,12 @@
   function welcomeView() {
     const g = S.gate;
     if (g.recordUnavailable || g.deskRequired || g.resetting) {
-      return guidedScreen({ key: 'reception', title: g.resetting ? 'One moment.' : g.deskRequired ? 'Let’s get you some help.' : 'Your stay is unavailable.',
+      const retry = g.missingIssuer
+        ? guideAction('Open hotel key setup', 'settings', 'openHotelKeySetup', 'hotelKeySetup') + guideLink('Retry guest record', 'gateRetry', 'gateRetry')
+        : guideAction('Retry guest record', 'rotate-cw', 'gateRetry', 'gateRetry');
+      return guidedScreen({ key: 'reception', title: g.resetting ? 'One moment.' : g.deskRequired ? 'Let’s get you some help.' : g.missingIssuer ? 'This iPad needs the hotel key.' : 'Your stay is unavailable.',
         speech: 'Please follow the instructions on screen.', body: `<p class="guide-caption" id="depthStatus" role="status">${esc(g.message)}</p>`,
-        actions: g.resetting ? '' : g.recordUnavailable ? guideAction('Retry guest record', 'rotate-cw', 'gateRetry', 'gateRetry') : guideAction('Ask the front desk', 'messages-square', 'askDesk', 'help') });
+        actions: g.resetting ? '' : g.recordUnavailable ? retry : guideAction('Ask the front desk', 'messages-square', 'askDesk', 'help') });
     }
     const title = g.enrolled ? 'Welcome back.' : 'Ready for a face check?';
     const caption = g.enrolled ? 'Look at the iPad so I can open your stay.' : 'With your permission, I’ll match your face to the photo on your signed ID.';
@@ -1985,6 +2001,7 @@
         return runArrival('face.begin');
       case 'faceCancel': return call('face.cancel').catch(() => {});
       case 'newArrival': S.reference = ''; S.note = ''; S.enterReference = false; return runArrival('gate.startNewArrival');
+      case 'hotelKeySetup': return runArrival('native.present', { screen: 'operatorSetup' });
       case 'gateRetry': return call('gate.retry').catch(() => {});
       case 'askReset': S.confirmingReset = true; return render();
       case 'cancelReset': S.confirmingReset = false; return render();
