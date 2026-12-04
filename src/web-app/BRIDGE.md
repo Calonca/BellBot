@@ -64,6 +64,8 @@ Model = {
   available: bool, cloud: bool
 }
 Models = { models: [Model], selected: id, refreshing: bool, error: string | null, forcedOffline: bool }
+// selected comes from the app, never from the page: it is DefaultModels.selection, and it moves onto
+// the default model when that download lands unless models.select recorded an explicit choice.
 Downloads = {
   models: [{
     id: "apertus-v1.5-8b-text",

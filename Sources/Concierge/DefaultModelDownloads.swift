@@ -29,6 +29,20 @@ enum DefaultModels {
 
     /// Every model the app fetches on its own. Add a row to download another default.
     static let all: [DefaultModel] = [eightB]
+
+    /// The model the app runs and shows as selected, until the operator chooses another one.
+    /// This is the only place that decides it: the picker, the concierge, the bridge and the web
+    /// page all read this answer instead of carrying a default of their own.
+    static var selection: BellBotModel {
+        LocalEightBWeights.isInstalled ? .local(.eightB) : .local(.mini)
+    }
+
+    /// A model the operator chose is kept. Without a choice the app moves onto the default as it
+    /// arrives, so a finished download switches the concierge from Mini to the 8B by itself.
+    static func selection(following current: BellBotModel, chosen: Bool) -> BellBotModel {
+        guard !chosen, case .local(.mini) = current, LocalEightBWeights.isInstalled else { return current }
+        return .local(.eightB)
+    }
 }
 
 /// Fetches the default models in the background from the moment the app opens, so the operator's

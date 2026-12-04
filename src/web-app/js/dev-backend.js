@@ -534,6 +534,8 @@
     return snapshot();
   }
   let sessionModel = null;
+  /// True once the operator picked a model here; until then the twin follows its default.
+  let choseModel = false;
   let visitEpoch = 0;
   async function openSession(ref, sampleChat = false) {
     if (ledger) return;
@@ -553,7 +555,7 @@
     resetArrival(true);
     ledger = freshLedger(r);
     localOnly = true;
-    sessionModel = 'local:mini';
+    sessionModel = defaultSessionModel();
     voiceStop();
     voice.useHotelSpeech = false;
     proposals.clear();
@@ -575,18 +577,27 @@
     ];
     const cloud = catalog.map((id) => ({ id: 'cloud:' + id, name: keeraLabel(id), short: keeraLabel(id), label: keeraLabel(id), pickerLabel: keeraLabel(id) + (ctl.offline ? ' · Cloud offline' : ' · Keera cloud'), available: !ctl.offline, cloud: true }));
     const all = localOnly ? local : local.concat(cloud);
-    if (!sessionModel || !all.some((m) => m.id === sessionModel)) sessionModel = !localOnly && server.llm && catalog.includes(server.defaultModel) ? 'cloud:' + server.defaultModel : 'local:mini';
+    // The default model is decided once, in defaultSessionModel(); the twin only mirrors it.
+    if (!sessionModel || !all.some((m) => m.id === sessionModel)) sessionModel = defaultSessionModel();
+    // Without an explicit choice the app moves onto the default as it arrives (Mini → 8B).
+    else if (!choseModel && sessionModel === 'local:mini' && downloads.ready) sessionModel = 'local:eightB';
     return { models: all, selected: sessionModel, refreshing: models.refreshing, error: models.error, forcedOffline: ctl.offline };
   }
   /* The default models: the iPad fetches Apertus v1.5 8B by itself while the hotel sets up and the
      guest registers. A browser cannot install one, so this replays the same progress so the line on
      the welcome screen and the row in Operator setup can be reviewed here. */
-  const downloads = { ready: false, done: 0, total: 5059027136, timer: null };
+  // The default set, named once, mirroring DefaultModels in the app.
+  const DEFAULT_MODEL = { id: 'apertus-v1.5-8b-text', title: 'Apertus v1.5 8B', repo: 'Colby/apertus-v1.5-8b-text-Q4_K_M-GGUF', total: 5059027136 };
+  const downloads = { ready: false, done: 0, total: DEFAULT_MODEL.total, timer: null };
+  // One place decides the twin's default model, mirroring DefaultModels.selection in the app.
+  // A configured Keera model stands in for it only because a browser cannot run an on-device one.
+  const defaultSessionModel = () => (!localOnly && server.llm && catalog.includes(server.defaultModel))
+    ? 'cloud:' + server.defaultModel
+    : (downloads.ready ? 'local:eightB' : 'local:mini');
   function downloadsState() {
     const state = downloads.ready ? 'ready' : downloads.timer ? 'downloading' : 'waiting';
-    return { models: [{ id: 'apertus-v1.5-8b-text', title: 'Apertus v1.5 8B',
-      detail: 'Reads the ID at check-in on this iPad.', repo: 'Colby/apertus-v1.5-8b-text-Q4_K_M-GGUF',
-      total: downloads.total, done: downloads.ready ? downloads.total : downloads.done, state }] };
+    return { models: [{ ...DEFAULT_MODEL, detail: 'Reads the ID at check-in on this iPad.',
+      done: downloads.ready ? downloads.total : downloads.done, state }] };
   }
   function startDefaultDownload() {
     if (downloads.ready || downloads.timer) return;
@@ -596,6 +607,8 @@
         downloads.ready = true;
         clearInterval(downloads.timer);
         downloads.timer = null;
+        // The app switches onto the default model it just fetched; so does the twin.
+        emit('models.state', modelsState());
       }
       emit('models.downloads', downloadsState());
     }, 700);
@@ -1121,7 +1134,7 @@
       if (pendingChooser) pendingChooser(null);
       if (gate.busy || gate.resetting) stop('Scan ended.');
       if (stayIsDurable()) await durableCall('session.end', { reference: ledger.stay.confirmationCode, requestId: requestIdFor('session.end:' + ledger.stay.confirmationCode + ':' + visitEpoch) }).catch((e) => console.warn('[dev] durable session.end failed:', e.message));
-      cancelConcierge(); voiceStop(); ledger = null; localOnly = false; proposals.clear(); sessionModel = null;
+      cancelConcierge(); voiceStop(); ledger = null; localOnly = false; proposals.clear(); sessionModel = null; choseModel = false;
       voice.useHotelSpeech = false;
       emit('dev.sheet', null);
       gate.enrolled = false; startArrival();
@@ -1131,7 +1144,7 @@
     'stay.confirm': (args) => confirmStay(args),
     'models.list': async () => { await ready; return modelsState(); },
     'models.downloads': () => { startDefaultDownload(); return downloadsState(); },
-    'models.select': ({ id }) => { if (!localOnly || String(id).startsWith('local:')) sessionModel = String(id); },
+    'models.select': ({ id }) => { if (!localOnly || String(id).startsWith('local:')) { sessionModel = String(id); choseModel = true; } },
     'models.refresh': async () => {
       if (localOnly || ctl.offline || models.refreshing) return modelsState();
       models.refreshing = true; emit('models.state', modelsState());
