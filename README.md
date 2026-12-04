@@ -27,6 +27,8 @@ The [BellBot challenge brief](https://github.com/Calonca/BellBot/blob/main/chall
 
 ## Run on an iPad
 
+Colleagues on the build Mac’s Wi-Fi can request and download signed builds from a browser. [Shared iPad builds](tools/ipad-build-server/README.md)
+
 Use a Mac with full Xcode 16.3 or later, an installed iOS SDK, an Apple development signing team and a paired TrueDepth iPad running iPadOS 17 or later with Developer Mode enabled. For newer iPadOS versions, use a compatible Xcode. Keep the iPad connected and unlocked during installation.
 
 ```sh
