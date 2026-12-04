@@ -1,4 +1,5 @@
 {
+  "ATTEMPTS_FILE": "~/path/to/attempts.store.json (optional; default: src/web-twin/attempts.store.json, git-ignored)",
   "LLM_ENV_FILE": "~/path/to/.env with LLM_API_KEY (or set LLM_API_KEY in the environment)",
   "KOKORO_PYTHON": "~/path/to/venv-with-kokoro-onnx/bin/python",
   "KOKORO_MODEL": "~/path/to/kokoro-v1.0.int8.onnx",

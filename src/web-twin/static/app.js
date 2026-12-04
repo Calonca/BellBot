@@ -347,10 +347,40 @@ async function assess(facts, label) {
   logCall('C2 ' + label, res);
   return res;
 }
-async function attempts(op, result, cause) {
-  S.attempts = await post('/api/attempts', { op, result, cause });
-  renderState();
-  return S.attempts;
+let idCounter = 0;
+function newRequestId() {
+  try { if (window.crypto && typeof crypto.randomUUID === 'function') return crypto.randomUUID(); } catch (e) { /* fall through */ }
+  idCounter += 1;
+  return 'req-' + Date.now().toString(36) + '-' + idCounter.toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+}
+/* A mutation carries one requestId and reuses it on every re-send of that same action: the
+   server answers a repeat from its applied-ids store instead of counting a second strike. */
+async function attempts(op, result, cause, requestId) {
+  const id = requestId || newRequestId();
+  const body = JSON.stringify({ op, result, cause, requestId: id });
+  let lastErr;
+  for (let i = 0; i < 3; i++) {
+    try {
+      const r = await fetch('/api/attempts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+      const res = await r.json();
+      if (!r.ok) throw new Error(res.error || ('attempts ' + r.status));
+      S.attempts = res;
+      renderState();
+      return res;
+    } catch (e) {
+      lastErr = e;
+      if (i < 2) await sleep(400 * (i + 1));
+    }
+  }
+  throw lastErr;
+}
+/* The only two ways a strike counter goes away: an operator starts a new visit for the stay,
+   or the twin opens a different booking reference. Reloading, restarting the server, a
+   successful check-in and the page Reset all leave the counter exactly where it was. */
+async function newVisit() {
+  const res = await attempts('newVisit');
+  console.info('new visit: strike counter cleared for this stay');
+  return res;
 }
 
 /* ------------------------------------------------------------------ the flow */
@@ -358,6 +388,7 @@ async function session() {
   const tok = ++S.token;
   Object.keys(waiters).forEach((k) => delete waiters[k]);
   S.waitingFor = null; S.room = null; S.lang = 'en'; S.questionAsked = false; S.question = ''; S.answer = ''; S.lastC2 = null; S.history = [];
+  S.attempts = null;
   lines = []; pendingFirst = null;
   stopVoice();
   try {
@@ -407,6 +438,8 @@ async function session() {
     }
 
     const booking = S.cfg.fixture.booking;
+    // The counter belongs to the stay: pick it up as it stands (a reload must not unblock anyone).
+    await attempts('get'); check(tok);
     if (S.room !== booking.room) {
       setFace('sorry');
       await speak(t('noStay', { room: S.room })); check(tok);
@@ -425,7 +458,8 @@ async function session() {
       await speak(hint ? t('retry') + hint : t('verify', { room: S.room })); check(tok);
       face.mode = 'scan'; lobby((b) => b.face('scan'));
       const sensed = await waitFor('sensor'); check(tok);
-      a = await attempts('record', sensed.result, sensed.cause); check(tok);
+      // One requestId per attempt action; attempts() reuses it if the send is retried.
+      a = await attempts('record', sensed.result, sensed.cause, newRequestId()); check(tok);
       const facts = {
         liveness: sensed.result === 'livenessFailed' ? 'failed' : 'passed',
         portrait: { match: 'match', inconclusive: 'inconclusive', noMatch: 'noMatch', livenessFailed: 'inconclusive' }[sensed.result],
@@ -486,7 +520,6 @@ async function decide(tok, c2) {
 
 async function success(tok) {
   const b = S.cfg.fixture.booking;
-  await attempts('reset'); check(tok);
   setFace('happy');
   panelKey();
   await speak(t('welcome', { name: b.guestName.split(' ')[0], room: b.room })); check(tok);
@@ -513,7 +546,6 @@ async function fallback(tok, why, c2, kind, spoken) {
   setFace('scan');
   const ok = await waitFor('idcard'); check(tok);
   if (ok) {
-    await attempts('reset'); check(tok);
     setFace('happy');
     panelKey();
     await speak(t('idOk', { room: S.cfg.fixture.booking.room })); check(tok);
@@ -583,6 +615,7 @@ const SCENARIOS = {
 };
 async function runScenario(name) {
   const plan = SCENARIOS[name]; if (!plan) return;
+  await newVisit();  // an operator action: each scripted run starts a new visit for the stay
   await reset();
   const tok = S.token;
   window.__twinScenario = { name, status: 'running' };
@@ -602,7 +635,6 @@ async function runScenario(name) {
   window.__twinScenario.status = 'done';
 }
 async function reset() {
-  await attempts('reset');
   document.querySelectorAll('#dbgSteps li').forEach((li) => li.remove());
   session();
 }
@@ -625,6 +657,7 @@ async function init() {
   $('#idbad').onclick = () => deliver('idcard', false);
   $('#run').onclick = () => runScenario($('#scenario').value);
   $('#reset').onclick = reset;
+  $('#newvisit').onclick = newVisit;
   $('#mute').onchange = () => { if ($('#mute').checked) stopVoice(); };
   $('#toggleDebug').onclick = () => { const d = $('#debug'); d.hidden = !d.hidden; $('#toggleDebug').textContent = d.hidden ? 'Debug ▸' : 'Debug ◂'; };
   await new Promise((r) => { const f = $('#sim'); if (bridge()) r(); else f.addEventListener('load', r, { once: true }); });
@@ -632,6 +665,6 @@ async function init() {
   await attempts('get');
   session();
 }
-window.twin = { S, runScenario, reset, deliver, guestSays };
+window.twin = { S, runScenario, reset, newVisit, deliver, guestSays };
 init();
 })();

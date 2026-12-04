@@ -1,2 +1,5 @@
 # Local paths for the twin (may point at a private .env). Never commit.
 twin.local.json
+
+# Durable three-strike counters (guest data: booking references and attempt history).
+attempts.store.json
