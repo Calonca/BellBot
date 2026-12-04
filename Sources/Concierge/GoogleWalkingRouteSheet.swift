@@ -21,7 +21,7 @@ struct GoogleWalkingRouteSheet: View {
                         if let mapPath {
                             GeometryReader { geometry in
                                 WalkingRouteMap(path: mapPath, destinationName: stop.name, size: geometry.size)
-                                    .id(geometry.size)
+                                    .id(geometry.size.width)
                             }
                             .frame(height: 310)
                         } else {
