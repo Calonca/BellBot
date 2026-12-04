@@ -8,6 +8,8 @@ scripts/stage-volunteer-id.sh
 
 You can also pass the portrait as a single quoted path. Input images can be up to 32 MiB. The issuer resizes the image to fit within 1024 pixels and accepts a JPEG result of up to 1 MiB. If multiple M4 iPads are connected, set `IPAD_UDID` to the intended device’s UDID.
 
+If Xcode reports developer disk image error 12040, use BellBot’s paired USB app-container access. Set `BELLBOT_TRANSFER=house-arrest` and `IPAD_UDID` when running the same command. Set `BELLBOT_USB_PYTHON` to a Python interpreter with tidevice 0.12.11 available. If tidevice is installed in a separate directory, set `PYTHONPATH` to that directory for this invocation. This mode checks the installed app and both reserved paths before issuing the credential.
+
 The helper creates or reuses the local signing key in `~/Library/Application Support/BellBot Volunteer ID/issuer`. It issues a fresh 24-hour credential for demo booking `ML-2048`. Rerun it with permission when the credential expires.
 
 Inside the BellBot app container, the helper refreshes only `Documents/bellbot-demo-public.key` and `Documents/bellbot-demo-guest.bellbotid`, then reads each back to verify the transfer. The signed ID contains the volunteer portrait. The private key stays on this Mac. An interrupted transfer can be retried with the same issuer. Owner setup in BellBot controls issuer trust. Files sharing is unnecessary.

@@ -5,6 +5,7 @@ umask 077
 fail() { echo "$1" >&2; exit 1; }
 if (( $# > 1 )) || [[ "${1:-}" == --help ]]; then
   echo "Usage: scripts/stage-volunteer-id.sh [consenting-volunteer-portrait]"
+  echo "For paired USB House Arrest, set BELLBOT_TRANSFER=house-arrest and IPAD_UDID."
   (( $# <= 1 )) && exit 0
   exit 2
 fi
@@ -29,6 +30,15 @@ size=$(stat -f %z -- "$portrait")
 (( size > 0 && size <= 33554432 )) || fail "The portrait must be between 1 byte and 32 MiB."
 
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+bundle=ch.maisonlimmat.concierge.demo.4l6u97bvmp
+transfer=${BELLBOT_TRANSFER:-devicectl}
+case "$transfer" in
+house-arrest)
+  [[ -n "${IPAD_UDID:-}" ]] || fail "Set IPAD_UDID to the intended paired M4 iPad."
+  paired=("${BELLBOT_USB_PYTHON:-python3}" "$project/tools/hotel-id/paired_usb.py" "$IPAD_UDID" "$bundle")
+  "${paired[@]}"
+  ;;
+devicectl)
 device=$(xcrun devicectl list devices --quiet --json-output - | python3 -c '
 import json, sys
 requested = sys.argv[1]
@@ -44,8 +54,10 @@ if len(matches) != 1:
     sys.exit("Connect and unlock the paired M4 iPad. With multiple M4 iPads, set IPAD_UDID.")
 print(matches[0])
 ' "${IPAD_UDID:-}")
-bundle=ch.maisonlimmat.concierge.demo.4l6u97bvmp
 domain=(--device "$device" --domain-type appDataContainer --domain-identifier "$bundle" --quiet)
+  ;;
+*) fail "BELLBOT_TRANSFER must be devicectl or house-arrest." ;;
+esac
 
 support=$(cd "$HOME/Library/Application Support" && pwd -P)
 state="$support/BellBot Volunteer ID"
@@ -72,10 +84,14 @@ guest=bellbot-demo-guest.bellbotid
 # issue checks the key pair, signature, portrait limits, reservation and expiration before writing.
 "$issuer" issue "$keys" ML-2048 "$portrait" "$scratch/$guest"
 cp -- "$keys/public.bellbotkey" "$scratch/$public"
-for name in "$public" "$guest"; do
-  xcrun devicectl device copy to "${domain[@]}" --source "$scratch/$name" --destination "Documents/$name"
-  xcrun devicectl device copy from "${domain[@]}" --source "Documents/$name" --destination "$scratch/received"
-  cmp -s "$scratch/$name" "$scratch/received" || fail "Device copy verification failed for $name."
-  rm -- "$scratch/received"
-done
+if [[ "$transfer" == house-arrest ]]; then
+  "${paired[@]}" "$scratch"
+else
+  for name in "$public" "$guest"; do
+    xcrun devicectl device copy to "${domain[@]}" --source "$scratch/$name" --destination "Documents/$name"
+    xcrun devicectl device copy from "${domain[@]}" --source "Documents/$name" --destination "$scratch/received"
+    cmp -s "$scratch/$name" "$scratch/received" || fail "Device copy verification failed for $name."
+    rm -- "$scratch/received"
+  done
+fi
 echo "Verified both staged files on the paired M4 iPad. The ML-2048 demo ID expires in 24 hours."
