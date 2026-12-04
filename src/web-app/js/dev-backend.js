@@ -1269,6 +1269,7 @@
     box.innerHTML = `<button id="devControlsToggle" hidden style="background:#ffd166;border-radius:8px;padding:6px 10px;font-weight:600">Dev controls</button>
       <div id="devControlsBody" hidden style="margin-top:6px;width:250px;max-height:70vh;overflow:auto;background:#fffdf5;border-radius:12px;padding:12px;box-shadow:0 0 0 2px #ffd166,0 12px 40px rgba(0,0,0,.3)">
         <b>Simulate kiosk arrival</b><div><button id="dcUnknown">Unrecognized visitor</button> <button id="dcKnown">Recognized guest</button></div>
+        <div><button id="dcRecognizeAlex">Camera recognizes Alex Morgan</button></div>
         <small id="dcArrivalHint"></small><br>
         <b>Face scan result</b>${opt('face', 'pass', 'Pass (the guest)')}${opt('face', 'unsure', 'Unsure (quality)')}${opt('face', 'fail', 'Fail (another person)')}${opt('face', 'liveness', 'Liveness fail (no depth)')}
         <b>ID camera</b>${opt('id', 'normal', 'Choose a card')}${opt('id', 'unreadable', 'Unreadable')}${opt('id', 'notSpecimen', 'No SPECIMEN marking')}${opt('id', 'expired', 'Expired')}
@@ -1311,6 +1312,8 @@
       if (t.id === 'dcOffline') { ctl.offline = t.checked; emit('models.state', modelsState()); emit('voice.state', voiceStatus()); }
       saveCtl();
     });
+    // the browser camera reports Alex Morgan (ML-2048) for a few looks, as if he stood in front of BellBot
+    box.querySelector('#dcRecognizeAlex').addEventListener('click', () => { recognizer.as = { ref: 'ML-2048', looks: 3 }; });
     for (const id of ['dcUnknown', 'dcKnown']) {
       box.querySelector('#' + id).addEventListener('click', () => {
         simulateArrival(id === 'dcKnown').then(() => { body.hidden = true; }, (error) => {
