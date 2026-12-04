@@ -51,15 +51,15 @@ Before the first check-in, install local Apertus v1.5 8B through **Operator setu
 1. Open the guest tablet, enter `ML-2048` or `ML-3176` and present the signed demo ID for that booking. Local Apertus assesses the guest name and masked document ending. Review the stay and tap **Confirm and continue**. To rehearse rear-camera OCR first, scan a [printed specimen](docs/specimen-passports.html), then present the signed ID when prompted.
 2. Tap **Agree and enroll**. Center your face, turn slightly, then face the camera again. BellBot compares the signed portrait with the live face in the frame that supplied the twelfth depth sample. A match saves a stay-specific template in the device-only Keychain and opens the concierge.
 3. On return, enter the same booking and tap **Verify guest**. BellBot checks the current signed enrollment and a fresh TrueDepth scan. Older enrollments created from unsigned specimen cards require a new signed check-in.
-4. After verification, BellBot opens the chat. Tap **Talk to BellBot**, say “Directions to Basel SBB,” and tap **Finish recording**. Review the transcript, tap **Send**, then **View directions**. The 3D concierge reacts while listening and speaking. Tap **Type** for a written request, **Read aloud** to hear a reply, or **Conversation history** to revisit earlier messages. The offline guide includes a schematic of central Basel, nearby places and estimated walks from the hotel. For a spoken chat reply, try “How do you say thank you in German?”
+4. After verification, tap **Talk to BellBot**, say “Directions to Basel SBB” and tap **Finish recording**. Edit the transcript if needed, tap **Send**, then **View directions**. You can also tap either suggestion bubble for station directions or nearby cafés. **Type a message** opens the keyboard and **History** shows the conversation. Tap the speaker on a reply to hear it again.
 5. Say or type “Book a car to EuroAirport Basel.” Tap **Review ride**, choose a pickup time, review the fare and tap **Confirm change**. Under **Guest services**, you can check the saved ride or change checkout. Ride confirmations are stored on this iPad.
 6. **End session** or backgrounding the app locks the concierge. Use **Check in another guest** at the gate to start a different arrival. **Clear demo enrollment** requires device-owner authentication and removes the selected guest’s template.
 
 During an installer launch, BellBot also synthesizes and transcribes a sample locally, runs the bundled chat model, checks the Basel guide and confirms a checkout and car in a disposable reservation. That hardware receipt is independent of guest identity. A separate receipt becomes available to the installer when the enrolled guest verifies and the checks pass.
 
-![BellBot’s 3D robot concierge and voice controls on the Basel iPad demo](docs/bellbot-ipad.jpg)
+![BellBot’s guest screen with the microphone and Basel suggestions on an iPad](docs/bellbot-ipad.jpg)
 
-The stage currently uses the demo robot. To supply the team’s artwork, add `BellBotCharacter.scn` or `BellBotCharacter.usdz` to `Sources/Concierge/`. The stage centers and scales the asset. Use Y up and face +Z. Optional clip names are `ready`, `listening`, `thinking` and `speaking`. Reduce Motion keeps the pose still.
+The SwiftUI guest screen adapts the team’s live face. Its ears light up during recording, its eyes shift while processing a request, and its mouth moves during playback. Reduce Motion keeps each expression still. [Live face reference](src/pitch/index.html) · [Expression artwork](src/robot-model/faces)
 
 The hotel, bookings and cards are fictional. The Mac issuer signs a portrait and reservation details for 24 hours. An iPad owner approves the public key. On-device signature, booking, portrait and depth checks govern access to the demo stay.
 
@@ -69,7 +69,7 @@ The matcher uses ARKit face geometry, depth frames and a guided head turn. Its t
 
 ## Choose an inference model
 
-The model switch starts on local **Apertus v1.5 8B** when its verified weights are installed and on bundled **Apertus Mini 1.5B** otherwise. Keera choices include Apertus v1.5 8B and 70B, each in standard and Thinking versions. **Send to Keera** shares the current message with the gateway. Voice starts locally and has its own settings under **Voice options**. [Optional speech service](src/speech/README.md) · [BellBot decision map](https://github.com/Calonca/BellBot/issues/1)
+The model switch starts on local **Apertus v1.5 8B** when its verified weights are installed and on bundled **Apertus Mini 1.5B** otherwise. Keera choices include Apertus v1.5 8B and 70B, each in standard and Thinking versions. **Send to Keera** shares the current message with the gateway. Voice starts locally. Open the **Guest services** menu (•••) for speech settings. [Optional speech service](src/speech/README.md) · [BellBot decision map](https://github.com/Calonca/BellBot/issues/1)
 
 Open **Operator setup → Choose a model to test** before guest verification, or **Test selected model** from the guest’s model menu. Choose a model and run the fixed Basel question to see its reply and elapsed time. **Refresh Keera models** loads the catalog for the saved API key. **Send test prompt to Keera** runs a hosted test. To install local 8B, import the 5.06 GB Q4_K_M GGUF through Operator setup. BellBot checks the SHA-256 before making the model available. [Pinned 8B weights](https://huggingface.co/Colby/apertus-v1.5-8b-text-Q4_K_M-GGUF/tree/248ec68a63e219e3f061e4c946fc8a20d63b9975)
 

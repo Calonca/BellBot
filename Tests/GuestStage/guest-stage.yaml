@@ -1,0 +1,64 @@
+appId: ${APP_ID}
+---
+# Start with the verified guest stage open.
+- setOrientation: PORTRAIT
+- assertVisible:
+    id: guestStation
+- assertVisible:
+    id: guestCafe
+- tapOn:
+    id: guestStation
+    waitToSettleTimeoutMs: 150
+- assertVisible:
+    id: guestReplyAction
+- tapOn:
+    id: guestReplyAction
+    waitToSettleTimeoutMs: 150
+- assertVisible: "Places"
+- assertVisible: ".*Basel SBB.*"
+- tapOn:
+    text: "Done"
+    waitToSettleTimeoutMs: 150
+- tapOn:
+    text: "Dismiss reply"
+    waitToSettleTimeoutMs: 150
+- tapOn:
+    id: guestCafe
+    waitToSettleTimeoutMs: 150
+- assertVisible: "See nearby places"
+- tapOn:
+    id: guestHistory
+    waitToSettleTimeoutMs: 150
+- assertVisible: ".*Directions to Basel SBB.*"
+- tapOn:
+    text: "Back to BellBot"
+    waitToSettleTimeoutMs: 150
+- tapOn:
+    id: guestCompose
+    waitToSettleTimeoutMs: 150
+- tapOn:
+    id: guestDraft
+    waitToSettleTimeoutMs: 150
+# Keep the system voice speaking long enough to tap Stop playback.
+- inputText: "Directions to the red post box by the shop on the left of the bus stop at the end of the road that runs from the old art museum to the main train station in Basel"
+- tapOn:
+    id: guestSend
+    waitToSettleTimeoutMs: 150
+- assertVisible: "View directions"
+- tapOn:
+    id: guestReadAloud
+    waitToSettleTimeoutMs: 1
+- assertVisible: "Speaking"
+- tapOn:
+    text: "Stop playback"
+    waitToSettleTimeoutMs: 1
+- assertVisible: "Talk to BellBot"
+- tapOn:
+    id: guestVoice
+    waitToSettleTimeoutMs: 150
+- assertVisible: "Finish recording"
+- assertVisible: "Listening"
+- tapOn:
+    text: "Discard recording"
+    waitToSettleTimeoutMs: 150
+- assertVisible: "Talk to BellBot"
