@@ -281,3 +281,6 @@ The page calls `kiosk.watch` with `{ enabled: boolean, checkIn: boolean }` as th
 ## Guest check-in path
 
 The page uses one path in four steps: 1 booking code (`arrival.lookup`), 2 confirm the stay (page only), 3 scan the ID (`arrival.scanID`, or `arrival.chooseSignedID` / `arrival.presentStagedID`, then `arrival.confirm`), 4 scan the face (`face.begin`). It no longer calls `arrival.scanID` without a reservation ("scan ID to find my booking"); backends still accept it.
+
+
+`demo.addGuest { reference, guestName, room, nights }` (iPad): registers a demo guest added in the page (Operator setup or the Add guest button) in the native guest directory, without starting a check-in. The page calls it after every add and, at launch, for every saved guest. The same rules as `arrival.useDemoStay`.

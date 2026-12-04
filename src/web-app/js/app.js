@@ -1015,20 +1015,42 @@
     if (reference) return runArrival('arrival.lookup', { reference }); // a visitor starts at the booking code
   }
 
-  /* Browser only: yellow developer shortcuts in the bottom-right corner, not part of the guest UI. */
-  let devBar = null, quickGuest = null;
-  async function addQuickGuest() {
-    const name = devBar.querySelector('#quickGuestName')?.value || '', reference = devBar.querySelector('#quickGuestCode')?.value || '';
-    try {
-      const r = await call('operator.addDemoGuest', { name, reference, nights: 2 });
-      quickGuest = { msg: `Added ${r.guestName || name}: check in with code ${r.reference}.` };
-    } catch (e) { quickGuest = { msg: errorText(e), name, reference }; }
-    devBar.dataset.html = '';
-    devButtons();
-    if (quickGuest.name !== undefined) { devBar.querySelector('#quickGuestName').value = quickGuest.name; devBar.querySelector('#quickGuestCode').value = quickGuest.reference; }
+  /* ------------------------------------------------------------ guest registration (one form, one call)
+     The quick Add guest button and Operator setup show the same form and register through registerGuest():
+     operator.addDemoGuest, which in a browser is the dev backend and on the iPad is js/demo-guests.js, which
+     also tells the native app about the new stay (demo.addGuest). */
+  const guestForms = {}; // form id → { msg, name, reference, busy }
+  function guestFormHTML(id) {
+    const f = guestForms[id] || (guestForms[id] = { msg: '' });
+    const input = (k, ph, max) => `<input class="text-input" id="${id}${k}" placeholder="${ph}" maxlength="${max}" value="${esc(f[k.toLowerCase()] || '')}" autocomplete="off" spellcheck="false" ${f.busy ? 'disabled' : ''}>`;
+    return `<div class="guest-form" data-guest-form="${id}">${input('Name', 'Name', 60)}${input('Reference', 'Booking code (any, e.g. 7)', 16)}
+      <button class="dev-badge guest-form-add" data-register="${id}" ${f.busy ? 'disabled' : ''}>Add guest</button>
+      ${f.msg ? `<p class="guest-form-msg" role="status">${esc(f.msg)}</p>` : ''}</div>`;
   }
+  const guestFormRedraw = { quick: () => { devBar.dataset.html = ''; devButtons(); }, setup: () => render() };
+  async function registerGuest(id) {
+    const root = document.querySelector(`[data-guest-form="${id}"]`);
+    const f = guestForms[id] || (guestForms[id] = {});
+    f.name = root?.querySelector(`#${id}Name`)?.value || '';
+    f.reference = root?.querySelector(`#${id}Reference`)?.value || '';
+    f.busy = true; f.msg = ''; guestFormRedraw[id]?.();
+    try {
+      const r = await call('operator.addDemoGuest', { name: f.name, reference: f.reference, nights: 2 });
+      Object.assign(f, { msg: `Added ${f.name.trim()}: check in with code ${r.reference}.`, name: '', reference: '' });
+      if (S.setup) loadSetup();
+    } catch (e) { f.msg = errorText(e); }
+    f.busy = false;
+    guestFormRedraw[id]?.();
+  }
+  document.addEventListener('click', (e) => { const b = e.target.closest('button[data-register]'); if (b && !b.disabled) { e.preventDefault(); registerGuest(b.dataset.register); } });
+  // typed values survive a re-render of the page around the form
+  document.addEventListener('input', (e) => { const f = e.target.closest('[data-guest-form]'); if (!f) return; const g = guestForms[f.dataset.guestForm] || (guestForms[f.dataset.guestForm] = {}); g[e.target.id.endsWith('Name') ? 'name' : 'reference'] = e.target.value; });
+  document.addEventListener('keydown', (e) => { const f = e.key === 'Enter' && e.target.closest('[data-guest-form]'); if (f) { e.preventDefault(); registerGuest(f.dataset.guestForm); } });
+
+  /* Yellow developer shortcuts in the bottom-right corner, not part of the guest UI: in a browser Add guest and
+     Operator setup; on the iPad Add guest (Operator setup is in the check-in options there). */
+  let devBar = null, quickGuest = false;
   function devButtons() {
-    if (N.backend !== 'dev') return;
     if (!devBar) {
       devBar = document.createElement('div');
       devBar.className = 'dev-bar';
@@ -1036,19 +1058,14 @@
         const b = e.target.closest('button[data-dev]');
         if (!b) return;
         if (b.dataset.dev === 'setup') act('openSetup');
-        if (b.dataset.dev === 'guest') { quickGuest = quickGuest ? null : { msg: '' }; devButtons(); devBar.querySelector('#quickGuestName')?.focus(); }
-        if (b.dataset.dev === 'addGuest') addQuickGuest();
+        if (b.dataset.dev === 'guest') { quickGuest = !quickGuest; devButtons(); devBar.querySelector('#quickName')?.focus(); }
       });
-      devBar.addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.closest('.quick-guest')) addQuickGuest(); });
       document.body.appendChild(devBar);
     }
     // One quick way to register a guest for the demo: a name and any booking code.
-    const form = quickGuest ? `<div class="quick-guest dev-sheet" role="dialog" aria-label="Add a guest">
-        <input class="text-input" id="quickGuestName" placeholder="Name" maxlength="60" autocomplete="off" spellcheck="false">
-        <input class="text-input" id="quickGuestCode" placeholder="Booking code (any, e.g. 7)" maxlength="16" autocomplete="off" spellcheck="false">
-        <button class="dev-badge" data-dev="addGuest" id="quickGuestAdd">Add</button>${quickGuest.msg ? `<p class="quick-guest-msg">${esc(quickGuest.msg)}</p>` : ''}</div>` : '';
+    const form = quickGuest ? `<div class="quick-guest dev-sheet" role="dialog" aria-label="Add a guest">${guestFormHTML('quick')}</div>` : '';
     const html = form + '<button class="dev-badge" data-dev="guest" id="addGuestButton">Add guest</button>'
-      + (S.session ? '' : '<button class="dev-badge" data-dev="setup" id="operatorSetup">Operator setup</button>');
+      + (S.session || N.backend !== 'dev' ? '' : '<button class="dev-badge" data-dev="setup" id="operatorSetup">Operator setup</button>');
     if (devBar.dataset.html !== html) { devBar.innerHTML = html; devBar.dataset.html = html; }
   }
 
@@ -1977,8 +1994,7 @@
           ${g.demo ? `<button class="btn-plain" data-act="showDemoID" data-ref="${esc(g.reference)}" ${busy ? 'disabled' : ''}>Demo ID</button>` : ''}
           ${g.demo ? `<button class="btn-danger" data-act="removeDemoGuest" data-ref="${esc(g.reference)}" ${busy ? 'disabled' : ''}>Remove</button>` : ''}`)).join('');
       demo = group('Demo guests', list
-        + rowEl(field('name', 'Name', 'maxlength="60"') + field('reference', 'Booking code (any, e.g. 7)', 'maxlength="16"'))
-        + rowEl(`<button class="btn-plain" data-act="addDemoGuest" id="addDemoGuest" ${busy ? 'disabled' : ''}>Add demo guest</button>`),
+        + rowEl(guestFormHTML('setup')),
         dev ? 'Demo guests live in this browser only. Adding one issues their demo ID (Demo ID: a QR card to print or show on a phone). They check in with their code or by scanning that card, then enroll their face. Removing one voids the ID and forgets their face enrollment.'
           : 'Demo guests live on this iPad only. Adding one issues their demo ID (a QR card to print). They check in with their code; at the ID step the iPad uses the demo ID it issued (it does not read the card) and enrolls their face without an ID portrait. Removing one voids the ID and forgets their face enrollment.');
     }

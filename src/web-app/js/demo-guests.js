@@ -112,6 +112,8 @@
     }
   }).catch(() => {}).then(() => {
     persist = () => { nativeCall('demo.save', { state: JSON.stringify({ walkins: added(), demoids: ids() }) }).catch(() => {}); };
+    // The native app learns every saved guest at launch, so its arrival camera knows them before any code is typed.
+    for (const g of added()) nativeCall('demo.addGuest', asStay(g)).catch(() => {});
   });
   let arrivalRef = null; // the booking the app's check-in holds (arrival.state)
   N.on('arrival.state', (s) => { arrivalRef = s && s.reservation ? s.reservation.reference : null; });
@@ -125,6 +127,7 @@
     'operator.addDemoGuest': async (args) => {
       const stay = add(args || {}, (ref) => BUNDLED.includes(ref));
       await issueID(stay);
+      await nativeCall('demo.addGuest', asStay(stay)); // the same guest, registered in the iPad app
       return { reference: stay.reference };
     },
     'operator.removeDemoGuest': async ({ reference }) => {

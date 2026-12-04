@@ -87,8 +87,8 @@ final class HybridArrival {
         return false
     }
 
-    /// A demo guest from the web UI's Operator setup: the page sends the stay, never a bundled booking's code.
-    func useDemoStay(_ args: [String: Any], scanner: DepthScanner) throws -> Bool {
+    /// Registers a demo guest from the web UI (Operator setup or Add guest) without starting a check-in.
+    static func registerDemoStay(_ args: [String: Any]) throws -> GuestReservation {
         let reference = (args["reference"] as? String ?? "").uppercased()
         let name = args["guestName"] as? String ?? ""
         let room = args["room"] as? String ?? ""
@@ -97,11 +97,19 @@ final class HybridArrival {
               reference != SelfieDemoStay.reservation.reference, (1...81).contains(name.count), (1...40).contains(room.count),
               (1...28).contains(nights), name == name.trimmingCharacters(in: .whitespacesAndNewlines),
               name.rangeOfCharacter(from: .controlCharacters) == nil, room.rangeOfCharacter(from: .controlCharacters) == nil else {
-            throw HybridFailure("This demo guest could not be checked in. Check them in Operator setup.")
+            throw HybridFailure("This demo guest could not be added. Check the name and booking code.")
         }
         let stay = GuestReservation(reference: reference, guestName: name, documentEnding: "0000", room: room,
                                     nights: nights, nightlyRateCHF: SelfieDemoStay.reservation.nightlyRateCHF)
         AppGuestDirectory.demoStays[reference] = stay
+        return stay
+    }
+
+    /// A demo guest from the web UI's Operator setup: the page sends the stay, never a bundled booking's code.
+    func useDemoStay(_ args: [String: Any], scanner: DepthScanner) throws -> Bool {
+        let stay: GuestReservation
+        do { stay = try Self.registerDemoStay(args) }
+        catch { throw HybridFailure("This demo guest could not be checked in. Check them in Operator setup.") }
         do {
             if try scanner.returning(stay.binding) { return true }
         } catch { throw HybridFailure("Your booking or enrollment could not be opened. Please ask reception for help.") }

@@ -302,6 +302,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         // Demo guests (js/demo-guests.js keeps them; BRIDGE.md "Demo guests").
         case "arrival.useDemoStay": return ["returning": try arrival.useDemoStay(args, scanner: scanner)]
         case "arrival.acceptDemoID": try arrival.acceptDemoID(args); return ["status": "accepted"]
+        case "demo.addGuest": _ = try HybridArrival.registerDemoStay(args); return nil
         case "arrival.forgetDemoStay": try forgetDemoStay(string(args["reference"])); return nil
         case "demo.load": return (try? String(contentsOf: demoFile(), encoding: .utf8)) ?? ""
         case "demo.save":

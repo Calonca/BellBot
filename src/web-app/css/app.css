@@ -523,5 +523,10 @@ body:has(.dev-bar .dev-pill) .camera-debug { bottom: max(52px, calc(env(safe-are
 
 /* Quick "Add guest" form above the yellow dev buttons. */
 .dev-bar .quick-guest { position: absolute; right: 0; bottom: calc(100% + 8px); display: grid; gap: 8px; width: 260px; padding: 12px; }
-.dev-bar .quick-guest .text-input { width: 100%; }
 .quick-guest-msg { font: 400 13px/18px var(--sans); color: inherit; margin: 0; }
+
+/* The one guest registration form (quick Add guest and Operator setup). */
+.guest-form { display: grid; gap: 8px; width: 100%; }
+.guest-form .text-input { width: 100%; }
+.guest-form-add { justify-self: start; }
+.guest-form-msg { font: 400 13px/18px var(--sans); margin: 0; }
