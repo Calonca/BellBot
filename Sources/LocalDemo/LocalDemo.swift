@@ -21,9 +21,9 @@ struct LocalDemo {
             let session = try DemoSession(model: URL(fileURLWithPath: arguments[1]),
                                           file: URL(fileURLWithPath: arguments[2]))
             print("""
-            BellBot at Maison Limmat · offline Mac demo
-            Apertus Mini 1.5B · bundled Zürich guide · fictional guest and rides
-            Fixture clock: 4 December 2026, 10:00 Zürich time
+            BellBot at \(BaselWalkingGuide.hotelName), \(BaselWalkingGuide.originName), Basel · offline Mac demo
+            Apertus Mini 1.5B · bundled Basel guide · fictional guest and rides
+            Fixture clock: 4 December 2026, 10:00 Basel time
             Local reservation file: \(session.file.path)
             """)
             if arguments.dropFirst(3).first == "--walkthrough" {
@@ -68,8 +68,8 @@ private final class DemoSession {
         switch message.lowercased() {
         case "/help":
             return """
-            Try “Show me Kunsthaus Zürich on the map”, “Walking directions to Zürich HB”,
-            “Find nearby cafés”, “Show my hotel reservation”, “Book a taxi to Zürich Airport”,
+            Try “Show me Kunstmuseum Basel on the map”, “Walking directions to Basel SBB”,
+            “Find nearby cafés”, “Show my hotel reservation”, “Book a taxi to EuroAirport Basel”,
             or “How do you say thank you in German?”
             """
         case "confirm":
@@ -89,14 +89,14 @@ private final class DemoSession {
         let response: String
         switch action {
         case .map(let place), .navigate(let place), .nearby(let place):
-            let matches = ZurichWalkingGuide.results(for: place)
+            let matches = BaselWalkingGuide.results(for: place)
             guard let first = matches.first else {
-                return "The offline guide has no matches for “\(place)”. Try Zürich HB, Kunsthaus, cafés or pharmacies."
+                return "The offline guide has no matches for “\(place)”. Try Basel SBB, Kunstmuseum, cafés or pharmacies."
             }
             switch action {
             case .navigate:
                 let steps = first.directions.enumerated().map { "\($0.offset + 1). \($0.element)" }
-                response = (["Walk from Maison Limmat to \(Self.placeDetails(first))"] + steps).joined(separator: "\n")
+                response = (["Walk from \(BaselWalkingGuide.originName) to \(Self.placeDetails(first))"] + steps).joined(separator: "\n")
             case .nearby:
                 response = (["Nearby \(place)"] + matches.map(Self.placeDetails)).joined(separator: "\n")
             default:
@@ -139,19 +139,19 @@ private final class DemoSession {
         }
         try await ask("How do you say thank you in German?")
         try await ask("And in French?")
-        try await ask("Show me Kunsthaus Zürich on the map")
-        try await ask("Walking directions to Zürich HB")
+        try await ask("Show me Kunstmuseum Basel on the map")
+        try await ask("Walking directions to Basel SBB")
         try await ask("Find nearby cafés")
         try await ask("Walking directions to Atlantis")
         try await ask("Show my hotel reservation")
-        try await ask("Book a taxi to Zürich Airport")
+        try await ask("Book a taxi to EuroAirport Basel")
         guard proposal != nil, try reopen().snapshot.car == nil else {
             throw WalkthroughError("Expected an unsaved proposal before confirmation.")
         }
         print("Reopened the ledger before confirmation · no ride saved.")
         try await ask("CONFIRM")
         let reopened = try reopen().snapshot
-        guard reopened.car?.destination == "Zürich Airport" else {
+        guard reopened.car?.destination == "EuroAirport Basel" else {
             throw WalkthroughError("The confirmed airport ride was missing from the reopened ledger.")
         }
         print("\nReopened the ledger after confirmation · \(Self.carDetails(reopened))")
@@ -171,14 +171,14 @@ private final class DemoSession {
 
     private static func carDetails(_ snapshot: ReservationSnapshot) -> String {
         guard let car = snapshot.car else { return "No ride saved." }
-        return "Pickup for \(car.destination) · \(date(car.pickup, time: true)) Zürich time · CHF \(car.fareCHF)."
+        return "Pickup for \(car.destination) · \(date(car.pickup, time: true)) Basel time · CHF \(car.fareCHF)."
     }
 
-    private static func placeDetails(_ stop: ZurichStop) -> String {
+    private static func placeDetails(_ stop: BaselStop) -> String {
         "\(stop.name) · \(stop.category) · \(stop.meters) m · about \(stop.minutes) min on foot"
     }
 
-    private static func map(_ matches: [ZurichStop]) -> String {
+    private static func map(_ matches: [BaselStop]) -> String {
         let width = 39, height = 17
         var grid = Array(repeating: Array(repeating: " ", count: width), count: height)
         func mark(_ point: GuidePoint, _ label: String) {
@@ -187,7 +187,7 @@ private final class DemoSession {
             grid[y][x] = label
         }
         // Draw the same walking paths that form the streets on the iPad schematic.
-        for stop in ZurichWalkingGuide.stops {
+        for stop in BaselWalkingGuide.stops {
             for (start, end) in zip(stop.path, stop.path.dropFirst()) {
                 let dx = end.x - start.x, dy = end.y - start.y
                 let steps = max(1, Int(ceil(max(abs(dx), abs(dy)))))
@@ -197,19 +197,19 @@ private final class DemoSession {
                 }
             }
         }
-        var legend = ["·  Bundled walking paths", "H  Maison Limmat at Zürich Central"]
+        var legend = ["·  Bundled walking paths", "H  \(BaselWalkingGuide.hotelName) at \(BaselWalkingGuide.originName)"]
         for (index, stop) in matches.enumerated() {
             guard let end = stop.path.last else { continue }
             let label = String(UnicodeScalar(65 + index)!)
             mark(end, label)
             legend.append("\(label)  \(placeDetails(stop))")
         }
-        mark(ZurichWalkingGuide.hotel, "H")
+        mark(BaselWalkingGuide.hotel, "H")
         let border = "+" + String(repeating: "-", count: width) + "+"
         let occupied = grid.indices.filter { row in grid[row].contains { $0 != " " } }
         let top = max(0, (occupied.first ?? 0) - 1)
         let bottom = min(height - 1, (occupied.last ?? height - 1) + 1)
-        return (["Central Zürich · schematic · north ↑", border] + grid[top...bottom].map { "|" + $0.joined() + "|" }
+        return (["Central Basel · schematic · north ↑", border] + grid[top...bottom].map { "|" + $0.joined() + "|" }
                 + [border] + legend).joined(separator: "\n")
     }
 

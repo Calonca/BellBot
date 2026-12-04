@@ -17,9 +17,9 @@ Run the walkthrough from the repository. After setup it works offline, without a
 scripts/demo-local.sh --walkthrough
 ```
 
-BellBot uses Apertus Mini for conversation and its bundled Zürich guide for maps, nearby places and walking directions. The walkthrough uses a fictional stay, reviews a ride and reopens the local booking before and after confirmation.
+BellBot uses Apertus Mini for conversation and its bundled guide for 11 Basel destinations. Walks start at Maison du Rhin, a fictional hotel on Marktplatz. Distances and walking times are estimates. The walkthrough also reviews a ride and reopens the local booking before and after confirmation. [Marktplatz](https://www.basel.com/de/attraktionen/marktplatz-d1f7e6b024) · [Basel SBB](https://www.basel.com/de/attraktionen/bahnhof-basel-sbb-3c8249bc4d)
 
-For interactive chat, run `scripts/demo-local.sh`. Try “Directions to Zürich HB”, “Find nearby cafés” or “Book a car to Zurich airport”. Type `confirm` to save a reviewed ride. Interactive bookings persist under `.build-local-demo/interactive/`. Each scripted walkthrough starts with a fresh stay. Guest check-in, TrueDepth and voice are available in the iPad app.
+For interactive chat, run `scripts/demo-local.sh`. Try “Directions to Basel SBB”, “Find nearby cafés” or “Book a car to EuroAirport Basel”. Type `confirm` to save a reviewed ride. Interactive bookings persist under `.build-local-demo/interactive/basel/`. Each scripted walkthrough starts with a fresh stay. Guest check-in, TrueDepth and voice are available in the iPad app.
 
 ## Challenge context
 
@@ -38,11 +38,11 @@ The Mac downloads checksum-pinned llama.cpp, Apertus Mini, whisper.cpp and Engli
 1. On **Guest check-in**, select **Guest with a booking** and tap **Read demo passport**. The mock reader finds Alex Morgan’s booking, ML-2048. Tap **Confirm and continue**. Choose **Guest without a booking** to test a mismatch and retry. Both documents are built-in fictional examples. This step works offline.
 2. Tap **Agree and enroll** and allow camera access. Center your face in the live preview, turn slightly to either side, then face the camera again. The outline follows your face and the counter fills as TrueDepth captures 12 samples. The device-only Keychain holds the face template and a link to the sample stay.
 3. Tap **Verify guest** and complete a separate scan. Later visits go straight to verification. If you enrolled with an earlier build, the app asks you to present the demo passport once and match the previously enrolled face before it links the stay.
-4. After verification, BellBot opens the chat. Tap **Record voice**, say “Directions to Zürich HB,” and tap **Finish recording**. Review the transcript, tap **Send**, then **View directions**. The offline guide includes a schematic of central Zürich, nearby places and estimated walks from the hotel. For a spoken chat reply, try “How do you say thank you in German?”
-5. Say or type “Book a car to Zurich airport.” Tap **Review ride**, choose a pickup time, review the fare and tap **Confirm change**. Under **Guest services**, you can check the saved ride or change checkout. Ride confirmations are stored on this iPad.
+4. After verification, BellBot opens the chat. Tap **Record voice**, say “Directions to Basel SBB,” and tap **Finish recording**. Review the transcript, tap **Send**, then **View directions**. The offline guide includes a schematic of central Basel, nearby places and estimated walks from the hotel. For a spoken chat reply, try “How do you say thank you in German?”
+5. Say or type “Book a car to EuroAirport Basel.” Tap **Review ride**, choose a pickup time, review the fare and tap **Confirm change**. Under **Guest services**, you can check the saved ride or change checkout. Ride confirmations are stored on this iPad.
 6. **End session** or backgrounding the app locks the concierge. To return to first-time check-in, use **Clear demo enrollment** at the locked gate and authenticate as the iPad owner.
 
-During an installer launch, BellBot also synthesizes and transcribes a sample locally, runs the bundled chat model, checks the Zürich guide and confirms a checkout and car in a disposable reservation. That hardware receipt is independent of guest identity. A separate receipt becomes available to the installer when the enrolled guest verifies and the checks pass.
+During an installer launch, BellBot also synthesizes and transcribes a sample locally, runs the bundled chat model, checks the Basel guide and confirms a checkout and car in a disposable reservation. That hardware receipt is independent of guest identity. A separate receipt becomes available to the installer when the enrolled guest verifies and the checks pass.
 
 ![BellBot’s landscape iPad chat with the 3D concierge and offline voice controls](docs/bellbot-ipad.jpg)
 

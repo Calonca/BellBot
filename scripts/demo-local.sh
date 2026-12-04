@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 usage() {
   echo "Usage: scripts/demo-local.sh [--walkthrough]"
   echo "Start an offline chat with the sample guest’s stay, or run the scripted tour."
-  echo "Interactive rides persist under .build-local-demo/interactive/."
+  echo "Interactive rides persist under .build-local-demo/interactive/basel/."
 }
 case "${1:-}" in
   -h|--help) usage; exit 0 ;;
@@ -35,7 +35,7 @@ for source in "${sources[@]}" scripts/demo-local.sh "$frameworks/llama.framework
   fi
 done
 
-directory="$build/interactive"
+directory="$build/interactive/basel"
 if [[ ${1:-} == --walkthrough ]]; then
   directory=$(mktemp -d "$build/walkthrough.XXXXXX")
 fi

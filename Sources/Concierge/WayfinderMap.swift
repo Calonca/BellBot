@@ -13,8 +13,8 @@ struct WayfinderMap: View {
         }
     }
 
-    private var matches: [ZurichStop] { ZurichWalkingGuide.results(for: query) }
-    private var selected: ZurichStop? {
+    private var matches: [BaselStop] { BaselWalkingGuide.results(for: query) }
+    private var selected: BaselStop? {
         matches.first { $0.id == selection } ?? matches.first
     }
     private var showsRoute: Bool {
@@ -25,7 +25,7 @@ struct WayfinderMap: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                Text("Central Zürich").font(.system(.largeTitle, design: .serif))
+                Text("Central Basel").font(.system(.largeTitle, design: .serif))
                 HStack {
                     Label("Offline city guide", systemImage: "map")
                     Spacer()
@@ -34,7 +34,7 @@ struct WayfinderMap: View {
                 .font(.caption).foregroundStyle(.secondary)
                 GeometryReader { geo in
                     ZStack {
-                        ZurichPlan(route: showsRoute ? selected?.path : nil)
+                        BaselPlan(route: showsRoute ? selected?.path : nil)
                         ForEach(matches) { stop in
                             if let end = stop.path.last {
                                 Button {
@@ -56,9 +56,9 @@ struct WayfinderMap: View {
                         Image(systemName: "bed.double.fill")
                             .font(.caption.bold()).foregroundStyle(.white).padding(7)
                             .background(Color(red: 0.62, green: 0.32, blue: 0.13), in: Circle())
-                            .accessibilityLabel("Your hotel at Zürich Central")
-                            .position(x: geo.size.width * ZurichWalkingGuide.hotel.x / 100,
-                                      y: geo.size.height * ZurichWalkingGuide.hotel.y / 100)
+                            .accessibilityLabel("Your hotel, \(BaselWalkingGuide.hotelName), at \(BaselWalkingGuide.originName)")
+                            .position(x: geo.size.width * BaselWalkingGuide.hotel.x / 100,
+                                      y: geo.size.height * BaselWalkingGuide.hotel.y / 100)
                     }
                 }
                 .frame(height: 270)
@@ -87,7 +87,7 @@ struct WayfinderMap: View {
                     Text("\(selected.category) · About \(selected.minutes) min on foot · \(selected.meters) m from the hotel")
                         .font(.subheadline)
                     if showsRoute {
-                        Label("Simulated walk from Zürich Central", systemImage: "figure.walk")
+                        Label("Simulated walk from \(BaselWalkingGuide.originName)", systemImage: "figure.walk")
                             .font(.headline).foregroundStyle(pine)
                         ForEach(Array(selected.directions.enumerated()), id: \.offset) { index, step in
                             HStack(alignment: .firstTextBaseline) {
@@ -102,7 +102,7 @@ struct WayfinderMap: View {
                     }
                 } else {
                     Text("No local matches for “\(query)”").font(.headline)
-                    Text("The bundled guide covers central Zürich. Try Zürich HB, Kunsthaus, cafés or pharmacies.")
+                    Text("The bundled guide covers central Basel. Try Basel SBB, Kunstmuseum Basel, cafés or pharmacies.")
                         .font(.subheadline)
                 }
             }
@@ -112,7 +112,7 @@ struct WayfinderMap: View {
     }
 }
 
-private struct ZurichPlan: View {
+private struct BaselPlan: View {
     let route: [GuidePoint]?
     var body: some View {
         Canvas { context, size in
@@ -140,25 +140,28 @@ private struct ZurichPlan: View {
             let water = Color(red: 0.65, green: 0.82, blue: 0.85)
             let park = Color(red: 0.76, green: 0.83, blue: 0.71)
             context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(Color(red: 0.92, green: 0.90, blue: 0.85)))
-            area([.init(25,0), .init(47,0), .init(39,15), .init(29,17)], park)
-            area([.init(34,46), .init(46,41), .init(49,54), .init(40,60)], park)
-            area([.init(0,16), .init(33,19), .init(36,27), .init(0,24)], Color(white: 0.78))
-            area([.init(45,0), .init(55,0), .init(53,23), .init(57,45), .init(60,62), .init(65,84),
-                  .init(76,100), .init(28,100), .init(50,87), .init(57,82), .init(53,63), .init(49,47), .init(46,25)], water)
-            for stop in ZurichWalkingGuide.stops { stroke(stop.path, .white.opacity(0.96), 5) }
-            stroke([.init(21,52), .init(36,55), .init(46,48), .init(59,48), .init(67,51), .init(93,43)], .white, 3)
-            stroke([.init(24,77), .init(40,70), .init(49,63), .init(63,63), .init(71,62)], .white, 3)
-            stroke([.init(39,90), .init(53,84), .init(68,84), .init(91,84)], .white, 4)
+            area([.init(13,21), .init(24,18), .init(26,24), .init(17,28)], park)
+            area([.init(37,73), .init(47,72), .init(45,83), .init(38,81)], park)
+            area([.init(22,-10), .init(46,8), .init(53,13), .init(66,21), .init(79,36), .init(104,48),
+                  .init(100,55), .init(75,42), .init(62,27), .init(49,19), .init(42,14), .init(19,-2)], water)
+            stroke([BaselWalkingGuide.schifflaende, BaselWalkingGuide.bridge, .init(60,8)], .white, 5)
+            stroke([.init(6,57), .init(28,53), BaselWalkingGuide.barfuesserplatz, .init(60,64), .init(77,67)], .white, 3)
+            stroke([.init(27,94), .init(43,90), BaselWalkingGuide.station, .init(73,86)], .white, 4)
+            for stop in BaselWalkingGuide.stops { stroke(stop.path, .white.opacity(0.96), 5) }
             if let route {
                 stroke(route, .white, 8)
                 stroke(route, Color(red: 0.07, green: 0.37, blue: 0.31), 4)
             }
-            label("Platzspitz", 32, 6)
-            label("Bahnhofstrasse", 18, 49)
-            label("Niederdorf", 80, 37)
-            label("Limmat", 53, 57)
-            label("Central", 64, 19)
-            label("Zürichsee", 53, 94)
+            label("Mittlere Brücke", 51, 9)
+            label("Schifflände", 34, 21)
+            label("Kleinbasel", 77, 13)
+            label("Rhine", 86, 43)
+            label("Spalentor", 11, 38)
+            label(BaselWalkingGuide.originName, 39, 39)
+            label("Münster", 61, 46)
+            label("Barfüsserplatz", 47, 60)
+            label("Kunstmuseum", 73, 61)
+            label("Basel SBB", 54, 96)
         }.accessibilityHidden(true)
     }
 }
