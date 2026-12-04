@@ -1033,7 +1033,7 @@
     const showSuggestions = (!reply || ['map', 'nearby', 'navigate'].includes(reply.action?.kind)) && !c.notice && canSubmit();
     const brand = `<div class="stage-brand"><span class="bell-badge">${icon('bell')}</span>
       <div><div class="brand-name">BellBot</div>${compact ? '' : `<div class="brand-sub">${G.hotelName} · Basel</div>`}</div></div>`;
-    const header = `<div class="stage-header">${brand}${modelControl(compact)}
+    const header = `<div class="stage-header">${brand}<div class="status-area" role="status" aria-live="polite">${keyStatus()}</div>${modelControl(compact)}
       <button class="capsule icon-capsule" data-act="guestMenu" aria-label="Guest services">${icon('ellipsis')}</button></div>`;
 
     let top = '';
@@ -1047,7 +1047,6 @@
           <button data-act="dismissReply" aria-label="Dismiss reply">${icon('x')}</button>
         </div></div>`;
     }
-    top = keyStatus() + top;
     const suggestion = (title, ic, id, kind, value) => `<button class="suggestion capsule" data-act="suggest" data-text="${esc(title)}" data-kind="${kind}" data-value="${esc(value)}" id="${id}">
       <span class="lead">${icon(ic)}</span>${esc(title)}${icon('arrow-up-right', 'trail')}</button>`;
     const suggestions = showSuggestions ? `<div class="suggestions">${suggestion('Directions to Basel SBB', 'tram-front', 'guestStation', 'navigate', 'Basel SBB')}<span class="spacer"></span>${suggestion('Find a nearby café', 'coffee', 'guestCafe', 'nearby', 'café')}</div>` : '';
@@ -1164,6 +1163,7 @@
      The hotel's lock system issues the card (`keys.issue`); BellBot asks for it only for a stay opened by a face
      match in this visit, then the lobby scene plays the encoder (`printKey`). A new key voids the previous one. */
   const KEY_PRINT_MS = 4400;
+  const KEY_READY_MS = 8000;
   let pendingFaceAuth = null; // 'checkIn' | 'verify' while a face scan or selfie check runs; read when the stay opens
   let keyAfterFaceCheck = null; // { reference, reason, until }: a lost key waits for the face check it asked for
   const LOST_KEY = [
@@ -1192,19 +1192,25 @@
     const st = session?.snapshot?.stay || {};
     return String(st.roomNumber || (String(st.roomName || '').match(/\b\d{2,4}\b/) || [])[0] || '214');
   }
+  // The key's progress lives in the header's status area (top right), not in the conversation: the reply already
+  // says it in words. Once written it reads "Key ready at reception" for KEY_READY_MS, then fades away.
   function keyStatus() {
     const k = S.chat && S.chat.key;
     if (!k) return '';
-    const printing = k.state === 'printing';
-    const text = printing ? `Hotel lock system · writing a key for room ${k.room}` : `Key for room ${k.room} · ready at reception`;
-    return `<div class="key-status capsule ${printing ? 'printing' : 'ready'}" id="keyStatus" role="status">
-      <span class="key-card" aria-hidden="true">${icon('key-round')}</span><span class="key-text">${esc(text)}</span>
-      ${printing ? `<span class="key-bar" aria-hidden="true"><i style="animation-delay:-${Math.min(KEY_PRINT_MS, Date.now() - k.at)}ms"></i></span>` : `<button data-act="dismissKey" aria-label="Dismiss key status">${icon('x')}</button>`}</div>`;
+    const card = `<span class="key-card" aria-hidden="true">${icon('key-round')}</span>`;
+    if (k.state === 'printing') {
+      return `<span class="status-item key printing" id="keyStatus">${card}<span class="status-text">Writing key · room ${esc(k.room)}</span>
+        <span class="key-bar" aria-hidden="true"><i style="animation-delay:-${Math.min(KEY_PRINT_MS, Date.now() - k.at)}ms"></i></span></span>`;
+    }
+    return `<button class="status-item key ready" id="keyStatus" data-act="dismissKey" aria-label="Key ready at reception for room ${esc(k.room)}. Dismiss"
+      style="animation-delay:-${Math.min(KEY_READY_MS, Date.now() - k.readyAt)}ms">${card}<span class="status-text">Key ready at reception · room ${esc(k.room)}</span></button>`;
   }
   function keyReady() {
-    const k = S.chat && S.chat.key;
+    const c = S.chat, k = c && c.key;
     if (!k || k.state !== 'printing') return;
     k.state = 'ready';
+    k.readyAt = Date.now();
+    setTimeout(() => { if (S.chat === c && c.key === k) { c.key = null; render(); } }, KEY_READY_MS);
     render();
   }
   async function printRoomKey(reason, readAloud = true) {
