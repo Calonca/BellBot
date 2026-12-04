@@ -28,6 +28,23 @@ The iPad app's screens as a web page: develop in any browser, run on the iPad in
 - **Talk** asks for the real microphone, as on the iPad: the browser's permission prompt appears and the level meter follows the live input. Transcribing the recording needs whisper on the dev server (`WHISPER_SERVER` and `WHISPER_MODEL` in `src/web-twin/twin.local.json`); without it, the recording stays on the computer, the app says so and takes the words by typing. A refused permission is reported, never replaced by a silent mock.
 - For Google Maps, set `GOOGLE_MAPS_BROWSER_KEY` in the server environment or repository-root `.env` and restart the dev server. Use a browser key restricted to the Maps JavaScript API and Routes API, with website referrers for the origins you serve, such as `http://localhost:8791/*` and `http://127.0.0.1:8791/*`. The browser receives this key from `/api/maps/config`.
 
+## Check voice in a browser
+
+`scripts/check-browser-voice.mjs` drives the real page in a Chromium-family browser with a fake microphone that plays a WAV, and checks what the app did with it:
+
+```sh
+curl -sSLo jfk.wav https://raw.githubusercontent.com/ggerganov/whisper.cpp/master/samples/jfk.wav
+BELLBOT_BROWSER=/usr/bin/helium-browser PLAYWRIGHT_MODULE=/path/to/playwright \
+  node scripts/check-browser-voice.mjs --port 8791 --wav jfk.wav --phase e2e
+```
+
+- `permission`: the page reports the microphone as `prompt` and asks for nothing until **Talk** is pressed.
+- `refusal`: a refused microphone is reported to the guest, and nothing pretends to record.
+- `capture`: the level meter follows the input the browser is given.
+- `e2e` (default): finish the turn and print the guest's line and BellBot's reply. Needs `"stt": true` and `"llm": true` on that dev server (see `/api/dev/status`); without a transcriber the script prints the app's explanation instead.
+
+Exit code 0 means the phase's expectations held; `--json` prints the whole report.
+
 ## Enable on the iPad
 
 - Select **Build with web UI** on the shared iPad build server to install **BellBot Web** alongside **BellBot**. To try the web interface inside the native app, enable **Operator setup → Use web UI**. Xcode launches also accept `-BellBotWebUI YES`.
