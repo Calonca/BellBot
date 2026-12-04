@@ -12,6 +12,16 @@ The hotel speech service keeps its own path: `.record` then a whole-file upload,
 
 Still true: no partials on the iPad (the browser dev backend streams them), no semantic end-of-turn model, and nothing measured on the iPad yet.
 
+## Dead air
+
+A turn that was opened and then left quiet is not a failed turn, so the ladder is about how long the microphone waits rather than about errors: **0.4 s** endpoint, unchanged; at **5 s** a capture that never had speech drops to standby, microphone still open and nothing transcribed; at **15 s** one spoken nudge; at **60 s** the microphone goes cold, with no goodbye. Silence produces no transcript, no turn-handler call, no error, and no notice.
+
+The precedent is short. OpenAI's realtime sessions take an `idle_timeout_ms` from 5 to 30 s; ElevenLabs agents default `turn_timeout` to 7 s; LiveKit treats about 15 s of silence as away, prompts a few times, then ends the session; telephone IVR runs roughly 5 s of silence with two attempts, rephrasing rather than repeating.
+
+The 5 s cue is visual only — a dimmed listening posture, "Waiting for you", and one line of hint text — and the only spoken nudge comes at 15 s. A spoken cue at 5 s would cost a TTS round trip on the critical path, would need the gate threshold raised against its own playback, and reads as an answer to something the guest has not finished saying. The 15 s line claims nothing and asks nothing.
+
+An open microphone is bound to presence: a departure or a new session ends standby, the pre-roll is a 1 s ring in RAM, the WAV is deleted as soon as it has been read, a standby turn is capped at 60 s, and the screen shows a listening indicator for as long as the microphone is open. Resumption from standby is the barge-in path, not `onResumed`: `TurnGate` opens a capture with the pre-roll already held, so the first word is never lost. A guest who would rather type ends the standby by sending: the nudge is cancelled, the turn is abandoned and the microphone closes before the typed turn starts. A reply that finished uninterrupted leaves the same standby open, so answering needs no second press. `onResumed` stays what it was, a pause inside a turn that was actually spoken.
+
 ## What GPT-Live actually did (and what transfers)
 
 Source: [How we built a realtime system for responsive voice AI in six months](https://openai.com/index/continuous-voice-interaction-with-gpt-live/).

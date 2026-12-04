@@ -107,6 +107,108 @@ enum PulseCodeWave {
     }
 }
 
+/// One NSLog line per conversation turn, for the live on-device protocol in
+/// `docs/live-voice-test.md`. Off unless the launched app carries `BELLBOT_VOICE_TRACE=1`, so an
+/// ordinary build pays nothing and a live test needs no Instruments session.
+///
+/// `start` is on the session's own clock. `end` is how long the guest spoke before the endpoint.
+/// `silence`, `transcribe`, `answer` and `lastAudio` are all milliseconds after that endpoint, which
+/// is the moment the guest stopped talking and therefore the only wait they can feel.
+struct VoiceTrace {
+    static let enabled = ProcessInfo.processInfo.environment["BELLBOT_VOICE_TRACE"] == "1"
+    /// Captured once, so `start` reads as milliseconds on the session's clock.
+    private static let origin = ProcessInfo.processInfo.systemUptime
+    static let format = "BellBot voice turn id=%@ start=%ldms end=%ldms silence=%ldms transcribe=%ldms answer=%ldms lastAudio=%ldms clauses=%ld interrupted=%@ clause=%ld peak=%.3f voiced=%.2f text=%@"
+
+    private(set) var id = UUID()
+    private var start: TimeInterval = 0
+    private var endpoint: TimeInterval?
+    private var lastVoiced: TimeInterval?
+    private var transcription: TimeInterval?
+    private var firstAudio: TimeInterval?
+    private var lastAudio: TimeInterval?
+    private var clauses = 0
+    private var interrupted = false
+    private var interruptedClause = 0
+    private var peak: Float = 0
+    private var frames = 0
+    private var voicedFrames = 0
+    private var text = ""
+    private var logged = false
+
+    init() {}
+
+    mutating func begin(at now: TimeInterval) {
+        self = VoiceTrace()
+        start = now
+    }
+
+    mutating func frame(level: Float, voiced: Bool, at now: TimeInterval) {
+        peak = max(peak, level)
+        frames += 1
+        if voiced {
+            voicedFrames += 1
+            lastVoiced = now
+        }
+    }
+
+    mutating func heardEndpoint(at now: TimeInterval) {
+        if endpoint == nil { endpoint = now }
+    }
+
+    /// The guest only paused inside the grace window: the turn is still the same turn. The abandoned
+    /// read logs its own line first; the answer that follows has to log one too.
+    mutating func heardResume() {
+        endpoint = nil
+        logged = false
+    }
+
+    mutating func transcribed(_ text: String, at now: TimeInterval) {
+        self.text = text
+        transcription = now
+    }
+
+    mutating func speakPlanned(clauses count: Int) { clauses = count }
+
+    mutating func playedClause(at now: TimeInterval) {
+        if firstAudio == nil { firstAudio = now }
+        lastAudio = now
+    }
+
+    mutating func interrupted(atClause clause: Int) {
+        interrupted = true
+        interruptedClause = clause
+    }
+
+    mutating func flush() {
+        guard !logged else { return }
+        logged = true
+        // A turn nobody spoke into has no endpoint and no transcript, only a level: it is still
+        // worth one line, because that is what the room's noise looks like.
+        guard Self.enabled, frames > 0 || endpoint != nil || firstAudio != nil else { return }
+        // Locals, so no closure below can be read as capturing a mutating self.
+        let base = start
+        let end = endpoint
+        let voicedAt = lastVoiced
+        let transcribedAt = transcription
+        let firstAt = firstAudio
+        let lastAt = lastAudio
+        NSLog(Self.format, id.uuidString,
+              Int((base - Self.origin) * 1_000),
+              end.map { Int(($0 - base) * 1_000) } ?? -1,
+              (end.flatMap { edge in voicedAt.map { edge - $0 } }).map { Int($0 * 1_000) } ?? -1,
+              (end.flatMap { edge in transcribedAt.map { $0 - edge } }).map { Int($0 * 1_000) } ?? -1,
+              (end.flatMap { edge in firstAt.map { $0 - edge } }).map { Int($0 * 1_000) } ?? -1,
+              (end.flatMap { edge in lastAt.map { $0 - edge } }).map { Int($0 * 1_000) } ?? -1,
+              clauses,
+              interrupted ? "yes" : "no",
+              interruptedClause,
+              peak,
+              frames > 0 ? Float(voicedFrames) / Float(frames) : 0,
+              text.isEmpty ? "—" : text)
+    }
+}
+
 /// Carries the microphone's samples from the audio thread to the main actor. The tap only appends;
 /// nothing on the audio thread touches view state, so a slow frame cannot cause a dropout.
 private final class MicrophoneQueue: @unchecked Sendable {
@@ -167,6 +269,10 @@ final class ConversationAudioPlane {
     var onEndpoint: (() -> Void)?
     var onResumed: (() -> Void)?
     var onLevel: ((Float) -> Void)?
+    /// Five seconds in and nothing said: the microphone stays open and the screen only shows that we wait.
+    var onStandby: (() -> Void)?
+    /// The turn was opened but nothing was ever said, and the standby window ran out.
+    var onSilence: (() -> Void)?
 
     private(set) var isRunning = false
     private(set) var isCapturing = false
@@ -187,8 +293,13 @@ final class ConversationAudioPlane {
     private var gateUntil: TimeInterval = 0
     private var idleUntil: TimeInterval?
     private var lastLevel: TimeInterval = 0
+    private var captureBegan: TimeInterval = 0
+    private var standbyUntil: TimeInterval?
     private var heardEnd = false
+    /// The one NSLog line this turn will print, if BELLBOT_VOICE_TRACE is on.
+    private var trace = VoiceTrace()
     private var guestTookFloor = false
+    private var nudging = false
     private var playID = 0
     private var playbackFinish: ((Bool) -> Void)?
     private var routeObserver: Task<Void, Never>?
@@ -198,6 +309,8 @@ final class ConversationAudioPlane {
     private static let preRollSeconds = 1.0
     private static let maximumTurn = 30.0
     private static let idleTimeout = 5.0
+    private static let standbyAfter = 5.0
+    private static let standbyLimit = 55.0
 
     // MARK: Lifecycle
 
@@ -267,6 +380,7 @@ final class ConversationAudioPlane {
     }
 
     func stop() {
+        trace.flush()
         if tapped { engine.inputNode.removeTap(onBus: 0) }
         tapped = false
         queue = nil
@@ -291,11 +405,13 @@ final class ConversationAudioPlane {
     /// Ends the turn's audio but keeps the engine for a moment, so the next turn does not pay the
     /// session setup again.
     func suspend() {
+        trace.flush()
         isCapturing = false
         guestTookFloor = false
         frames = []
         preRoll = []
         heardEnd = false
+        standbyUntil = nil
         gate.reset()
         stopSpeaking()
         idleUntil = ProcessInfo.processInfo.systemUptime + 2
@@ -313,8 +429,22 @@ final class ConversationAudioPlane {
         detector.reset()
         heardEnd = false
         gateUntil = 0
+        standbyUntil = nil
+        captureBegan = ProcessInfo.processInfo.systemUptime
+        trace.begin(at: captureBegan)
         isCapturing = true
         idleUntil = ProcessInfo.processInfo.systemUptime + Self.maximumTurn + 10
+    }
+
+    /// Keeps the microphone open after a reply, on the same sixty-second abandon a standby turn gets.
+    func holdStandby() {
+        isCapturing = false
+        frames = []
+        heardEnd = false
+        gate.reset()
+        let now = ProcessInfo.processInfo.systemUptime
+        standbyUntil = now + Self.standbyLimit
+        idleUntil = now + Self.standbyLimit + 10
     }
 
     /// Snapshots the turn so far as a 16 kHz mono WAV. Capture continues, so a guest who only drew
@@ -331,12 +461,18 @@ final class ConversationAudioPlane {
         }
     }
 
+    /// The transcript the turn produced, so the trace can carry it on the same line.
+    func recordTranscript(_ text: String) {
+        trace.transcribed(text, at: ProcessInfo.processInfo.systemUptime)
+    }
+
     func cancelTurn() {
         isCapturing = false
         frames = []
         preRoll = []
         gate.reset()
         heardEnd = false
+        standbyUntil = nil
     }
 
     // MARK: Speaking
@@ -350,6 +486,8 @@ final class ConversationAudioPlane {
         idleUntil = ProcessInfo.processInfo.systemUptime + Self.maximumTurn + Self.idleTimeout
         let spoken = clauses.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         guard !spoken.isEmpty else { return false }
+        trace.speakPlanned(clauses: spoken.count)
+        defer { trace.flush() }
         var next = Task { try await synthesize(spoken[0]) }
         defer { next.cancel() }
         var index = 0
@@ -367,11 +505,27 @@ final class ConversationAudioPlane {
             }
             if let audio, !audio.samples.isEmpty {
                 let finished = try await play(audio.samples, sampleRate: audio.sampleRate)
-                if !finished { return guestTookFloor }
+                trace.playedClause(at: ProcessInfo.processInfo.systemUptime)
+                if !finished {
+                    trace.interrupted(atClause: index + 1)
+                    return guestTookFloor
+                }
             }
             index += 1
         }
         return guestTookFloor
+    }
+
+    /// One line of the dead-air nudge. It does not open a turn: the state stays on standby and the
+    /// gate ignores its own audio, so it can never come back as speech.
+    func nudge(clauses: [String], synthesize: @escaping Synthesizer) async throws {
+        nudging = true
+        defer {
+            nudging = false
+            // The nudge must not shorten the standby deadline it was spoken inside.
+            if standbyUntil != nil { idleUntil = ProcessInfo.processInfo.systemUptime + Self.standbyLimit + 10 }
+        }
+        _ = try await speak(clauses: clauses, synthesize: synthesize)
     }
 
     func stopSpeaking() {
@@ -444,6 +598,22 @@ final class ConversationAudioPlane {
             stop()
             return
         }
+        // A capture nobody spoke into is not a turn: it drops back to standby, microphone still open,
+        // because a noise-only recording reads back as a word and the router would answer it. A barge-in
+        // only begins from detected speech, so `hasSpeech` is already true there.
+        if isCapturing, !gate.hasSpeech, now - captureBegan > Self.standbyAfter {
+            cancelTurn()
+            standbyUntil = now + Self.standbyLimit
+            idleUntil = standbyUntil.map { $0 + 10 }
+            onStandby?()
+        }
+        // Sixty seconds of dead air: the microphone goes cold, with no goodbye.
+        if let deadline = standbyUntil, !isCapturing, !isSpeaking, now > deadline {
+            standbyUntil = nil
+            onSilence?()
+            stop()
+            return
+        }
         let drained = queue?.drain() ?? []
         guard !drained.isEmpty else { return }
         var samples = partial
@@ -468,8 +638,11 @@ final class ConversationAudioPlane {
         }
         let gated = now < gateUntil
         let voiced = detector.isVoiced(level: level, multiplier: gated ? 3 : 1)
+        trace.frame(level: level, voiced: voiced, at: now)
         append(samples)
         let playing = isSpeaking
+        // The nudge is the robot's own voice: it must never look like the guest taking the floor.
+        guard !nudging else { return }
         switch gate.advance(voiced: voiced, step: Double(samples.count) / Double(Self.sampleRate), playing: playing) {
         case .speechStarted(let bargeIn):
             if bargeIn {
@@ -481,9 +654,11 @@ final class ConversationAudioPlane {
         case .endpoint:
             guard !heardEnd else { return }
             heardEnd = true
+            trace.heardEndpoint(at: now)
             onEndpoint?()
         case .resumed:
             heardEnd = false
+            trace.heardResume()
             idleUntil = ProcessInfo.processInfo.systemUptime + Self.maximumTurn + 10
             onResumed?()
         case .none:
@@ -496,7 +671,9 @@ final class ConversationAudioPlane {
             frames.append(contentsOf: samples)
             if Double(frames.count) >= Self.maximumTurn * Double(Self.sampleRate) {
                 isCapturing = false
-                if !heardEnd {
+                // The frame cap only ends a turn that was actually spoken; silence is left to the
+                // five-second rule in `read()`, which has already fired by now.
+                if !heardEnd, gate.hasSpeech {
                     heardEnd = true
                     onEndpoint?()
                 }
@@ -513,6 +690,8 @@ final class ConversationAudioPlane {
         frames = seed
         preRoll = []
         heardEnd = false
+        standbyUntil = nil
+        captureBegan = ProcessInfo.processInfo.systemUptime
         isCapturing = true
         idleUntil = ProcessInfo.processInfo.systemUptime + Self.maximumTurn + 10
     }
