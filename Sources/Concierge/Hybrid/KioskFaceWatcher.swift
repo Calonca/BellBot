@@ -11,7 +11,7 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
     }
 
     let preview = ScanPreviewFeed()
-    private let onFrameCount: (Int) -> Void
+    private let onFrameState: (String, Int) -> Void
     private let onDecision: (DemoGuestBinding?) -> Void
     private let onDeparture: () -> Void
     private let onStatus: (String) -> Void
@@ -24,14 +24,18 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
     private var pending: Decision?
     private var reported: Decision?
 
+    private var lastImageCheck: TimeInterval?
+    private var blankSince: TimeInterval?
+    private var noImage = false
+
     private var departureArmed = false
     private var emptySince: TimeInterval?
     private var lastEmptyCheck: TimeInterval?
     private var lastFrameTime: TimeInterval?
     private var emptyCheckID: UUID?
 
-    init(onFrameCount: @escaping (Int) -> Void, onDecision: @escaping (DemoGuestBinding?) -> Void, onDeparture: @escaping () -> Void, onStatus: @escaping (String) -> Void) {
-        self.onFrameCount = onFrameCount
+    init(onFrameState: @escaping (String, Int) -> Void, onDecision: @escaping (DemoGuestBinding?) -> Void, onDeparture: @escaping () -> Void, onStatus: @escaping (String) -> Void) {
+        self.onFrameState = onFrameState
         self.onDeparture = onDeparture
         self.onDecision = onDecision
         self.onStatus = onStatus
@@ -73,6 +77,7 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
         capture?.pause()
         capture = nil
         preview.clear()
+        resetImageEvidence()
         interrupted = false
         resetEmptyEvidence()
         resetFace()
@@ -171,14 +176,81 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
         }
     }
 
+    private func resetImageEvidence() {
+        lastImageCheck = nil
+        blankSince = nil
+        noImage = false
+    }
+
+    // Only inspect the 8-bit luma plane of known bi-planar formats. Sample the
+    // centers of a 16 by 12 grid, respecting padding at the end of each row.
+    private func isBlank(_ image: CVPixelBuffer) -> Bool? {
+        let format = CVPixelBufferGetPixelFormatType(image)
+        guard format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
+              format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+              CVPixelBufferGetPlaneCount(image) >= 1,
+              CVPixelBufferLockBaseAddress(image, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
+        guard let address = CVPixelBufferGetBaseAddressOfPlane(image, 0) else { return nil }
+        let width = CVPixelBufferGetWidthOfPlane(image, 0)
+        let height = CVPixelBufferGetHeightOfPlane(image, 0)
+        let stride = CVPixelBufferGetBytesPerRowOfPlane(image, 0)
+        guard width > 0, height > 0, stride >= width else { return nil }
+        let pixels = address.assumingMemoryBound(to: UInt8.self)
+        var low = UInt8.max
+        var high = UInt8.min
+        for row in 0..<12 {
+            let offset = ((2 * row + 1) * height / 24) * stride
+            for column in 0..<16 {
+                let y = pixels[offset + (2 * column + 1) * width / 32]
+                low = min(low, y)
+                high = max(high, y)
+                if high > 24 || high - low > 3 { return false }
+            }
+        }
+        return true
+    }
+
+    private func observeEmptyFrame(_ frame: ARFrame) {
+        let now = frame.timestamp
+        if let previous = lastImageCheck {
+            guard now - previous >= 0.25 else { return }
+            if now - previous > 0.5 {
+                blankSince = nil
+                resetEmptyEvidence()
+            }
+        }
+        lastImageCheck = now
+        guard let blank = isBlank(frame.capturedImage) else {
+            blankSince = nil
+            noImage = false
+            onFrameState("live", 0)
+            checkForDeparture(frame)
+            return
+        }
+        if blank {
+            resetEmptyEvidence()
+            let start = blankSince ?? now
+            blankSince = start
+            if now - start >= 1 { noImage = true }
+            if noImage { onFrameState("noImage", 0) }
+        } else {
+            blankSince = nil
+            noImage = false
+            onFrameState("live", 0)
+            checkForDeparture(frame)
+        }
+    }
+
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         guard capture === session, !interrupted else { return }
         let faces = frame.anchors.compactMap { $0 as? ARFaceAnchor }.filter(\.isTracked)
         preview.update(frame: frame, faces: faces)
-        onFrameCount(faces.count)
         if faces.isEmpty {
-            checkForDeparture(frame)
+            observeEmptyFrame(frame)
         } else {
+            resetImageEvidence()
+            onFrameState("live", faces.count)
             setDepartureArmed(true)
         }
         guard faces.count == 1, let face = faces.first else {
@@ -257,6 +329,7 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
         guard capture === session else { return }
         interrupted = true
         preview.clear()
+        resetImageEvidence()
         resetEmptyEvidence()
         resetFace()
         onStatus("paused")

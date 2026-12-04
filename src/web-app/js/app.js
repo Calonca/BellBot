@@ -242,6 +242,7 @@
   const debugViewport = document.getElementById('cameraDebugViewport');
   const debugStatus = document.getElementById('cameraDebugStatus');
   const debugLabels = { starting: 'Starting camera…', paused: 'Camera paused',
+    noImage: 'Front camera is sending a blank image',
     unavailable: 'Camera unavailable', noModel: 'Face model unavailable' };
   let lastDebugRect;
   function placeDebugPreview() {

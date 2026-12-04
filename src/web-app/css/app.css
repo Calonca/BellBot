@@ -449,7 +449,7 @@ body:has(.dev-bar .dev-pill) .camera-debug { bottom: max(52px, calc(env(safe-are
 .camera-debug summary:focus-visible { outline: 2px solid #90edd7; outline-offset: -3px; }
 .camera-debug-light { width: 8px; height: 8px; border-radius: 50%; background: #92a5a1; }
 .camera-debug:is([data-state="live"], [data-state="noModel"]) .camera-debug-light { background: #79e4c3; }
-.camera-debug[data-state="unavailable"] .camera-debug-light { background: #ffc276; }
+.camera-debug:is([data-state="unavailable"], [data-state="noImage"]) .camera-debug-light { background: #ffc276; }
 .camera-debug-chevron { margin-left: auto; width: 7px; height: 7px; border: solid #b9cac4; border-width: 0 1.5px 1.5px 0; transform: rotate(225deg); }
 .camera-debug[open] .camera-debug-chevron { transform: rotate(45deg); }
 .camera-debug-viewport { position: relative; aspect-ratio: 4 / 3; background: #050909; }

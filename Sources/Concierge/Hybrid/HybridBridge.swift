@@ -46,8 +46,8 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     private var debugStatus = "paused"
     private var debugFaces = 0
     var debugFeed: ScanPreviewFeed { kioskWatcher.preview }
-    private lazy var kioskWatcher = KioskFaceWatcher(onFrameCount: { [weak self] count in
-        self?.updateDebugState("live", faces: count)
+    private lazy var kioskWatcher = KioskFaceWatcher(onFrameState: { [weak self] state, count in
+        self?.updateDebugState(state, faces: count)
     }, onDecision: { [weak self] guest in
         self?.handleVisitor(guest)
     }, onDeparture: { [weak self] in
@@ -132,7 +132,8 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         guard statusChanged || faces != debugFaces else { return }
         debugStatus = status
         debugFaces = faces
-        if debugPreviewLive != (status == "live") { debugPreviewLive = status == "live" }
+        let showPreview = status == "live" || status == "noImage"
+        if debugPreviewLive != showPreview { debugPreviewLive = showPreview }
         if kioskPageReady && (statusChanged || debugPreviewRect != nil) {
             emit("face.debugState", ["status": status, "faces": faces])
         }

@@ -519,8 +519,8 @@ struct WayfinderChatView<ModelControl: View>: View {
                     try await reviewTranscript()
                 } else {
                     // The plane ends the turn on 400 ms of silence and answers it without a tap.
-                    try await voice.startRecording { [weak self] in
-                        Task { @MainActor in await self?.answerVoiceTurn() }
+                    try await voice.startRecording {
+                        Task { @MainActor in await answerVoiceTurn() }
                     }
                 }
             } catch {
