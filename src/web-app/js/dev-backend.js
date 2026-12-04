@@ -610,7 +610,7 @@
   function voiceStop() {
     voiceAttempt++;
     if (rec?.cancelTranscript) rec.cancelTranscript();
-    if (rec) { if (rec.meter) rec.meter(); try { rec.recorder && rec.recorder.state !== 'inactive' && rec.recorder.stop(); } catch (e) { /* stopped */ } rec.stream && rec.stream.getTracks().forEach((t) => t.stop()); clearTimeout(rec.timer); rec = null; }
+    if (rec) { if (rec.meter) rec.meter(); clearInterval(rec.partials); try { rec.recorder && rec.recorder.state !== 'inactive' && rec.recorder.stop(); } catch (e) { /* stopped */ } rec.stream && rec.stream.getTracks().forEach((t) => t.stop()); clearTimeout(rec.timer); rec = null; }
     if (playback) { playback.stop(); playback = null; }
     try { speechSynthesis.cancel(); } catch (e) { /* none */ }
     if (voice.state !== 'idle') setVoice('idle');
@@ -634,15 +634,28 @@
         rec.stream = stream;
         rec.recorder = new MediaRecorder(stream);
         rec.recorder.ondataavailable = (e) => e.data.size && rec && rec.chunks.push(e.data);
-        rec.recorder.start();
-        rec.meter = meterLevel(stream);
+        rec.recorder.start(400); // 400 ms slices so partial transcripts can be sent while the guest speaks
+        rec.meter = meterLevel(stream, current);
+        rec.partials = setInterval(() => partialTranscript(rec, current), 1300);
         rec.timer = setTimeout(() => { if (rec && voice.state === 'recording') { rec.recorder.stop(); setVoice('recorded'); } }, 30000);
       } else rec.typed = true;
     }
     setVoice('recording');
   }
   // Sends the mic volume (0–1) as voice.level about 20 times a second, like the iPad's recorder meter.
-  function meterLevel(stream) {
+  // Streams words while the guest speaks: re-transcribes the audio so far, one request at a time.
+  async function partialTranscript(r, attempt) {
+    if (!r || r.busy || attempt !== voiceAttempt || r.chunks.length === r.sent) return;
+    r.busy = true;
+    r.sent = r.chunks.length;
+    try {
+      const blob = new Blob(r.chunks, { type: r.recorder.mimeType || 'audio/webm' });
+      const res = await (await fetch('/api/stt?lang=en', { method: 'POST', body: blob })).json();
+      if (attempt === voiceAttempt && voice.state === 'recording' && res.ok && res.text) emit('voice.partial', { text: res.text.trim() });
+    } catch (e) { /* the final transcript still runs */ }
+    r.busy = false;
+  }
+  function meterLevel(stream, attempt) {
     const ac = new AudioContext();
     const an = ac.createAnalyser();
     an.fftSize = 1024;
@@ -653,8 +666,17 @@
       let sum = 0;
       for (const x of buf) sum += x * x;
       const db = 20 * Math.log10(Math.sqrt(sum / buf.length) + 1e-6);
-      emit('voice.level', { level: Math.max(0, Math.min(1, (db + 55) / 40)) });
+      const level = Math.max(0, Math.min(1, (db + 55) / 40));
+      emit('voice.level', { level });
+      // End of speech: after the guest has spoken, 1.2 s of quiet finishes the turn.
+      const now = performance.now();
+      if (level > 0.35) { spoke = true; quietSince = now; }
+      else if (spoke && level < 0.2 && now - quietSince > 1200 && attempt === voiceAttempt && voice.state === 'recording') {
+        spoke = false;
+        emit('voice.endpoint', {});
+      }
     }, 50);
+    let spoke = false, quietSince = performance.now();
     return () => { clearInterval(timer); ac.close().catch(() => {}); };
   }
   async function voiceFinish() {
@@ -676,6 +698,7 @@
         await done;
       }
       if (r.meter) r.meter();
+      clearInterval(r.partials);
       r.stream.getTracks().forEach((t) => t.stop());
       if (current !== voiceAttempt) fail('Cancelled.');
       setVoice('transcribing');
@@ -716,22 +739,36 @@
     setVoice('preparingSpeech');
     await ready;
     if (current !== voiceAttempt) return;
-    let url = null;
-    if (server.tts && !localOnly) {
-      try {
-        const r = await fetch('/api/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: String(text || '').slice(0, 600), lang: 'en' }) });
-        if (r.ok) url = URL.createObjectURL(await r.blob());
-      } catch (e) { /* browser voice below */ }
-    }
-    if (current !== voiceAttempt) return;
+    // Streamed: the reply is cut into sentences; the first one plays as soon as it's ready
+    // while the next ones are rendered in the background, one request ahead.
+    const parts = String(text || '').slice(0, 600).match(/[^.!?;:]+[.!?;:]*\s*/g) || [];
+    const sentences = parts.reduce((out, p) => {
+      if (out.length && out[out.length - 1].length < 30) out[out.length - 1] += p; else out.push(p);
+      return out;
+    }, []).map((x) => x.trim()).filter(Boolean);
+    const render = (sentence) => fetch('/api/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: sentence, lang: 'en' }) })
+      .then((r) => (r.ok ? r.blob() : null)).then((b) => (b ? URL.createObjectURL(b) : null)).catch(() => null);
+    let first = server.tts && !localOnly && sentences.length ? await render(sentences[0]) : null;
+    if (current !== voiceAttempt) { if (first) URL.revokeObjectURL(first); return; }
     await new Promise((resolve, reject) => {
-      const finish = (err) => { if (playback && playback.id === current) playback = null; if (url) URL.revokeObjectURL(url); if (current === voiceAttempt) setVoice('idle'); err ? reject(err) : resolve(); };
-      if (url) {
-        const audio = new Audio(url);
-        playback = { id: current, stop: () => { audio.pause(); finish(); } };
-        audio.onended = () => finish();
-        audio.onerror = () => finish(new Error('The reply could not be played. Its text is available in the chat.'));
-        audio.play().then(() => { if (current === voiceAttempt) setVoice('speaking'); }).catch(() => finish(new Error('The reply could not be played. Its text is available in the chat.')));
+      const urls = [];
+      const finish = (err) => { if (playback && playback.id === current) playback = null; urls.forEach((u) => u && URL.revokeObjectURL(u)); if (current === voiceAttempt) setVoice('idle'); err ? reject(err) : resolve(); };
+      if (first) {
+        let audio = null, stopped = false;
+        playback = { id: current, stop: () => { stopped = true; if (audio) audio.pause(); finish(); } };
+        const playAt = async (i, urlP) => {
+          const url = await urlP;
+          if (stopped || current !== voiceAttempt) return;
+          if (!url) return i + 1 < sentences.length ? playAt(i + 1, render(sentences[i + 1])) : finish();
+          urls.push(url);
+          const next = i + 1 < sentences.length ? render(sentences[i + 1]) : null;
+          audio = new Audio(url);
+          audio.onended = () => (next ? playAt(i + 1, next) : finish());
+          audio.onerror = () => finish(new Error('The reply could not be played. Its text is available in the chat.'));
+          audio.play().then(() => { if (current === voiceAttempt && voice.state !== 'speaking') setVoice('speaking'); })
+            .catch(() => finish(new Error('The reply could not be played. Its text is available in the chat.')));
+        };
+        playAt(0, Promise.resolve(first));
       } else if (window.speechSynthesis) {
         const u = new SpeechSynthesisUtterance(text);
         if (localOnly) {

@@ -456,7 +456,8 @@
       ? `<button class="voice-btn round" data-act="voice" id="guestVoice" ${c.audio && st === 'idle' ? 'disabled' : ''}><span class="disc">${icon(symbol, symbol === 'square' ? 'fill' : '')}</span><span class="headline">${vtitle}</span></button>`
       : `<button class="voice-btn" data-act="voice" id="guestVoice" ${c.audio && st === 'idle' ? 'disabled' : ''}>${icon(symbol, symbol === 'square' ? 'fill' : '')}${vtitle}</button>`;
     const stateLine = `<div class="voice-state" id="guestState" aria-label="${esc(voiceStatus())}"><i class="${st === 'recording' ? 'rec' : ''}"></i>${esc(st === 'idle' && !c.working ? (c.voice.useHotelSpeech ? 'Hotel speech service' : 'On-device voice') : voiceStatus())}</div>`;
-    const voice = `<div class="voice">${voiceBtn}${stateLine}</div>`;
+    const live = (st === 'recording' || st === 'transcribing') && c.partial ? `<div class="live-caption" aria-live="polite">${esc(c.partial)}</div>` : '';
+    const voice = `<div class="voice">${live}${voiceBtn}${stateLine}</div>`;
     let zone;
     if (round) zone = `<div class="voice-zone portrait">${showSuggestions ? `<div style="width:100%;padding-bottom:18px">${suggestions}</div>` : ''}${voice}</div>`;
     else if (!compact && !short) zone = `<div class="voice-zone">${suggestions}${voice}</div>`;
@@ -541,13 +542,16 @@
     try {
       if (finish) {
         const { text } = await call('voice.finish');
-        c.draft += (!c.draft || /\s$/.test(c.draft) ? '' : ' ') + text;
-        c.voiceDraft = true;
-        c.showingEditor = true;
+        // Spoken turns go straight to BellBot: the words were already shown live while the guest spoke.
+        c.partial = '';
+        c.audio = false;
+        return submit(text, c.readVoiceReplies, true);
       } else {
+        c.partial = '';
         await call('voice.start');
       }
     } catch (e) { c.notice = errorText(e); }
+    c.partial = '';
     c.audio = false;
     render();
   }
@@ -989,6 +993,8 @@
   N.on('arrival.state', (a) => { S.arrival = a; if (S.screen === 'gate') render(); });
   N.on('session.opened', (p) => openConcierge(p));
   N.on('voice.state', (v) => { if (S.chat) { Object.assign(S.chat.voice, v); render(); } });
+  N.on('voice.partial', (p) => { if (S.chat && S.chat.voice.state === 'recording') { S.chat.partial = String(p && p.text || ''); render(); } });
+  N.on('voice.endpoint', () => { if (S.chat && S.chat.voice.state === 'recording' && !S.chat.audio) toggleRecording(); });
   N.on('models.state', (m) => { S.models = m; render(); });
   N.on('operator.import', (p) => {
     if (!S.setup) return;
