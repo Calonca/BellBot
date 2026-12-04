@@ -5,9 +5,7 @@ import SwiftUI
 struct DefaultModel: Identifiable, Hashable {
     let id: String
     let title: String
-    /// The name the model control has room for, e.g. "8B". The progress it shows while the model
-    /// arrives has to name what is arriving: next to the fallback's label a bare percentage reads
-    /// as the fallback's own progress.
+    /// The name the model control has room for, e.g. "8B".
     let short: String
     let detail: String
     /// Pinned Hugging Face file: the bytes under this URL never change.
@@ -39,14 +37,13 @@ enum DefaultModels {
     /// This is the only place that decides it: the picker, the concierge, the bridge and the web
     /// page all read this answer instead of carrying a default of their own.
     static var selection: BellBotModel {
-        LocalEightBWeights.isInstalled ? .local(.eightB) : .local(.mini)
+        .local(.eightB)
     }
 
-    /// A model the operator chose is kept. Without a choice the app moves onto the default as it
-    /// arrives, so a finished download switches the concierge from Mini to the 8B by itself.
+    /// A model the operator chose is kept. Without a choice the app runs the declared default,
+    /// whether or not its weights have arrived: the engine falls back to Mini until they do.
     static func selection(following current: BellBotModel, chosen: Bool) -> BellBotModel {
-        guard !chosen, case .local(.mini) = current, LocalEightBWeights.isInstalled else { return current }
-        return .local(.eightB)
+        chosen ? current : selection
     }
 }
 
@@ -209,9 +206,8 @@ struct DefaultModelRow: View {
     }
 }
 
-/// What the concierge pill shows while a default model is still arriving: the session is running on
-/// the fallback model, and this says which one is on its way and how far it got, in the chat and in
-/// the dashboard alike. Renders nothing once every default is in place.
+/// What the concierge pill shows while a default model is still arriving: only how far it got, next
+/// to the model the pill already names. Renders nothing once every default is in place.
 struct DefaultModelInlineProgress: View {
     @ObservedObject private var downloads = DefaultModelDownloads.shared
 
@@ -221,20 +217,15 @@ struct DefaultModelInlineProgress: View {
             case .downloading(let done, let total):
                 let percent = Int(done * 100 / max(total, 1))
                 HStack(spacing: 4) {
-                    Image(systemName: "arrow.down").font(.caption2.weight(.semibold))
                     ProgressView(value: Double(done), total: Double(max(total, 1)))
                         .frame(width: 26)
-                    Text("\(pending.model.short) \(percent)%").font(.caption2).monospacedDigit()
+                    Text("\(percent)%").font(.caption2).monospacedDigit()
                 }
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("Downloading \(pending.model.title), \(percent) percent")
             case .waiting, .verifying:
-                HStack(spacing: 4) {
-                    ProgressView().controlSize(.mini)
-                    Text(pending.model.short).font(.caption2)
-                }
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Preparing \(pending.model.title)")
+                ProgressView().controlSize(.mini)
+                    .accessibilityLabel("Preparing \(pending.model.title)")
             case .ready, .failed:
                 EmptyView()
             }

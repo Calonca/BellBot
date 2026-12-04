@@ -17,6 +17,11 @@ enum LocalApertusModel: Hashable, Sendable {
         .appendingPathComponent("apertus-v1.5-8b-text-q4_k_m.gguf")
 }
 
+extension LocalApertusModel {
+    /// What the engine can actually load: the bundled Mini stands in until the 8B file is on disk.
+    var runnable: Self { installed ? self : .mini }
+}
+
 /// Safe to send to the progress UI or diagnostics. Contains no inputs or model output.
 struct CheckInInferenceMetrics: Sendable {
     enum Stage: String, Sendable { case loading, prefill, generating, completed }

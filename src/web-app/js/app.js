@@ -725,15 +725,13 @@
     if (!m) return null;
     return m.models.find((x) => x.id === m.selected) || m.models[0];
   }
-  // The model capsule says what is still arriving: the session runs on the fallback model while the
-  // default one downloads, and the guest sees how far along it is without leaving the chat.
+  // The capsule already names the model; this only says how far the default download got.
   function modelProgressText() {
     const row = (S.downloads.models || []).find((m) => m.state !== 'ready') || null;
     if (!row) return '';
     const percent = Math.round(((row.done || 0) / Math.max(row.total || 1, 1)) * 100);
-    const name = row.short || row.title || '';
-    if (row.state === 'downloading') return `${name} ${percent}%`;
-    return row.state === 'verifying' || row.state === 'waiting' ? `${name} …` : '';
+    if (row.state === 'downloading') return `${percent}%`;
+    return row.state === 'verifying' || row.state === 'waiting' ? '…' : '';
   }
   function modelProgressBadge() {
     const text = modelProgressText();

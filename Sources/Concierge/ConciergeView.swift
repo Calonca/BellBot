@@ -19,6 +19,8 @@ struct ConciergeView: View {
     @State private var showingModelTest = false
     @State private var showingVoiceModels = false
     private var localModel: LocalApertusModel { selection.local ?? .mini }
+    /// The pill names the declared model; the engine runs what is actually on disk.
+    private var runnableLocalModel: LocalApertusModel { localModel.runnable }
     @State private var requestID: UUID?
     private var isThinking: Bool { requestID != nil }
     @Environment(\.localGuestServicesOnly) private var localOnly
@@ -45,7 +47,7 @@ struct ConciergeView: View {
                         .font(.callout).padding(8)
                 }
                 if showingChat {
-                    WayfinderChatView(model: cloudModel, localModel: localModel, engine: engine, onRide: { place in
+                    WayfinderChatView(model: cloudModel, localModel: runnableLocalModel, engine: engine, onRide: { place in
                         destination = .carEditor(place.isEmpty ? nil : place)
                     }, onStay: { destination = .stay }, onGuestServices: {
                         cancelRequest()
@@ -223,7 +225,7 @@ struct ConciergeView: View {
         guard !isThinking else { return }
         let request = message
         let model = cloudModel
-        let selectedLocal = localModel
+        let selectedLocal = runnableLocalModel
         let id = UUID()
         requestID = id
         result = ""

@@ -267,11 +267,9 @@ p { margin: 0; }
 .capsule { background: var(--stage); border-radius: 999px; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .18); }
 .model-capsule { display: inline-flex; align-items: center; gap: 7px; min-height: 44px; padding: 0 15px; font: 500 15px/20px var(--sans); white-space: nowrap; }
 .icon-capsule { width: 44px; height: 44px; display: grid; place-items: center; font: 600 17px var(--sans); }
-/* What is still arriving while the session runs on the fallback model: "42%", or an ellipsis. */
+/* How far the default model's download got, next to the model the capsule already names. */
 .model-progress { font: 600 11px/1 var(--sans); font-variant-numeric: tabular-nums; opacity: .72; }
 .model-progress:empty { display: none; }
-/* The badge names the model that is arriving, so it never reads as the pill's own progress. */
-.model-progress::before { content: '↓ '; opacity: .75; }
 .stage-spacer { flex: 1; min-height: 8px; }
 .stage-controls { display: flex; flex-direction: column; align-items: stretch; gap: 12px; }
 .stage-controls.short { gap: 4px; }

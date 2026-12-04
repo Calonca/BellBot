@@ -624,8 +624,6 @@
     const all = localOnly ? local : local.concat(cloud);
     // The default model is decided once, in defaultSessionModel(); the twin only mirrors it.
     if (!sessionModel || !all.some((m) => m.id === sessionModel)) sessionModel = defaultSessionModel();
-    // Without an explicit choice the app moves onto the default as it arrives (Mini → 8B).
-    else if (!choseModel && sessionModel === 'local:mini' && downloads.ready) sessionModel = 'local:eightB';
     return { models: all, selected: sessionModel, refreshing: models.refreshing, error: models.error, forcedOffline: ctl.offline };
   }
   /* The default models: the iPad fetches Apertus v1.5 8B by itself while the hotel sets up and the
@@ -634,11 +632,12 @@
   // The default set, named once, mirroring DefaultModels in the app.
   const DEFAULT_MODEL = { id: 'apertus-v1.5-8b-text', title: 'Apertus v1.5 8B', short: '8B', repo: 'Colby/apertus-v1.5-8b-text-Q4_K_M-GGUF', total: 5059027136 };
   const downloads = { ready: false, done: 0, total: DEFAULT_MODEL.total, timer: null };
-  // One place decides the twin's default model, mirroring DefaultModels.selection in the app.
+  // One place decides the twin's default model, mirroring DefaultModels.selection in the app:
+  // the 8B is the declared default, and the browser runs it only once the simulated download lands.
   // A configured Keera model stands in for it only because a browser cannot run an on-device one.
   const defaultSessionModel = () => (!localOnly && server.llm && catalog.includes(server.defaultModel))
     ? 'cloud:' + server.defaultModel
-    : (downloads.ready ? 'local:eightB' : 'local:mini');
+    : 'local:eightB';
   function downloadsState() {
     const state = downloads.ready ? 'ready' : downloads.timer ? 'downloading' : 'waiting';
     return { models: [{ ...DEFAULT_MODEL, detail: 'Reads the ID at check-in on this iPad.',
