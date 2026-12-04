@@ -1077,7 +1077,7 @@
     const bottom = `<div class="bottom-row">
       <span class="bottom-balance" aria-hidden="true"></span>
       <span class="grow"></span>${recording ? '<button data-act="cancel" aria-label="Discard recording">Discard</button>' : ''}<span class="grow"></span>
-      <button data-act="history" id="guestHistory" aria-label="Conversation history" ${st === 'recording' || st === 'transcribing' ? 'disabled' : ''}>${icon('history')}History</button></div>`;
+      <span class="bottom-balance" aria-hidden="true"></span></div>`;
     return `<div class="chat-ui ${w < 600 ? 'narrow' : ''}">${header}<div class="stage-spacer"></div>
       <div class="stage-controls ${short ? 'short' : ''}">${top}${zone}${bottom}</div></div>`;
   }
