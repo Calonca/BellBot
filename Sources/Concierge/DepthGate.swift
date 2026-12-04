@@ -49,12 +49,22 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
     private var faceID: UUID?
     private var lastTimestamp: TimeInterval = 0
 
+    #if BELLBOT_TEST_GUEST
+    fileprivate var journey: GuestJourneyEvidence?
+    #endif
+
     func load(_ mode: GuestGateMode = .enrolledGuest) {
+        #if BELLBOT_TEST_GUEST
+        journey = mode == .enrolledGuest ? GuestJourneyEvidence.arm() : nil
+        #endif
         defer { loaded = true }
         startArrival()
     }
 
     private func startArrival() {
+        #if BELLBOT_TEST_GUEST
+        journey?.admit(nil)
+        #endif
         checkedInGuest = nil
         signedID = nil
         record = nil
@@ -71,6 +81,9 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
     func returning(_ guest: DemoGuestBinding) throws -> Bool {
         guard loaded, !busy, !resetting, checkedInGuest == nil else { return false }
         guard let active = try SignedStayStore.current(for: guest) else { return false }
+        #if BELLBOT_TEST_GUEST
+        journey?.admit(guest)
+        #endif
         selectedAccount = guest
         checkedInGuest = guest
         record = active
@@ -87,6 +100,9 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
                   id.issuerPublicKey == (try? SignedStayStore.issuer()) else { startArrival(); return }
             signedID = id
         }
+        #if BELLBOT_TEST_GUEST
+        journey?.admit(guest)
+        #endif
         selectedAccount = guest
         checkedInGuest = guest
         message = "Match your live face to the signed portrait to enroll for this stay."
@@ -284,7 +300,11 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
                 try current.verifyReturn(samples: samples, guest: guest, trustedKey: SignedStayStore.issuer())
                 let completion = authenticate
                 stop("Guest verified.")
+                #if BELLBOT_TEST_GUEST
+                GuestJourneyEvidence.authenticated(journey, guest: guest, proof: .returningGuestVerified) { completion?(guest) }
+                #else
                 completion?(guest)
+                #endif
             } catch SignedArrivalError.depthMismatch {
                 stop("The scan did not match the enrolled guest. Access stays locked.")
             } catch SignedArrivalError.inconsistentDepth {
@@ -321,7 +341,11 @@ private final class DepthScanner: NSObject, ObservableObject, @preconcurrency AR
                 self.signedID = nil
                 self.enrolled = true
                 self.record = stay
+                #if BELLBOT_TEST_GUEST
+                GuestJourneyEvidence.authenticated(self.journey, guest: guest, proof: .signedPortraitEnrolled) { completion?(guest) }
+                #else
                 completion?(guest)
+                #endif
             } catch {
                 guard let self, self.attempt == token, self.busy else { return }
                 if error as? SignedArrivalError == .portraitMismatch {
@@ -362,6 +386,9 @@ struct DepthGateView: View {
             } else if !scanner.recordUnavailable && scanner.checkedInGuest == nil {
                 PassportCheckInView(engine: engine, onConfirm: { scanner.confirmCheckIn($0, id: $1, mode: mode) },
                                     onReturn: scanner.returning, testFixturesAllowed: mode.allowsTestFixtures)
+                    #if BELLBOT_TEST_GUEST
+                    .environment(\.guestJourney, scanner.journey)
+                    #endif
             } else {
                 welcomeView
             }

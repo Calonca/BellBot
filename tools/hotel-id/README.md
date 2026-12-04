@@ -38,3 +38,24 @@ Use volunteer A’s existing portrait on the ID. Keep the same ID on the iPad fo
 | Volunteer A, return visit | Enter the same booking and complete **Verify guest**. | TrueDepth opens the existing stay. The ID can stay in Files. |
 
 Record the four pass/fail outcomes without photographing either volunteer. The owner can remove the face template with **Clear demo enrollment**. The staged ID contains A’s portrait and remains in the local app container until removed. The 0.65 portrait threshold and ARKit mesh comparison are prototype choices; the four attempts measure this demonstration only.
+
+## Capture one ordinary guest journey
+
+Use a BellBot build with guest-journey evidence enabled and the paired USB Python setup above. Set `IPAD_UDID` to the connected M4 iPad. Keep this terminal open so all three commands use the same run ID.
+
+```sh
+run=$(uuidgen)
+"${BELLBOT_USB_PYTHON:-python3}" tools/hotel-id/guest_journey_usb.py "$IPAD_UDID" --arm "$run"
+```
+
+On the iPad, enter the ordinary guest gate after arming. Scan the matching card with the rear camera, complete the signed portrait or returning guest face check, speak a question and wait for reply playback to finish. Read progress as often as needed.
+
+```sh
+"${BELLBOT_USB_PYTHON:-python3}" tools/hotel-id/guest_journey_usb.py "$IPAD_UDID" --read "$run"
+```
+
+`awaiting_gate` means BellBot has yet to start the armed run. `complete` requires all seven stages in order and the matching rear-camera receipt. To finish or abandon this run, close its request. Its receipt remains available by UUID. Each new run needs a fresh UUID.
+
+```sh
+"${BELLBOT_USB_PYTHON:-python3}" tools/hotel-id/guest_journey_usb.py "$IPAD_UDID" --close "$run"
+```

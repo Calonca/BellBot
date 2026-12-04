@@ -42,12 +42,16 @@ private struct GuestSessionView: View {
     @State private var gateMode = GuestGateMode.enrolledGuest
     #if BELLBOT_TEST_GUEST
     @State private var testDirectory: URL?
+    @State private var journey: GuestJourneyEvidence?
     #endif
 
     var body: some View {
         Group {
             if let store {
                 ConciergeView(store: store, engine: engine, onLock: lockGuestSession)
+                    #if BELLBOT_TEST_GUEST
+                    .environment(\.guestJourney, journey)
+                    #endif
                     .privacySensitive()
             } else if opensSampleChat {
                 ProgressView().onAppear(perform: openSampleChat)
@@ -143,6 +147,7 @@ private struct GuestSessionView: View {
         }
         store = nil
         #if BELLBOT_TEST_GUEST
+        journey = nil
         gateMode = .enrolledGuest
         if let testDirectory {
             try? FileManager.default.removeItem(at: testDirectory)
@@ -166,6 +171,10 @@ private struct GuestSessionView: View {
                 // Preserve the original demo guest's saved ledger across upgrades.
                 let filename = guest == .sample ? "basel-stay.json" : booking.reference + ".json"
                 store = try ReservationStore(fileURL: directory.appendingPathComponent(filename), reservation: booking)
+                #if BELLBOT_TEST_GUEST
+                journey = mode == .enrolledGuest ? GuestJourneyEvidence.authenticating : nil
+                journey?.record(.conciergeUnlocked)
+                #endif
                 if UIAccessibility.isVoiceOverRunning {
                     AccessibilityNotification.Announcement("The hotel concierge is open.").post()
                 }

@@ -39,6 +39,9 @@ struct WayfinderChatView<ModelControl: View>: View {
     @State private var showingEditor = false
     @State private var voiceDraft = false
     @State private var dismissedReply: UUID?
+    #if BELLBOT_TEST_GUEST
+    @Environment(\.guestJourney) private var journey
+    #endif
     @State private var readVoiceReplies = true
     @FocusState private var composing: Bool
     @Environment(\.dynamicTypeSize) private var textSize
@@ -123,6 +126,9 @@ struct WayfinderChatView<ModelControl: View>: View {
             }
             .tint(pine)
         }
+        #if BELLBOT_TEST_GUEST
+        .onAppear { voice.journey = journey }
+        #endif
         .onDisappear { cancel() }
         .onChange(of: model) { _, _ in cancel() }
         .onChange(of: localModel) { _, _ in cancel() }
@@ -268,7 +274,7 @@ struct WayfinderChatView<ModelControl: View>: View {
                     }.accessibilityIdentifier("guestReplyAction")
                 }
                 if !isPlayback {
-                    Button { play(reply.text) } label: {
+                    Button { play(reply) } label: {
                         Image(systemName: "speaker.wave.2").frame(minWidth: 44, minHeight: 44)
                     }
                     .accessibilityLabel("Read aloud").accessibilityIdentifier("guestReadAloud")
@@ -395,7 +401,7 @@ struct WayfinderChatView<ModelControl: View>: View {
                 }
             }
             if !line.guest {
-                Button { if isPlayback { cancel() } else { play(line.text) } } label: {
+                Button { if isPlayback { cancel() } else { play(line) } } label: {
                     Label(isPlayback ? "Stop playback" : "Read aloud", systemImage: "speaker.wave.2")
                         .font(.caption).frame(minHeight: 44)
                 }
@@ -425,8 +431,8 @@ struct WayfinderChatView<ModelControl: View>: View {
         guard canSubmit, !text.isEmpty else { return }
         let shouldSpeak = voiceDraft && readVoiceReplies && !UIAccessibility.isVoiceOverRunning
         draft = ""
-        voiceDraft = false
         submit(text, readAloud: shouldSpeak, restoreDraftOnFailure: true)
+        voiceDraft = false
     }
 
     private func submit(_ text: String, readAloud: Bool = false, restoreDraftOnFailure: Bool = false) {
@@ -435,6 +441,9 @@ struct WayfinderChatView<ModelControl: View>: View {
         composing = false
         showingEditor = false
         working = true
+        #if BELLBOT_TEST_GUEST
+        let submittedTranscript = restoreDraftOnFailure && voiceDraft
+        #endif
         let history = lines.suffix(6).map { WayfinderTurn(guest: $0.guest, text: $0.text) }
         lines.append(.init(guest: true,text: text))
         request = Task { @MainActor in
@@ -442,7 +451,10 @@ struct WayfinderChatView<ModelControl: View>: View {
                 let action = try await WayfinderRouter().route(text, model: model, engine: engine, history: history, localModel: localModel)
                 try Task.checkCancellation()
                 respond(action)
-                if readAloud, let reply = lines.last?.text { play(reply) }
+                #if BELLBOT_TEST_GUEST
+                if submittedTranscript { voice.transcriptReply = lines.last?.id }
+                #endif
+                if readAloud, let reply = lines.last { play(reply) }
             } catch {
                 guard !Task.isCancelled else { return }
                 notice = error.localizedDescription
@@ -510,13 +522,13 @@ struct WayfinderChatView<ModelControl: View>: View {
         }
     }
 
-    private func play(_ text: String) {
+    private func play(_ reply: ChatLine) {
         if voice.state == .speaking { audio?.cancel(); audio = nil; voice.stop(); return }
         guard audio == nil else { return }
         notice = ""
         audio = Task { @MainActor in
             defer { if !Task.isCancelled { audio = nil } }
-            do { try await voice.speak(text) }
+            do { try await voice.speak(reply.text, replyID: reply.id) }
             catch { if !Task.isCancelled { notice = error.localizedDescription } }
         }
     }

@@ -27,6 +27,7 @@ struct PassportCheckInView: View {
     @State private var showingHelp = false
     @State private var diagnostics = false
     #if BELLBOT_TEST_GUEST
+    @Environment(\.guestJourney) private var journey
     @State private var matchingSpecimen = true
     @State private var fixtureRequest: UUID?
     @State private var diagnosticCaptureNotice = ""
@@ -338,6 +339,7 @@ struct PassportCheckInView: View {
             let stay = try reservation ?? AppGuestDirectory.load().uniqueReservation(matching: passport)
             #if BELLBOT_TEST_GUEST
             recordCameraAttempt(attempt, bookingMatch: stay?.matches(passport) ?? false)
+            journey?.scanned(attempt, matching: stay.flatMap { $0.matches(passport) ? $0.binding : nil })
             #endif
             guard let stay else {
                 announce("We couldn’t identify a single booking from this ID. Enter your booking reference or ask the front desk.")
@@ -380,6 +382,14 @@ struct PassportCheckInView: View {
             signedID = verified
             note = ""
             if case let .assessed(passport, _) = session.state, passport == verified.passport { return }
+            #if BELLBOT_TEST_GUEST
+            switch session.state {
+            case let .assessed(read, _) where session.confirmableBinding(for: read) == stay.binding:
+                break
+            default:
+                journey?.discardPendingScan()
+            }
+            #endif
             session.read(verified.passport, reservation: stay, engine: engine)
         } catch let error as SignedStayStore.Failure { announce(error.localizedDescription) }
         catch { announce("This ID could not be verified for this booking. Choose a current hotel-signed ID or ask reception.") }
@@ -481,6 +491,7 @@ struct PassportCheckInView: View {
 
     private func rescan() {
         #if BELLBOT_TEST_GUEST
+        journey?.discardPendingScan()
         fixtureRequest = nil
         diagnosticCaptureNotice = ""
         #endif
