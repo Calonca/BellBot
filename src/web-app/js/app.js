@@ -235,6 +235,7 @@
     info: { localOnly: false, backend: N.backend },
   };
 
+  let tour = null; // { el, video, audio }: the hotel video playing over BellBot's face (hotelTour)
   let kioskWanted = null;
   let kioskState = 'paused';
   let kioskCheckIn = null;
@@ -525,6 +526,7 @@
   }
 
   function renderContent(w, h) {
+    if (tour && !(S.screen === 'concierge' && S.chat.showingChat)) stopHotelTour(true);
     if (S.screen === 'setup') {
       setKind('setup', '<div class="page"></div>');
       tablet.content.querySelector('.page').innerHTML = setupPage();
@@ -1073,6 +1075,7 @@
   function mood() {
     const c = S.chat;
     if (!c) return 'ready';
+    if (tour) return 'speaking';
     switch (c.voice.state) {
       case 'recording': return 'listening';
       case 'speaking': return 'speaking';
@@ -1085,7 +1088,7 @@
     return { recording: 'Listening', recorded: 'Recording ready', transcribing: 'Transcribing', preparingSpeech: 'Preparing voice', speaking: 'Speaking' }[c.voice.state]
       || (c.working ? 'Thinking' : 'Ready to help');
   }
-  const canSubmit = () => !S.chat.working && S.chat.voice.state === 'idle' && !S.chat.audio;
+  const canSubmit = () => !S.chat.working && S.chat.voice.state === 'idle' && !S.chat.audio && !tour;
   const isPlayback = () => ['preparingSpeech', 'speaking'].includes(S.chat.voice.state);
 
   function selectedModel() {
@@ -1131,7 +1134,7 @@
     let top = '';
     if (c.notice) {
       top = `<div class="notice capsule"><p>${esc(c.notice)}</p><button data-act="dismissNotice" aria-label="Dismiss notice">${icon('x')}</button></div>`;
-    } else if (reply) {
+    } else if (reply && !tour) {
       top = `<div class="reply-bar"><button class="reply-text" data-act="history">${esc(reply.text)}</button>
         <div class="reply-actions">
           ${reply.action ? `<button data-act="openReplyAction" id="guestReplyAction">${esc(buttonTitle(reply.action))}${icon('arrow-up-right')}</button>` : ''}
@@ -1141,7 +1144,7 @@
     }
     const suggestion = (title, ic, id, kind, value) => `<button class="suggestion capsule" data-act="suggest" data-text="${esc(title)}" data-kind="${kind}" data-value="${esc(value)}" id="${id}">
       <span class="lead">${icon(ic)}</span>${esc(title)}${icon('arrow-up-right', 'trail')}</button>`;
-    const suggestions = showSuggestions ? `<div class="suggestions">${suggestion('Directions to Basel SBB', 'tram-front', 'guestStation', 'navigate', 'Basel SBB')}<span class="spacer"></span>${suggestion('Find a nearby café', 'coffee', 'guestCafe', 'nearby', 'café')}</div>` : '';
+    const suggestions = showSuggestions ? `<div class="suggestions">${suggestion('Directions to Basel SBB', 'tram-front', 'guestStation', 'navigate', 'Basel SBB')}${suggestion('About the hotel', 'circle-play', 'guestHotel', 'hotelTour', '')}<span class="spacer"></span>${suggestion('Find a nearby café', 'coffee', 'guestCafe', 'nearby', 'café')}</div>` : '';
 
     const st = c.voice.state;
     const symbol = st === 'idle' && !c.working ? 'mic' : st === 'recorded' ? 'audio-waveform' : 'square';
@@ -1206,6 +1209,11 @@
     c.lines.push({ ...line(true, text), spoken });
     const token = ++c.token;
     render();
+    const about = hotelTourIntent(text);
+    if (about) {
+      c.working = false;
+      return hotelTour(about);
+    }
     const lost = lostKeyIntent(text);
     if (lost) {
       c.working = false;
@@ -1376,6 +1384,68 @@
     c.lines.push(line(false, text, ref ? { kind: 'keyFaceCheck', value: ref, reason } : null));
     render();
     if (readAloud && c.readVoiceReplies) play(text);
+  }
+
+  /* ------------------------------------------------------------ about the hotel: a 15 s video over BellBot's face,
+     narrated in the guest's language (the words name the language; the chip uses the voice's). Space or a tap stops it. */
+  const HOTEL_TOUR = {
+    en: [/\babout (the|this|your) hotel\b[\s,]*(please)?[\s?.!]*$/, /\bwhat('s| is) (the|this|your) hotel like\b/,
+      /\b(describe|introduce|show me) (the|this|your) hotel\b[\s?.!]*$/, /\b(hotel tour|tour of the hotel)\b/],
+    de: [/(^|\s)(über|ueber|von) (das|dem|dieses|diesem|ihr|ihrem|euer) hotel[\s?.!]*$/, /\b(vom|zum) hotel[\s?.!]*$/,
+      /\bwas (ist das|für ein|fuer ein) .*hotel\b/, /\bwie ist (das|dieses|ihr|euer) hotel\b/],
+    fr: [/\bparle[sz]?[- ]moi (de l' ?|de cet |de votre |du )h[ôo]tel/, /\bcomment est (l' ?|cet |votre )h[ôo]tel/,
+      /\bpropos de (l' ?|cet |votre )h[ôo]tel/, /\bquoi (cet|l' ?|votre) ?h[ôo]tel/],
+    it: [/\b(parlami|parlarmi|mi parli|raccontami|mi racconti)\b.*\b(dell' ?|del |di questo |sull' ?)(hotel|albergo)/,
+      /\bcom'(è|e) (l' ?|questo |il vostro )(hotel|albergo)/, /\b(sull' ?|dell' ?)(hotel|albergo)[\s?.!]*$/],
+  };
+  const TOUR_LINE = { en: 'Here’s a short look at Maison du Rhin.', de: 'Hier ein kurzer Blick auf die Maison du Rhin.',
+    fr: 'Voici un petit aperçu de la Maison du Rhin.', it: 'Ecco un breve sguardo sulla Maison du Rhin.' };
+  function hotelTourIntent(text) {
+    const t = String(text || '').toLowerCase().replace(/[’‘`]/g, "'").trim();
+    return Object.keys(HOTEL_TOUR).find((lang) => HOTEL_TOUR[lang].some((r) => r.test(t))) || null;
+  }
+  function hotelTour(lang) {
+    const c = S.chat;
+    if (!TOUR_LINE[lang]) lang = TOUR_LINE[c.voice.language] ? c.voice.language : 'en';
+    stopHotelTour(true);
+    call('voice.stop').catch(() => {});
+    c.lines.push(line(false, TOUR_LINE[lang]));
+    const host = tablet && tablet.content.querySelector('.chat');
+    if (!host) return render();
+    const el = document.createElement('div');
+    el.className = 'hotel-tour';
+    el.dataset.act = 'stopTour';
+    el.innerHTML = `<video muted playsinline preload="auto" poster="media/hotel-tour.jpg" src="media/hotel-tour.mp4"></video>
+      <audio preload="auto" src="media/hotel-tour-${lang}.m4a"></audio><button class="tour-close" data-act="stopTour" aria-label="Close video">${icon('x')}</button>`;
+    host.appendChild(el);
+    const video = el.querySelector('video'), audio = el.querySelector('audio');
+    const me = tour = { el, video, audio };
+    const ready = (m) => new Promise((ok) => {
+      if (m.readyState >= 3) return ok();
+      m.addEventListener('canplaythrough', ok, { once: true });
+      m.addEventListener('error', ok, { once: true });
+    });
+    // Start both together; the narration sets the end. iOS may not preload, so don't wait long.
+    Promise.race([Promise.all([ready(video), ready(audio)]), new Promise((ok) => setTimeout(ok, 1500))]).then(() => {
+      if (tour !== me) return;
+      video.currentTime = 0;
+      audio.currentTime = 0;
+      video.play().catch(() => {});
+      audio.play().catch(() => { if (tour === me) stopHotelTour(); });
+    });
+    audio.addEventListener('playing', () => { if (Math.abs(video.currentTime - audio.currentTime) > 0.25) video.currentTime = audio.currentTime; });
+    audio.addEventListener('ended', () => { if (tour === me) stopHotelTour(); });
+    audio.addEventListener('error', () => { if (tour === me) stopHotelTour(); });
+    render();
+  }
+  function stopHotelTour(quiet) {
+    if (!tour) return;
+    const t = tour;
+    tour = null;
+    t.audio.pause();
+    t.video.pause();
+    t.el.remove();
+    if (!quiet) render();
   }
 
   /* ------------------------------------------------------------ indoor wayfinding: floor plan + escort */
@@ -2369,8 +2439,10 @@
       case 'dismissReply': c.dismissedReply = c.lines[c.lines.length - 1].id; return render();
       case 'readReply': return play(c.lines[c.lines.length - 1].text);
       case 'openReplyAction': return openAction(c.lines[c.lines.length - 1].action);
+      case 'stopTour': return stopHotelTour();
       case 'suggest': {
         if (!canSubmit()) return;
+        if (el.dataset.kind === 'hotelTour') { c.lines.push(line(true, el.dataset.text)); return hotelTour(null); }
         const action = { kind: el.dataset.kind, value: el.dataset.value };
         c.lines.push(line(true, el.dataset.text));
         respond(action);
@@ -2378,6 +2450,7 @@
         return openAction(action);
       }
       case 'voice':
+        if (tour) return stopHotelTour();
         if (c.working || isPlayback() || c.voice.state === 'transcribing') return cancelChat();
         return toggleRecording();
       case 'cancel': return cancelChat();

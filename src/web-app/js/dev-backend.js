@@ -818,7 +818,8 @@
 
   /* ------------------------------------------------------------ voice (WayfinderVoice) */
   const voice = { state: 'idle', useHotelSpeech: false };
-  const voiceStatus = () => ({ state: voice.state, useHotelSpeech: voice.useHotelSpeech, hotelSpeechAvailable: !localOnly && !!(server.tts && server.stt) });
+  // language: the guest's, as Whisper last heard it (the hotel video's narration follows it)
+  const voiceStatus = () => ({ state: voice.state, useHotelSpeech: voice.useHotelSpeech, hotelSpeechAvailable: !localOnly && !!(server.tts && server.stt), language: guestLang });
   function setVoice(state) { voice.state = state; emit('voice.state', voiceStatus()); }
   let rec = null, playback = null, voiceAttempt = 0;
   function voiceStop() {
