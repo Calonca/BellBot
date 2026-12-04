@@ -679,8 +679,9 @@
     const row = (S.downloads.models || []).find((m) => m.state !== 'ready') || null;
     if (!row) return '';
     const percent = Math.round(((row.done || 0) / Math.max(row.total || 1, 1)) * 100);
-    if (row.state === 'downloading') return percent + '%';
-    return row.state === 'verifying' || row.state === 'waiting' ? '…' : '';
+    const name = row.short || row.title || '';
+    if (row.state === 'downloading') return `${name} ${percent}%`;
+    return row.state === 'verifying' || row.state === 'waiting' ? `${name} …` : '';
   }
   function modelProgressBadge() {
     const text = modelProgressText();

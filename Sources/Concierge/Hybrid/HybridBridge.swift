@@ -501,8 +501,8 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     func defaultModelDownloads() -> [String: Any] {
         let downloads = DefaultModelDownloads.shared
         let rows: [[String: Any]] = DefaultModels.all.map { model in
-            var row: [String: Any] = ["id": model.id, "title": model.title, "detail": model.detail,
-                                      "repo": model.file.repo, "total": model.totalBytes]
+            var row: [String: Any] = ["id": model.id, "title": model.title, "short": model.short,
+                                      "detail": model.detail, "repo": model.file.repo, "total": model.totalBytes]
             switch downloads.state(of: model) {
             case .ready:
                 row["state"] = "ready"

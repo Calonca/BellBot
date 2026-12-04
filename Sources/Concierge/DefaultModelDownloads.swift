@@ -5,6 +5,10 @@ import SwiftUI
 struct DefaultModel: Identifiable, Hashable {
     let id: String
     let title: String
+    /// The name the model control has room for, e.g. "8B". The progress it shows while the model
+    /// arrives has to name what is arriving: next to the fallback's label a bare percentage reads
+    /// as the fallback's own progress.
+    let short: String
     let detail: String
     /// Pinned Hugging Face file: the bytes under this URL never change.
     let file: RemoteFile
@@ -19,6 +23,7 @@ enum DefaultModels {
     static let eightB = DefaultModel(
         id: "apertus-v1.5-8b-text",
         title: "Apertus v1.5 8B",
+        short: "8B",
         detail: "Reads the ID at check-in on this iPad.",
         file: RemoteFile(repo: "Colby/apertus-v1.5-8b-text-Q4_K_M-GGUF",
                          revision: "248ec68a63e219e3f061e4c946fc8a20d63b9975",
@@ -215,17 +220,21 @@ struct DefaultModelInlineProgress: View {
             switch pending.state {
             case .downloading(let done, let total):
                 let percent = Int(done * 100 / max(total, 1))
-                HStack(spacing: 5) {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.down").font(.caption2.weight(.semibold))
                     ProgressView(value: Double(done), total: Double(max(total, 1)))
-                        .frame(width: 34)
-                    Text("\(percent)%").font(.caption2).monospacedDigit()
+                        .frame(width: 26)
+                    Text("\(pending.model.short) \(percent)%").font(.caption2).monospacedDigit()
                 }
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("Downloading \(pending.model.title), \(percent) percent")
             case .waiting, .verifying:
-                ProgressView()
-                    .controlSize(.mini)
-                    .accessibilityLabel("Preparing \(pending.model.title)")
+                HStack(spacing: 4) {
+                    ProgressView().controlSize(.mini)
+                    Text(pending.model.short).font(.caption2)
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Preparing \(pending.model.title)")
             case .ready, .failed:
                 EmptyView()
             }

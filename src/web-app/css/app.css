@@ -270,6 +270,8 @@ p { margin: 0; }
 /* What is still arriving while the session runs on the fallback model: "42%", or an ellipsis. */
 .model-progress { font: 600 11px/1 var(--sans); font-variant-numeric: tabular-nums; opacity: .72; }
 .model-progress:empty { display: none; }
+/* The badge names the model that is arriving, so it never reads as the pill's own progress. */
+.model-progress::before { content: '↓ '; opacity: .75; }
 .stage-spacer { flex: 1; min-height: 8px; }
 .stage-controls { display: flex; flex-direction: column; align-items: stretch; gap: 12px; }
 .stage-controls.short { gap: 4px; }
