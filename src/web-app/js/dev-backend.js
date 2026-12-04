@@ -999,7 +999,7 @@
      Real when face-models/ is installed (YuNet + SFace in the browser), compared only with guests who enrolled
      in this browser; otherwise "not configured". Nothing is kept for a face that matches nobody. */
   const MATCH = 0.363; // SFace's demo cosine threshold: a starting point, not a calibrated operating point
-  const recognizer = { video: null, stream: null, as: null };
+  const recognizer = { video: null, stream: null, as: null, last: null };
   async function enrollEmbedding(video) {
     try {
       const F = window.bellbotFace;
@@ -1032,6 +1032,7 @@
   }
   function recognized(ref) {
     const r = lookup(ref);
+    recognizer.last = { ref, at: Date.now() };
     return { status: 'recognized', reference: ref, guestName: r ? r.guestName : ref, checkedIn: !!record(ref) };
   }
   async function recognize() {
@@ -1260,6 +1261,14 @@
     'face.cancel': () => { if (gate.busy) stop('Scan cancelled. Access stays locked.'); },
     'face.recognize': () => recognize(),
     'face.recognizeStop': () => recognizeStop(),
+    // Opens the session of the guest face.recognize just reported (within 30 s), never any other reference.
+    'face.openRecognized': async ({ reference }) => {
+      const last = recognizer.last;
+      recognizer.last = null;
+      if (!last || last.ref !== reference || Date.now() - last.at > 30000) fail('Look at the camera again.');
+      recognizeStop();
+      await openSession(reference);
+    },
     // dev only: the next face.recognize reports this guest, as if the camera had recognized them
     'dev.recognizeAs': ({ reference }) => { recognizer.as = reference; },
     'face.preview': ({ rect }) => { camera.place(rect && Number.isFinite(rect.x) ? rect : null); },

@@ -210,11 +210,14 @@
   }
 
   /* ------------------------------------------------------------ state */
+  const START_SCREEN = N.backend === 'dev' ? 'home' : 'gate';
   const S = {
-    recognize: { status: 'Looking for you…', greeted: {} },
+    recognize: { greeted: {}, unknownSince: 0, quietUntil: 0, greeting: null },
     tabletOpen: false, expanded: false, sceneReady: false,
     view: initialView(), // 2d: the guest's screen full size · 3d: the lobby seen by an observer, the screen on the robot
-    screen: 'gate', // gate | setup | concierge
+    // home (BellBot's face, looking for a known guest) | gate (check-in) | setup | concierge. The iPad starts at
+    // check-in until it can recognize guests (face.recognize is a native TODO).
+    screen: START_SCREEN,
     gate: { loaded: false }, arrival: { reservation: null, check: { state: 'idle' } },
     reference: '', note: '', enterReference: false, showingOptions: false, arrivalPending: null,
     showingHelp: false, confirmingReset: false,
@@ -466,6 +469,12 @@
         setKind('dashboard', '<div class="dashboard"></div>');
         tablet.content.querySelector('.dashboard').innerHTML = dashboard(w);
       }
+    } else if (S.screen === 'home') {
+      if (setKind('home', '<div class="chat home"><div class="avatar-host"></div><div class="home-ui"></div></div>')) {
+        tablet.avatar = window.BellBotAvatar(tablet.content.querySelector('.avatar-host'), mood());
+      }
+      tablet.avatar.setMood(mood());
+      tablet.content.querySelector('.home-ui').innerHTML = homeUI();
     } else {
       setKind('gate', '<div class="session"><div class="gate"></div></div>');
       tablet.content.querySelector('.gate').innerHTML = gateView(w, h);
@@ -701,45 +710,36 @@
       footer: icon('lock') + 'Your ID is checked on this iPad.' });
   }
 
-  /* ------------------------------------------------------------ arrival: recognize the person in front of the robot
-     While step 1 shows, the camera looks for a face and compares it with enrolled guests only (face.recognize).
-     Checked in → "Hi Alex!" (at most once per 10 s per guest). Booked, not checked in → straight into check-in
-     for that booking. Nobody known → stay on this page (booking reference or ID scan). */
-  const RECOGNIZE_TEXT = {
-    noFace: 'Looking for you…',
-    unknown: 'I don’t recognize you yet. Enter your booking reference or scan your ID.',
-    noCamera: 'The camera is not available. Enter your booking reference or scan your ID.',
-  };
+  /* ------------------------------------------------------------ home: BellBot's face, recognizing who stands there
+     The camera runs quietly (face.recognize, enrolled guests only). Recognized → their session opens with a
+     greeting in the chat ("Hi Alex!" if checked in, else an offer to check in), at most once per 10 s per guest.
+     A face that matches nobody for ~2 s → a short line, then the check-in page. No face → idle. */
   let recognizeRunning = false;
-  const previewHost = document.createElement('div');
-  previewHost.id = 'recognizePreview';
-  previewHost.className = 'recognize-preview';
-  function recognizeStatus(text) {
-    S.recognize.status = text;
-    const el = document.getElementById('recognizeStatus');
-    if (el && el.textContent !== text) el.textContent = text;
+  function homeUI() {
+    return `<div class="home-bar"><span class="camera-on" id="cameraOn" title="Camera on"><i></i>Camera on</span>
+      <span class="grow"></span>
+      <button class="capsule home-checkin" data-act="goCheckIn" id="homeCheckIn">${icon('key-round')}Check in</button></div>`;
   }
   function syncRecognize() {
-    const slot = tablet && tablet.content.querySelector('#recognizeSlot');
-    if (slot && previewHost.parentNode !== slot) slot.appendChild(previewHost);
-    if (slot && !recognizeRunning) recognizeLoop();
+    if (S.screen === 'home' && !S.session && !recognizeRunning) recognizeLoop();
   }
-  const recognizeSlotRect = () => {
-    const el = document.getElementById('recognizeSlot');
-    if (!el) return null;
-    const r = el.getBoundingClientRect();
-    return { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height), radius: 12 };
-  };
+  const onHome = () => S.screen === 'home' && !S.session && S.tabletOpen;
   async function recognizeLoop() {
     recognizeRunning = true;
+    S.recognize.unknownSince = 0;
     try {
-      while (document.getElementById('recognizeSlot') && !S.session) {
+      while (onHome()) {
         let r = null;
-        try { r = await call('face.recognize', { rect: recognizeSlotRect() }); } catch (e) { r = { status: 'unavailable', message: errorText(e) }; }
-        if (!document.getElementById('recognizeSlot')) break;
-        if (r && r.status === 'recognized') { await onRecognized(r); continue; }
-        if (r && r.status !== 'paused') recognizeStatus(RECOGNIZE_TEXT[r.status] || r.message || RECOGNIZE_TEXT.noFace);
-        await new Promise((ok) => setTimeout(ok, r && (r.status === 'unavailable' || r.status === 'noCamera') ? 4000 : 600));
+        try { r = await call('face.recognize', {}); } catch (e) { r = { status: 'unavailable', message: errorText(e) }; }
+        if (!onHome()) break;
+        const dot = document.getElementById('cameraOn');
+        if (dot) dot.classList.toggle('off', !!r && (r.status === 'unavailable' || r.status === 'noCamera'));
+        if (r && r.status === 'recognized') { S.recognize.unknownSince = 0; if (await onRecognized(r)) break; continue; }
+        if (r && r.status === 'unknown' && Date.now() > S.recognize.quietUntil) {
+          if (!S.recognize.unknownSince) S.recognize.unknownSince = Date.now();
+          else if (Date.now() - S.recognize.unknownSince >= 2000) { await onUnknown(); break; }
+        } else if (r && r.status !== 'paused') S.recognize.unknownSince = 0;
+        await new Promise((ok) => setTimeout(ok, r && (r.status === 'unavailable' || r.status === 'noCamera') ? 4000 : 500));
       }
     } finally {
       recognizeRunning = false;
@@ -747,20 +747,26 @@
     }
   }
   async function onRecognized(r) {
+    const last = S.recognize.greeted[r.reference] || 0;
+    if (Date.now() - last < 10000) return false;
+    S.recognize.greeted[r.reference] = Date.now();
     const first = String(r.guestName || '').split(' ')[0] || 'there';
-    if (r.checkedIn) {
-      const last = S.recognize.greeted[r.reference] || 0;
-      if (Date.now() - last >= 10000) {
-        S.recognize.greeted[r.reference] = Date.now();
-        recognizeStatus(`Hi ${first}!`);
-        call('voice.speak', { text: `Hi ${first}!` }).catch(() => {});
-      }
-      await new Promise((ok) => setTimeout(ok, 1500));
-      return;
-    }
-    recognizeStatus(`Welcome, ${r.guestName}. Let’s check you in.`);
-    call('voice.speak', { text: `Welcome, ${first}. Let’s check you in.` }).catch(() => {});
-    try { await call('arrival.lookup', { reference: r.reference }); S.note = ''; render(); } catch (e) { S.note = errorText(e); render(); }
+    S.recognize.greeting = r.checkedIn
+      ? { text: `Hi ${first}!` }
+      : { text: `Welcome, ${r.guestName}, shall we check you in?`, action: { kind: 'checkin', value: r.reference } };
+    try { await call('face.openRecognized', { reference: r.reference }); return true; } catch (e) { S.recognize.greeting = null; return false; }
+  }
+  async function onUnknown() {
+    call('voice.speak', { text: 'I don’t think we’ve met. Let’s find your booking.' }).catch(() => {});
+    S.screen = 'gate';
+    render();
+  }
+  // From the recognized guest's chat: leave the session and go straight into check-in for their booking.
+  function startCheckIn(reference) {
+    endSession(false);
+    S.screen = 'gate';
+    render();
+    call('arrival.lookup', { reference }).then(() => { S.note = ''; render(); }, (e) => { S.note = errorText(e); render(); });
   }
 
   /* Browser only: yellow developer shortcuts in the bottom-right corner, not part of the guest UI. */
@@ -830,7 +836,7 @@
   }
 
   function buttonTitle(a) {
-    return { indoor: 'Show the way', map: 'Open map', nearby: 'See nearby places', navigate: 'View directions', ride: 'Review ride', stay: 'View stay' }[a.kind] || 'Reply';
+    return { checkin: 'Check in', indoor: 'Show the way', map: 'Open map', nearby: 'See nearby places', navigate: 'View directions', ride: 'Review ride', stay: 'View stay' }[a.kind] || 'Reply';
   }
 
   function chatUI(w, h) {
@@ -897,6 +903,7 @@
       case 'navigate': text = `View directions to ${v}.`; break;
       case 'ride': text = `Review your ride to ${v} and choose a pickup time.`; break;
       case 'stay': text = 'Open your stay details to review your reservation.'; break;
+      case 'checkin': text = 'Shall we check you in?'; break;
       default:
         c.lines.push(line(false, v));
         return;
@@ -1064,6 +1071,7 @@
   function openAction(a) {
     const c = S.chat;
     if (a.kind === 'indoor') return offerIndoor(a.value, false, true);
+    if (a.kind === 'checkin') return startCheckIn(a.value);
     if (a.kind === 'ride') openSheet({ kind: 'carEditor', place: a.value || '' });
     else if (a.kind === 'stay') openSheet({ kind: 'stay' });
     else if (['map', 'nearby', 'navigate'].includes(a.kind)) { c.map = { action: a, selection: null, walking: false }; render(); }
@@ -1575,11 +1583,15 @@
     S.sheet = null;
     S.menu = null;
     S.screen = 'concierge';
+    const greeting = S.recognize.greeting;
+    S.recognize.greeting = null;
+    if (greeting) S.chat.lines.push(line(false, greeting.text, greeting.action));
     const [models, voice] = await Promise.all([call('models.list').catch(() => null), call('voice.status').catch(() => null)]);
     if (S.session !== payload) return;
     S.models = models;
     Object.assign(S.chat.voice, voice);
     render();
+    if (greeting) play(greeting.text);
   }
   function clearGuestUI() {
     cancelAnimationFrame(simulated);
@@ -1587,7 +1599,8 @@
     if (S.dash) S.dash.token++;
     S.session = null; S.chat = null; S.dash = null; S.sheet = null; S.menu = null; S.dialog = null; S.devSheet = null;
     S.models = null; S.setup = null; S.showingHelp = false; S.confirmingReset = false;
-    S.screen = 'gate';
+    S.screen = START_SCREEN;
+    S.recognize.quietUntil = Date.now() + 20000; // the guest who just left is still standing there
     S.reference = ''; S.note = ''; S.enterReference = false; S.showingOptions = false; S.arrivalPending = null;
     window.CheckInVoice.stop();
   }
@@ -1608,7 +1621,12 @@
     render();
   });
   document.addEventListener('visibilitychange', syncKioskWatch);
-  N.on('gate.state', (g) => { S.gate = g; renderViewBar(); if (S.screen === 'gate') render(); });
+  N.on('gate.state', (g) => {
+    S.gate = g;
+    renderViewBar();
+    if (S.screen === 'home' && g && g.busy) S.screen = 'gate'; // a scan started (e.g. from the native UI)
+    if (S.screen === 'gate') render();
+  });
   N.on('arrival.state', (a) => { S.arrival = a; if (a.reservation) S.enterReference = false; if (S.screen === 'gate') render(); });
   window.addEventListener('checkinvoicechange', () => { if (S.screen === 'gate') render(); });
   N.on('session.opened', (p) => openConcierge(p));
@@ -1742,6 +1760,8 @@
       case 'erase': S.confirmingReset = false; return runArrival('gate.erase');
       // operator setup
       case 'closeSetup': S.screen = 'gate'; S.setup = null; return render();
+      case 'goCheckIn': S.screen = 'gate'; return render();
+      case 'goHome': S.screen = 'home'; S.note = ''; S.recognize.quietUntil = Date.now() + 20000; return render();
       case 'issuerKey': return setupAction('operator.chooseIssuerKey', { staged: !!el.dataset.staged }, (r) => { if (r && r.message) S.setup.issuerStatus = r.message; });
       case 'importEightB': S.setup.importError = null; return setupAction('operator.importEightB');
       case 'cancelImport': return call('operator.cancelImport').catch(() => {});

@@ -419,12 +419,16 @@ p { margin: 0; }
 
 button.dev-badge { pointer-events: auto; opacity: 1; cursor: pointer; border: 0; font-size: 13px; letter-spacing: 0; text-transform: none; padding: 8px 12px; border-radius: 8px; }
 
-/* arrival: live camera while the robot looks for a known guest */
-.recognize { display: flex; align-items: center; gap: 14px; }
-.recognize-cam { flex: none; width: 112px; height: 84px; border-radius: 12px; overflow: hidden; background: #171717; }
-.recognize-preview, .recognize-video { width: 100%; height: 100%; display: block; }
-.recognize-video { object-fit: cover; transform: scaleX(-1); }
-.recognize .callout { color: var(--muted, #555); }
+/* home: BellBot's face while the camera quietly looks for a known guest */
+.chat.home { position: relative; }
+.home-ui { position: absolute; inset: 0; pointer-events: none; }
+.home-bar { position: absolute; left: 0; right: 0; bottom: 64px; display: flex; justify-content: center; }
+.home-bar .grow { display: none; }
+.camera-on { position: absolute; top: 24px; right: 28px; display: inline-flex; align-items: center; gap: 6px; font: 500 12px/1 var(--sans); color: rgba(255, 255, 255, .55); }
+.camera-on i { width: 7px; height: 7px; border-radius: 50%; background: #5ee6a8; }
+.camera-on.off i { background: #777; }
+.home-checkin { pointer-events: auto; display: inline-flex; align-items: center; gap: 8px; padding: 12px 20px; color: #fff; font: 600 17px/1 var(--sans); }
+.home-checkin svg { width: 18px; height: 18px; }
 /* browser-only developer shortcuts, bottom-right */
 .dev-bar { position: fixed; right: 10px; bottom: 10px; z-index: 100; display: flex; gap: 8px; align-items: center; }
 .dev-bar .dev-badge { position: static; }

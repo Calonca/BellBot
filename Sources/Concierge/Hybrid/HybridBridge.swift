@@ -231,6 +231,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         // booking reference and ID scan as the ways in.
         case "face.recognize": return ["status": "unavailable", "message": "Face recognition is not set up on this iPad yet."]
         case "face.recognizeStop": return nil
+        case "face.openRecognized": throw HybridFailure("Face recognition is not set up on this iPad yet.") // TODO with face.recognize
         case "face.preview":
             if let r = args["rect"] as? [String: Any], let x = number(r["x"]), let y = number(r["y"]),
                let w = number(r["width"]), let h = number(r["height"]), w > 0, h > 0 {
