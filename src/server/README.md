@@ -45,3 +45,13 @@ Nothing here is invented. Each piece ports a reference that is already proven:
   mutation and its `requestId` are written in one commit and a replay answers with the *live*
   record, never the snapshot it produced at the time.
 - **No CSP relaxation.** The page keeps `connect-src 'self'`; everything it needs is on this origin.
+
+## The concierge harness
+
+`src/agent/orchestrator.ts` is one `Harness` over the store's storage: a router extension
+(`ROUTER_INSTRUCTION` verbatim, six proposal-only tools that return `{ kind, value }` for the page to
+confirm), plus stateless classify and answer conversations reset per turn. One conversation per
+booking reference is remembered in a `bellbot.concierge.directory` document, so a restart resumes it.
+`route` accepts a native tool call or the prompt's JSON form through the same validation and rejects
+anything else with `SelectionError`, whose message is the guest string and whose `detail` is the log
+line. `pnpm typecheck` and `node --test` cover it on pi-ai's `fauxProvider`: no model server needed.
