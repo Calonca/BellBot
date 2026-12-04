@@ -58,7 +58,9 @@ final class KokoroEngine: VoiceEngine {
         config.model.provider = c(compute == .coreML ? "coreml" : "cpu")
         config.max_num_sentences = 1
         config.silence_scale = 0.2
-        guard let created = SherpaOnnxCreateOfflineTts(&config) else {
+        var nativeError: NSString?
+        guard let created = BBKokoroCreate(&config, &nativeError) else {
+            if let nativeError { throw VoiceBenchError("Kokoro could not load \(modelFile). \(nativeError)") }
             throw VoiceBenchError("sherpa-onnx could not create Kokoro from \(modelFile). Check the files, or delete and download them again.")
         }
         tts = created
@@ -76,14 +78,19 @@ final class KokoroEngine: VoiceEngine {
         generation.speed = 1.0
         generation.silence_scale = 0.2
         let extra = "{\"lang\": \"\(Self.espeakVoice(for: language))\"}"
+        var nativeError: NSString?
         let audio: UnsafePointer<SherpaOnnxGeneratedAudio>? = extra.withCString { extraPointer in
             generation.extra = extraPointer
-            return text.withCString { SherpaOnnxOfflineTtsGenerateWithConfig(tts, $0, &generation, nil, nil) }
+            return text.withCString { BBKokoroGenerate(tts, $0, &generation, &nativeError) }
         }
-        guard let audio else { throw VoiceBenchError("Kokoro returned no audio for this text.") }
+        guard let audio else {
+            if let nativeError { throw VoiceBenchError("Kokoro synthesis failed. \(nativeError)") }
+            throw VoiceBenchError("Kokoro returned no audio for this text.")
+        }
         defer { SherpaOnnxDestroyOfflineTtsGeneratedAudio(audio) }
         let count = Int(audio.pointee.n)
         guard count > 0, let samples = audio.pointee.samples else { throw VoiceBenchError("Kokoro returned empty audio.") }
+        guard audio.pointee.sample_rate > 0 else { throw VoiceBenchError("Kokoro returned an invalid sample rate.") }
         let note = language == .de ? "Kokoro has no German voice: German phonemes, English voice." : nil
         return SynthesisOutput(samples: Array(UnsafeBufferPointer(start: samples, count: count)),
                                sampleRate: Int(audio.pointee.sample_rate), generatedTokens: nil, tokenLoopSeconds: nil,
