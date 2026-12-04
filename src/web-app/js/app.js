@@ -2117,13 +2117,17 @@
     if (e.key === 'Escape' && S.menu) { S.menu = null; render(); }
   });
   // Space starts voice mode in a guest's chat (and finishes the turn if pressed again), unless the guest is typing.
-  document.addEventListener('keydown', (e) => {
+  // The 3D lobby is a same-origin iframe: after a click in it, keys go there, so it gets the same handler.
+  scene.addEventListener('load', () => { try { scene.contentWindow.addEventListener('keydown', spaceKey); } catch (e) { /* other origin */ } });
+  try { if (scene.contentDocument?.readyState === 'complete') scene.contentWindow.addEventListener('keydown', spaceKey); } catch (e) { /* not loaded */ }
+  document.addEventListener('keydown', spaceKey);
+  function spaceKey(e) {
     if (e.code !== 'Space' || e.repeat || e.ctrlKey || e.metaKey || e.altKey || !S.chat || S.screen !== 'concierge') return;
     const t = e.target;
     if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT|BUTTON)$/.test(t.tagName))) return;
     e.preventDefault();
     act('voice'); // the mic button's own action: start, finish, or stop a reply in progress
-  });
+  }
   app.addEventListener('click', (e) => {
     const el = e.target.closest('[data-act]');
     if (!el || el.disabled) return;
