@@ -5,11 +5,16 @@ import UIKit
 struct HotelConciergeApp: App {
     private let bootstrapError = [KeeraKeyStore.bootstrapError, HotelSpeechService.bootstrapError].compactMap { $0 }.first
     private let engine = ApertusEngine()
+    private static let testID = ProcessInfo.processInfo.environment["BELLBOT_LOCAL_8B_TEST_ID"].flatMap(UUID.init(uuidString:))
+    @State private var showingModelTest = testID != nil
 
     var body: some Scene {
         WindowGroup {
             GuestSessionView(bootstrapError: bootstrapError, engine: engine)
                 .task { _ = await OfflineDemoCheck.runIfRequested(engine: engine) }
+                .sheet(isPresented: $showingModelTest) {
+                    LocalModelTestView(model: .eightB, engine: engine, receiptID: Self.testID)
+                }
         }
     }
 }
@@ -29,7 +34,7 @@ private struct GuestSessionView: View {
                 ConciergeView(store: store, engine: engine, onLock: { self.store = nil })
                     .privacySensitive()
             } else if showingSetup {
-                ModelSelectionSetup { showingSetup = false }
+                ModelSelectionSetup(engine: engine) { showingSetup = false }
             } else {
                 VStack {
                     gate

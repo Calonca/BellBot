@@ -1,7 +1,9 @@
 import LocalAuthentication
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ModelSelectionSetup: View {
+    let engine: ApertusEngine
     let close: () -> Void
     @State private var key = ""
     @State private var configured: Bool?
@@ -11,10 +13,38 @@ struct ModelSelectionSetup: View {
     @State private var speechAddress = ""
     @State private var speechToken = ""
     @State private var speechHost: String?
+    @State private var eightBInstalled = LocalEightBWeights.isInstalled
+    @State private var showingImporter = false
+    @State private var showingModelTest = false
+    @State private var importProgress = 0
+    @State private var importError: String?
+    @State private var importTask: Task<Void, Never>?
 
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Label(eightBInstalled ? "Installed on this iPad" : "Not installed · 5.06 GB",
+                          systemImage: eightBInstalled ? "checkmark.circle" : "internaldrive")
+                    if importTask != nil {
+                        ProgressView(value: Double(importProgress), total: 100) {
+                            Text("Importing and verifying · \(importProgress)%")
+                        }
+                        Button("Cancel import") { importTask?.cancel() }
+                    } else {
+                        Button(eightBInstalled ? "Replace GGUF from Files" : "Import GGUF from Files") {
+                            showingImporter = true
+                        }
+                    }
+                    Button("Test Apertus 8B") { showingModelTest = true }
+                        .disabled(!eightBInstalled || importTask != nil)
+                    if let importError { Text(importError) }
+                } header: {
+                    Text("Offline Apertus 8B")
+                } footer: {
+                    Text("Choose \(LocalApertusModel.eightBModelURL.lastPathComponent) from Files.")
+                }
+                .disabled(authentication != nil)
                 Section("Keera API key") {
                     if let configured {
                         Label(configured ? "Key saved on this iPad" : "No key configured",
@@ -47,6 +77,7 @@ struct ModelSelectionSetup: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Done", action: close) }
             }
             .onAppear {
+                eightBInstalled = LocalEightBWeights.isInstalled
                 do { configured = try KeeraKeyStore.isConfigured() }
                 catch { status = error.localizedDescription }
                 if let service = try? HotelSpeechService.configured() {
@@ -57,11 +88,45 @@ struct ModelSelectionSetup: View {
             .confirmationDialog("Remove the saved Keera key?", isPresented: $confirmation) {
                 Button("Remove key", role: .destructive) { update(removing: true) }
             }
+            .fileImporter(isPresented: $showingImporter, allowedContentTypes: [.data],
+                          onCompletion: importModel)
+            .sheet(isPresented: $showingModelTest) {
+                LocalModelTestView(model: .eightB, engine: engine)
+            }
             .onDisappear {
+                importTask?.cancel()
                 authentication?.invalidate()
                 authentication = nil
                 key = ""
                 speechToken = ""
+            }
+        }
+    }
+
+    private func importModel(_ selection: Result<URL, Error>) {
+        guard importTask == nil else { return }
+        importError = nil
+        switch selection {
+        case .failure(let error):
+            if (error as NSError).domain != NSCocoaErrorDomain || (error as NSError).code != NSUserCancelledError {
+                importError = error.localizedDescription
+            }
+        case .success(let url):
+            importProgress = 0
+            importTask = Task { @MainActor in
+                defer {
+                    eightBInstalled = LocalEightBWeights.isInstalled
+                    importTask = nil
+                }
+                do {
+                    try await LocalEightBWeights.shared.install(from: url) { percent in
+                        Task { @MainActor in importProgress = percent }
+                    }
+                } catch is CancellationError {
+                    importError = "Import cancelled."
+                } catch {
+                    importError = error.localizedDescription
+                }
             }
         }
     }

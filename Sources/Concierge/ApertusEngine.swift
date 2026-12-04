@@ -9,53 +9,100 @@ struct WayfinderTurn: Sendable {
     let text: String
 }
 
+enum LocalApertusModel: Hashable, Sendable {
+    case mini, eightB
+
+    static let eightBModelURL = URL.applicationSupportDirectory
+        .appendingPathComponent("ApertusWeights", isDirectory: true)
+        .appendingPathComponent("apertus-v1.5-8b-text-q4_k_m.gguf")
+}
+
 /// Runs one independent turn at a time. Only the read-only weights survive across turns.
 actor ApertusEngine {
     private static let backend: Void = llama_backend_init()
-    private static let contextSize = 2048
-    private static let batchSize = 128
-    private static let outputLimit = 96
 
     private let modelURL: URL?
+    private let eightBModelURL: URL
     private var loadedModel: LoadedModel?
 
-    init(modelURL: URL? = Bundle.main.url(forResource: "ApertusMini", withExtension: "gguf")) {
+    init(modelURL: URL? = Bundle.main.url(forResource: "ApertusMini", withExtension: "gguf"),
+         eightBModelURL: URL = LocalApertusModel.eightBModelURL) {
         self.modelURL = modelURL
+        self.eightBModelURL = eightBModelURL
     }
 
-    func classify(_ message: String) async throws -> HotelAction? {
+    func classify(_ message: String, localModel: LocalApertusModel = .mini) async throws -> HotelAction? {
         try Task.checkCancellation()
         guard let request = ActionClassifier.request(for: message) else { return nil }
-        let summary = try await reply(to: request.prompt, grammar: request.grammar)
+        let summary = try await reply(to: request.prompt, grammar: request.grammar, localModel: localModel)
         return request.action(for: summary)
     }
 
-    func reply(to prompt: String, grammar: String? = nil, system: String = "", history: [WayfinderTurn] = []) async throws -> String {
+    func reply(to prompt: String, grammar: String? = nil, system: String = "", history: [WayfinderTurn] = [],
+               localModel: LocalApertusModel = .mini) async throws -> String {
+        // llama.cpp can poll from a native worker that has no current Swift task.
+        let cancellation = Progress(parent: nil)
+        return try await withTaskCancellationHandler {
+            try withExtendedLifetime(cancellation) {
+                try generate(prompt: prompt, grammar: grammar, system: system, history: history,
+                             localModel: localModel, cancellation: cancellation)
+            }
+        } onCancel: {
+            cancellation.cancel()
+        }
+    }
+
+    private func generate(prompt: String, grammar: String?, system: String, history: [WayfinderTurn],
+                          localModel: LocalApertusModel, cancellation: Progress) throws -> String {
         try Task.checkCancellation()
         guard !prompt.isEmpty, prompt.utf8.count <= 24_576 else { throw Failure.inputSize }
-        guard let modelURL else { throw Failure.missingModel }
-        if loadedModel == nil {
+        if loadedModel?.kind != localModel {
+            loadedModel = nil
+            let url = localModel == .eightB ? eightBModelURL : modelURL
+            guard let url, FileManager.default.fileExists(atPath: url.path) else {
+                throw localModel == .eightB ? Failure.missingEightB : Failure.missingModel
+            }
             _ = Self.backend
-            loadedModel = try LoadedModel(url: modelURL)
+            loadedModel = try LoadedModel(url: url, kind: localModel, cancellation: cancellation)
         }
-        guard let model = loadedModel?.pointer, let vocab = llama_model_get_vocab(model) else {
+        guard let loadedModel, let vocab = llama_model_get_vocab(loadedModel.pointer) else {
             throw Failure.load
         }
         try Task.checkCancellation()
 
+        let contextSize = localModel == .eightB ? 512 : 2048
+        let batchSize = localModel == .eightB ? 32 : 128
+        let outputLimit = localModel == .eightB ? 64 : 96
+        func tokenize(_ text: String, special: Bool) throws -> [llama_token] {
+            var tokens = [llama_token](repeating: 0, count: contextSize)
+            let count = llama_tokenize(vocab, text, Int32(text.utf8.count), &tokens, Int32(tokens.count), false, special)
+            guard count > 0 else { throw Failure.inputSize }
+            return Array(tokens.prefix(Int(count)))
+        }
+
         // Encode guest text separately so it cannot introduce model role delimiters.
-        let prefix = "<s><SPECIAL_61>" + system + "<SPECIAL_62><SPECIAL_63>Deliberation: disabled\nTool Capabilities: disabled<SPECIAL_64>"
-        var input = try tokenize(prefix, vocab: vocab, special: true)
-        let userStart = try tokenize("<SPECIAL_65>", vocab: vocab, special: true)
-        let userEnd = try tokenize("<SPECIAL_66>", vocab: vocab, special: true)
-        let assistantStart = try tokenize("<SPECIAL_67>", vocab: vocab, special: true)
-        let assistantEnd = try tokenize("<SPECIAL_68>", vocab: vocab, special: true)
-        let current = userStart + (try tokenize(prompt, vocab: vocab, special: false)) + userEnd + assistantStart
-        var remaining = Self.contextSize - Self.outputLimit - input.count - current.count
+        let capabilities = "Deliberation: disabled\nTool Capabilities: disabled"
+        var input: [llama_token]
+        let roles: (userStart: String, userEnd: String, assistantStart: String, assistantEnd: String)
+        switch localModel {
+        case .mini:
+            input = try tokenize("<s><SPECIAL_61>" + system + "<SPECIAL_62><SPECIAL_63>" + capabilities + "<SPECIAL_64>", special: true)
+            roles = ("<SPECIAL_65>", "<SPECIAL_66>", "<SPECIAL_67>", "<SPECIAL_68>")
+        case .eightB:
+            input = [llama_vocab_bos(vocab)]
+            input += try tokenize("<|system_start|>" + system + "<|system_end|><|developer_start|>" + capabilities + "<|developer_end|>", special: true)
+            roles = ("<|user_start|>", "<|user_end|>", "<|assistant_start|>", "<|assistant_end|>")
+        }
+        let userStart = try tokenize(roles.userStart, special: true)
+        let userEnd = try tokenize(roles.userEnd, special: true)
+        let assistantStart = try tokenize(roles.assistantStart, special: true)
+        let assistantEnd = try tokenize(roles.assistantEnd, special: true)
+        let current = userStart + (try tokenize(prompt, special: false)) + userEnd + assistantStart
+        var remaining = contextSize - outputLimit - input.count - current.count
         guard remaining >= 0 else { throw Failure.inputSize }
         var recent: [[llama_token]] = []
         for turn in history.suffix(8).reversed() {
-            guard !turn.text.isEmpty, let content = try? tokenize(turn.text, vocab: vocab, special: false) else { break }
+            guard !turn.text.isEmpty, let content = try? tokenize(turn.text, special: false) else { break }
             let tokens = turn.guest ? userStart + content + userEnd : assistantStart + content + assistantEnd
             guard tokens.count <= remaining else { break }
             recent.append(tokens)
@@ -65,12 +112,23 @@ actor ApertusEngine {
         input += current
 
         var params = llama_context_default_params()
-        params.n_ctx = UInt32(Self.contextSize)
-        params.n_batch = UInt32(Self.batchSize)
+        params.n_ctx = UInt32(contextSize)
+        params.n_batch = UInt32(batchSize)
         params.n_ubatch = params.n_batch
         params.n_threads = Int32(min(4, ProcessInfo.processInfo.activeProcessorCount))
         params.n_threads_batch = params.n_threads
-        guard let context = llama_init_from_model(model, params) else { throw Failure.memory }
+        params.abort_callback = { data in
+            guard let data else { return false }
+            return Unmanaged<Progress>.fromOpaque(data).takeUnretainedValue().isCancelled
+        }
+        params.abort_callback_data = Unmanaged.passUnretained(cancellation).toOpaque()
+        if localModel == .eightB {
+            params.n_outputs_max = 1
+            params.n_outputs_max_per_seq = 1
+            params.offload_kqv = loadedModel.usesMetal
+            params.op_offload = loadedModel.usesMetal
+        }
+        guard let context = llama_init_from_model(loadedModel.pointer, params) else { throw Failure.memory }
         defer { llama_free(context) }
         guard let batch = llama_batch_ext_init(context) else { throw Failure.memory }
         defer { llama_batch_ext_free(batch) }
@@ -96,24 +154,28 @@ actor ApertusEngine {
                 else { throw Failure.inference }
                 position += 1
             }
-            guard llama_process(context, LLAMA_PROCESS_TYPE_DECODE, batch) == 0 else { throw Failure.inference }
+            let result = llama_process(context, LLAMA_PROCESS_TYPE_DECODE, batch)
+            try Task.checkCancellation()
+            guard result == 0 else { throw Failure.inference }
         }
-        for start in stride(from: 0, to: input.count, by: Self.batchSize) {
-            let end = min(start + Self.batchSize, input.count)
+        for start in stride(from: 0, to: input.count, by: batchSize) {
+            let end = min(start + batchSize, input.count)
             try decode(input[start..<end], requestLastLogits: end == input.count)
         }
 
         var output = [llama_token]()
-        for _ in 0..<Self.outputLimit {
+        for _ in 0..<outputLimit {
             try Task.checkCancellation()
             let token = llama_sampler_sample(sampler, context, -1)
             if llama_vocab_is_eog(vocab, token) {
                 break
             }
             output.append(token)
+            if output.count == outputLimit { break }
             try decode([token][...], requestLastLogits: true)
         }
-        if output.count == Self.outputLimit, grammar != nil { throw Failure.outputSize }
+        try Task.checkCancellation()
+        if output.count == outputLimit, grammar != nil { throw Failure.outputSize }
         guard !output.isEmpty else { throw Failure.inference }
         var buffer = [CChar](repeating: 0, count: 16_384)
         let length = llama_detokenize(vocab, output, Int32(output.count), &buffer, Int32(buffer.count), false, false)
@@ -122,23 +184,48 @@ actor ApertusEngine {
         return String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func tokenize(_ text: String, vocab: OpaquePointer, special: Bool) throws -> [llama_token] {
-        var tokens = [llama_token](repeating: 0, count: Self.contextSize)
-        let count = llama_tokenize(vocab, text, Int32(text.utf8.count), &tokens, Int32(tokens.count), false, special)
-        guard count > 0 else { throw Failure.inputSize }
-        return Array(tokens.prefix(Int(count)))
-    }
-
     private final class LoadedModel {
         let pointer: OpaquePointer
+        let kind: LocalApertusModel
+        let usesMetal: Bool
 
-        init(url: URL) throws {
+        init(url: URL, kind: LocalApertusModel, cancellation: Progress) throws {
             var params = llama_model_default_params()
-            params.progress_callback = { _, _ in !Task.isCancelled }
-            guard let pointer = llama_model_load_from_file(url.path, params) else {
+            params.progress_callback = { _, data in
+                guard let data else { return true }
+                return !Unmanaged<Progress>.fromOpaque(data).takeUnretainedValue().isCancelled
+            }
+            params.progress_callback_user_data = Unmanaged.passUnretained(cancellation).toOpaque()
+            var metal = false
+            if kind == .eightB {
+                metal = llama_supports_gpu_offload() && ggml_backend_metal_reg().map { ggml_backend_reg_dev_count($0) > 0 } == true
+                params.n_gpu_layers = metal ? -1 : 0
+                params.load_mode = LLAMA_LOAD_MODE_MMAP
+                params.use_extra_bufts = false
+            }
+            var model = llama_model_load_from_file(url.path, params)
+            if model == nil, metal {
+                try Task.checkCancellation()
+                metal = false
+                params.n_gpu_layers = 0
+                model = llama_model_load_from_file(url.path, params)
+            }
+            guard let pointer = model else {
                 try Task.checkCancellation()
                 throw Failure.load
             }
+            if kind == .eightB {
+                let expectedName = "Apertus v1.5 8b Text".utf8CString
+                var name = [CChar](repeating: 0, count: expectedName.count)
+                guard llama_model_meta_val_str(pointer, "general.name", &name, name.count) == expectedName.count - 1,
+                      name.elementsEqual(expectedName),
+                      llama_model_ftype(pointer) == LLAMA_FTYPE_MOSTLY_Q4_K_M else {
+                    llama_model_free(pointer)
+                    throw Failure.wrongEightB
+                }
+            }
+            self.kind = kind
+            self.usesMetal = metal
             self.pointer = pointer
         }
 
@@ -146,10 +233,12 @@ actor ApertusEngine {
     }
 
     private enum Failure: LocalizedError {
-        case missingModel, load, memory, inputSize, outputSize, inference
+        case missingModel, missingEightB, wrongEightB, load, memory, inputSize, outputSize, inference
         var errorDescription: String? {
             switch self {
             case .missingModel: return "The Apertus model is missing from this installation."
+            case .missingEightB: return "Download the local Apertus 8B model in model settings first."
+            case .wrongEightB: return "The installed file must be the Apertus v1.5 8B text Q4_K_M model."
             case .load: return "The local Apertus model could not be loaded."
             case .memory: return "The device could not allocate memory for Apertus."
             case .inputSize: return "The request exceeds the local model’s input limits."

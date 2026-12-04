@@ -1,6 +1,7 @@
 import SwiftUI
 
-private let localModelID = "local-apertus-mini"
+private let miniModelID = "local-apertus-mini"
+private let eightBModelID = "local-apertus-8b"
 private let hotelGreen = Color(red: 0.13, green: 0.37, blue: 0.31)
 
 struct ConciergeView: View {
@@ -11,7 +12,9 @@ struct ConciergeView: View {
     let engine: ApertusEngine
     @State private var message = ""
     @State private var result = ""
-    @State private var modelID = localModelID
+    @State private var modelID: String
+    @State private var showingModelTest = false
+    private var localModel: LocalApertusModel { modelID == eightBModelID ? .eightB : .mini }
     @State private var requestID: UUID?
     private var isThinking: Bool { requestID != nil }
     private var cloudModel: KeeraModel? { KeeraModel(rawValue: modelID) }
@@ -27,6 +30,7 @@ struct ConciergeView: View {
         self.engine = engine
         self.onLock = onLock
         _snapshot = State(initialValue: store.snapshot)
+        _modelID = State(initialValue: LocalEightBWeights.isInstalled ? eightBModelID : miniModelID)
     }
 
     var body: some View {
@@ -37,7 +41,7 @@ struct ConciergeView: View {
                         .font(.callout).padding(8)
                 }
                 if showingChat {
-                    WayfinderChatView(model: cloudModel, engine: engine, onRide: { place in
+                    WayfinderChatView(model: cloudModel, localModel: localModel, engine: engine, onRide: { place in
                         destination = .carEditor(place.isEmpty ? nil : place)
                     }, onStay: { destination = .stay })
                 } else {
@@ -58,7 +62,14 @@ struct ConciergeView: View {
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
                         modelPicker
-                    } label: { Label("Model", systemImage: "cpu") }
+                        if cloudModel == nil {
+                            Button("Test selected model", systemImage: "play.circle") { showingModelTest = true }
+                        }
+                    } label: {
+                        Label(cloudModel?.label ?? localModel.shortLabel, systemImage: cloudModel == nil ? "cpu" : "cloud")
+                            .labelStyle(.titleAndIcon)
+                            .accessibilityLabel("Model, " + (cloudModel?.label ?? localModel.displayName))
+                    }
                     .disabled(checking)
                     .tint(showingChat ? .white : hotelGreen)
                 }
@@ -76,7 +87,9 @@ struct ConciergeView: View {
                 }
             }
             .onChange(of: modelID) { _, _ in cancelRequest(); result = "" }
-            .onAppear { if cloudModel == nil { modelID = localModelID } }
+            .sheet(isPresented: $showingModelTest) {
+                LocalModelTestView(model: localModel, engine: engine)
+            }
             .onDisappear { cancelRequest() }
         }
         .task { await runDeviceCheck() }
@@ -86,7 +99,10 @@ struct ConciergeView: View {
 
     private var modelPicker: some View {
         Picker("Model", selection: $modelID) {
-            Text("Apertus Mini 1.5B · On this iPad").tag(localModelID)
+            Text("Apertus Mini 1.5B · On this iPad").tag(miniModelID)
+            Text(LocalEightBWeights.isInstalled ? "Apertus v1.5 8B · On this iPad" : "Apertus v1.5 8B · Import in Operator setup")
+                .tag(eightBModelID)
+                .disabled(!LocalEightBWeights.isInstalled)
             if ProcessInfo.processInfo.environment["BELLBOT_FORCE_OFFLINE"] != "1" {
                 ForEach(KeeraModel.allCases) { model in
                     Text("\(model.label) · Keera cloud").tag(model.rawValue)
@@ -116,7 +132,7 @@ struct ConciergeView: View {
                         TextField("For example, “I’d like to extend my stay”", text: $message, axis: .vertical)
                             .lineLimit(1...4).textFieldStyle(.roundedBorder).disabled(isThinking)
                         HStack {
-                            Button(cloudModel == nil ? "Ask Apertus Mini" : "Send to Keera", action: ask)
+                            Button(cloudModel == nil ? "Ask " + localModel.displayName : "Send to Keera", action: ask)
                                 .buttonStyle(.borderedProminent)
                                 .disabled(isThinking || checking || message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             if isThinking {
@@ -191,6 +207,7 @@ struct ConciergeView: View {
         guard !isThinking else { return }
         let request = message
         let model = cloudModel
+        let selectedLocal = localModel
         let id = UUID()
         requestID = id
         result = ""
@@ -202,7 +219,7 @@ struct ConciergeView: View {
                 if let model {
                     parsed = try await KeeraClient().classify(request, model: model, apiKey: KeeraKeyStore.read())
                 } else {
-                    parsed = try await engine.classify(request)
+                    parsed = try await engine.classify(request, localModel: selectedLocal)
                 }
                 try Task.checkCancellation()
                 guard let action = parsed else {
@@ -219,7 +236,7 @@ struct ConciergeView: View {
                 result = ""
             } catch {
                 guard !Task.isCancelled else { return }
-                let source = model == nil ? "Apertus Mini" : "Keera"
+                let source = model == nil ? selectedLocal.displayName : "Keera"
                 result = "\(source) could not process that request. \(error.localizedDescription)"
             }
         }

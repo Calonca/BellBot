@@ -1,6 +1,6 @@
 # BellBot iPad concierge
 
-A native hotel demo for a physical TrueDepth iPad. On first check-in the guest presents a fictional passport, confirms the matched stay and enrolls their face. A separate TrueDepth scan unlocks the concierge. Apertus Mini v1.1 1.5B Instruct interprets short requests on the iPad by default. After verification, the guest can select CSCS-hosted Apertus v1.5 via Keera. The app confirms and saves sample booking changes and car reservations in local storage.
+A native hotel demo for a physical TrueDepth iPad. On first check-in the guest presents a fictional passport, confirms the matched stay and enrolls their face. A separate TrueDepth scan unlocks the concierge. BellBot runs local Apertus v1.5 8B when its tested weights are installed, or bundled Apertus Mini v1.1 1.5B otherwise. After verification, the guest can select CSCS-hosted Apertus v1.5 via Keera. The app confirms and saves sample booking changes and car reservations in local storage.
 
 ## Try the local concierge on a Mac
 
@@ -56,7 +56,11 @@ The matcher uses ARKit face geometry, depth frames and a guided head turn. Its t
 
 ## Choose an inference model
 
-Every guest session starts with local Mini and local English voice. On a regular launch, **Model** can switch to Keera-hosted Apertus v1.5 (8B or 70B, standard or Thinking). **Send to Keera** shares the current message with the gateway. Under **Voice options**, the guest can separately opt into the operator-configured hotel speech service. Depth frames, enrollment and reservations stay on the iPad. [Optional speech service](src/speech/README.md) · [BellBot decision map](https://github.com/Calonca/BellBot/issues/1)
+Every guest session starts with local English voice. With the verified 8B weights installed, the model switch starts on **8B**. Tap the switch to choose **Mini** or **8B**, or tap **Test selected model** to see the local model’s reply and elapsed time. On a regular launch, **Model** can switch to Keera-hosted Apertus v1.5 (8B or 70B, standard or Thinking). **Send to Keera** shares the current message with the gateway. Under **Voice options**, the guest can separately opt into the operator-configured hotel speech service. Depth frames, enrollment and reservations stay on the iPad. [Optional speech service](src/speech/README.md) · [BellBot decision map](https://github.com/Calonca/BellBot/issues/1)
+
+To test 8B before guest verification, open **Operator setup → Test Apertus 8B**. The test sends a fixed Basel question directly to the model, without guest data. For a new installation, import the 5.06 GB Q4_K_M GGUF through Operator setup. The importer verifies its SHA-256 before publishing the file. [Pinned 8B weights](https://huggingface.co/Colby/apertus-v1.5-8b-text-Q4_K_M-GGUF/tree/248ec68a63e219e3f061e4c946fc8a20d63b9975)
+
+If the 8B test app already has the model on a paired development iPad, install both apps under the same development team. With `tidevice==0.12.11` in a Python environment, run `python scripts/copy-ipad-8b.py "$IPAD_UDID" "$DEVELOPMENT_TEAM"`. The helper streams the existing weights over USB and verifies BellBot’s copy before publishing it.
 
 To configure the API key, tap **Operator setup** on the welcome screen. The iPad owner authorizes key changes. The key is kept in the device-only Keychain. For USB setup, run `scripts/install-ipad.sh --configure-keera` and enter the key at the private prompt after signing and installation. The installer’s automatic check always exercises local Mini.
 

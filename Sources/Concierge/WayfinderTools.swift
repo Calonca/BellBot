@@ -45,7 +45,7 @@ struct WayfinderRouter {
         Ride requests only open a proposal. Never claim a booking or invent a destination.
         """
 
-    func route(_ message: String, model: KeeraModel?, engine: ApertusEngine, history: [WayfinderTurn] = []) async throws -> WayfinderAction {
+    func route(_ message: String, model: KeeraModel?, engine: ApertusEngine, history: [WayfinderTurn] = [], localModel: LocalApertusModel = .mini) async throws -> WayfinderAction {
         let input = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !input.isEmpty, input.count <= 1200 else { throw Failure.input }
         try Task.checkCancellation()
@@ -57,7 +57,7 @@ struct WayfinderRouter {
         if let explicit = try Self.explicitLocalAction(for: input) { return explicit }
         func conversation() async throws -> WayfinderAction {
             let instruction = "You are BellBot, the concierge at \(BaselWalkingGuide.hotelName) on \(BaselWalkingGuide.originName) in Basel. Answer the guest directly in their language in one or two short sentences. If you don’t know a hotel detail, say so. Never claim to have made a reservation."
-            return .reply(try await engine.reply(to: input, system: instruction, history: history))
+            return .reply(try await engine.reply(to: input, system: instruction, history: history, localModel: localModel))
         }
         // Free-form questions go straight to the chat model, with recent conversation.
         let candidates: [(String, Tool, String)] = [
@@ -76,7 +76,7 @@ struct WayfinderRouter {
         let quoted = String(decoding: json, as: UTF8.self)
         let alternatives = summaries.map { "\"\($0.0)\"" }.joined(separator: " | ")
         let summary = try await engine.reply(to: "Please summarize this guest's goal in one short sentence.\nGuest: \(quoted)\n",
-                                             grammar: "root ::= \"The guest wants to \" (\(alternatives))")
+                                             grammar: "root ::= \"The guest wants to \" (\(alternatives))", localModel: localModel)
         let tool = summaries.first { summary == "The guest wants to " + $0.0 }?.1
         if tool == .stay { return .stay }
         guard let tool, tool != .clarify else {
@@ -91,7 +91,7 @@ struct WayfinderRouter {
             If no place is given reply UNKNOWN.
             Guest: \(quoted)
             """
-        let field = try await engine.reply(to: extraction, grammar: #"root ::= [^\r\n]{1,160}"#)
+        let field = try await engine.reply(to: extraction, grammar: #"root ::= [^\r\n]{1,160}"#, localModel: localModel)
         guard field.uppercased() != "UNKNOWN", input.localizedCaseInsensitiveContains(field) else {
             return .clarify("Which place did you have in mind?")
         }

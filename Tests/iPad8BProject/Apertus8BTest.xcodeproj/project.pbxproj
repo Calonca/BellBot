@@ -1,0 +1,79 @@
+// !$*UTF8*$!
+{
+    archiveVersion = 1;
+    classes = {};
+    objectVersion = 56;
+    objects = {
+        B00000000000000000000001 = {
+            isa = PBXProject;
+            attributes = { LastUpgradeCheck = 2600; };
+            buildConfigurationList = B00000000000000000000020;
+            compatibilityVersion = "Xcode 14.0";
+            developmentRegion = en;
+            knownRegions = (en, Base);
+            mainGroup = B00000000000000000000002;
+            productRefGroup = B00000000000000000000006;
+            projectDirPath = "";
+            projectRoot = "";
+            targets = (B00000000000000000000010);
+        };
+        B00000000000000000000002 = {
+            isa = PBXGroup;
+            children = (B00000000000000000000003, B00000000000000000000004, B00000000000000000000005, B00000000000000000000007, B00000000000000000000006);
+            sourceTree = "<group>";
+        };
+        B00000000000000000000003 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../iPad8B/ApertusDeviceTestApp.swift; sourceTree = SOURCE_ROOT; };
+        B00000000000000000000004 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../iPad8B/DeviceModelWeights.swift; sourceTree = SOURCE_ROOT; };
+        B00000000000000000000005 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../iPad8B/OnDeviceAssessment.swift; sourceTree = SOURCE_ROOT; };
+        B00000000000000000000006 = { isa = PBXGroup; children = (B00000000000000000000008); name = Products; sourceTree = "<group>"; };
+        B00000000000000000000007 = { isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = ../../Vendor/llama.xcframework; sourceTree = SOURCE_ROOT; };
+        B00000000000000000000008 = { isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Apertus8BTest.app; sourceTree = BUILT_PRODUCTS_DIR; };
+        B00000000000000000000009 = { isa = PBXBuildFile; fileRef = B00000000000000000000003; };
+        B0000000000000000000000A = { isa = PBXBuildFile; fileRef = B00000000000000000000004; };
+        B0000000000000000000000B = { isa = PBXBuildFile; fileRef = B00000000000000000000005; };
+        B0000000000000000000000C = { isa = PBXBuildFile; fileRef = B00000000000000000000007; };
+        B0000000000000000000000D = { isa = PBXBuildFile; fileRef = B00000000000000000000007; settings = { ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy); }; };
+        B00000000000000000000010 = {
+            isa = PBXNativeTarget;
+            buildConfigurationList = B00000000000000000000021;
+            buildPhases = (B00000000000000000000011, B00000000000000000000012, B00000000000000000000014);
+            buildRules = ();
+            dependencies = ();
+            name = Apertus8BTest;
+            productName = Apertus8BTest;
+            productReference = B00000000000000000000008;
+            productType = "com.apple.product-type.application";
+        };
+        B00000000000000000000011 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (B00000000000000000000009, B0000000000000000000000A, B0000000000000000000000B); runOnlyForDeploymentPostprocessing = 0; };
+        B00000000000000000000012 = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (B0000000000000000000000C); runOnlyForDeploymentPostprocessing = 0; };
+        B00000000000000000000014 = { isa = PBXCopyFilesBuildPhase; buildActionMask = 2147483647; dstPath = ""; dstSubfolderSpec = 10; files = (B0000000000000000000000D); name = "Embed Frameworks"; runOnlyForDeploymentPostprocessing = 0; };
+        B00000000000000000000020 = { isa = XCConfigurationList; buildConfigurations = (B00000000000000000000022); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+        B00000000000000000000021 = { isa = XCConfigurationList; buildConfigurations = (B00000000000000000000023); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+        B00000000000000000000022 = { isa = XCBuildConfiguration; name = Release; buildSettings = {
+            CLANG_ENABLE_MODULES = YES;
+            IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+            SDKROOT = iphoneos;
+            SWIFT_VERSION = 5.0;
+            SWIFT_OPTIMIZATION_LEVEL = "-O";
+            SWIFT_COMPILATION_MODE = wholemodule;
+        }; };
+        B00000000000000000000023 = { isa = XCBuildConfiguration; name = Release; buildSettings = {
+            CODE_SIGN_ENTITLEMENTS = Apertus8BTest.entitlements;
+            CODE_SIGN_STYLE = Automatic;
+            CURRENT_PROJECT_VERSION = 1;
+            GENERATE_INFOPLIST_FILE = YES;
+            INFOPLIST_KEY_CFBundleDisplayName = "Apertus 8B Test";
+            INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+            INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+            INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+            LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+            MARKETING_VERSION = 1.0;
+            PRODUCT_BUNDLE_IDENTIFIER = ch.maisonlimmat.apertus8btest;
+            PRODUCT_NAME = "$(TARGET_NAME)";
+            SUPPORTED_PLATFORMS = iphoneos;
+            SUPPORTS_MACCATALYST = NO;
+            TARGETED_DEVICE_FAMILY = 2;
+        }; };
+    };
+    rootObject = B00000000000000000000001;
+}

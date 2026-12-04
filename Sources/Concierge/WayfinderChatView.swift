@@ -19,6 +19,7 @@ private struct MapSelection: Identifiable {
 
 struct WayfinderChatView: View {
     let model: KeeraModel?
+    let localModel: LocalApertusModel
     let engine: ApertusEngine
     let onRide: (String) -> Void
     let onStay: () -> Void
@@ -113,6 +114,7 @@ struct WayfinderChatView: View {
         }
         .onDisappear { cancel() }
         .onChange(of: model) { _, _ in cancel() }
+        .onChange(of: localModel) { _, _ in cancel() }
     }
 
     private var characterStage: some View {
@@ -329,7 +331,7 @@ struct WayfinderChatView: View {
         lines.append(.init(guest: true,text: text))
         request = Task { @MainActor in
             do {
-                let action = try await WayfinderRouter().route(text, model: model, engine: engine, history: history)
+                let action = try await WayfinderRouter().route(text, model: model, engine: engine, history: history, localModel: localModel)
                 try Task.checkCancellation()
                 respond(action)
                 if shouldSpeak, let reply = lines.last?.text { play(reply) }
