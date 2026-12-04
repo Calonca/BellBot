@@ -5,8 +5,8 @@ set -euo pipefail
 umask 022
 
 fail() { echo "$*" >&2; exit 1; }
-if [[ $# != 1 || -z ${1:-} ]]; then
-  echo "Usage: scripts/build-shared-ipad.sh DERIVED_DATA_DIRECTORY" >&2
+if [[ $# -lt 1 || $# -gt 2 || -z ${1:-} ]]; then
+  echo "Usage: scripts/build-shared-ipad.sh DERIVED_DATA_DIRECTORY [DEVICE_ID]" >&2
   exit 2
 fi
 mkdir -p -- "$1"
@@ -49,8 +49,12 @@ if ! cmp -s Models/ApertusMini.gguf "$app/ApertusMini.gguf"; then
   rm -f "$app/_CodeSignature/CodeResources"
 fi
 
+destination=(-destination 'generic/platform=iOS')
+if [[ -n ${2:-} ]]; then
+  destination=(-destination "id=$2" -allowProvisioningDeviceRegistration)
+fi
 xcrun xcodebuild -quiet -project Concierge.xcodeproj -scheme Concierge -configuration Release \
-  -destination 'generic/platform=iOS' -derivedDataPath "$derived" -allowProvisioningUpdates \
+  "${destination[@]}" -derivedDataPath "$derived" -allowProvisioningUpdates \
   DEVELOPMENT_TEAM="$team" PRODUCT_BUNDLE_IDENTIFIER="$bundle_id" \
   BELLBOT_WEB_UI_DEFAULT="$web_ui" BELLBOT_DISPLAY_NAME="$display_name" \
   EXCLUDED_SOURCE_FILE_NAMES=ApertusMini.gguf COMPILER_INDEX_STORE_ENABLE=NO build
