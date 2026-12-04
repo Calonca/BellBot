@@ -57,8 +57,7 @@
     viewBar.hidden = N.backend === 'native' || REDUCED; // 3D needs the lobby frame on the same origin
     viewBar.innerHTML = `<div class="segmented" role="group" aria-label="View">
         <button data-view="2d" class="${S.view === '2d' ? 'on' : ''}" aria-pressed="${S.view === '2d'}" title="What the guest sees on BellBot’s screen">${icon('square')}Robot screen</button>
-        <button data-view="3d" class="${S.view === '3d' ? 'on' : ''}" aria-pressed="${S.view === '3d'}" title="The lobby seen by an observer, with BellBot’s live screen">${icon('box')}Third person view</button></div>
-      ${S.view === '3d' ? `<button class="view-zoom" data-zoom="1">${icon(zoomed ? 'eye' : 'zoom-in')}${zoomed ? 'Observer view' : 'Zoom to screen'}</button>` : ''}`;
+        <button data-view="3d" class="${S.view === '3d' ? 'on' : ''}" aria-pressed="${S.view === '3d'}" title="The lobby seen by an observer, with BellBot’s live screen">${icon('box')}Third person view</button></div>`;
   }
   viewBar.addEventListener('click', (e) => {
     const b = e.target.closest('button');
