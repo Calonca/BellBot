@@ -131,6 +131,14 @@
     applyView(true);
     render();
   }
+  // Third person view: BellBot's screen is for looking at, not using. A click on it is not passed to the app;
+  // it flies the camera into the screen (Robot screen view), where the guest UI is usable.
+  document.addEventListener('click', (e) => {
+    if (S.view !== '3d' || !tablet || !tablet.root.contains(e.target)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setView('2d');
+  }, true);
   function applyView(quiet) {
     lobby.classList.toggle('view-2d', S.view === '2d');
     lobby.classList.toggle('view-3d', S.view === '3d');

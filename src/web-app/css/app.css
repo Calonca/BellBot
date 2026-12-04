@@ -460,3 +460,7 @@ button.dev-badge { pointer-events: auto; opacity: 1; cursor: pointer; border: 0;
 }
 .bottom-balance { min-width: 96px; } /* voice is the input; this keeps History and Discard where they were */
 .guide-step-label { font: 600 13px/1 var(--sans); color: #2f6b4f; margin-bottom: 8px; }
+
+/* Third person view: the screen on the robot is not interactive; a click flies into the Robot screen view. */
+.lobby.view-3d .tablet { cursor: zoom-in; }
+.lobby.view-3d .tablet * { pointer-events: none; }
