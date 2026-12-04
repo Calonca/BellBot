@@ -717,10 +717,11 @@
 
   // One path, four steps: 1 booking code → 2 confirm the stay → 3 scan the ID → 4 scan the face (welcomeView).
   function arrivalView() {
-    const { reservation: room, check, signedID, stagedIDAvailable } = S.arrival;
+    const { reservation: room, check, signedID, stagedIDAvailable, photoSideRead, demoGuest } = S.arrival;
     const change = guideLink('Use a different booking', 'startOver', 'changeBooking');
-    // a demo guest added in Operator setup (browser) scans the demo ID card the front desk issued them
-    const scan = S.arrival.demoGuest ? guideAction('Scan your demo ID', 'scan', 'passportScan', 'scanID') : guideAction('Scan my ID', 'scan', 'passportScan', 'scanID');
+    const savedDemoID = demoGuest && N.backend === 'native';
+    const scanLabel = savedDemoID ? 'Check demo ID' : demoGuest ? 'Scan your demo ID' : 'Scan my ID';
+    const scan = guideAction(scanLabel, savedDemoID ? 'id-card' : 'scan', 'passportScan', 'scanID');
     if (!room) {
       return guidedScreen({ key: 'reference', step: 1, title: 'What’s your booking code?', speech: 'Welcome to Basel. What’s your booking code? You can find it in your confirmation.',
         caption: 'Welcome to Basel. You can find the code in your confirmation.',
@@ -736,12 +737,15 @@
         actions: guideAction('Yes, that’s my stay', 'check', 'stayConfirm', 'confirmStay') + guideLink('That’s not my stay', 'startOver', 'changeBooking') });
     }
     if (check.state === 'reading') {
-      return guidedScreen({ key: 'reading', step: 3, title: 'One moment.', speech: 'One moment while I check your ID against your booking.',
-        caption: 'I’m checking your ID against your booking.', body: `<p id="passportProgress" class="guide-working" role="status"><span class="spinner small"></span>${esc(check.progressText || 'Checking on this iPad…')}</p>`,
+      return guidedScreen({ key: 'reading', step: 3, title: photoSideRead ? 'Photo side read.' : 'Checking your ID.',
+        speech: photoSideRead ? 'I read the print and found the portrait. You can put your ID away while I check your booking.' : 'I’m checking your ID against your booking.',
+        caption: photoSideRead ? 'You can put your ID away while I check your booking.' : '',
+        body: `<p id="passportProgress" class="guide-working" role="status"><span class="spinner small"></span>${esc(check.progressText || 'Checking your booking…')}</p>`,
         actions: guideLink('Cancel check', 'rescan', 'passportCancel') });
     }
     if (check.state === 'failed') {
-      return guidedScreen({ key: 'unavailable', step: 3, title: 'I couldn’t finish the check.', speech: 'I couldn’t finish the check. Please follow the instructions on screen.',
+      return guidedScreen({ key: 'unavailable', step: 3, title: photoSideRead ? 'Photo read. Booking check incomplete.' : 'I couldn’t finish the check.',
+        speech: photoSideRead ? 'I read your photo. Please ask the operator for help with the booking check.' : 'I couldn’t finish the check. Please follow the instructions on screen.',
         caption: check.message, actions: guideAction('Try again', 'rotate-cw', 'passportRetry', 'rescan') + guideLink('Ask the front desk', 'help') });
     }
     if (check.state === 'assessed' && !check.eligible) {
@@ -760,17 +764,24 @@
       return guidedScreen({ key: 'idChecked', step: 3, title: 'Your ID matches your booking.', headingId: 'passportVerdict',
         speech: 'Your ID matches your booking. Next, a quick face check.',
         caption: `${check.guestName || room.guestName || ''} · Booking ${room.reference}`,
-        body: `<p class="guide-status" id="passportModelVerdict">${icon('circle-check')}${esc(modelSummary(check))}</p>`,
+        body: `<p class="guide-status" id="passportModelVerdict">${icon('circle-check')}${savedDemoID ? 'Demo ID checked on this iPad.' : esc(modelSummary(check))}</p>`,
         actions: guideAction('Continue', 'arrow-right', 'passportConfirm', 'confirm') + change });
     }
-    if (S.arrival.demoGuest) {
+    const opening = S.arrivalPending?.method === 'arrival.scanID'
+      ? `<p class="guide-working" role="status"><span class="spinner small"></span>${savedDemoID ? 'Checking the saved demo ID…' : N.backend === 'native' ? 'Opening the ID camera…' : 'Opening the demo scanner…'}</p>`
+      : '';
+    if (savedDemoID) {
+      return guidedScreen({ key: 'identify', step: 3, title: 'Check your demo ID.', speech: 'Use the demo ID saved on this iPad for your booking.',
+        caption: 'Use the demo ID saved on this iPad for your booking.', body: opening, actions: scan + change });
+    }
+    if (demoGuest) {
       return guidedScreen({ key: 'identify', step: 3, title: 'Scan your demo ID.', speech: 'Please scan the demo ID the front desk gave you.',
         caption: `Booking ${room.reference} is a demo stay. Scan the demo ID the front desk gave you; BellBot then compares it with your face.`,
-        actions: scan + change });
+        body: opening, actions: scan + change });
     }
     return guidedScreen({ key: 'identify', step: 3, title: 'Scan your ID.', speech: 'Show the photo side of your ID or the photo page of your passport.',
       caption: 'I only need the photo side of your ID or the photo page of your passport. Keep the portrait and all four corners in view.',
-      actions: scan + guideLink('Choose a signed ID instead', 'chooseID', 'signedIDImport') + change });
+      body: opening, actions: scan + guideLink('Choose a signed ID instead', 'chooseID', 'signedIDImport') + change });
   }
 
   /* ------------------------------------------------------------ home: BellBot's face, recognizing who stands there
@@ -1899,7 +1910,7 @@
 
   async function runArrival(method, args) {
     if (S.arrivalPending) return;
-    const attempt = {};
+    const attempt = { method };
     S.arrivalPending = attempt;
     S.note = '';
     render();

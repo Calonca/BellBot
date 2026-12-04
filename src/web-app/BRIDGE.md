@@ -49,6 +49,7 @@ ArrivalState = {
     guestName?: string               // binding.guestName when eligible
   },
   signedID: bool,                    // a verified signed ID for this reservation's binding is held
+  photoSideRead?: bool,              // native camera read both the printed fields and the portrait
   stagedIDAvailable: bool            // Documents/bellbot-demo-guest.bellbotid exists (native only)
   demoGuest: { guestName } | null    // the stay is a demo guest added in Operator setup (see "Demo guests")
 }

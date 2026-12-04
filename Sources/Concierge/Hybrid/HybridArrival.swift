@@ -56,6 +56,7 @@ final class HybridArrival {
         }
         let demo: Any = demoStay ? (["guestName": reservation?.guestName ?? ""] as Any) : (NSNull() as Any)
         return ["reservation": room, "check": check, "signedID": holdsID, "demoGuest": demo,
+                "photoSideRead": scannedDocument != nil,
                 "stagedIDAvailable": !demoStay && FileManager.default.fileExists(atPath: DemoIDImport.staged("bellbot-demo-guest.bellbotid").path)]
     }
 
