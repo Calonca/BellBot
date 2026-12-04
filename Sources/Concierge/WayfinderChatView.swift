@@ -448,7 +448,7 @@ struct WayfinderChatView<ModelControl: View>: View {
         lines.append(.init(guest: true,text: text))
         request = Task { @MainActor in
             do {
-                let action = try await WayfinderRouter().route(text, model: model, engine: engine, history: history, localModel: localModel)
+                let action = try await WayfinderRouter().route(text, model: model, engine: engine, history: history, localModel: localModel.runnable)
                 try Task.checkCancellation()
                 respond(action)
                 #if BELLBOT_TEST_GUEST

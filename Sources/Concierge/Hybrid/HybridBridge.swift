@@ -661,7 +661,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         let engine = engine
         let action = try await runInference {
             try await WayfinderRouter().route(text, model: chosen.cloud, engine: engine, history: Array(history),
-                                              localModel: chosen.local ?? .mini)
+                                              localModel: (chosen.local ?? .mini).runnable)
         }
         switch action {
         case .map(let v): return ["kind": "map", "value": v]
@@ -683,7 +683,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             if let cloud = chosen.cloud {
                 return try await KeeraClient().classify(text, model: cloud, apiKey: KeeraKeyStore.read())
             }
-            return try await engine.classify(text, localModel: chosen.local ?? .mini)
+            return try await engine.classify(text, localModel: (chosen.local ?? .mini).runnable)
         }
         return ["action": action.map { $0.rawValue as Any } ?? NSNull()]
     }
