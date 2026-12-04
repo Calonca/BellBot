@@ -15,9 +15,14 @@
 <details id="cameraDebug" class="camera-debug" data-state="starting" open hidden>
   <summary>
     <span class="camera-debug-light" aria-hidden="true"></span>
-    Camera debug
+    Debug
     <span class="camera-debug-chevron" aria-hidden="true"></span>
   </summary>
+  <div class="debug-tabs" role="tablist">
+    <button type="button" role="tab" id="debugTabCamera" data-debug-tab="camera" aria-selected="true">Camera</button>
+    <button type="button" role="tab" id="debugTabAudio" data-debug-tab="audio" aria-selected="false">Audio</button>
+  </div>
+  <div class="debug-pane" data-pane="camera">
   <div id="cameraDebugViewport" class="camera-debug-viewport" aria-hidden="true">
     <video id="cameraDebugVideo" muted autoplay playsinline></video>
     <svg id="cameraDebugBoxes" focusable="false"></svg>
@@ -29,6 +34,27 @@
     <div class="camera-debug-head"><span>Re-verify as</span><button type="button" id="cameraDebugRefresh" aria-label="Refresh guests">↻</button></div>
     <ul id="cameraDebugGuests" class="camera-debug-guests"></ul>
     <p id="cameraDebugNote" class="camera-debug-note" role="status"></p>
+  </div>
+  </div>
+  <div class="debug-pane camera-debug-info" data-pane="audio" hidden>
+    <div class="audio-debug-meter" aria-hidden="true"><i id="audioDebugLevel"></i></div>
+    <dl id="audioDebugState" class="camera-debug-state"></dl>
+    <p id="audioDebugPartial" class="audio-debug-partial"></p>
+    <div class="audio-debug-buttons">
+      <button type="button" data-audio="listen">Listen</button>
+      <button type="button" data-audio="finish">Finish turn</button>
+      <button type="button" data-audio="stop">Stop audio</button>
+      <button type="button" data-audio="hotel">Hotel speech</button>
+      <button type="button" data-audio="readReplies">Read replies</button>
+      <button type="button" data-audio="checkinVoice">Check-in voice</button>
+    </div>
+    <div class="audio-debug-say">
+      <input id="audioDebugText" type="text" value="Hello, I am BellBot. How can I help?" aria-label="Text to speak">
+      <button type="button" data-audio="speak">Speak</button>
+    </div>
+    <div class="camera-debug-head"><span>Events</span><button type="button" data-audio="clear" aria-label="Clear events">✕</button></div>
+    <ol id="audioDebugLog" class="audio-debug-log"></ol>
+    <p id="audioDebugNote" class="camera-debug-note" role="status"></p>
   </div>
 </details>
 <script src="js/icons.js"></script>

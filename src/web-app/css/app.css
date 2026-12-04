@@ -513,6 +513,25 @@ body:has(.dev-bar .dev-pill) .camera-debug { bottom: max(52px, calc(env(safe-are
 .camera-debug-guests small.warn { color: #ffb35c; }
 .camera-debug-note { margin: 6px 0 0; min-height: 0; color: #ffc276; }
 .camera-debug-note:empty { display: none; }
+.debug-tabs { display: flex; gap: 4px; padding: 0 8px 8px; }
+.debug-tabs button { flex: 1; min-height: 32px; border-radius: 8px; border: 1px solid #2c3b39; background: #162121; color: #b9cac4; font: 600 12px/1 var(--sans); cursor: pointer; }
+.debug-tabs button[aria-selected="true"] { background: #2a4140; color: #ecf5f1; border-color: #4f6a66; }
+.debug-pane[hidden] { display: none; }
+.audio-debug-meter { height: 8px; margin: 2px 0 6px; border-radius: 4px; background: #1a2626; overflow: hidden; }
+.audio-debug-meter i { display: block; height: 100%; width: 0; background: #79f5bc; transition: width 60ms linear; }
+.audio-debug-partial { margin: 0 0 6px; min-height: 1.35em; color: #ecf5f1; font-style: italic; overflow-wrap: anywhere; }
+.audio-debug-partial:empty::before { content: '…'; color: #5c706b; }
+.audio-debug-buttons { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+.audio-debug-buttons button, .audio-debug-say button { min-height: 32px; padding: 4px 6px; border-radius: 8px; border: 1px solid #2c3b39; background: #162121; color: #ecf5f1; font: 600 12px/1.2 var(--sans); cursor: pointer; }
+.audio-debug-buttons button:active, .audio-debug-say button:active { background: #213130; }
+.audio-debug-buttons button:disabled { opacity: .45; cursor: default; }
+.audio-debug-buttons button[aria-pressed="true"] { border-color: #79f5bc; color: #79f5bc; }
+.audio-debug-say { display: flex; gap: 4px; margin-top: 6px; }
+.audio-debug-say input { flex: 1; min-width: 0; min-height: 32px; padding: 0 8px; border-radius: 8px; border: 1px solid #2c3b39; background: #0b1313; color: #ecf5f1; font: 500 12px/1 var(--sans); }
+.audio-debug-log { list-style: none; margin: 0; padding: 0; max-height: 180px; overflow-y: auto; font: 500 11px/1.35 ui-monospace, monospace; color: #b9cac4; }
+.audio-debug-log li { padding: 2px 0; border-bottom: 1px solid #1a2626; overflow-wrap: anywhere; }
+.audio-debug-log b { color: #79f5bc; font-weight: 600; }
+.audio-debug-log li.err b { color: #ffb35c; }
 .dev-pill { font: 600 11px/1 var(--sans); color: #0b1220; background: #ffd166; padding: 5px 8px; border-radius: 999px; opacity: .9; pointer-events: none; }
 .demo-tag { display: inline-block; font: 600 11px/1 var(--sans); color: #0b1220; background: #ffd166; padding: 3px 6px; border-radius: 999px; vertical-align: 1px; }
 .demo-id-card { width: 100%; border-radius: 14px; padding: 14px; background: #fff; color: #111; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, .12); text-align: left; }

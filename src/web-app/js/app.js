@@ -357,6 +357,140 @@
   setInterval(renderDebugState, 700);
   setInterval(loadDebugGuests, 4000);
   debugPanel.addEventListener('toggle', () => { renderDebugState(); loadDebugGuests(); });
+  /* Debug tabs: Camera (above) and Audio. The guest UI has no audio controls since the always-listening
+     cutover, so the Audio tab is the operator's way to see and drive the voice plane. */
+  let debugTab = 'camera';
+  const debugTabs = [...debugPanel.querySelectorAll('[data-debug-tab]')];
+  const debugPanes = [...debugPanel.querySelectorAll('.debug-pane')];
+  function showDebugTab(tab) {
+    debugTab = tab;
+    debugTabs.forEach((b) => b.setAttribute('aria-selected', String(b.dataset.debugTab === tab)));
+    debugPanes.forEach((p) => { p.hidden = p.dataset.pane !== tab; });
+    requestAnimationFrame(placeDebugPreview);
+    if (tab === 'audio') { refreshVoiceStatus(); renderAudioDebug(); renderAudioLog(); }
+  }
+  debugTabs.forEach((b) => b.addEventListener('click', () => showDebugTab(b.dataset.debugTab)));
+
+  const audioLevelEl = document.getElementById('audioDebugLevel');
+  const audioStateEl = document.getElementById('audioDebugState');
+  const audioPartialEl = document.getElementById('audioDebugPartial');
+  const audioLogEl = document.getElementById('audioDebugLog');
+  const audioNoteEl = document.getElementById('audioDebugNote');
+  const audioTextEl = document.getElementById('audioDebugText');
+  const audioBtn = (name) => debugPanel.querySelector(`[data-audio="${name}"]`);
+  const audio = { voice: { state: 'idle', useHotelSpeech: false, hotelSpeechAvailable: false }, level: 0, peak: 0, partial: '', log: [] };
+  const audioVisible = () => !debugPanel.hidden && debugPanel.open && debugTab === 'audio';
+  const clock = () => new Date().toTimeString().slice(0, 8);
+  function audioLog(event, detail = '', err = false) {
+    audio.log.unshift({ at: clock(), event, detail: String(detail ?? ''), err });
+    audio.log.length = Math.min(audio.log.length, 60);
+    if (audioVisible()) renderAudioLog();
+  }
+  function renderAudioLog() {
+    audioLogEl.innerHTML = audio.log.map((l) => `<li class="${l.err ? 'err' : ''}">${l.at} <b>${esc(l.event)}</b> ${esc(l.detail)}</li>`).join('');
+  }
+  const voiceNow = () => (S.chat ? { ...audio.voice, ...S.chat.voice } : audio.voice);
+  function renderAudioDebug() {
+    if (!audioVisible()) return;
+    const v = voiceNow();
+    const c = S.chat;
+    const rows = [
+      ['Backend', N.backend], ['Screen', S.screen], ['Voice', v.state],
+      ['Chat', c ? [c.working && 'thinking', c.audio && 'audio busy', c.playback && 'playing', c.resumed && 'resumed'].filter(Boolean).join(', ') || 'open' : '— (no chat)'],
+      ['Level', `${audio.level.toFixed(2)} · peak ${audio.peak.toFixed(2)}`],
+      ['Hotel speech', v.hotelSpeechAvailable ? (v.useHotelSpeech ? 'on' : 'off') : 'unavailable'],
+      ['Read replies', c ? (c.readVoiceReplies ? 'on' : 'off') : '—'],
+      ['Check-in voice', window.CheckInVoice ? (window.CheckInVoice.available() ? (window.CheckInVoice.muted ? 'muted' : 'on') : 'unavailable') : '—'],
+    ];
+    const html = rows.map(([k, val]) => `<dt>${esc(k)}</dt><dd>${esc(String(val))}</dd>`).join('');
+    if (audioStateEl.innerHTML !== html) audioStateEl.innerHTML = html;
+    const partial = c ? c.partial || '' : audio.partial;
+    if (audioPartialEl.textContent !== partial) audioPartialEl.textContent = partial;
+    const listening = ['recording', 'standby', 'recorded'].includes(v.state);
+    audioBtn('listen').textContent = listening ? 'Listening…' : 'Listen';
+    audioBtn('listen').disabled = listening || !!c?.audio;
+    audioBtn('finish').disabled = !['recording', 'recorded'].includes(v.state);
+    audioBtn('hotel').disabled = !v.hotelSpeechAvailable;
+    audioBtn('hotel').setAttribute('aria-pressed', String(!!v.useHotelSpeech));
+    audioBtn('readReplies').disabled = !c;
+    audioBtn('readReplies').setAttribute('aria-pressed', String(!!c?.readVoiceReplies));
+    audioBtn('checkinVoice').disabled = !window.CheckInVoice?.available();
+    audioBtn('checkinVoice').setAttribute('aria-pressed', String(!!window.CheckInVoice?.enabled));
+  }
+  async function refreshVoiceStatus() {
+    try { Object.assign(audio.voice, await call('voice.status') || {}); renderAudioDebug(); }
+    catch (e) { audioLog('voice.status', errorText(e), true); }
+  }
+  N.on('voice.state', (v) => { const before = audio.voice.state; Object.assign(audio.voice, v || {}); if (v?.state !== before) audioLog('state', `${before} → ${v?.state}`); renderAudioDebug(); });
+  N.on('voice.partial', (p) => { audio.partial = String(p?.text || ''); renderAudioDebug(); });
+  N.on('voice.endpoint', (p) => audioLog('endpoint', p?.state || ''));
+  N.on('voice.resumed', () => audioLog('resumed', 'guest kept talking'));
+  N.on('voice.level', (p) => {
+    audio.level = Math.max(0, Math.min(1, Number(p?.level) || 0));
+    audio.peak = Math.max(audio.level, audio.peak * 0.97);
+    if (audioVisible()) audioLevelEl.style.width = `${Math.round(audio.level * 100)}%`;
+  });
+  async function audioAction(name, label, run) {
+    audioNoteEl.textContent = '';
+    audioLog(name, label);
+    try {
+      const result = await run();
+      if (result !== undefined) audioLog(`${name} ✓`, typeof result === 'string' ? result : JSON.stringify(result));
+    } catch (e) {
+      audioLog(`${name} ✗`, errorText(e), true);
+      audioNoteEl.textContent = errorText(e);
+    }
+    renderAudioDebug();
+  }
+  debugPanel.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-audio]');
+    if (!btn) return;
+    ev.preventDefault();
+    const c = S.chat;
+    switch (btn.dataset.audio) {
+      case 'listen':
+        return audioAction('listen', c ? 'chat turn' : 'opening BellBot chat', async () => {
+          if (!S.chat) await openVisitor();
+          if (S.chat && !['recording', 'standby', 'recorded'].includes(S.chat.voice.state)) await toggleRecording(false);
+        });
+      case 'finish':
+        return audioAction('finish', '', async () => {
+          if (c) return toggleRecording(true);
+          return (await call('voice.finish'))?.text || '(no text)';
+        });
+      case 'stop':
+        return audioAction('stop', '', async () => {
+          await call('voice.stop');
+          if (S.chat) { S.chat.playback = null; S.chat.audio = false; render(); }
+        });
+      case 'hotel':
+        return audioAction('hotel speech', voiceNow().useHotelSpeech ? 'off' : 'on', async () => {
+          const v = await call('voice.setHotelSpeech', { on: !voiceNow().useHotelSpeech });
+          Object.assign(audio.voice, v || {});
+          if (S.chat) { Object.assign(S.chat.voice, v || {}); render(); }
+        });
+      case 'readReplies':
+        if (!c) return;
+        c.readVoiceReplies = !c.readVoiceReplies;
+        audioLog('read replies', c.readVoiceReplies ? 'on' : 'off');
+        render();
+        return renderAudioDebug();
+      case 'checkinVoice':
+        audioLog('check-in voice', window.CheckInVoice?.toggle() ? 'on' : 'muted');
+        return renderAudioDebug();
+      case 'speak': {
+        const text = audioTextEl.value.trim();
+        if (!text) return;
+        return audioAction('speak', text, () => (S.chat ? play(text) : call('voice.speak', { text })));
+      }
+      case 'clear':
+        audio.log = [];
+        return renderAudioLog();
+    }
+  });
+  audioTextEl.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); audioBtn('speak').click(); } });
+  setInterval(renderAudioDebug, 500);
+  debugPanel.addEventListener('toggle', () => { if (debugTab === 'audio') { refreshVoiceStatus(); renderAudioLog(); } });
   debugPanel.addEventListener('toggle', placeDebugPreview);
   const debugLayout = new ResizeObserver(placeDebugPreview);
   debugLayout.observe(debugViewport);
