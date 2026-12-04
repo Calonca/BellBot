@@ -666,6 +666,8 @@
     const { reservation: room, check, signedID, stagedIDAvailable } = S.arrival;
     const scan = guideAction('Scan my ID', 'scan', room ? 'passportScan' : 'scanToFindBooking', 'scanID');
     const change = guideLink('Use a different booking', 'startOver', 'changeBooking');
+    // a demo guest added in Operator setup (browser): the demo issuer signs an ID in their name
+    const demoID = S.arrival.demoGuest ? guideAction(`Issue a demo ID for ${S.arrival.demoGuest.guestName}`, 'id-card', 'issueDemoID', 'issueDemoID') : '';
     if (check.state === 'reading') {
       return guidedScreen({ key: 'reading', step: 2, title: 'One moment.', speech: 'One moment while I check your ID against your booking.',
         caption: 'I’m checking your ID against your booking.', body: `<p id="passportProgress" class="guide-working" role="status"><span class="spinner small"></span>${esc(check.progressText || 'Checking on this iPad…')}</p>`,
@@ -685,7 +687,7 @@
       if (!signedID) {
         return guidedScreen({ key: 'portrait', step: 2, title: 'One more thing.', speech: 'Please add your hotel-signed ID so I can verify your portrait.',
           caption: 'I found your booking. Please add your hotel-signed ID so I can verify your portrait.',
-          actions: guideAction('Choose signed ID', 'id-card', 'signedIDImport', 'chooseID')
+          actions: (demoID || guideAction('Choose signed ID', 'id-card', 'signedIDImport', 'chooseID'))
             + (stagedIDAvailable ? guideLink('Use the ID on this iPad', 'stagedID', 'signedIDFromUSB') : '') });
       }
       return guidedScreen({ key: 'stay', step: 3, title: 'Is this your stay?', headingId: 'passportVerdict',
@@ -698,7 +700,7 @@
     if (room) {
       return guidedScreen({ key: 'identify', step: 2, title: 'Let’s check your ID.', speech: 'I found your booking. Have your ID ready and open the camera.',
         caption: `I found booking ${room.reference}. Show me the photo side of your ID first.`,
-        actions: scan + guideLink('Choose a signed ID instead', 'chooseID', 'signedIDImport') });
+        actions: demoID ? demoID + change : scan + guideLink('Choose a signed ID instead', 'chooseID', 'signedIDImport') });
     }
     if (S.enterReference) {
       return guidedScreen({ key: 'reference', step: 1, title: 'What’s your booking reference?', speech: 'What’s your booking reference? You can find it in your confirmation.',
@@ -706,7 +708,8 @@
         actions: guideAction('Find my booking', 'key-round', 'bookingLookup', 'lookup', !S.reference.trim()) + guideLink('Back to welcome', 'guideWelcome') });
     }
     return guidedScreen({ key: 'welcome', step: 1, title: 'Welcome to Basel.', speech: 'Welcome to Basel. I’m BellBot. May I scan your ID to find your stay?',
-      caption: 'May I scan your ID to find your stay?', actions: scan + guideLink('Use a booking reference', 'guideReference'),
+      caption: 'May I scan your ID to find your stay?', actions: scan + guideLink('Use a booking reference', 'guideReference')
+        + (START_SCREEN === 'home' ? guideLink('Back to BellBot', 'goHome', 'backToBellBot') : ''),
       footer: icon('lock') + 'Your ID is checked on this iPad.' });
   }
 
@@ -1481,7 +1484,8 @@
       const arrival = !S.gate.checkedInGuest && !S.gate.recordUnavailable;
       let choices = '';
       if (arrival && !S.arrival.reservation) {
-        choices += entry('Use demo booking ML-2048', 'sampleBooking', 'skipBookingNumber') + entry('Start a selfie demo', 'startSelfie', 'startSelfieID');
+        // the browser has its own dev buttons and starts guests from the face screen
+        if (N.backend === 'native') choices += entry('Use demo booking ML-2048', 'sampleBooking', 'skipBookingNumber') + entry('Start a selfie demo', 'startSelfie', 'startSelfieID');
       }
       if (arrival && S.arrival.reservation) {
         choices += entry('Change booking', 'startOver');
@@ -1492,7 +1496,9 @@
         if (S.gate.enrolled || S.gate.recordUnavailable || S.gate.deskRequired) choices += entry('Clear demo enrollment', 'askReset');
       }
       if (tabletPreview) choices += entry('Toggle browser preview tools', 'togglePreviewTools');
-      choices += entry('Chat as Alex Morgan', 'openSample', 'chatAsAlexMorgan') + entry('Operator setup', 'openSetup', 'operatorSetup') + entry('Close', 'closeGuideOptions');
+      // In a browser these two are the yellow dev buttons; the iPad reaches them here.
+      if (N.backend === 'native') choices += entry('Chat as Alex Morgan', 'openSample', 'chatAsAlexMorgan') + entry('Operator setup', 'openSetup', 'operatorSetup');
+      choices += entry('Close', 'closeGuideOptions');
       out += dialog('Check-in options', '', choices);
     }
     if (S.screen === 'gate' && S.showingHelp) {
@@ -1916,7 +1922,6 @@
   window.addEventListener('resize', () => render());
 
   /* ------------------------------------------------------------ start */
-  // Browser only: a dev shortcut, yellow so it reads as a developer button, not part of the guest UI.
   applyView();
   render();
   if (S.view === '3d' || (N.backend === 'dev' && !REDUCED)) loadScene();
