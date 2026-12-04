@@ -169,7 +169,7 @@ AttemptRecord = {
 | `concierge.classify` | `{ text, model }` | `{ action: "list" \| "changeCheckout" \| "bookCar" \| "showCar" \| "cancelCar" \| null }` | `KeeraClient().classify` or `ApertusEngine.classify` |
 | `concierge.cancel` | – | – | Cancel the running route/classify task; that call rejects with `Cancelled.` |
 | `voice.status` | – | `VoiceStatus` | `WayfinderVoice` |
-| `voice.start` | – | – | `WayfinderVoice.startRecording()`: opens the audio plane (microphone and speaker together, echo-subtracted), so the first words are transcribed 400 ms after the guest stops |
+| `voice.start` | – | – | `WayfinderVoice.startRecording()`: opens the audio plane (microphone and speaker together, echo-subtracted); 400 ms after the guest stops speaking the turn ends by itself and the transcript follows |
 | `voice.finish` | – | `{ text }` | `WayfinderVoice.finishRecording()` |
 | `voice.speak` | `{ text }` | – (resolves when playback ends, the guest takes the floor, or playback stops) | `WayfinderVoice.speak(text)`: clause by clause through the audio plane (the resident Kokoro voice, else AVSpeech via OfflineSpeech). The microphone stays open while it talks, so an interruption is already being recorded when the call returns |
 | `voice.stop` | – | – | `WayfinderVoice.stop()` |
@@ -196,7 +196,7 @@ AttemptRecord = {
 | `voice.state` | `VoiceStatus` | Voice state changes |
 | `concierge.delta` | `{ text }` | While `concierge.answer` streams: the answer so far |
 | `voice.partial` | `{ text }` | While recording: the words heard so far (replaces the previous partial) |
-| `voice.endpoint` | iPad: `{ state: "recorded" }`, browser: `{}` | Ends a spoken turn after 400 ms of silence. On iPad the audio so far is ready for `voice.finish`; capture goes on for the resume window, so a guest who only drew breath can take the turn back. |
+| `voice.endpoint` | iPad: `{ state: "recorded" }`, browser: `{}` | Ends a spoken turn after 400 ms of silence. On iPad the audio so far is ready for `voice.finish`; capture goes on for the resume window, so a guest who only drew breath can take the turn back. The hotel speech service path still ends a turn on its own 1.2 s of silence and has no resume window. |
 | `voice.resumed` | `{}` | The guest spoke again inside the resume window: the turn is not over, and the `voice.finish` in flight is abandoned. Keep listening. |
 | `voice.level` | `{ level: 0...1 }` | While listening, about 20 times a second: mic volume, from the audio plane's own meter (the ears' colour follows it). |
 | `models.state` | `Models` | Catalog refreshed |

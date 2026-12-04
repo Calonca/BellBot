@@ -8,9 +8,9 @@ The guest taps the microphone and talks. `ConversationAudioPlane` (`Sources/Conc
 
 The transcript goes, unchanged, to `WayfinderRouter` (`Sources/Concierge/WayfinderTools.swift`): a regex prefilter, then Apertus Mini for a free-form `reply`, or Keera's 8B/70B with native tools when a key is configured. The reply is spoken **clause by clause** (`SpokenReply.clauses`, `Sources/Concierge/SpokenReply.swift`): the first clause is synthesized and playing while the rest of the sentence is still going into the voice, and the next clause is synthesized during the current one's playback. Voice order is Kokoro on-device, else the iPad's own voice rendered to a file, else the hotel's HTTPS speech service. While a slower model thinks, the router's request shape chooses one of a fixed set of hold lines (`SpokenReply.holds`) — never generated, never claiming that something has happened. Keera's route and TLS session are warmed at the moment the guest starts talking (`KeeraClient.prewarm`), not when the answer is due.
 
-The hotel speech service keeps its own path: `.record` then a whole-file upload, no barge-in, no cloud audio unless the operator opted in. Audio and transcripts stay on the iPad either way.
+The hotel speech service keeps its own path: `.record` then a whole-file upload, no barge-in, no cloud audio unless the operator opted in. It still ends a turn on its own 1.2 s of silence and has no resume window. Audio and transcripts stay on the iPad either way.
 
-Still true: no partials during the turn, no semantic end-of-turn model, and nothing measured on the demo iPad yet.
+Still true: no partials on the iPad (the browser dev backend streams them), no semantic end-of-turn model, and nothing measured on the iPad yet.
 
 ## What GPT-Live actually did (and what transfers)
 
