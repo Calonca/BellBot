@@ -61,9 +61,45 @@ final class PortraitFaceMatcher {
     func compare(portraitData: Data, livePixelBuffer: CVPixelBuffer,
                  orientation: CGImagePropertyOrientation, expectedRawFaceCenter: CGPoint? = nil,
                  documentPortrait: Data? = nil) throws -> Result {
-        let raw = CIImage(cvPixelBuffer: livePixelBuffer)
+        let (frame, center) = try Self.oriented(livePixelBuffer, orientation, expectedRawFaceCenter)
+        return try compare(portraitData: portraitData, frame: frame, expectedFaceCenter: center,
+                           documentPortrait: documentPortrait)
+    }
+
+    /// The appearance embedding of the one face at `expectedRawFaceCenter`, with the same quality gates as
+    /// enrollment. Stored with the stay so the lobby camera can name a returning guest.
+    func liveEmbedding(livePixelBuffer: CVPixelBuffer, orientation: CGImagePropertyOrientation,
+                       expectedRawFaceCenter: CGPoint) throws -> [Double] {
+        let (frame, center) = try Self.oriented(livePixelBuffer, orientation, expectedRawFaceCenter)
+        return try embedding(from: frame, expectedFaceCenter: center)
+    }
+
+    /// For each face center (top-left normalized, unrotated buffer), the embedding of the face that contains
+    /// it, or nil when that face is too small or its landmarks are unreadable. One Vision pass per frame.
+    /// No quality gate beyond that: a debug label is a best guess, never an access decision.
+    func embeddings(livePixelBuffer: CVPixelBuffer, orientation: CGImagePropertyOrientation,
+                    rawCenters: [CGPoint]) throws -> [[Double]?] {
+        let (frame, _) = try Self.oriented(livePixelBuffer, orientation, nil)
+        let upright = frame.transformed(by: CGAffineTransform(translationX: -frame.extent.minX, y: -frame.extent.minY))
+        guard let visibleImage = context.createCGImage(upright, from: upright.extent) else { throw Failure.invalidEmbedding }
+        let request = VNDetectFaceLandmarksRequest()
+        try VNImageRequestHandler(cgImage: visibleImage, orientation: .up).perform([request])
+        let faces = request.results ?? []
+        return rawCenters.map { point in
+            guard let center = try? Self.oriented(livePixelBuffer, orientation, point).1,
+                  let face = faces.first(where: { $0.boundingBox.contains(center) }) else { return nil }
+            let rect = VNImageRectForNormalizedRect(face.boundingBox, Int(upright.extent.width), Int(upright.extent.height))
+            guard min(rect.width, rect.height) >= 40 else { return nil }
+            return try? alignedEmbedding(upright, face: face)
+        }
+    }
+
+    /// The camera buffer turned upright, and an optional AR face center mapped into it (lower-left normalized).
+    private static func oriented(_ buffer: CVPixelBuffer, _ orientation: CGImagePropertyOrientation,
+                                 _ rawCenter: CGPoint?) throws -> (CIImage, CGPoint?) {
+        let raw = CIImage(cvPixelBuffer: buffer)
         let frame = raw.oriented(orientation)
-        let center = try expectedRawFaceCenter.map { point -> CGPoint in
+        let center = try rawCenter.map { point -> CGPoint in
             guard (0...1).contains(point.x), (0...1).contains(point.y) else { throw Failure.faceCount }
             // AR provides a top-left normalized image point. Apply the same EXIF transform as the pixels.
             let rawPoint = CGPoint(x: raw.extent.minX + point.x * raw.extent.width,
@@ -72,8 +108,7 @@ final class PortraitFaceMatcher {
             return CGPoint(x: (oriented.x - frame.extent.minX) / frame.extent.width,
                            y: (oriented.y - frame.extent.minY) / frame.extent.height)
         }
-        return try compare(portraitData: portraitData, frame: frame, expectedFaceCenter: center,
-                           documentPortrait: documentPortrait)
+        return (frame, center)
     }
 
     /// Accepts an upright, unmirrored CGImage. The AR capture entry point accepts EXIF orientation.
@@ -120,7 +155,11 @@ final class PortraitFaceMatcher {
         guard let faces = request.results, faces.count == 1 else { throw Failure.faceCount }
         if let center = expectedFaceCenter, !faces[0].boundingBox.contains(center) { throw Failure.faceCount }
         try checkQuality(upright, face: faces[0])
-        let points = try Self.landmarks(of: faces[0], in: upright.extent.size)
+        return try alignedEmbedding(upright, face: faces[0])
+    }
+
+    private func alignedEmbedding(_ upright: CIImage, face: VNFaceObservation) throws -> [Double] {
+        let points = try Self.landmarks(of: face, in: upright.extent.size)
         let aligned = upright.transformed(by: try Self.alignment(from: points))
 
         let side = Self.size
