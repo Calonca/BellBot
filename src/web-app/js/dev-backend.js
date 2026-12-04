@@ -873,7 +873,7 @@
     r.busy = true;
     r.sent = r.capture.samples();
     try {
-      const res = await (await fetch('/api/stt', { method: 'POST', body: r.capture.wav(r.from) })).json();
+      const res = await transcribeSwiss(r.capture.wav(r.from));
       const words = res.ok ? heardWords(res, r) : '';
       if (attempt === voiceAttempt && voice.state === 'recording' && words) emit('voice.partial', { text: words });
     } catch (e) { /* the final transcript still runs */ }
@@ -986,9 +986,9 @@
         if (current !== voiceAttempt) fail('Cancelled.');
       } else {
         let res;
-        try { res = await (await fetch('/api/stt', { method: 'POST', body: r.capture.wav(r.from) })).json(); } catch (e) { res = { ok: false }; }
+        try { res = await transcribeSwiss(r.capture.wav(r.from)); } catch (e) { res = { ok: false }; }
         // The guest's language, as Whisper heard it: the answer and BellBot's voice follow it.
-        if (res && res.ok && /^[a-z]{2}$/.test(res.language || '') && spokenText(res.text)) guestLang = res.language;
+        if (res && res.ok && SWISS_LANGS.has(res.language) && spokenText(res.text)) guestLang = res.language;
         if (current !== voiceAttempt) fail('Cancelled.');
         // The dev server's own sentence (still preparing, or why whisper is missing) beats a guess.
         if (!res.ok) { voiceStop(); fail(res.error || 'The microphone couldn’t record. Try again or type your message.'); }
@@ -1028,7 +1028,15 @@
   // Languages heard and spoken: Whisper detects the guest's language; Kokoro has voices for these, and any
   // other language (German, for one) is spoken by the browser's own voice for it.
   let guestLang = 'en';
-  const KOKORO_LANGS = new Set(['en', 'fr', 'it', 'es', 'pt']);
+  // Only Switzerland's languages (German, French, Italian; Romansh isn't in Whisper) plus English, the hotel's
+  // default. Anything else Whisper thinks it heard is transcribed again in the guest's current language.
+  const SWISS_LANGS = new Set(['de', 'fr', 'it', 'en']);
+  async function transcribeSwiss(wav) {
+    const res = await (await fetch('/api/stt', { method: 'POST', body: wav })).json();
+    if (!res.ok || !res.language || SWISS_LANGS.has(res.language)) return res;
+    return (await fetch('/api/stt?lang=' + guestLang, { method: 'POST', body: wav })).json();
+  }
+  const KOKORO_LANGS = new Set(['en', 'fr', 'it']);
   const BCP47 = { en: 'en-US', de: 'de-CH', fr: 'fr-CH', it: 'it-CH', es: 'es-ES', pt: 'pt-PT' };
   const renderTts = (sentence) => fetch('/api/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: sentence, lang: guestLang }) })
     .then((r) => (r.ok ? r.blob() : null)).then((b) => (b ? URL.createObjectURL(b) : null)).catch(() => null);
