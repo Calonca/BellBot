@@ -4,35 +4,23 @@
  * Deliberately small and dependency-free, like the Python server it replaces: a route table, a
  * JSON helper, and a static file reader that refuses to escape the web root.
  */
-import { createReadStream } from "node:fs";
-import { stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import path from "node:path";
-import { config } from "../config.ts";
+import { config, roots } from "../config.ts";
 import { log } from "../log.ts";
+import { allowedOrigin } from "./bridge.ts";
+import { serveWeb, staticFile } from "./static.ts";
+
+export { staticFile } from "./static.ts";
 
 export type Json = unknown;
 
 export type Route<Ctx> = {
   readonly method: "GET" | "POST";
   readonly path: string;
+  /** Pass the request body as a Buffer (audio for `/api/stt`) instead of parsing JSON. */
+  readonly binary?: boolean;
   readonly handle: (body: unknown, request: IncomingMessage, response: ServerResponse) => Promise<Json | void> | Json | void;
-};
-
-const MIME: Record<string, string> = {
-  ".html": "text/html; charset=utf-8",
-  ".js": "text/javascript; charset=utf-8",
-  ".mjs": "text/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".json": "application/json; charset=utf-8",
-  ".svg": "image/svg+xml",
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".webp": "image/webp",
-  ".woff2": "font/woff2",
-  ".wasm": "application/wasm",
-  ".txt": "text/plain; charset=utf-8"
 };
 
 export const json = (response: ServerResponse, value: Json, status = 200): void => {
@@ -45,7 +33,7 @@ export const json = (response: ServerResponse, value: Json, status = 200): void 
   response.end(body);
 };
 
-const body = (request: IncomingMessage, limit = 1 << 20): Promise<string> =>
+const rawBody = (request: IncomingMessage, limit = 1 << 20): Promise<Buffer> =>
   new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
@@ -58,32 +46,12 @@ const body = (request: IncomingMessage, limit = 1 << 20): Promise<string> =>
       }
       chunks.push(chunk);
     });
-    request.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    request.on("end", () => resolve(Buffer.concat(chunks)));
     request.on("error", reject);
   });
 
-/** Serves a file under `root`, refusing anything that resolves outside it. */
-export const staticFile = async (root: string, urlPath: string, response: ServerResponse): Promise<boolean> => {
-  const clean = decodeURIComponent(urlPath.split("?")[0] ?? "/");
-  const resolved = path.resolve(root, "." + (clean.endsWith("/") ? clean + "index.html" : clean));
-  if (!resolved.startsWith(path.resolve(root) + path.sep) && resolved !== path.resolve(root)) {
-    response.writeHead(403).end();
-    return true;
-  }
-  try {
-    const info = await stat(resolved);
-    if (!info.isFile()) return false;
-    response.writeHead(200, {
-      "Content-Type": MIME[path.extname(resolved)] ?? "application/octet-stream",
-      "Content-Length": String(info.size),
-      "Cache-Control": "no-store"
-    });
-    createReadStream(resolved).pipe(response);
-    return true;
-  } catch {
-    return false;
-  }
-};
+const body = async (request: IncomingMessage, limit = 1 << 20): Promise<string> =>
+  (await rawBody(request, limit)).toString("utf8");
 
 export type Started = { readonly url: string; readonly close: () => Promise<void> };
 
@@ -92,6 +60,7 @@ export const start = async <Ctx>(
   options: { host?: string; port?: number; webRoot?: string; context: Ctx }
 ): Promise<Started> => {
   const table = new Map(routes.map((route) => [`${route.method} ${route.path}`, route]));
+  const webRoots = options.webRoot ? { ...roots, app: options.webRoot } : roots;
   const server = createServer(async (request, response) => {
     const started = Date.now();
     const url = new URL(request.url ?? "/", "http://localhost");
@@ -99,18 +68,45 @@ export const start = async <Ctx>(
       const route = table.get(`${request.method} ${url.pathname}`);
       if (route) {
         const method = request.method === "POST" ? "POST" : "GET";
-        const raw = method === "POST" ? await body(request) : "";
-        const parsed = raw ? (JSON.parse(raw) as unknown) : undefined;
+        let parsed: unknown;
+        if (method === "POST") {
+          if (route.binary) {
+            parsed = await rawBody(request);
+          } else {
+            const raw = await body(request);
+            try {
+              parsed = raw ? (JSON.parse(raw) as unknown) : undefined;
+            } catch {
+              json(response, { ok: false, error: "The request body must be JSON." }, 400);
+              return;
+            }
+          }
+        }
         const result = await route.handle(parsed, request, response);
         if (result !== undefined && !response.writableEnded) json(response, result);
         log(`${method} ${url.pathname} ${response.statusCode} ${Date.now() - started}ms`);
         return;
       }
-      if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/durable/")) {
+      if (url.pathname.startsWith("/durable/")) {
+        // src/web-durable/server.mjs answered preflights for loopback origins only.
+        if (request.method === "OPTIONS") {
+          const origin = allowedOrigin(typeof request.headers.origin === "string" ? request.headers.origin : undefined);
+          if (origin) response.setHeader("Access-Control-Allow-Origin", origin);
+          response.setHeader("Vary", "Origin");
+          response.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+          response.setHeader("Access-Control-Allow-Headers", "Content-Type");
+          response.setHeader("Access-Control-Max-Age", "600");
+          response.writeHead(origin ? 204 : 403).end();
+          return;
+        }
         json(response, { ok: false, error: "unknown route" }, 404);
         return;
       }
-      const served = await staticFile(options.webRoot ?? config.webRoot, url.pathname === "/" ? "/index.html" : url.pathname, response);
+      if (url.pathname.startsWith("/api/")) {
+        json(response, { ok: false, error: "unknown route" }, 404);
+        return;
+      }
+      const served = await serveWeb(url.pathname, response, webRoots);
       if (!served) response.writeHead(404).end("not found");
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
