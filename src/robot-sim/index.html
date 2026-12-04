@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<title>BellBot Lobby Sim</title>
+<style>
+/* One full-screen WebGL lobby. Standalone: demo buttons + captions on top.
+   Embedded in the app (?embed=1): only the scene and the speech bubbles. */
+:root {
+  --night: #0a1020;
+  --ink: #eaf3f6;
+  --ink-dim: #9fb2bd;
+  --cyan: #5cf0ff;
+  --panel: rgba(10, 16, 32, .78);
+  --line: rgba(160, 220, 235, .25);
+  --f: "Avenir Next", "Helvetica Neue", "Segoe UI", system-ui, sans-serif;
+  color-scheme: dark;
+}
+html, body { margin: 0; height: 100%; }
+body {
+  background: var(--night); color: var(--ink); font-family: var(--f);
+  overflow: hidden; -webkit-font-smoothing: antialiased;
+  user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+}
+#stage { position: fixed; inset: 0; touch-action: none; }
+#stage canvas { display: block; width: 100%; height: 100%; }
+
+.bubble {
+  position: fixed; left: 0; top: 0; z-index: 3; pointer-events: none;
+  max-width: min(300px, 70vw); padding: 9px 13px; border-radius: 16px;
+  font-size: 15px; line-height: 1.3; font-weight: 500;
+  transform: translate(-50%, -100%); opacity: 0; transition: opacity .25s;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, .35);
+}
+.bubble::after {
+  content: ""; position: absolute; left: 50%; bottom: -7px; width: 14px; height: 14px;
+  margin-left: -7px; transform: rotate(45deg); background: inherit;
+}
+.bubble.on { opacity: 1; }
+#bubble-robot { background: #e8fbff; color: #06222a; border: 2px solid var(--cyan); }
+#bubble-robot::after { border-right: 2px solid var(--cyan); border-bottom: 2px solid var(--cyan); }
+#bubble-guest { background: #fff6ea; color: #2a1a10; }
+
+#ui {
+  position: fixed; z-index: 4; left: 0; right: 0; top: 0;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  padding: max(12px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) 12px max(16px, env(safe-area-inset-left));
+  background: linear-gradient(180deg, rgba(10, 16, 32, .85), rgba(10, 16, 32, 0));
+}
+#ui .brand { font-weight: 700; letter-spacing: .06em; margin-right: 8px; display: flex; align-items: center; gap: 8px; }
+#ui .brand i { width: 8px; height: 8px; border-radius: 50%; background: var(--cyan); box-shadow: 0 0 10px var(--cyan); }
+#ui button {
+  font: 600 14px var(--f); color: var(--ink); cursor: pointer;
+  padding: 8px 14px; border-radius: 999px; border: 1px solid var(--line); background: var(--panel);
+}
+#ui button:hover { border-color: var(--cyan); }
+#ui button.on { background: var(--cyan); color: #04161c; border-color: var(--cyan); }
+#caption {
+  position: fixed; z-index: 4; left: 50%; bottom: max(18px, env(safe-area-inset-bottom));
+  transform: translateX(-50%); max-width: calc(100vw - 32px);
+  padding: 8px 16px; border-radius: 10px; background: var(--panel); border: 1px solid var(--line);
+  font-size: 14px; color: var(--ink-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+#caption b { color: var(--cyan); font-weight: 600; }
+.embed #ui, .embed #caption { display: none; }
+</style>
+</head>
+<body>
+<div id="stage" aria-label="BellBot in a hotel lobby"></div>
+<div class="bubble" id="bubble-robot" aria-live="polite"></div>
+<div class="bubble" id="bubble-guest"></div>
+<div id="ui">
+  <div class="brand"><i></i>BELLBOT</div>
+  <button data-demo="nightKey">Night key</button>
+  <button data-demo="wayfinding" data-arg="gym">Wayfinding: gym</button>
+  <button data-demo="wayfinding" data-arg="breakfast">Wayfinding: breakfast</button>
+  <button data-demo="fallback">Fallback</button>
+</div>
+<div id="caption"><b>Drag</b> to orbit · <b>pinch / wheel</b> to zoom · pick a demo</div>
+<script src="vendor/three.min.js"></script>
+<script src="robot-sim.js"></script>
+</body>
+</html>

@@ -16,7 +16,18 @@ C2 is the only model step. Everything it reasons over was already computed deter
 
 ## Latency
 
-C2 is not in the conversational path, so a few seconds is fine. This is the whole reason the 8B belongs here: at single-digit tokens per second it is disqualified from the realtime loop, and irrelevant here.
+C2 is not in the conversational path, so seconds are acceptable. This is the whole reason the 8B belongs here: it is disqualified from the realtime loop and irrelevant here.
+
+Measured on the target hardware — M1 Pro, Vulkan, llama.cpp b12977, `llama-server -c 4096 -ngl 999`:
+
+| | |
+|---|---|
+| prompt processing | 40.27 t/s |
+| token generation | 13.10 t/s |
+| per assessment, warm | 2.8 – 3.8 s |
+| per assessment, cold | up to 5.9 s |
+
+**Budget six seconds.** The spread is prompt-cache state, so the first check-in after a restart is the slow one. Taken at load average 3–6, so treat as lower bounds.
 
 ## The check-in is unattended
 
@@ -51,6 +62,23 @@ question: <free text, <=140 chars>
 Reason codes: `mrzCheckDigit`, `nameMismatch`, `dobMismatch`, `expired`, `docNumberMismatch`, `bookingMismatch`, `sexMismatch`, `nationalityMismatch`, `mrzVizMismatch`.
 
 **Verified against llama.cpp b12977:** the grammar parses, it constrains the output to this shape, and a malformed grammar is rejected (`failed to parse grammar`). Both directions were tested, so a passing check means something.
+
+## Measured behaviour, and the two corrections it forces
+
+Run against the real v1.5 8B with the harness:
+
+| Case | Verdict | Expected | |
+|---|---|---|---|
+| A clean agreement | `consistent` | `consistent` | pass |
+| B name order, both field formats declared | `consistent` | `needsReview` | **fail** |
+| B2 name order, raw strings only | `consistent` | `needsReview` | known limitation, marked xfail |
+| C check digit failed and expired | `inconsistent` | `inconsistent` | pass, reasons wrong |
+
+**Correction 1 — names are not the model's job.** v1.5 answers `consistent` for a surname-first MRZ against a given-name-first visual field **even when both formats are declared in the input**. It does not reason that a name-order difference is explainable, and that is the single most common legitimate discrepancy on a passport. So **C1 must normalise both names and decide token-set equivalence**, passing the result as a fact. If the token sets match, the model never has to adjudicate order; if they differ, it is a real mismatch.
+
+**Correction 2 — reason codes are not the model's job either.** For case C the model returned `docNumberMismatch` where a check digit had failed, and omitted `expired` for a 2019 expiry. The verdict was right, the reasons were not. **C1 already knows which checks failed**, so the authoritative reason codes come from C1. Treat the model's `issues` as advisory colour for the staff message, never as a routing input.
+
+That leaves the model doing the verdict and the human-facing question. Smaller than the original design implied, and honest: that is the part that needs judgement rather than arithmetic.
 
 ## Two things the grammar cannot enforce
 
@@ -164,6 +192,15 @@ Mirror `KeeraClient` exactly: `URLSessionConfiguration.ephemeral`, no cookies, n
 <key>NSAppTransportSecurity</key>
 <dict><key>NSAllowsLocalNetworking</key><true/></dict>
 ```
+
+## Client gotchas, all observed
+
+- **`finish_reason: length` is not success.** Unconstrained, the model returns `finish_reason: length` with `content: ""` — 64 tokens of empty output. Under the grammar it is `stop`. Never treat `length` as a usable answer.
+- **The format exists only under the grammar.** All three cases returned empty content unconstrained. Constrained decoding is the mechanism here, not a polish step.
+- **Contract violations come back as HTTP 500, not 400**, shaped `{"error":{"code":500,...}}`. Do not assume 400 for a bad grammar or a sampling failure.
+- **The grammar is not echoed in the response.** The client holds it, and must JSON-escape its `\n`s.
+- **Always dedupe `issues`.** The model emits repeats; the grammar permits up to four and cannot express uniqueness.
+- **The four-reason cap truncates silently.** If more than four reasons genuinely apply, the grammar allows only four and drops the rest without a signal.
 
 ## Limits to state in the report
 
