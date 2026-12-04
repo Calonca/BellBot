@@ -106,7 +106,11 @@ struct ConciergeView: View {
             Button("Test selected model", systemImage: "play.circle") { showingModelTest = true }
             Button("Voice models", systemImage: "waveform") { showingVoiceModels = true }
         } label: {
-            Label(cloudModel?.label ?? localModel.shortLabel, systemImage: cloudModel == nil ? "cpu" : "cloud")
+            HStack(spacing: 6) {
+                Label(cloudModel?.label ?? localModel.shortLabel, systemImage: cloudModel == nil ? "cpu" : "cloud")
+                // The 8B is on its way while this session runs on Mini: say so here, in the chat too.
+                DefaultModelInlineProgress()
+            }
         }
         .accessibilityLabel("Model, " + (cloudModel?.label ?? localModel.displayName))
         .disabled(checking)
