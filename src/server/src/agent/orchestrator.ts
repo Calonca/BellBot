@@ -21,6 +21,7 @@ import {
   type Conversation,
   type Extension,
   type ModelRef,
+  type Session,
   type Storage,
 } from "@earendil-works/pi-durable";
 import {
@@ -35,7 +36,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { config } from "../config.ts";
+import { config, type Config } from "../config.ts";
 import { log } from "../log.ts";
 
 /* -------------------------------------------------------------------------------------- router */
@@ -252,24 +253,31 @@ export type Orchestrator = {
   classify(text: string, options?: Omit<TurnOptions, "reference">): Promise<string | null>;
   /** `concierge.answer`: a streamed free-form reply, chunk by chunk as the model writes it. */
   answer(text: string, options: Omit<TurnOptions, "reference"> & { onChunk: (delta: string) => void }): Promise<void>;
+  /**
+   * The Harness's own Session, over the storage this orchestrator was opened on. The durable store
+   * reads and writes the same file through it, so there is one Session and one cache, not two.
+   */
+  readonly session: Session;
   /** Close the Harness, which seals its commits, joins its tasks, and closes the storage it was given. */
   close(): Promise<void>;
 };
 
 export type OrchestratorOptions = {
-  /** Test or host-supplied pi-ai collection. Production defaults to config.modelBaseUrl. */
+  /** Test or host-supplied pi-ai collection. Production defaults to endpointModels(cfg). */
   models?: unknown;
   routeJsonForm?: boolean;
+  /** The host's configuration; the process environment's otherwise. */
+  cfg?: Config;
 };
 
 const PROVIDER_ID = "bellbot-openai";
 
-const endpointModel = (id: string): Model<"openai-completions"> => ({
+const endpointModel = (cfg: Config, id: string): Model<"openai-completions"> => ({
   id,
   name: id,
   api: "openai-completions",
   provider: PROVIDER_ID,
-  baseUrl: config.modelBaseUrl,
+  baseUrl: cfg.modelBaseUrl,
   reasoning: id.toLowerCase().includes("thinking"),
   input: ["text"],
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -280,23 +288,30 @@ const endpointModel = (id: string): Model<"openai-completions"> => ({
 });
 
 /** The OpenAI-compatible catalog config names. A keyless local server receives only a placeholder. */
-export const endpointModels = (): Models => {
-  const ids = [...new Set(config.models.length > 0 ? config.models : [config.defaultModel])];
-  const key = config.modelApiKey || "bellbot-keyless-local";
+export const endpointModels = (cfg: Config = config): Models => {
+  // The ids the model routes may ask for. `routeModel` is in it on purpose: with DEV_ROUTE_MODEL
+  // unset it is the literal "route-model", which is what dev_server.py sent too.
+  const ids = [...new Set([
+    ...(cfg.models.length > 0 ? cfg.models : [cfg.defaultModel]),
+    cfg.defaultModel,
+    cfg.routeModel,
+    cfg.answerModel,
+  ])];
+  const key = cfg.modelApiKey || "bellbot-keyless-local";
   const provider = createProvider({
     id: PROVIDER_ID,
     name: "BellBot OpenAI-compatible endpoint",
-    baseUrl: config.modelBaseUrl,
+    baseUrl: cfg.modelBaseUrl,
     auth: {
       apiKey: {
         name: "LLM_API_KEY",
         resolve: async () => ({
           auth: { apiKey: key },
-          source: config.modelApiKey ? "LLM_API_KEY" : "keyless local endpoint (placeholder)",
+          source: cfg.modelApiKey ? "LLM_API_KEY" : "keyless local endpoint (placeholder)",
         }),
       },
     },
-    models: ids.map(endpointModel),
+    models: ids.map((id) => endpointModel(cfg, id)),
     api: openAICompletionsApi(),
   });
   const models = createModels();
@@ -430,7 +445,8 @@ export const decodeRouteMessage = (message: AssistantMessage, model: string, nat
 
 /** Open the concierge over durable storage. `storage` closes with the Harness. */
 export const openOrchestrator = async (storage: Storage, options: OrchestratorOptions = {}): Promise<Orchestrator> => {
-  const routeJsonForm = options.routeJsonForm ?? config.routeJsonForm;
+  const cfg = options.cfg ?? config;
+  const routeJsonForm = options.routeJsonForm ?? cfg.routeJsonForm;
   const router = conciergeExtension({ routeJsonForm });
   const classifier = classifyExtension();
   const answerer = answerExtension();
@@ -450,7 +466,7 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
       }
     }
   };
-  const configuredModels = (options.models as Models | undefined) ?? endpointModels();
+  const configuredModels = (options.models as Models | undefined) ?? endpointModels(cfg);
   const models = tappingModels(configuredModels, emitChunk);
   const harness = await Harness.open(storage, { models, registry }, BACKGROUND_CONTEXT);
   harness.resume();
@@ -464,8 +480,8 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
       throw new Error(`unknown model: ${modelId}`);
     }
     for (const provider of models.getProviders()) {
-      if (models.getModel(provider.id, config.defaultModel) !== undefined) {
-        return { provider: provider.id, modelId: config.defaultModel };
+      if (models.getModel(provider.id, cfg.defaultModel) !== undefined) {
+        return { provider: provider.id, modelId: cfg.defaultModel };
       }
     }
     const first = models.getProviders().flatMap((provider) => {
@@ -549,6 +565,7 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
   };
 
   return {
+    session: harness,
     route: async (text, routeOptions = {}) => {
       assertOpen();
       const input = text.trim();
@@ -557,6 +574,9 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
       }
       const model = modelRef(routeOptions.model);
       const key = referenceKey(routeOptions.reference);
+      // The turn is a Harness submission, and this line is the proof of it: same requestId, same turn.
+      log(`concierge.route: harness turn reference=${routeOptions.reference ?? "default"} ` +
+        `requestId=${routeOptions.requestId ?? "(none)"} model=${model.modelId}`);
       return await serialized(key, async () => {
         const conversation = await conversationFor(key, {
           model,
