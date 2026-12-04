@@ -86,6 +86,10 @@ for _ in $(seq 1 40); do [ -s "$work/stub.port" ] && break; sleep 0.25; done
 stub_port="$(cat "$work/stub.port")"
 
 start_server() {
+  # Truncate before the subshell starts: the parent parses the port out of this file, and a
+  # second start that read the *first* server's banner would poll a dead port for the whole
+  # timeout. That race is why a green run on one machine went red on another.
+  : > "$work/server.log"
   ( cd src/server && exec env \
       BELLBOT_HOST=127.0.0.1 BELLBOT_PORT=0 \
       BELLBOT_DURABLE_STORE="$work/state.sqlite" \
