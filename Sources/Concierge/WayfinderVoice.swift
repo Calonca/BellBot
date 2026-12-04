@@ -129,7 +129,8 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
         }
         guard current == attempt, !Task.isCancelled else { throw CancellationError() }
         guard granted else { throw VoiceError.microphone }
-        turnHandler = onEndpoint
+        // The screen's handler must survive a recording that did not bring its own.
+        if let onEndpoint { turnHandler = onEndpoint }
         if !recordingUsesHotelSpeech {
             do {
                 configurePlane()
