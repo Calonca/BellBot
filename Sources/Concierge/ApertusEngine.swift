@@ -1,0 +1,126 @@
+import Foundation
+import llama
+
+/// Runs one independent turn at a time. Only the read-only weights survive across turns.
+actor ApertusEngine {
+    private static let backend: Void = llama_backend_init()
+    private static let contextSize = 2048
+    private static let batchSize = 128
+    private static let outputLimit = 96
+
+    private let modelURL: URL?
+    private var loadedModel: LoadedModel?
+
+    init(modelURL: URL? = Bundle.main.url(forResource: "ApertusMini", withExtension: "gguf")) {
+        self.modelURL = modelURL
+    }
+
+    func reply(to prompt: String) async throws -> String {
+        try Task.checkCancellation()
+        guard !prompt.isEmpty, prompt.utf8.count <= 24_576 else { throw Failure.inputSize }
+        guard let modelURL else { throw Failure.missingModel }
+        if loadedModel == nil {
+            _ = Self.backend
+            loadedModel = try LoadedModel(url: modelURL)
+        }
+        guard let model = loadedModel?.pointer, let vocab = llama_model_get_vocab(model) else {
+            throw Failure.load
+        }
+        try Task.checkCancellation()
+
+        // The model's official chat_template.jinja, single user turn with default
+        // developer settings. Special tokens are recognized only in the fixed template.
+        let prefix = "<s><SPECIAL_61><SPECIAL_62><SPECIAL_63>Deliberation: disabled\nTool Capabilities: disabled<SPECIAL_64><SPECIAL_65>"
+        let suffix = "<SPECIAL_66><SPECIAL_67>"
+        var input = try tokenize(prefix, vocab: vocab, special: true)
+        input += try tokenize(prompt, vocab: vocab, special: false)
+        input += try tokenize(suffix, vocab: vocab, special: true)
+        guard input.count + Self.outputLimit <= Self.contextSize else { throw Failure.inputSize }
+
+        var params = llama_context_default_params()
+        params.n_ctx = UInt32(Self.contextSize)
+        params.n_batch = UInt32(Self.batchSize)
+        params.n_ubatch = params.n_batch
+        params.n_threads = Int32(min(4, ProcessInfo.processInfo.activeProcessorCount))
+        params.n_threads_batch = params.n_threads
+        guard let context = llama_init_from_model(model, params) else { throw Failure.memory }
+        defer { llama_free(context) }
+        guard let batch = llama_batch_ext_init(context) else { throw Failure.memory }
+        defer { llama_batch_ext_free(batch) }
+        guard let sampler = llama_sampler_init_greedy() else { throw Failure.memory }
+        defer { llama_sampler_free(sampler) }
+
+        var position: Int32 = 0
+        func decode(_ tokens: ArraySlice<llama_token>, requestLastLogits: Bool) throws {
+            try Task.checkCancellation()
+            llama_batch_ext_clear(batch)
+            for index in tokens.indices {
+                let entry = llama_batch_ext_add_token(batch, 0, tokens[index])
+                guard entry >= 0,
+                      llama_batch_ext_set_pos(batch, entry, &position),
+                      llama_batch_ext_set_output_logits(batch, entry, requestLastLogits && index == tokens.indices.last)
+                else { throw Failure.inference }
+                position += 1
+            }
+            guard llama_process(context, LLAMA_PROCESS_TYPE_DECODE, batch) == 0 else { throw Failure.inference }
+        }
+        for start in stride(from: 0, to: input.count, by: Self.batchSize) {
+            let end = min(start + Self.batchSize, input.count)
+            try decode(input[start..<end], requestLastLogits: end == input.count)
+        }
+
+        var output = [llama_token]()
+        for _ in 0..<Self.outputLimit {
+            try Task.checkCancellation()
+            let token = llama_sampler_sample(sampler, context, -1)
+            if llama_vocab_is_eog(vocab, token) {
+                guard !output.isEmpty else { throw Failure.inference }
+                var buffer = [CChar](repeating: 0, count: 16_384)
+                let length = llama_detokenize(vocab, output, Int32(output.count), &buffer, Int32(buffer.count), false, false)
+                guard length > 0 else { throw Failure.inference }
+                let bytes = buffer.prefix(Int(length)).map { UInt8(bitPattern: $0) }
+                return String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            output.append(token)
+            try decode([token][...], requestLastLogits: true)
+        }
+        throw Failure.outputSize
+    }
+
+    private func tokenize(_ text: String, vocab: OpaquePointer, special: Bool) throws -> [llama_token] {
+        var tokens = [llama_token](repeating: 0, count: Self.contextSize)
+        let count = llama_tokenize(vocab, text, Int32(text.utf8.count), &tokens, Int32(tokens.count), false, special)
+        guard count > 0 else { throw Failure.inputSize }
+        return Array(tokens.prefix(Int(count)))
+    }
+
+    private final class LoadedModel {
+        let pointer: OpaquePointer
+
+        init(url: URL) throws {
+            var params = llama_model_default_params()
+            params.progress_callback = { _, _ in !Task.isCancelled }
+            guard let pointer = llama_model_load_from_file(url.path, params) else {
+                try Task.checkCancellation()
+                throw Failure.load
+            }
+            self.pointer = pointer
+        }
+
+        deinit { llama_model_free(pointer) }
+    }
+
+    private enum Failure: LocalizedError {
+        case missingModel, load, memory, inputSize, outputSize, inference
+        var errorDescription: String? {
+            switch self {
+            case .missingModel: return "The Apertus model is missing from this installation."
+            case .load: return "The local Apertus model could not be loaded."
+            case .memory: return "The device could not allocate memory for Apertus."
+            case .inputSize: return "The request exceeds the local model’s input limits."
+            case .outputSize: return "Apertus reached its response limit. Try a shorter request."
+            case .inference: return "Apertus could not complete this request."
+            }
+        }
+    }
+}

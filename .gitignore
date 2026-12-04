@@ -1,0 +1,9 @@
+.DS_Store
+.build*/
+.swiftpm/
+DerivedData/
+Models/*.gguf
+Models/*.part
+Vendor/
+xcuserdata/
+*.xcuserstate

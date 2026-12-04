@@ -1,0 +1,7 @@
+Apertus Mini v1.1 1.5B Instruct, Swiss AI Initiative. Apache License 2.0.
+Upstream model: https://huggingface.co/swiss-ai/Apertus-v1.1-1.5B-Instruct
+The bundled Q4_K_M GGUF was quantized by mradermacher.
+Quantized model: https://huggingface.co/mradermacher/Apertus-v1.1-1.5B-Instruct-GGUF
+Quantized revision: cec44a8c27def2fad9785a3c6a8209f8d6fbda30
+The app uses llama.cpp release b12977, distributed under the MIT License.
+https://github.com/ggml-org/llama.cpp/releases/tag/b12977
