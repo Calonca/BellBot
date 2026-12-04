@@ -314,7 +314,6 @@ export const endpointModels = (cfg: Config = config): Models => {
     cfg.routeModel,
     cfg.answerModel,
   ])];
-  const key = cfg.modelApiKey || "bellbot-keyless-local";
   const provider = createProvider({
     id: PROVIDER_ID,
     name: "BellBot OpenAI-compatible endpoint",
@@ -322,8 +321,9 @@ export const endpointModels = (cfg: Config = config): Models => {
     auth: {
       apiKey: {
         name: "LLM_API_KEY",
+        // Read per request: Operator setup in a browser can save a key while this process runs.
         resolve: async () => ({
-          auth: { apiKey: key },
+          auth: { apiKey: cfg.modelApiKey || "bellbot-keyless-local" },
           source: cfg.modelApiKey ? "LLM_API_KEY" : "keyless local endpoint (placeholder)",
         }),
       },

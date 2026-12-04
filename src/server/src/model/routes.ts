@@ -222,6 +222,8 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator }: RouteD
 
   const status = async (): Promise<unknown> => ({
     llm: true, // keyless is allowed: the endpoint decides, not a missing key
+    // The one bit the page may know about the key: whether the dev server holds one.
+    keeraConfigured: cfg.modelApiKey !== "",
     tts: cfg.ttsUrl !== undefined,
     stt: cfg.sttUrl !== undefined,
     sttDetail: cfg.sttUrl === undefined ? "speech recognition is not available" : "",

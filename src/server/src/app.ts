@@ -15,6 +15,7 @@ import { start, type Route, type Started } from "./http/server.ts";
 import { log } from "./log.ts";
 import { createGateway, type Gateway } from "./model/gateway.ts";
 import { modelRoutes } from "./model/routes.ts";
+import { operatorRoutes } from "./operator/routes.ts";
 import type { WebRoots } from "./http/static.ts";
 import { openOrchestrator, type Orchestrator } from "./agent/orchestrator.ts";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
@@ -46,7 +47,8 @@ export const createApp = async (options: AppOptions = {}): Promise<App> => {
   // The visit state reads and writes through the Harness's Session; it never closes it.
   const store = DurableStore.over(orchestrator.session, cfg.storePath);
   const gateway = createGateway(cfg);
-  const routes = modelRoutes({ gateway, store, cfg, roots: servedRoots, orchestrator });
+  // The operator's own routes (the browser's Keera key) answer beside the model routes: one origin.
+  const routes = [...modelRoutes({ gateway, store, cfg, roots: servedRoots, orchestrator }), ...operatorRoutes(cfg)];
 
   let running: Started | undefined;
   let closing = false;
