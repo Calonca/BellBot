@@ -336,6 +336,9 @@ final class ConversationAudioPlane {
         // A reply played before the guest allowed the microphone left no tap behind, and voice
         // processing can only be switched on while the engine is stopped.
         if isRunning, !tapped, AVAudioApplication.shared.recordPermission == .granted { stop() }
+        // The app has one audio session and two voices: one that deactivated it halts this engine's I/O while
+        // isRunning still says yes. Rebuild instead of trusting it (starting it again fails with 'nope').
+        if isRunning, !engine.isRunning { stop() }
         guard !isRunning else {
             hold()
             return
@@ -449,7 +452,8 @@ final class ConversationAudioPlane {
         preRoll = []
         partial = []
         idleUntil = nil
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        // The session stays active: the app's other voice may be using it, and deactivating it under a running
+        // engine is what made the next reply fail with avfaudio 'nope'.
     }
 
     /// Ends the turn's audio but keeps the engine for a moment, so the next turn does not pay the
@@ -633,7 +637,12 @@ final class ConversationAudioPlane {
             engine.connect(player, to: engine.mainMixerNode, format: format)
             routedFormat = format
         }
-        if !engine.isRunning { try engine.start() }
+        if !engine.isRunning {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth, .duckOthers])
+            try session.setActive(true)
+            try engine.start()
+        }
     }
     private var routedFormat: AVAudioFormat?
 
