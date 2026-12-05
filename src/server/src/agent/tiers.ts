@@ -260,6 +260,18 @@ const CHECKIN_INTENT = new RegExp([
 ].join("|"), "i");
 export const checkinIntent = (text: string): boolean => CHECKIN_INTENT.test(text) && !/\b(what time|when|wann|quando|a che ora|quand|à quelle heure|until|bis)\b/i.test(text);
 /** The check-in's first line: fixed copy (the page drives every step from here, by rules, with no model). */
+/**
+ * The guest's answer to the check-in's first question (a name or a booking code, in any of the four languages) when the
+ * page missed the start: it goes to the page's check-in, never to the live model (which once invented "your booking
+ * code is ML-2048"). A code is "ML" or its spoken letters followed by digits; a name only right after the check-in line.
+ */
+const BOOKING_CODE = /\b(ml|m\.? ?l\.?|emme elle|em+e? el+e?|elle)[\s-]*(\d|zero|uno|due|tre|quattro|one|two|four|null|eins|zwei|drei|vier|deux|trois|quatre|z[eé]ro)/i;
+const GIVES_NAME = /\b(my name is|i'?m|mi chiamo|sono|il mio nome [eè]|ich hei(ss|ß)e|mein name ist|je m'?appelle|mon nom est)\b/i;
+const ASKED_BOOKING = /booking code|codice di prenotazione|Buchungscode|code de r[eé]servation/i;
+export const bookingAnswer = (text: string, history: readonly Message[]): boolean => {
+  const last = [...history].reverse().find((m) => m.role === "assistant")?.content ?? "";
+  return BOOKING_CODE.test(text) || (ASKED_BOOKING.test(last) && (GIVES_NAME.test(text) || /\d{3,}/.test(text)));
+};
 export const CHECKIN_LINE: Record<string, string> = {
   // One short line (the live test's four sentences took 7.8 s before the guest could answer); the example code is on screen.
   en: "Of course. What's your booking code, or your name?",
@@ -679,7 +691,7 @@ export type TurnEvent =
   | { t: "ignored"; reason: "side" | "noise"; ms: number }
   | { t: "decision"; decision: Decision; value: string; by: Decided["by"]; ms: number; beforeFirstToken: boolean }
   /** The guest asked to check in: the page moves into its check-in steps (rules and page state only). */
-  | { t: "checkin"; lang: string; by: Decided["by"]; ms: number }
+  | { t: "checkin"; lang: string; by: Decided["by"]; ms: number; text?: string }
   | { t: "live-done"; ms: number }
   // Which models this turn runs, so the page can name them: the decision, the live reply, the big job.
   | { t: "models"; decision: string; live: string; big: string }
@@ -1035,7 +1047,8 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
   // Tier 2, the zero-latency half: a rule known before Tier 1 starts shapes its first clause. A rule never
   // delegates while the addressee is in doubt (two faces, none turned to the kiosk): two people talking to each
   // other must not start a 70B job on one phrase, so the model decides inside the window instead.
-  const ruledByRule: Decision | undefined = shown ? shown.kind : checkinIntent(input.text) ? "checkin" : cancelled || askedUpdate || followUp ? "none" : filled !== undefined ? "delegate" : ruleDecision(input.text);
+  const answersBooking = !shown && !checkinIntent(input.text) && bookingAnswer(input.text, history);
+  const ruledByRule: Decision | undefined = shown ? shown.kind : checkinIntent(input.text) || answersBooking ? "checkin" : cancelled || askedUpdate || followUp ? "none" : filled !== undefined ? "delegate" : ruleDecision(input.text);
   // A filler or a half sentence is no message yet ("and um", "that's the"): noise, so nothing is said.
   // "I check in." is three words that end in "in": never a half sentence when it is the check-in intent.
   const early = shown || cancelled || askedUpdate || followUp || ruledByRule === "checkin" ? undefined : triageEarly(input.text, input.segment);
@@ -1057,7 +1070,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
     if ((d.decision === "map" || d.decision === "navigate" || d.decision === "nearby") && d.value) {
       emit({ t: "show", kind: d.decision, value: d.value, places: shown && shown.value === d.value ? shown.places : [], by: d.by, ms: since() });
     }
-    if (d.decision === "checkin") emit({ t: "checkin", lang: (input.lang ?? "en").slice(0, 2), by: d.by, ms: since() });
+    if (d.decision === "checkin") emit({ t: "checkin", lang: (input.lang ?? "en").slice(0, 2), by: d.by, ms: since(), ...(answersBooking ? { text: input.text } : {}) });
     if (d.decision === "side" || d.decision === "noise") { ignored = d.decision; releaseIgnored(); emit({ t: "route", target: d.decision, by: d.by, ms: since() }); }
     else if (d.decision === "delegate") following = delegate();
     else if (d.decision === "followup" && d.job && !route) {
@@ -1199,7 +1212,11 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
     if (timings.firstClauseMs === undefined && CLAUSE_END.test(liveText)) timings.firstClauseMs = since();
     emit({ t: "d", text: piece });
   };
-  if (ruled === "checkin") {
+  if (ruled === "checkin" && answersBooking) {
+    // The guest already answered (a name or a code): the page looks the booking up and says the next step itself.
+    timings.firstTokenMs = since();
+    timings.firstClauseMs = timings.firstTokenMs;
+  } else if (ruled === "checkin") {
     // The check-in starts with fixed copy, never the live model: the steps after it run on the page.
     liveText = CHECKIN_LINE[(input.lang ?? "en").slice(0, 2)] ?? (CHECKIN_LINE.en as string);
     timings.firstTokenMs = since();

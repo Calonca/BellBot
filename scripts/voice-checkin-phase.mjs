@@ -8,7 +8,14 @@
 // A case passes when the page enters the check-in, finds the booking, opens the ID camera, reaches the face step
 // and issues the key, with no trusted click and no /api/dev/answer call after the check-in started (every step is
 // a page rule). --shots <dir> keeps a screenshot per step. --intent overrides the first line.
-const LINES = (intent) => [intent, 'M L two zero four eight.', "Yes, that's me."];
+// --lang it|de|fr: the same walk in that language (synthesised guest lines; the booking found by name in Italian).
+const LANG_LINES = {
+  en: ['I would like to check in.', 'M L two zero four eight.', "Yes, that's me."],
+  it: ['Vorrei fare il check-in.', 'Mi chiamo Alex Morgan.', 'Sì, sono io.'],
+  de: ['Ich möchte einchecken.', 'M L zwei null vier acht.', 'Ja, das bin ich.'],
+  fr: ["Je voudrais faire l'enregistrement.", 'M L deux zéro quatre huit.', "Oui, c'est moi."],
+};
+const LINES = (intent, lang = 'en') => { const l = [...(LANG_LINES[lang] || LANG_LINES.en)]; if (intent) l[0] = intent; return l; };
 
 async function runCase({ playwright, executablePath, origin, args, name, wavs, lines }) {
   const browser = await playwright.chromium.launch({ executablePath, headless: true, args: ['--no-sandbox', '--autoplay-policy=no-user-gesture-required',
@@ -95,7 +102,7 @@ async function runCase({ playwright, executablePath, origin, args, name, wavs, l
   await page.waitForTimeout(1500); await shot('1-booking');
   if (r.entered) {
     await say(lines[1]);
-    r.found = await waitFor(() => has((e) => e.name === 'checkin.step' && e.p.key === 'stay'), 20000);
+    r.found = await waitFor(() => has((e) => e.name === 'checkin.step' && e.p.key === 'stay'), 30000);
     await page.waitForTimeout(800); await shot('2-stay');
   }
   if (r.found) {
@@ -116,16 +123,19 @@ async function runCase({ playwright, executablePath, origin, args, name, wavs, l
   r.view = await page.evaluate(() => document.querySelector('.view-toggle .on')?.dataset.view).catch(() => null);
   r.heard = all.filter((e) => e.name === 'stt.result').map((e) => e.p.text);
   r.steps = all.filter((e) => e.name === 'checkin.step').map((e) => `${e.p.step}:${e.p.key}@${(e.t / 1000).toFixed(1)}`);
+  r.lang = await page.evaluate(() => window.__ev.find((e) => e.name === 'checkin.enter')?.p.lang).catch(() => null);
   r.ok = r.entered && r.found && r.id && r.face && r.done && !clicks && !r.cloudDuringSteps && !errors.length;
   await browser.close();
   return r;
 }
 
 export async function runCheckin({ playwright, executablePath, origin, args }) {
-  const lines = LINES(String(args.intent && args.intent !== true ? args.intent : 'I would like to check in.'));
+  const lang = String(args.lang && args.lang !== true ? args.lang : 'en');
+  if (args.line2 && args.line2 !== true) LANG_LINES[lang][1] = String(args.line2);
+  const lines = LINES(args.intent && args.intent !== true ? String(args.intent) : '', lang);
   const wavs = {};
   for (const l of lines) {
-    const res = await fetch(origin + '/api/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: l, lang: 'en' }) });
+    const res = await fetch(origin + '/api/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: l, lang }) });
     if (!res.ok) { console.error('checkin: /api/tts failed for "' + l + '"'); return 2; }
     wavs[l] = Buffer.from(await res.arrayBuffer()).toString('base64');
   }
@@ -136,7 +146,7 @@ export async function runCheckin({ playwright, executablePath, origin, args }) {
     const r = await runCase({ playwright, executablePath, origin, args, name, wavs, lines });
     rows.push(r);
     if (!r.ok) failed++;
-    if (!args.json) console.log(`${r.ok ? 'ok  ' : 'FAIL'} ${name.padEnd(5)} view=${r.view} entered=${r.entered} found=${r.found} id=${r.id} face=${r.face} done=${r.done} clicks=${r.clicks} cloud=${r.cloudDuringSteps} | steps ${r.steps.join(' ')} | heard ${JSON.stringify(r.heard)}${r.errors.length ? ' | errors ' + r.errors.join(' | ') : ''}`);
+    if (!args.json) console.log(`${r.ok ? 'ok  ' : 'FAIL'} ${name.padEnd(5)} view=${r.view} lang=${r.lang} entered=${r.entered} found=${r.found} id=${r.id} face=${r.face} done=${r.done} clicks=${r.clicks} cloud=${r.cloudDuringSteps} | steps ${r.steps.join(' ')} | heard ${JSON.stringify(r.heard)}${r.errors.length ? ' | errors ' + r.errors.join(' | ') : ''}`);
   }
   if (args.json) console.log(JSON.stringify(rows, null, 1));
   console.log(failed ? `${failed} of ${rows.length} check-in walks failed` : `all ${rows.length} check-in walks ok`);
