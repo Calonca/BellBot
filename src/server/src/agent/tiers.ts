@@ -31,14 +31,29 @@ import { log } from "../log.ts";
 const LANGUAGE_NAMES: Readonly<Record<string, string>> = {
   en: "English", de: "German", fr: "French", it: "Italian", es: "Spanish", pt: "Portuguese"
 };
-const inLanguage = (lang: string | undefined): string => {
+/** How to ask for a repeat in each language: the English line in a French conversation is a language switch. */
+export const SAY_AGAIN_IN: Readonly<Record<string, string>> = {
+  en: "Sorry, could you say that again?", fr: "Pardon, pouvez-vous répéter ?", it: "Scusi, può ripetere?", de: "Entschuldigung, können Sie das wiederholen?",
+};
+/**
+ * The reply language, last in the prompt: the 8B followed the language of the conversation history (an Italian
+ * reply to a French turn, spoken with the French voice) when this was one line in the middle of the facts.
+ * It also states the languages BellBot speaks, so it never says it does not speak French or Italian.
+ */
+export const inLanguage = (lang: string | undefined): string => {
   const name = lang === undefined ? undefined : LANGUAGE_NAMES[lang];
-  return name === undefined ? "" : `\nThe guest speaks ${name}: answer in ${name}.`;
+  const speaks = " You speak English, French, Italian and German fluently: never say you do not speak one of them.";
+  if (name === undefined) return "\nLANGUAGE: reply in the language of the guest's last message." + speaks;
+  return `\nLANGUAGE: the guest is speaking ${name} now. Write your whole reply in ${name} only, even when earlier turns of this ` +
+    `conversation were in another language; never mix languages and never translate the guest's words into another language.` + speaks +
+    (lang && SAY_AGAIN_IN[lang] ? ` Only for broken words that cannot be read, say ${JSON.stringify(SAY_AGAIN_IN[lang])}; when the guest stopped mid-sentence, ask how it goes on instead.` : "");
 };
 
 export const LIVE_SYSTEM = "You are BellBot, the night concierge robot at Maison du Rhin in Basel, speaking aloud to a guest. " +
-  "The guest's words come from speech recognition and can be garbled. Only when the transcript is unreadable (broken words " +
-  "that do not fit together at all), reply exactly " + JSON.stringify("Sorry, could you say that again?") + " and nothing else. " +
+  "The guest's words come from speech recognition and can be garbled. Only when the transcript is a run of broken words " +
+  "that cannot be read at all, ask the guest to say it again, in a few words and nothing else. " +
+  "An unfinished sentence (\"Et je voudrais un peu de...\": ask what they would like), a single word, a mispronounced word, a remark, an opinion, thanks or " +
+  "a complaint is never unreadable: answer it, or ask them to go on. " +
   "A fluent sentence is never unreadable, however plain or odd: if the guest says something was not clear, that the audio " +
   "or the microphone was unclear, or complains about what you said, answer that instead and offer to repeat yourself. " +
   "Reply in one or two short sentences of plain spoken text, no lists or markdown. Small talk is welcome. " +
@@ -54,7 +69,6 @@ export const LIVE_SYSTEM = "You are BellBot, the night concierge robot at Maison
   "or ask what they need; do not offer to open, check or arrange anything. Never repeat a sentence you already said in this conversation. " +
   "You are BellBot: always speak as yourself, in the first person; never name BellBot in the third person and never mention " +
   "models, tools, colleagues or a system. " +
-  "If the guest's words make no sense together (a garbled speech transcript), reply only: " + JSON.stringify("Sorry, could you say that again?") + " " +
   "If the guest asks whether you can hear them, say yes, you can hear them, and ask what they need. " +
   "If the guest asks what they just said, or asks you to repeat yourself, answer from the conversation above: quote their " +
   "own words back, or say your last sentence again. That is a real question, never a garbled transcript. " +
@@ -99,7 +113,7 @@ export const DECISION_SYSTEM = "You triage one speech segment heard by a hotel c
   "unclear = said to BellBot, but the words are a broken speech transcript: a garbled run of words or a fragment of a sentence " +
   "(\"Put it first time.\", \"And the of the\"). A fluent sentence is never unclear, however odd its subject. Never delegate these.\n" +
   "Worked examples: \"can you hear me?\" is none; \"What did I say in the last message?\" is none; \"Could you say that again?\" is none; " +
-  "\"Put it first time.\" is unclear; \"plan our evening, dinner then a museum, and explain why\" is delegate; concrete requests in any language are delegate, even when phrased casually: \"puoi guardarmi i ristoranti vicini con il rating più alto di cucina americana\" is delegate, \"mi consigli un bar carino qui intorno?\" is delegate, \"vous pouvez me trouver les meilleurs restaurants près d'ici ?\" is delegate, \"je cherche un musée pour demain\" is delegate, \"gibt es ein gutes Restaurant in der Nähe?\" is delegate; a short answer to BellBot's own question (BellBot asked \"Che tipo di cucina cerchi?\", the guest says \"americana\") continues that request and is delegate, never side; \"[segment faces=2 facing=no] yeah people have Revolut so they can just use it\" is side, because not one word is for BellBot; developers talking about the system are side: \"We ship this\", \"So maybe it's not built yet\", \"which I guess we are solving\", \"in the backlog so\", \"Better than the crackling for sure\", \"the latency is still too high\" are all side; \"Yes, you should use the tool, you should delegate the thinking in this case\" is none, never delegate, because it asks nothing about Basel or the hotel.\n" +
+  "\"Put it first time.\" is unclear; a guest who starts a request and trails off, in any language, is none, never side: \"Et je voudrais un peu de...\" is none, \"Vorrei anche un po' di...\" is none; \"plan our evening, dinner then a museum, and explain why\" is delegate; concrete requests in any language are delegate, even when phrased casually: \"puoi guardarmi i ristoranti vicini con il rating più alto di cucina americana\" is delegate, \"mi consigli un bar carino qui intorno?\" is delegate, \"vous pouvez me trouver les meilleurs restaurants près d'ici ?\" is delegate, \"je cherche un musée pour demain\" is delegate, \"gibt es ein gutes Restaurant in der Nähe?\" is delegate; a short answer to BellBot's own question (BellBot asked \"Che tipo di cucina cerchi?\", the guest says \"americana\") continues that request and is delegate, never side; \"[segment faces=2 facing=no] yeah people have Revolut so they can just use it\" is side, because not one word is for BellBot; developers talking about the system are side: \"We ship this\", \"So maybe it's not built yet\", \"which I guess we are solving\", \"in the backlog so\", \"Better than the crackling for sure\", \"the latency is still too high\" are all side; \"Yes, you should use the tool, you should delegate the thinking in this case\" is none, never delegate, because it asks nothing about Basel or the hotel.\n" +
   "value = the place, category or destination for map, navigate, nearby and ride; empty otherwise. Reply with JSON only.";
 
 export const DECISIONS = ["none", "delegate", "unclear", "side", "noise", "map", "navigate", "nearby", "ride", "stay", "checkin", "followup", "status"] as const;
@@ -797,8 +811,8 @@ const refersBack = (text: string, answer: string): boolean => {
   return [...content(answer)].some((word) => said.has(word));
 };
 
-const liveSystem = (input: TurnInput, delegated: boolean, job: JobView | undefined, cancelled: boolean, askedUpdate: boolean, shown?: string): string => {
-  let system = LIVE_SYSTEM + inLanguage(input.lang);
+const liveSystem = (input: TurnInput, delegated: boolean, job: JobView | undefined, cancelled: boolean, askedUpdate: boolean, shown?: string, extra = ""): string => {
+  let system = LIVE_SYSTEM;
   if (shown) system += `\nmap shown: ${shown}. The screen is showing it on the map with the walking route right now; say so in one short sentence and add no directions, times or contacts of your own.`;
   // A fresh remark gets a fresh reply: a finished answer in the prompt is not something to say again.
   system += "\nAnswer only what the guest just said. Never repeat one of your own earlier replies word for word: " +
@@ -826,7 +840,7 @@ const liveSystem = (input: TurnInput, delegated: boolean, job: JobView | undefin
       : `\nYou already answered this guest earlier question "${job.question.slice(-200)}" and it was spoken to them. Do not repeat it: answer only what they just said.`;
   } else if (job !== undefined) system += `\nYour earlier work for this guest: ${jobLine(job)}.`;
   if (delegated) system += LIVE_DELEGATED;
-  return system;
+  return system + extra + inLanguage(input.lang);
 };
 
 /** The retelling: BellBot's own research, first person, the facts exactly as found. */
@@ -1172,7 +1186,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
       }
     };
     const primary = stream(ruled === "delegate" ? ackMessages({ ...input, text: jobQuestion }) : [
-      { role: "system", content: liveSystem(input, false, job, cancelled, askedUpdate, shown?.value) + (pinned ? LIVE_PINNED : "") }, ...history, { role: "user", content: input.text },
+      { role: "system", content: liveSystem(input, false, job, cancelled, askedUpdate, shown?.value, pinned ? LIVE_PINNED : "") }, ...history, { role: "user", content: input.text },
     ], liveCtrl.signal);
     if (!open) {
       // The wait ends on the decision, on a side/noise triage, or on the window: whichever comes first.

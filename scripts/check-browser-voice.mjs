@@ -29,6 +29,9 @@
 //   handoff     a delegated question, a question asked while the job runs, and "And um" while it runs: the
 //               acknowledgement, the waiting lines and the job's answer through the one speech queue
 //               (scripts/voice-handoff-phase.mjs; no --wav needed; --only plan,smalltalk,um).
+//   language    one session in French, Italian, German and English with one-word turns between: every reply is in
+//               the turn's language, every sentence is voiced in its own language, and one word never switches
+//               the session language (scripts/voice-language-phase.mjs; no --wav needed; --only 1,3,5).
 //   latency     per-turn timings over --turns (default 6) spoken turns and --barges (default 5) barge-ins.
 //               The microphone is a Web Audio stream the harness plays Kokoro-rendered lines into, so the
 //               true end of the guest's speech is known to the millisecond (no --wav needed). Rows:
@@ -51,11 +54,11 @@ const args = Object.fromEntries(process.argv.slice(2).reduce((acc, a, i, all) =>
 const port = String(args.port || '8791');
 const phase = String(args.phase || 'e2e');
 const wav = args.wav && existsSync(args.wav) ? String(args.wav) : null;
-if (!wav && phase !== 'latency' && phase !== 'handoff') {
+if (!wav && phase !== 'latency' && phase !== 'handoff' && phase !== 'language') {
   console.error('check-browser-voice: pass --wav <mono 16 kHz wav>; see the header for a fixture.');
   process.exit(2);
 }
-if (!['permission', 'refusal', 'capture', 'resume', 'silence', 'e2e', 'duplex', 'latency', 'handoff'].includes(phase)) {
+if (!['permission', 'refusal', 'capture', 'resume', 'silence', 'e2e', 'duplex', 'latency', 'handoff', 'language'].includes(phase)) {
   console.error('check-browser-voice: --phase must be permission, refusal, capture, resume, silence, e2e, duplex or latency.');
   process.exit(2);
 }
@@ -78,6 +81,11 @@ const origin = 'http://127.0.0.1:' + port;
 if (phase === 'latency') {
   const { runLatency } = await import('./voice-latency-phase.mjs');
   process.exit(await runLatency({ playwright, executablePath, origin, args }));
+}
+if (phase === 'language') {
+  // French, Italian, German and English in one session: reply language, voice and session-language hysteresis.
+  const { runLanguage } = await import('./voice-language-phase.mjs');
+  process.exit(await runLanguage({ playwright, executablePath, origin, args }));
 }
 if (phase === 'handoff') {
   // The live model's acknowledgement, the job's waiting lines and its answer through the one speech queue.
