@@ -1254,7 +1254,7 @@
     const buf = new Float32Array(an.fftSize);
     let spoke = false, endedAt = 0, run = 0, runFrom = 0, quiet = 0;
     // One step of the turn gate: `on` is clear speech, `off` clear silence, `ms` the step, `at` its last sample.
-    const gate = (on, off, ms, at) => {
+    const gate = (on, off, ms, at, endMs = 250) => {
       const now = performance.now();
       if (on) {
         if (!run) runFrom = at - Math.round(ms * 16);
@@ -1272,7 +1272,7 @@
         }
       } else if (!spoke) run = 0;
       else if (!off) { quiet = 0; r.speechMs += ms; }
-      else if ((quiet += ms) > 250 && r === rec && r.stream === stream && voice.state === 'recording') {
+      else if ((quiet += ms) > endMs && r === rec && r.stream === stream && voice.state === 'recording') {
         // End of speech: 250 ms of quiet ends the turn; speech that returns inside the grace window
         // keeps the same turn, as it does on the iPad. The stream outlives a turn (full duplex), so the
         // live microphone is recognised by identity: the attempt counter moves with every reply.
@@ -1324,7 +1324,7 @@
       const db = 20 * Math.log10(Math.sqrt(sum / buf.length) + 1e-6);
       const level = Math.max(0, Math.min(1, (db + 55) / 40));
       emit('voice.level', { level: r.vad && !spoke ? Math.min(level, 0.3) : level });
-      if (!r.vad) gate(level > 0.5, level < 0.2, 50, r.capture.samples());
+      if (!r.vad) gate(level > 0.5, level < 0.2, 50, r.capture.samples(), 400);
       // Silence is not a turn: a guest who has not said a word after 5 s (mic noise, a chair, a
       // passing trolley) has nothing to answer yet, so the turn stands by instead of ending: the
       // recorder stays open, the partial is cleared, and nothing is transcribed until the guest
@@ -1354,24 +1354,10 @@
         }
         return;
       }
-      // End of speech without the Silero model: a loudness gate at a higher bar, on the same turn rules.
-      if (!r.vad) {
-        if (level > 0.35) {
-          spoke = true;
-          quietSince = now;
-          // The turn heard speech: as the Silero gate does, mark it and keep the audio from 300 ms
-          // before this tick, or voiceFinish() reads the turn as silence and never transcribes it.
-          if (!r.spoke) r.from = Math.max(0, r.capture.samples() - Math.round(0.35 * 16000));
-          r.spoke = true;
-          if (voice.state === 'standby') setVoice('recording'); // the guest took the turn back
-          if (endedAt && now - endedAt < 1600) { endedAt = 0; emit('voice.resumed', {}); }
-        } else if (spoke && level < 0.2 && now - quietSince > 250 && live && voice.state === 'recording') {
-          spoke = false;
-          endedAt = now;
-          mark('endpoint');
-          emit('voice.endpoint', {});
-        }
-      }
+      // Without the Silero model the loudness gate above (gate()) is the turn: it starts the turn's audio
+      // (r.spoke, r.from) and ends it. A second loudness gate here used to set `spoke` first, so gate()
+      // never marked the turn as spoken and every endpoint was read as silence (standby, no transcript).
+      if (!r.vad && level > 0.35 && spoke) quietSince = now;
       // Silence is not a turn: a guest who has not said a word after 5 s (mic noise, a chair, a
       // passing trolley) has nothing to answer yet, so the turn stands by instead of ending: the
       // recorder stays open, the partial is cleared, and nothing is transcribed until the guest
