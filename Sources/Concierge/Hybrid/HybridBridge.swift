@@ -475,7 +475,11 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
                 return nil
             }
             let (binding, id, portrait) = try arrival.confirm()
-            scanner.confirmCheckIn(binding, id: id, portrait: portrait, mode: .enrolledGuest)
+            if id == nil, let portrait {
+                scanner.confirmScannedID(binding, portrait: portrait) // scanned ID card: face matched to its portrait
+            } else {
+                scanner.confirmCheckIn(binding, id: id, portrait: portrait, mode: .enrolledGuest)
+            }
             arrival.rescan()
             return nil
         case "session.openSample":

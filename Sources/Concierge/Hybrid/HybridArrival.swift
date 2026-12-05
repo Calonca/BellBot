@@ -49,6 +49,9 @@ final class HybridArrival {
         let room: Any = reservation.map { ["reference": $0.reference, "guestName": $0.guestName, "room": $0.room, "nights": $0.nights] as [String: Any] as Any } ?? NSNull()
         var holdsID = reservation != nil && signedID?.binding == reservation?.binding
             && (assessedPassport == nil || signedID?.passport == assessedPassport)
+        // A scanned ID card with a printed portrait stands in for the hotel-signed ID: the face is matched to it.
+        let portraitFromID = signedID == nil && scannedPortrait(for: assessedPassport) != nil
+        if portraitFromID { holdsID = true }
         if demoStay && demoIDAccepted, let stay = reservation {
             // The page checked the demo ID; no document was read and no portrait is held.
             check = ["state": "assessed", "verdict": "consistent", "issues": [String](), "eligible": true, "guestName": stay.guestName]
@@ -56,7 +59,7 @@ final class HybridArrival {
         }
         let demo: Any = demoStay ? (["guestName": reservation?.guestName ?? ""] as Any) : (NSNull() as Any)
         return ["reservation": room, "check": check, "signedID": holdsID, "demoGuest": demo,
-                "photoSideRead": scannedDocument != nil,
+                "photoSideRead": scannedDocument != nil, "portraitFromID": portraitFromID,
                 "stagedIDAvailable": !demoStay && FileManager.default.fileExists(atPath: DemoIDImport.staged("bellbot-demo-guest.bellbotid").path)]
     }
 
@@ -180,11 +183,23 @@ final class HybridArrival {
             if let credential = try? verifiedID(at: staged, for: stay), credential.passport == passport {
                 signedID = credential
             }
-            session.read(passport, reservation: stay, engine: engine)
+            session.read(passport, reservation: assessmentReservation(stay, passport), engine: engine)
             onChange?()
             return "read"
         } catch let failure as HybridFailure { throw failure }
         catch { throw HybridFailure("Your booking or enrollment could not be opened. Please ask reception for help.") }
+    }
+
+    /// A demo stay has no real document number: its scanned (mock) card is checked by name only.
+    private func assessmentReservation(_ stay: GuestReservation, _ passport: DemoPassport) -> GuestReservation {
+        guard demoStay, let ending = passport.documentEnding else { return stay }
+        return GuestReservation(reference: stay.reference, guestName: stay.guestName, documentEnding: ending,
+                                room: stay.room, nights: stay.nights, nightlyRateCHF: stay.nightlyRateCHF)
+    }
+
+    private func scannedPortrait(for passport: DemoPassport?) -> Data? {
+        guard let passport, let scannedDocument, scannedDocument.passport == passport, !scannedDocument.portrait.isEmpty else { return nil }
+        return scannedDocument.portrait
     }
 
     func chooseSignedID(presenter: UIViewController) async throws -> [String: Any] {
@@ -220,7 +235,8 @@ final class HybridArrival {
     /// Returns what DepthScanner.confirmCheckIn needs. The portrait stays native.
     func confirm() throws -> (DemoGuestBinding, VerifiedHotelID?, Data?) {
         guard let stay = reservation, case let .assessed(passport, _) = session.state,
-              signedID?.passport == passport, signedID?.binding == stay.binding,
+              (signedID?.passport == passport && signedID?.binding == stay.binding)
+                || (signedID == nil && scannedPortrait(for: passport) != nil),
               let binding = session.confirm(passport) else {
             throw HybridFailure("Add your hotel-signed portrait to continue to face verification.")
         }

@@ -143,9 +143,10 @@
       return g ? nativeCall('arrival.useDemoStay', asStay(g)) : nativeCall('arrival.lookup', args);
     },
     // Step 3 for a demo stay: the card this iPad issued for the booking, checked here. No camera reads it.
+    // With camera: true the guest scans a (mock) ID card instead: OCR + Apertus check the name, the face matches its portrait.
     'arrival.scanID': async (args) => {
       const g = find(arrivalRef);
-      if (!g) return nativeCall('arrival.scanID', args);
+      if (!g || args.camera) return nativeCall('arrival.scanID', args);
       const token = ids()[g.reference];
       if (!token) fail('This demo guest has no demo ID yet. Please call the hotel on +41 61 000 00 00.');
       const { stay } = await readID(token, find);

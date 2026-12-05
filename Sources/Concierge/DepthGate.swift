@@ -48,6 +48,8 @@ final class DepthScanner: NSObject, ObservableObject, @preconcurrency ARSessionD
     /// A demo stay from the web UI's Operator setup: the first scan enrolls the face with no ID portrait to compare.
     private var demoStay = false
     private var documentPortrait: Data?
+    /// The portrait read from a scanned ID card (no hotel-signed ID): the live face is matched against it.
+    private var scannedIDPortrait: Data?
     private var comparingPortrait = false
     private var session: ARSession?
     private var attempt = UUID()
@@ -79,6 +81,7 @@ final class DepthScanner: NSObject, ObservableObject, @preconcurrency ARSessionD
         signedID = nil
         demoStay = false
         documentPortrait = nil
+        scannedIDPortrait = nil
         record = nil
         enrolled = false
         deskRequired = false
@@ -128,7 +131,7 @@ final class DepthScanner: NSObject, ObservableObject, @preconcurrency ARSessionD
             record = active
             enrolled = true
             message = "Let’s try again. Look straight at the iPad."
-        } else if selfiePortrait != nil || demoStay || signedID != nil {
+        } else if selfiePortrait != nil || demoStay || signedID != nil || scannedIDPortrait != nil {
             message = "Let’s try again. Look straight at the iPad."
         } else {
             startArrival()
@@ -167,6 +170,17 @@ final class DepthScanner: NSObject, ObservableObject, @preconcurrency ARSessionD
         message = "Match your live face to the signed portrait to enroll for this stay."
     }
 
+    /// A booking checked with a scanned ID card (Apertus found it consistent) and no hotel-signed ID:
+    /// enrollment matches the live face against the card's printed portrait.
+    func confirmScannedID(_ guest: DemoGuestBinding, portrait: Data) {
+        guard loaded, !busy, !resetting, !recordUnavailable, checkedInGuest == nil, !portrait.isEmpty,
+              (try? AppGuestDirectory.load().lookup(reference: guest.bookingReference)?.binding) == guest else { return }
+        scannedIDPortrait = portrait
+        selectedAccount = guest
+        checkedInGuest = guest
+        message = "Match your live face to the portrait on your ID to enroll for this stay."
+    }
+
     func confirmDemoStay(_ guest: DemoGuestBinding) {
         guard loaded, !busy, !resetting, !recordUnavailable, checkedInGuest == nil,
               AppGuestDirectory.demoStays[guest.bookingReference]?.binding == guest,
@@ -186,7 +200,7 @@ final class DepthScanner: NSObject, ObservableObject, @preconcurrency ARSessionD
         }
         let key = try SignedStayStore.issuer()
         guard try SignedStayStore.current(for: guest)?.identifier == record?.identifier,
-              record != nil || demoStay || (signedID?.issuerPublicKey == key && signedID?.binding == guest &&
+              record != nil || demoStay || scannedIDPortrait != nil || (signedID?.issuerPublicKey == key && signedID?.binding == guest &&
                                             (signedID?.expiresAt ?? .distantPast) > Date()) else {
             throw SignedStayStore.Failure.changed
         }
@@ -441,7 +455,7 @@ final class DepthScanner: NSObject, ObservableObject, @preconcurrency ARSessionD
             return
         }
 
-        if demoStay, record == nil, signedID == nil, selfiePortrait == nil {
+        if demoStay, record == nil, signedID == nil, selfiePortrait == nil, scannedIDPortrait == nil {
             do {
                 let stay = try SignedArrivalProof.enrollDemo(guest: guest, samples: samples, trustedKey: SignedStayStore.issuer())
                 try SignedStayStore.record(for: guest, attempt: attempt, outcome: .matched, enrolling: stay)
@@ -461,7 +475,7 @@ final class DepthScanner: NSObject, ObservableObject, @preconcurrency ARSessionD
         }
 
         let id = signedID
-        guard let portrait = id?.portraitJPEG ?? selfiePortrait, let projection = feed.projection(frame: frame, face: face) else {
+        guard let portrait = id?.portraitJPEG ?? selfiePortrait ?? scannedIDPortrait, let projection = feed.projection(frame: frame, face: face) else {
             stop("The signed portrait or camera view is unavailable. Start a fresh scan.")
             return
         }
@@ -484,6 +498,19 @@ final class DepthScanner: NSObject, ObservableObject, @preconcurrency ARSessionD
                 guard let self, self.attempt == token, self.busy else { return }
                 guard result.isMatch else {
                     self.finishFailedAttempt(result.isMismatch ? .noMatch : .quality("The photos were too close to call. Face the camera in even light."))
+                    return
+                }
+                if id == nil, self.scannedIDPortrait != nil {
+                    let stay = try SignedArrivalProof.enrollDemo(guest: guest, samples: captured, trustedKey: SignedStayStore.issuer())
+                    try SignedStayStore.record(for: guest, attempt: token, outcome: .matched, enrolling: stay)
+                    self.rememberAppearance(of: guest, image: image, projection: projection)
+                    let completion = self.authenticate
+                    self.stop("ID portrait matched. Guest checked in.")
+                    self.scannedIDPortrait = nil
+                    self.demoStay = false
+                    self.enrolled = true
+                    self.record = stay
+                    completion?(guest)
                     return
                 }
                 guard let id else {

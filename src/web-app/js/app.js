@@ -1122,7 +1122,7 @@
           : (g.deskRequired && g.checkedInGuest ? guideAction('Try again', 'rotate-cw', 'faceRetry', 'faceRetry') + guideLink('Call the hotel', 'help', 'askDesk') : guideAction('Call the hotel', 'phone', 'askDesk', 'help')) });
     }
     const title = g.enrolled ? 'Welcome back.' : 'Ready for a face check?';
-    const caption = g.enrolled ? 'Look at the iPad so I can open your stay.' : 'With your permission, I’ll match your face to the photo on your signed ID.';
+    const caption = g.enrolled ? 'Look at the iPad so I can open your stay.' : 'With your permission, I’ll match your face to the photo on your ID.';
     const status = g.message && !g.message.startsWith('Match your live face') ? `<p class="guide-status" id="depthStatus" role="status">${esc(g.message)}</p>` : '';
     const privacy = `<details class="guide-privacy"><summary>How the face check works</summary><p>The iPad keeps a face template in its Keychain until the signed ID expires. Camera images stay in memory. The device owner can clear the enrollment. This demo can accept another person or reject the guest.</p></details>`;
     return guidedScreen({ key: g.enrolled ? 'verify' : 'enroll', step: 4, title, caption, speech: caption, body: status,
@@ -1359,6 +1359,8 @@
     const savedDemoID = demoGuest && N.backend === 'native';
     const scanLabel = savedDemoID ? 'Check demo ID' : demoGuest ? 'Scan your demo ID' : 'Scan my ID';
     const scan = guideAction(scanLabel, savedDemoID ? 'id-card' : 'scan', 'passportScan', 'scanID');
+    // A demo guest can also scan a real (mock) ID card: OCR + Apertus check it, and the face is matched to its portrait.
+    const scanCard = guideLink('Scan an ID card instead', 'scanIDCard', 'passportScanCard');
     if (!room) {
       return guidedScreen({ key: 'reference', step: 1, title: 'What’s your booking code?', speech: 'Welcome to Basel. What’s your booking code? You can find it in your confirmation.',
         caption: vci ? vciHeardCopy().caption : 'Welcome to Basel. You can find the code in your confirmation.',
@@ -1401,7 +1403,7 @@
       return guidedScreen({ key: 'idChecked', step: 3, title: 'Your ID matches your booking.', headingId: 'passportVerdict',
         speech: 'Your ID matches your booking. Next, a quick face check.',
         caption: `${check.guestName || room.guestName || ''} · Booking ${room.reference}`,
-        body: `<p class="guide-status" id="passportModelVerdict">${icon('circle-check')}${savedDemoID ? 'Demo ID checked on this iPad.' : esc(modelSummary(check))}</p>`,
+        body: `<p class="guide-status" id="passportModelVerdict">${icon('circle-check')}${S.arrival.portraitFromID ? esc(modelSummary(check)) + ' Your face will be matched to the photo on your ID.' : savedDemoID ? 'Demo ID checked on this iPad.' : esc(modelSummary(check))}</p>`,
         actions: guideAction('Continue', 'arrow-right', 'passportConfirm', 'confirm') + change });
     }
     const opening = S.arrivalPending?.method === 'arrival.scanID'
@@ -1409,12 +1411,12 @@
       : '';
     if (savedDemoID) {
       return guidedScreen({ key: 'identify', step: 3, title: 'Check your demo ID.', speech: 'Use the demo ID saved on this iPad for your booking.',
-        caption: 'Use the demo ID saved on this iPad for your booking.', body: opening, actions: scan + change });
+        caption: 'Use the demo ID saved on this iPad for your booking, or scan an ID card.', body: opening, actions: scan + scanCard + change });
     }
     if (demoGuest) {
       return guidedScreen({ key: 'identify', step: 3, title: 'Scan your demo ID.', speech: 'Please scan the demo ID the hotel gave you.',
         caption: `Booking ${room.reference} is a demo stay. Scan the demo ID the hotel gave you; BellBot then compares it with your face.`,
-        body: opening, actions: scan + change });
+        body: opening, actions: scan + (N.backend === 'native' ? scanCard : '') + change });
     }
     return guidedScreen({ key: 'identify', step: 3, title: 'Scan your ID.', speech: 'Show the photo side of your ID or the photo page of your passport.',
       caption: 'I only need the photo side of your ID or the photo page of your passport. Keep the portrait and all four corners in view.',
@@ -4240,6 +4242,7 @@
       }
       case 'startSelfie': pendingFaceAuth = 'checkIn'; return runArrival('arrival.startSelfie');
       case 'scanID': return runArrival('arrival.scanID', { spokenGuidance: !vci && window.CheckInVoice.enabled, autoCapture: !!vci });
+      case 'scanIDCard': return runArrival('arrival.scanID', { camera: true, spokenGuidance: !vci && window.CheckInVoice.enabled, autoCapture: !!vci });
       case 'chooseID': return runArrival('arrival.chooseSignedID');
       case 'stagedID': return runArrival('arrival.presentStagedID');
       case 'rescan': return runArrival('arrival.rescan');
