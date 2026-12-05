@@ -628,7 +628,7 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
         const job = await tx.doc(JobDoc, created.id);
         Object.assign(job, {
           id, question: content, lang: start.lang ?? "", reference: start.reference ?? "", status: "running",
-          model: big.modelId, startedAt: Date.now(), progress: [{ at: Date.now(), text: "Thinking it through" }],
+          model: big.modelId, startedAt: Date.now(), progress: [],
         });
         const index = await tx.doc(JobsIndexDoc);
         index.jobs[id] = created.id as unknown as number;
@@ -645,6 +645,8 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
           const facts = await gatherFacts(guide, deps, question, start.reference ?? "", (text) => progress(conversationId, text));
           await update(conversationId, (j) => { j.verified.push(facts.text); });
         }
+        // Each progress line is committed when its step runs: the facts above, the model from here.
+        await progress(conversationId, "Thinking it through");
         await track(id, conversationId);
       })().catch((error) => log(`jobs: ${id} could not start:`, error instanceof Error ? error.message : String(error)));
       return (await read(conversationId)) as JobView;
