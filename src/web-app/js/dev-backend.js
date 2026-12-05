@@ -1053,6 +1053,8 @@
     aborts.add(ctrl);
     // The turn's identity: minted here, kept across a retry, and sent so the server dedupes it (no second run, no second job).
     const run = { text: '', sentences: [], spoken: 0, speaker: null, done: false, ctrl, firstCut: false, turnId };
+    const switched = langSwitch;
+    langSwitch = null;
     answerAt = performance.now();
     deltaFirst = false;
     answerRun = run;
@@ -1121,6 +1123,11 @@
             // Said to someone else (side talk) or not speech: no reply, no line, no job. A reply that had
             // already started (a triage that landed after the window) is cut here.
             run.ignored = e.reason;
+            // Room talk ("This is a little bit slow" between German questions) never switches the session language.
+            if (switched && guestLang === switched.to) {
+              guestLang = switched.from;
+              traceEvent('voice.language', { from: switched.to, to: switched.from, reverted: true, reason: e.reason, turnId });
+            }
             if (run.spoken > 0 || run.sentences.length) stopPlayback();
             emit('concierge.ignored', { reason: e.reason });
           } else if (e.t === 'live-done') endLive();
@@ -2135,6 +2142,8 @@
         if (res && res.ok && res.language && res.language !== guestLang) {
           traceEvent('voice.language', { from: guestLang, to: nextLang, heard: res.language, words: spokenText(res.text).split(/\s+/).filter(Boolean).length, engine: res.engine, by: res.by || 'words', lid: res.lid || null, sure: res.sure, kept: nextLang === guestLang });
         }
+        // A switch is provisional until the turn is triaged: side talk or noise never moves the session (#235).
+        langSwitch = nextLang !== guestLang ? { from: guestLang, to: nextLang } : null;
         guestLang = nextLang;
         if (current !== voiceAttempt) fail('Cancelled.');
         // The dev server's own sentence (still preparing, or why whisper is missing) beats a guess.
@@ -2196,6 +2205,8 @@
   // Languages heard and spoken: Whisper detects the guest's language; the dev server speaks the languages it
   // lists in ttsLangs, all with open voices (Kokoro; Piper for German). Without one the reply stays text only.
   let guestLang = 'en';
+  // The language switch the last transcribed turn made, undone when the server triages that turn as side or noise.
+  let langSwitch = null;
   // Only Switzerland's languages (German, French, Italian; Romansh isn't in Whisper) plus English, the hotel's
   // default. Anything else Whisper thinks it heard is transcribed again in the guest's current language.
   const SWISS_LANGS = new Set(['de', 'fr', 'it', 'en']);

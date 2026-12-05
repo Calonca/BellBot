@@ -28,7 +28,7 @@ import { bookingPrompt, type BookingInput } from "./booking.ts";
 import { HOTEL_WHERE, LABEL_DUMP, META_LEAK, THIRD_PERSON, accentTest, guardFacts, nothingNearClaim, tidySentence, type Distance, type JobDebug, type JobStatus, type JobView, type Jobs } from "./jobs.ts";
 import { HOTEL, metersBetween } from "../maps/google.ts";
 import { log, trace } from "../log.ts";
-import { ACK_LINE, COMING_LINE, DELIVER_MOVED_OPENER, DELIVER_OPENERS, DOING_LINE, ECHO_YES, FALLBACK_LINE, OFFER_TO_CHECK, PROGRESS_LINE, STILL_LINE, STOPPED_LINE, TOO_LINE, confirmedAsk, deaccent, inLang, isConfirm, line, sessionLang, type Lang } from "./lang.ts";
+import { ACK_LINE, COMING_LINE, DELIVER_MOVED_OPENER, DELIVER_OPENERS, DOING_LINE, ECHO_YES, FALLBACK_LINE, OFFER_TO_CHECK, PROGRESS_LINE, STILL_LINE, STOPPED_LINE, TOO_LINE, confirmedAsk, deaccent, detectLang, inLang, isConfirm, line, sessionLang, type Lang } from "./lang.ts";
 /* ------------------------------------------------------------------------------------ prompts */
 const LANGUAGE_NAMES: Readonly<Record<string, string>> = {
   en: "English", de: "German", fr: "French", it: "Italian", es: "Spanish", pt: "Portuguese"
@@ -634,8 +634,12 @@ export const stripLiveMarker = (text: string, partial = false): string | undefin
   const head = text.trimStart().toLowerCase().replace(/^["“]/, "");
   if (partial && head.length < 14 && LIVE_MARKERS.some((m) => m.startsWith(head))) return undefined;
   if (partial && LIVE_MARKERS.some((m) => head.startsWith(m)) && !/[.!?](\s|$)/.test(head.slice(head.indexOf(":")))) return undefined;
-  return text.replace(LIVE_MARKER, "");
+  // The 8B copied its own third-person openers from the history ("BellBot hears you.", "BellBot: Das WLAN ..."): dropped.
+  if (partial && head.length < 22 && BOT_OPENERS.some((m) => m.startsWith(head))) return undefined;
+  return text.replace(LIVE_MARKER, "").replace(BOT_OPENER, "");
 };
+const BOT_OPENERS = ["bellbot hears you.", "bellbot understands.", "bellbot:"];
+const BOT_OPENER = /^\s*["“]?BellBot(?:\s*:|\s+(?:hears you|understands)\s*[.!,])\s*/i;
 
 /* ----------------------------------------------------------- the planning-leak guard (live stream) */
 /**
@@ -1806,21 +1810,41 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
     // Kept for the log: a live reply that comes back empty used to be swallowed, so a failing endpoint or a
     // rejected request left no trace anywhere (the guest just heard nothing).
     let liveError = "";
-    const stream = async (messages: readonly Message[], signal: AbortSignal): Promise<void> => {
-      try {
-        for await (const delta of streamChat(eps.live, messages, { maxTokens: askedUpdate && job?.status === "done" ? 220 : 90, signal })) {
-          pending.push(delta);
-          flush();
+    // The reply language is the session language (#235): the 8B followed a long English history and answered a German
+    // session in English. The start is held until its language is clear; a wrong one is asked again without the history,
+    // and a second miss says the fixed fallback line in the session language. Nothing in another language is released.
+    const liveSys = liveSystem(input, false, job, cancelled, askedUpdate, shown, pinned ? LIVE_PINNED : "");
+    const streamInLang = async (signal: AbortSignal): Promise<void> => {
+      const attempt = async (messages: readonly Message[]): Promise<string | true> => {
+        let held = "";
+        let checked = !input.lang;
+        try {
+          for await (const delta of streamChat(eps.live, messages, { maxTokens: askedUpdate && job?.status === "done" ? 220 : 90, signal })) {
+            if (checked) { pending.push(delta); flush(); continue; }
+            held += delta;
+            const got = detectLang(held.slice(0, held.lastIndexOf(" ") + 1)); // whole words only
+            if (got === "") continue;
+            if (got !== sessionLang(input.lang)) return held;
+            checked = true;
+            pending.push(held);
+            flush();
+          }
+          if (!checked) { pending.push(held); flush(); }
+          flush(true);
+        } catch (error) {
+          if (liveError === "" && !signal.aborted) liveError = error instanceof Error ? error.message : String(error);
         }
-        flush(true);
-      } catch (error) {
-        // The live model failed or was replaced: the page shows its own line. A pending decision still lands.
-        if (liveError === "" && !signal.aborted) liveError = error instanceof Error ? error.message : String(error);
-      }
+        return true;
+      };
+      const first = await attempt([{ role: "system", content: liveSys }, ...history, { role: "user", content: input.text }]);
+      if (first === true || signal.aborted) return;
+      log(`tiers: live reply not in ${sessionLang(input.lang)}, asked again without history: "${first.slice(0, 80)}"`);
+      const second = await attempt([{ role: "system", content: liveSys }, { role: "user", content: input.text }]);
+      if (second === true || signal.aborted) return;
+      pending.push(line(FALLBACK_LINE, input.lang));
+      flush(true);
     };
-    const primary = ruled === "delegate" ? ackLine(eps, { ...input, text: jobQuestion }).then((a) => { pending.push(a); flush(); }) : stream([
-      { role: "system", content: liveSystem(input, false, job, cancelled, askedUpdate, shown, pinned ? LIVE_PINNED : "") }, ...history, { role: "user", content: input.text },
-    ], liveCtrl.signal);
+    const primary = ruled === "delegate" ? ackLine(eps, { ...input, text: jobQuestion }).then((a) => { pending.push(a); flush(); }) : streamInLang(liveCtrl.signal);
     if (!open) {
       // The wait ends on the decision, on a side/noise triage, or on the window: whichever comes first.
       let timer: NodeJS.Timeout | undefined;
