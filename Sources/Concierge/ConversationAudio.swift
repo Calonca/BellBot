@@ -133,7 +133,8 @@ enum PulseCodeWave {
 /// `silence`, `transcribe`, `answer` and `lastAudio` are all milliseconds after that endpoint, which
 /// is the moment the guest stopped talking and therefore the only wait they can feel.
 struct VoiceTrace {
-    static let enabled = ProcessInfo.processInfo.environment["BELLBOT_VOICE_TRACE"] == "1"
+    /// On unless BELLBOT_VOICE_TRACE=0: each turn is one line in the system log and in Documents/voice-trace.log.
+    static let enabled = ProcessInfo.processInfo.environment["BELLBOT_VOICE_TRACE"] != "0"
     /// Captured once, so `start` reads as milliseconds on the session's clock.
     private static let origin = ProcessInfo.processInfo.systemUptime
     static let format = "BellBot voice turn id=%@ start=%ldms end=%ldms silence=%ldms transcribe=%ldms answer=%ldms lastAudio=%ldms clauses=%ld interrupted=%@ clause=%ld peak=%.3f voiced=%.2f text=%@"
@@ -211,7 +212,7 @@ struct VoiceTrace {
         let transcribedAt = transcription
         let firstAt = firstAudio
         let lastAt = lastAudio
-        NSLog(Self.format, id.uuidString,
+        let line = String(format: Self.format, id.uuidString,
               Int((base - Self.origin) * 1_000),
               end.map { Int(($0 - base) * 1_000) } ?? -1,
               (end.flatMap { edge in voicedAt.map { edge - $0 } }).map { Int($0 * 1_000) } ?? -1,
@@ -224,6 +225,17 @@ struct VoiceTrace {
               peak,
               frames > 0 ? Float(voicedFrames) / Float(frames) : 0,
               text.isEmpty ? "—" : text)
+        NSLog("%@", line)
+        Self.append("\(Date()) " + line + "\n")
+    }
+
+    private static func append(_ line: String) {
+        let url = URL.documentsDirectory.appendingPathComponent("voice-trace.log")
+        if let handle = try? FileHandle(forWritingTo: url) {
+            handle.seekToEndOfFile(); handle.write(Data(line.utf8)); try? handle.close()
+        } else {
+            try? Data(line.utf8).write(to: url)
+        }
     }
 }
 
@@ -459,12 +471,6 @@ final class ConversationAudioPlane {
         player.stop()
         finishPlayback(false)
         if engine.isRunning { engine.stop() }
-        // A stopped engine still holds its voice-processing input: drop it, so the other voice can open one.
-        if attached || tapped {
-            engine = AVAudioEngine()
-            player = AVAudioPlayerNode()
-            attached = false
-        }
         routedFormat = nil
         isRunning = false
         isCapturing = false

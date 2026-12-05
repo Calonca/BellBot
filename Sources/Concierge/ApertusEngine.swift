@@ -145,8 +145,15 @@ actor ApertusEngine {
     private typealias ProgressUpdate = @Sendable (CheckInInferenceMetrics) -> Void
     private typealias Generation = (text: String, metrics: CheckInInferenceMetrics)
 
+    /// Runs on the main actor before a model loads: the conversation's audio engine must be up first, because
+    /// with the 8B resident iOS refuses to start one (avfaudio 'nope').
+    nonisolated(unsafe) static var prepareAudio: (@MainActor @Sendable () -> Void)?
+
     private func run(prompt: String, grammar: String?, system: String, history: [WayfinderTurn],
                      localModel: LocalApertusModel, progress: ProgressUpdate?) async throws -> Generation {
+        if loadedModel?.kind != localModel, let prepare = Self.prepareAudio {
+            await MainActor.run { prepare() }
+        }
         // llama.cpp can poll from a native worker that has no current Swift task.
         let cancellation = Progress(parent: nil)
         return try await withTaskCancellationHandler {

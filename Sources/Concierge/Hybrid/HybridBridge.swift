@@ -140,6 +140,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         }
         scanner.load()
         // The conversation's audio engine starts now, before the local 8B takes its memory, and keeps running.
+        ApertusEngine.prepareAudio = { [weak self] in _ = self?.currentVoice() }
         DispatchQueue.main.async { [weak self] in _ = self?.currentVoice() }
     }
 
@@ -298,12 +299,24 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     }
 
     /// A check-in prompt: the conversation's voice says it and does not hold the microphone open after it.
+    /// avfaudio 'nope': iOS will not start an audio engine while the 8B holds its memory. Unload the model (it
+    /// reloads on the next question), then try the audio once more.
+    private func withAudioRetry(_ operation: () async throws -> Void) async throws {
+        do {
+            try await operation()
+        } catch let error as NSError where error.domain == "com.apple.coreaudio.avfaudio" && error.code == 1852797029 {
+            Self.logFailure("audio.retryAfterUnload", error)
+            await engine.unload()
+            try await operation()
+        }
+    }
+
     private func speakArrivalPrompt(_ text: String) async throws {
         let voice = currentVoice()
         voice.nextSpeakIsPrompt = true
         arrivalPromptActive = true
         defer { if voice.state != .speaking && voice.state != .preparingSpeech { arrivalPromptActive = false } }
-        try await voice.speak(text)
+        try await withAudioRetry { try await voice.speak(text) }
     }
 
     private func stopArrivalPrompt() {
@@ -551,9 +564,9 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         case "voice.status": return voiceStatus()
         case "voice.start":
             arrivalPromptActive = false
-            try await currentVoice().startRecording { [weak self] in
+            try await withAudioRetry { try await self.currentVoice().startRecording { [weak self] in
                 self?.emit("voice.endpoint", ["state": "recorded"])
-            }
+            } }
             return nil
         case "voice.finish":
             let voice = currentVoice()
@@ -562,7 +575,8 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         case "voice.speak":
             arrivalPromptActive = false
             let voice = currentVoice()
-            try await voice.speak(string(args["text"]))
+            let text = string(args["text"])
+            try await withAudioRetry { try await voice.speak(text) }
             // Resolves when the reply stops. A guest who interrupts is already in their own turn, and
             // that turn ends with its own `voice.endpoint`, so this call does not wait for it.
             var waited = 0
@@ -1119,7 +1133,15 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         if let voice { return voice }
         let created = WayfinderVoice()
         voice = created
-        do { try created.warmAudio() } catch { Self.logFailure("audio.warm", error) }
+        do { try created.warmAudio() } catch {
+            Self.logFailure("audio.warm", error)
+            // The 8B got there first: free its memory, bring the audio up, and let the model reload when asked.
+            let engine = engine
+            Task { @MainActor in
+                await engine.unload()
+                do { try created.warmAudio() } catch { Self.logFailure("audio.warmAfterUnload", error) }
+            }
+        }
         voiceObserver = created.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async { if let self { self.emit("voice.state", self.voiceStatus()) } }
         }
