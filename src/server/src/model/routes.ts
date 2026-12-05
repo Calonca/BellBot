@@ -280,7 +280,15 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     // Plain-text callers (the iPad's HotelServer, which reads the body as one string) keep the
     // one-shot answer with main's area tools. The browser page asks for the tiers.
     const booking = isRecord(body.booking) ? body.booking as BookingInput : undefined;
-    if (body.tiers !== true) return legacyAnswer(text, lang, response, booking);
+    if (body.tiers !== true) {
+      // The plain path is recorded too: under the caller's turnId and conversation when it sends them (the same id is
+      // replayed, not run again), else under a fresh id in the "ipad" conversation. A caller without them still works.
+      return legacyAnswer(text, lang, response, booking, {
+        turnId: validId(body.turnId) ? body.turnId : `srv-${crypto.randomUUID()}`,
+        conversation: validId(body.conversation) ? body.conversation : "ipad",
+        reference: typeof body.reference === "string" ? body.reference.slice(0, 40) : booking?.reference ? String(booking.reference).slice(0, 40) : "",
+      });
+    }
     // The turn's identity is the page's, kept across a retry or a resume (a caller without one still gets a durable
     // turn). The same id is the same turn: attached while it runs, replayed from the store once it finished.
     const turnId = validId(body.turnId) ? body.turnId : `srv-${crypto.randomUUID()}`;
@@ -326,7 +334,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     // store already has is a retry: its record is replayed and nothing runs again.
     let opened: Awaited<ReturnType<typeof store.turns.open>> | undefined;
     try {
-      opened = await store.turns.open(turnId, conversation, { text, said, joins: continues && prev.turnId ? [prev.turnId] : [] });
+      opened = await store.turns.open(turnId, conversation, { text, said, joins: continues && prev.turnId ? [prev.turnId] : [], ...(reference ? { reference } : {}) });
     } catch (error) {
       log(`turns: ${turnId} open:`, error instanceof Error ? error.message : String(error));
     }
@@ -393,6 +401,8 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
       }
       if (event.t === "ignored") { const reason = event.reason; write(() => store.turns.note(turnId, { ignored: reason })); }
       if (event.t === "job" && event.action !== "read") { const j = { id: event.id, action: event.action }; write(() => store.turns.note(turnId, { job: j })); }
+      // A map or route opened on the page is part of what the guest saw: recorded on this turn.
+      if (event.t === "show") { const s = { kind: event.kind, value: event.value, places: event.places.map((p) => p.name) }; write(() => store.turns.shown(turnId, conversation, s)); }
       if (event.t === "live-done") {
         mine.liveDone = true; liveDone = true; liveAborted = ctrl.signal.aborted;
         trace("tier1.live", { turn: turnId, text: liveText });
@@ -427,12 +437,51 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
   };
 
   /** The one-shot plain-text answer (orchestrator.answer), as main had it, for callers that read plain text. */
-  const legacyAnswer = async (text: string, lang: string | undefined, response: ServerResponse, booking?: BookingInput): Promise<void> => {
-    let streaming = false;
+  const legacyRuns = new Map<string, Promise<void>>();
+  const legacyAnswer = async (text: string, lang: string | undefined, response: ServerResponse, booking: BookingInput | undefined,
+    turn: { turnId: string; conversation: string; reference: string }): Promise<void> => {
+    const { turnId, conversation } = turn;
+    // The same turnId again: wait for a run in flight, then answer from the record. Nothing runs twice.
+    const inFlight = legacyRuns.get(turnId);
+    if (inFlight) await inFlight.catch(() => {});
+    let opened: Awaited<ReturnType<typeof store.turns.open>> | undefined;
+    try {
+      opened = await store.turns.open(turnId, conversation, { text, said: text, ...(turn.reference && validId(turn.reference) ? { reference: turn.reference } : {}) });
+    } catch (error) {
+      log(`turns: ${turnId} open (plain):`, error instanceof Error ? error.message : String(error));
+    }
+    if (opened && !opened.created) {
+      trace("turn.retry", { turn: turnId, state: opened.record.state, replayed: true, plain: true });
+      const reply = Buffer.from(opened.record.reply);
+      response.writeHead(200, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", Connection: "close",
+        "Content-Length": String(reply.length), "X-Bellbot-Turn-Id": turnId, "X-Bellbot-Conversation": conversation, "X-Bellbot-Turn-Replayed": "1" });
+      response.end(reply);
+      return;
+    }
+    let settle: () => void = () => {};
+    legacyRuns.set(turnId, new Promise<void>((resolve) => { settle = resolve; }));
+    trace("turn.start", { turn: turnId, conversation, text, plain: true, ...(lang ? { lang } : {}) });
+    let streaming = false, reply = "", closed = false;
+    response.on("close", () => { if (!response.writableFinished) closed = true; });
     const startStream = (): void => {
       if (streaming) return;
       streaming = true;
-      response.writeHead(200, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", Connection: "close" });
+      response.writeHead(200, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", Connection: "close",
+        "X-Bellbot-Turn-Id": turnId, "X-Bellbot-Conversation": conversation });
+    };
+    // The exchange is committed once, with the whole reply (the suggestions after the separator are not part of it).
+    const record = async (failed: boolean): Promise<void> => {
+      try {
+        await store.turns.note(turnId, { decision: "plain", by: "legacy" });
+        await store.turns.commit(turnId, { reply, aborted: failed || closed });
+        trace("turn.done", { turn: turnId, plain: true, reply: reply.slice(0, 400), aborted: failed || closed });
+        // The orchestrator's answer conversation keeps the words only until here: the turn is in the turn journal now.
+        void store.turns.compact();
+      } catch (error) {
+        log(`turns: ${turnId} commit (plain):`, error instanceof Error ? error.message : String(error));
+      }
+      settle();
+      legacyRuns.delete(turnId);
     };
     try {
       await orchestrator.answer(text, {
@@ -440,6 +489,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
         ...(booking ? { booking } : {}),
         onChunk: (delta) => {
           startStream();
+          reply += delta;
           response.write(delta);
         },
         // After the reply, one ASCII record separator and the suggestions as JSON. The page cuts the
@@ -451,11 +501,13 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
       });
     } catch (error) {
       if (!streaming) {
+        await record(true);
         json(response, { ok: false, error: error instanceof Error ? error.message : ANSWER_FAILED }, 502);
         return;
       }
       log("answer stream:", error instanceof Error ? error.message : String(error));
     }
+    await record(false);
     startStream();
     response.end();
   };
@@ -490,7 +542,12 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     response.flushHeaders();
     const lang = turnLang(request.lang);
     const t0 = performance.now();
-    const spoken = await deliver(tierEndpoints(), view, lang, ctrl.signal, (event) => { if (!response.writableEnded) response.write(JSON.stringify(event) + "\n"); }, false, request.moved === true);
+    const shows: { kind: string; value: string; places: string[] }[] = [];
+    const spoken = await deliver(tierEndpoints(), view, lang, ctrl.signal, (event) => {
+      if (event.t === "show") shows.push({ kind: event.kind, value: event.value, places: event.places.map((p) => p.name) });
+      if (!response.writableEnded) response.write(JSON.stringify(event) + "\n");
+    }, false, request.moved === true);
+    for (const s of shows) await store.turns.shown("", validId(request.conversation) ? request.conversation : "", { ...s, jobId: view.id }).catch(() => {});
     trace("job.delivered", { id: view.id, moved: request.moved === true, firstTokenMs: spoken.firstTokenMs, ms: Math.round(performance.now() - t0), text: spoken.text });
     // The answer as the guest got it, in the conversation next to the turn that asked.
     if (spoken.text.trim()) {
@@ -503,6 +560,14 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
   /** `/api/dev/turn/truncated`: a barge-in cut this turn's reply. The full text stays; what was heard and what was not is added. */
   const truncated = async (body: unknown): Promise<unknown> => {
     const request = isRecord(body) ? body : {};
+    // A job's spoken answer cut by the guest: the same spoken/unsaid record as a live reply, once per cut.
+    if (validId(request.jobId)) {
+      const n = typeof request.n === "number" && Number.isFinite(request.n) ? Math.max(0, Math.min(9, Math.round(request.n))) : 0;
+      const recorded = await store.turns.answerTruncated(request.jobId, { spoken: String(request.spoken ?? ""), unsaid: String(request.unsaid ?? ""), n,
+        ...(validId(request.conversation) ? { conversation: request.conversation } : {}) });
+      trace("answer.truncated", { job: request.jobId, n, recorded, spoken: String(request.spoken ?? "").slice(0, 200), unsaid: String(request.unsaid ?? "").slice(0, 200) });
+      return { ok: true, recorded };
+    }
     if (!validId(request.turnId)) return { ok: false, error: "A turnId is required." };
     const recorded = await store.turns.truncate(request.turnId, { spoken: String(request.spoken ?? ""), unsaid: String(request.unsaid ?? "") });
     trace("turn.truncated", { turn: request.turnId, recorded, spoken: String(request.spoken ?? "").slice(0, 200), unsaid: String(request.unsaid ?? "").slice(0, 200) });
@@ -538,6 +603,57 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
       });
     }
     json(response, { ok: true, ...folded, jobs });
+  };
+
+  /**
+   * `/api/dev/turn/page`: a reply the page made itself (the hotel tour, the lost key, a check-in step, a route or map
+   * answer), under the page's own id. With `turnId` it lands on that server turn. Check-in records carry the step and
+   * fixed copy only; anything that looks like ID data (an MRZ line, a long number) is refused, never stored.
+   */
+  const pageReply = async (body: unknown, request: IncomingMessage, response: ServerResponse): Promise<unknown> => {
+    if (refusedOrigin(request)) { json(response, { ok: false, error: "Origin not allowed." }, 403); return; }
+    const b = isRecord(body) ? body : {};
+    if (!validId(b.id) || !validId(b.conversation)) return { ok: false, error: "An id and a conversation are required." };
+    const kind = String(b.kind ?? "").replace(/[^a-zA-Z]/g, "").slice(0, 20);
+    if (!["tour", "lostKey", "key", "checkin", "route", "indoor", "checkInFirst", "greeting", "notice"].includes(kind)) return { ok: false, error: "Unknown reply kind." };
+    const said = String(b.said ?? "").slice(0, 1200), reply = String(b.reply ?? "").slice(0, 4000);
+    if (!said.trim() && !reply.trim() && kind !== "checkin") return { ok: true, recorded: false };
+    if (kind === "checkin" && /<<|\d{7,}|[A-Z0-9<]{25,}/.test(said + " " + reply)) {
+      trace("page.refused", { id: b.id, kind, step: String(b.step ?? "") });
+      return { ok: false, error: "Check-in records carry the step and fixed copy only." };
+    }
+    const recorded = await store.turns.page(b.id, b.conversation, { said, reply, kind, step: String(b.step ?? "").slice(0, 20), value: String(b.value ?? "").slice(0, 200),
+      ...(validId(b.turnId) ? { onTurn: b.turnId } : {}) });
+    trace("page.reply", { id: b.id, conversation: b.conversation, kind, step: String(b.step ?? ""), ...(validId(b.turnId) ? { turn: b.turnId } : {}), recorded });
+    return { ok: true, recorded };
+  };
+
+  /**
+   * `/api/dev/conversation/end`: the stay or visitor session ended (session.end, departure, checkout): the conversation's
+   * turns, its journal and its finished jobs are deleted from the store. Idempotent: a second call reports `already`.
+   */
+  const conversationEnd = async (body: unknown, request: IncomingMessage, response: ServerResponse): Promise<unknown> => {
+    if (refusedOrigin(request)) { json(response, { ok: false, error: "Origin not allowed." }, 403); return; }
+    const b = isRecord(body) ? body : {};
+    if (!validId(b.conversation)) return { ok: false, error: "A conversation id is required." };
+    const reason = String(b.reason ?? "session.end").replace(/[^a-zA-Z.:-]/g, "").slice(0, 30) || "session.end";
+    const result = await store.turns.purge(b.conversation, reason);
+    if (!result.purged) trace("turns.purge", { conversation: b.conversation, reason, already: true });
+    return { ok: true, ...result };
+  };
+
+  /** Test hook, only with BELLBOT_TURNS_CLOCK=1: move a conversation's last activity back, as if time had passed. */
+  const backdate = async (body: unknown): Promise<unknown> => {
+    const b = isRecord(body) ? body : {};
+    if (!validId(b.conversation) || typeof b.ms !== "number") return { ok: false, error: "conversation and ms are required." };
+    const moved = await store.turns.backdate(b.conversation, b.ms);
+    trace("turns.backdate", { conversation: b.conversation, ms: b.ms, moved });
+    return { ok: moved, ...(await store.turns.describe(b.conversation)) };
+  };
+  const sweepNow = async (body: unknown): Promise<unknown> => {
+    const b = isRecord(body) ? body : {};
+    const ttl = typeof b.ttlMs === "number" ? b.ttlMs : 24 * 3600_000;
+    return { ok: true, purged: await store.turns.sweep(ttl) };
   };
 
   const models = async (): Promise<unknown> => {
@@ -750,6 +866,12 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     { method: "POST", path: "/api/dev/deliver", handle: deliverJob },
     { method: "POST", path: "/api/dev/turn/truncated", handle: truncated },
     { method: "GET", path: "/api/dev/transcript", handle: transcript },
+    { method: "POST", path: "/api/dev/turn/page", handle: pageReply },
+    { method: "POST", path: "/api/dev/conversation/end", handle: conversationEnd },
+    ...(process.env.BELLBOT_TURNS_CLOCK === "1" ? [
+      { method: "POST" as const, path: "/api/dev/turns/backdate", handle: backdate },
+      { method: "POST" as const, path: "/api/dev/turns/sweep", handle: sweepNow },
+    ] : []),
     { method: "POST", path: "/api/tts", handle: tts },
     { method: "POST", path: "/api/stt", handle: stt, binary: true },
     ...bridgeRoutes(store, orchestrator)
