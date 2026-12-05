@@ -1002,7 +1002,9 @@
         tablet.avatar = window.BellBotAvatar(tablet.content.querySelector('.avatar-host'), mood());
       }
       tablet.avatar.setMood(mood());
-      tablet.content.querySelector('.home-ui').innerHTML = homeUI();
+      // Only when it changed: a redraw would replay the hello sign's and the face-check dialog's entrance.
+      const homeEl = tablet.content.querySelector('.home-ui'), homeHTML = homeUI();
+      if (homeEl.dataset.html !== homeHTML) { homeEl.innerHTML = homeHTML; homeEl.dataset.html = homeHTML; }
     } else {
       setKind('gate', '<div class="session"><div class="gate"></div></div>');
       tablet.content.querySelector('.gate').innerHTML = gateView(w, h);
@@ -1300,7 +1302,7 @@
     const ask = visitorChat();
     const hello = S.recognize.invite && S.recognize.hello;
     const line = hello ? `<div class="hello-sign" role="status" id="helloSign"><span class="hello-name">Hello ${esc(S.recognize.hello)}</span>
-        <button class="hello-signin" data-act="goCheckIn">${icon('scan-face')}Sign back in</button></div>`
+        <button class="hello-signin" data-act="signBackIn">${icon('scan-face')}Sign back in</button></div>`
       : S.recognize.invite ? `<p class="home-line ${ask ? 'above-ask' : ''}" id="homeInvite" role="status">${esc(S.recognize.invite)}</p>` : '';
     // the browser runs its own recognition camera; on the iPad the arrival watcher reports through kioskStatus
     const camText = S.camera === 'noModel' ? 'No face model' : S.camera === 'unavailable' ? 'Camera off' : 'Camera on';
@@ -1308,11 +1310,30 @@
     // The model capsule sits beside Check in, so the operator can switch models before a guest opens a chat.
     if (!S.models) loadHomeModels();
     // Check in sits top right; anyone (no booking needed) can ask BellBot from the big mic at the bottom.
-    return `${line}<div class="home-top">${dot}<span class="grow"></span>${modelControl(false)}
+    return `${line}${S.signIn ? signInDialog() : ''}<div class="home-top">${dot}<span class="grow"></span>${modelControl(false)}
       <button class="capsule home-checkin ${S.recognize.invite ? 'invite' : ''}" data-act="goCheckIn" id="homeCheckIn">${icon('key-round')}Check in</button></div>
       ${ask ? `<div class="home-bar"><div class="voice">${readyKnown() && !readyNow()
         ? readyBar()
         : '<div class="voice-state" id="homeListen"><i></i>Listening — say hello whenever you are ready</div>'}</div></div>` : ''}`;
+  }
+  // "Sign back in": the face check as a dialog over BellBot's face, not a page of its own.
+  function signInDialog() {
+    const g = S.gate || {};
+    const d = S.signIn;
+    const [stage, stageIcon] = STAGES[g.stage] || STAGES.center;
+    const value = 0.65 * (g.stepPercent || 0) / 100 + 0.35 * (g.progress || 0) / 12;
+    const body = d.error
+      ? `<p class="signin-msg error" role="alert">${esc(d.error)}</p>
+         <div class="signin-actions"><button class="btn-bordered large" data-act="signInClose">Close</button>
+         ${g.deskRequired ? '' : `<button class="hello-signin small" data-act="signBackIn">${icon('rotate-cw')}Try again</button>`}</div>`
+      : `<div class="scan-preview signin-preview" id="scanPreview" aria-hidden="true"></div>
+         <p class="signin-stage">${icon(stageIcon)}${g.busy ? stage : 'Starting the camera…'}</p>
+         <p class="signin-msg" id="depthStatus" aria-live="polite">${esc(g.busy ? g.message || '' : '')}</p>
+         <div class="bar" role="progressbar" aria-label="Face check progress" aria-valuenow="${Math.round(value * 100)}"><i style="width:${Math.min(100, value * 100)}%"></i></div>
+         <div class="signin-actions"><button class="btn-bordered large" data-act="signInClose">Cancel</button></div>`;
+    return `<div class="signin-backdrop"><div class="signin-dialog" role="dialog" aria-modal="true" aria-label="Face check">
+      <h2 class="signin-title">${d.name ? `Welcome back, ${esc(d.name)}` : 'Welcome back'}</h2>
+      <p class="signin-sub">Look at the iPad to sign back in.</p>${body}</div></div>`;
   }
   let homeModelsLoading = false;
   function loadHomeModels() {
@@ -3661,6 +3682,7 @@
     visitVersion++;
     S.automaticArrival = false;
     S.screen = 'concierge';
+    S.signIn = null;
     S.recognize.invite = ''; S.recognize.hello = '';
     const greeting = S.recognize.greeting;
     S.recognize.greeting = null;
@@ -3739,7 +3761,9 @@
   // The guest's face left the camera (0.4 s) or came back: BellBot looks around for them, then lights up.
   N.on('face.inView', (p) => avatarReact(p && p.inView ? 'arrive' : 'lost'));
   N.on('kiosk.arrival', ({ known, guestName }) => {
-    if (!kioskEligible() || S.screen === 'gate') return;
+    if (!kioskEligible()) return;
+    // On the check-in screen only a recognized guest who has not started a booking or a scan is greeted.
+    if (S.screen === 'gate' && (!known || S.gate?.busy || S.arrival?.reservation || S.arrivalPending)) return;
     if (!known) return onUnknown();
     clearGuestUI();
     if (N.backend === 'native') setView('2d', true);
@@ -3753,8 +3777,9 @@
     S.gate = g;
     if (g && g.busy) pendingFaceAuth = g.enrolled ? 'verify' : 'checkIn';
     renderViewBar();
-    if (S.screen === 'home' && g && g.busy) S.screen = 'gate'; // a scan started (e.g. from the native UI)
-    if (S.screen === 'gate') render();
+    if (S.screen === 'home' && g && g.busy && !S.signIn) S.screen = 'gate'; // a scan started (e.g. from the native UI)
+    if (S.signIn && g && !g.busy && g.message && !S.signIn.error && (g.deskRequired || /not match|again|attempt/i.test(g.message))) S.signIn.error = g.message;
+    if (S.screen === 'gate' || S.signIn) render();
   });
   N.on('idtest.read', (r) => { const t = S.setup && S.setup.idTest; if (t && t.state === 'scanning') { t.state = 'assessing'; t.result = r; render(); } });
   N.on('arrival.state', (a) => { S.arrival = a; if (a.reservation) S.enterReference = false; else S.stayConfirmed = null; if (S.screen === 'gate') render(); });
@@ -4053,6 +4078,25 @@
       case 'faceRetry':
         S.note = '';
         return call('gate.retryFace').then((g) => { if (g) { S.gate = g; render(); } }, (e) => { S.note = errorText(e); render(); });
+      // "Hello <name>, Sign back in": straight to the face verification camera for the recognized stay.
+      case 'signBackIn': {
+        // Face check in a dialog over BellBot's face; the stay opens from session.opened as usual.
+        if (!S.gate?.enrolled || S.gate.deskRequired) {
+          S.automaticArrival = false; S.screen = 'gate'; S.recognize.invite = ''; S.recognize.hello = '';
+          return render();
+        }
+        S.signIn = { name: S.recognize.hello || S.signIn?.name || '', error: '' };
+        window.CheckInVoice?.stop();
+        if (N.backend === 'native') setView('2d', true);
+        render();
+        try { await call('face.begin'); }
+        catch (e) { if (S.signIn && errorText(e) !== 'Cancelled.') { S.signIn.error = errorText(e); render(); } }
+        return;
+      }
+      case 'signInClose':
+        if (S.gate?.busy) call('face.cancel').catch(() => {});
+        S.signIn = null;
+        return render();
       case 'goCheckIn': S.automaticArrival = false; S.screen = 'gate'; S.recognize.invite = ''; S.recognize.hello = ''; return render();
       case 'goHome': return endSession(false);
       case 'askBellBot': return openVisitor();

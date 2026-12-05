@@ -202,7 +202,10 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     }
 
     private func handleVisitor(_ guest: DemoGuestBinding?) {
-        guard mayWatch, !kioskCheckIn, UIApplication.shared.applicationState == .active else { return }
+        guard mayWatch, UIApplication.shared.applicationState == .active else { return }
+        // On the check-in screens only an enrolled guest who has not started a booking is recognized
+        // (the page then shows "Hello <name>, sign back in"); an unknown face never interrupts check-in.
+        if kioskCheckIn && (guest == nil || arrival.hasBooking) { return }
         if let guest, guest == sessionGuest || guest == scanner.checkedInGuest { return }
         endSession()
         // Passive recognition chooses a screen. Opening a stay still requires explicit live verification.
