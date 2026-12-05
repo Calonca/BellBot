@@ -133,7 +133,7 @@ export const DECISION_SYSTEM = "You triage one speech segment heard by a hotel c
   "map = show a named place on a map. navigate = walking directions to a named place. nearby = search a category near " +
   "the hotel (cafes, pharmacies). ride = a car or taxi to a destination. stay = the guest's reservation, dates, price or checkout.\n" +
   "room = the guest, talking to BellBot, asks which room they have, their room number, or where their own room is or how to find it, in any language " +
-  "(\"Welches Zimmer habe ich?\", \"Zimmer, ich finde es nicht.\", \"Where is my room?\", \"Qual è la mia camera?\"), also when other words come before it in the same segment. " +
+  "(\"Welches Zimmer habe ich?\", \"Zimmer, ich finde es nicht.\", \"Where is my room?\", \"Qual è la mia camera?\"; speech recognition writes the German Zimmer as Sima or Simmer, so \"Wo ist mein Sima?\" is room), also when other words come before it in the same segment. " +
   "A room question is room, never followup and never delegate, whatever research is open. The key itself is key. " +
   "When broken words or side talk run into a clear question to BellBot at the end of the segment, label that question: \"Try again? Zimmer, ich finde es nicht.\" is room, " +
   "\"I can uh I can maybe speak a bit that uh Hallo, welches Zimmer habe ich?\" is room. A segment that does not name a room (\"Try again?\", \"Where?\") is never room.\n" +
@@ -985,6 +985,10 @@ export type TurnInput = {
   lang?: string;
   /** The session language before this turn, when the page's speech recognition proposes a switch to `lang`: the decision model confirms it. */
   langFrom?: string;
+  /** False when the page's language ID was unsure of the proposed language: with no verdict from the decision model the session stays. */
+  langSure?: boolean;
+  /** What the other speech decoder wrote for this turn, when it differs from `text`: a second hypothesis for the decision model. */
+  heardAlt?: string;
   /** The newest words, when the server joined this segment to the guest's previous one (`text` is the joined whole). */
   said?: string;
   /** The booking this guest is on, for the job's read-only booking tool. */
@@ -1663,7 +1667,9 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
   // question made the whole read as unclear, and the question at the end went unanswered.
   const latest = (input.said ?? "").trim();
   const earlier = latest && input.text.trim().endsWith(latest) ? input.text.trim().slice(0, -latest.length).trim() : "";
-  const decisionText = earlier ? `Earlier words, joined because they came just before (may be side talk): "${earlier}"\nLatest words: "${latest}"` : input.text;
+  const alt = (input.heardAlt ?? "").trim();
+  const decisionText = (earlier ? `Earlier words, joined because they came just before (may be side talk): "${earlier}"\nLatest words: "${latest}"` : input.text) +
+    (alt ? `\nSpeech recognition also heard: "${alt}"` : "");
   const ruleResume = route?.kind === "followup" && route.by === "rules" && route.job.status !== "running";
   let pre: Decided | undefined;
   if (switching || ruleResume) {
@@ -1687,7 +1693,8 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
   if (switching) {
     const heard = sessionLang(input.lang), from = sessionLang(input.langFrom);
     // The switch stands only when the model replies in the language heard and the segment is a real message to BellBot.
-    const keep = pre !== undefined && (pre.lang !== heard || pre.decision === "side" || pre.decision === "noise" || pre.decision === "unclear");
+    // With no verdict a sure switch stands (as before this check); an unsure one, proposed only for the model, does not.
+    const keep = pre !== undefined ? pre.lang !== heard || pre.decision === "side" || pre.decision === "noise" || pre.decision === "unclear" : input.langSure === false;
     const lang = keep ? from : heard;
     emit({ t: "lang", lang, from, heard, by: pre ? "model" : "fallback", ms: since() });
     input = { ...input, lang };
