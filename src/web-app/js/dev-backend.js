@@ -1798,6 +1798,24 @@
     'operator.demoIDCard': ({ reference }) => demoIDCard(reference),
     'operator.removeDemoGuest': ({ reference }) => { removeDemoGuest(reference); },
     'arrival.scanID': () => scanID(),
+    // Operator ID card test: one side, simulated read and assessment (the iPad uses Vision + local Apertus 8B).
+    'idtest.scan': async (args) => {
+      const key = await captureSpecimen('alex', ctl.id !== 'normal' ? ctl.id : null);
+      if (!key) return { status: 'cancelled' };
+      if (SCAN_ERRORS[key]) fail(SCAN_ERRORS[key]);
+      const p = SPECIMENS[key].passport;
+      const guestName = p.givenName + ' ' + p.surname;
+      const expectedName = (args && args.guestName || '').trim() || guestName;
+      const expectedEnding = ((args && args.documentEnding || '').trim() || p.documentEnding).slice(-4);
+      emit('idtest.read', { status: 'read', guestName, documentEnding: p.documentEnding, portrait: true, expectedName, expectedEnding });
+      await new Promise((r) => setTimeout(r, 1200));
+      const issues = [];
+      if (expectedName.toLowerCase() !== guestName.toLowerCase()) issues.push('nameMismatch');
+      if (expectedEnding !== p.documentEnding) issues.push('docNumberMismatch');
+      const verdict = !issues.length ? 'consistent' : issues.length === 1 && issues[0] === 'nameMismatch' ? 'needsReview' : 'inconsistent';
+      return { status: 'read', guestName, documentEnding: p.documentEnding, portrait: true, expectedName, expectedEnding,
+        verdict, issues, question: issues.length ? 'Does the guest have another ID that matches the booking?' : '', seconds: 1.2 };
+    },
     'arrival.chooseSignedID': async () => {
       if (!arrival.reservation) return { status: 'cancelled' };
       const key = await chooser('Choose a signed demo ID', 'Files on this iPad (mock).', Object.entries(SIGNED_IDS).map(([k, v]) => [k, v.label + '.bellbotid']));

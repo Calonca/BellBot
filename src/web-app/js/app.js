@@ -2289,10 +2289,56 @@
         dev ? 'Demo guests live in this browser only. Adding one issues their demo ID (Demo ID: a QR card to print or show on a phone). They check in with their code or by scanning that card, then enroll their face. Removing one voids the ID and forgets their face enrollment.'
           : 'Demo guests live on this iPad only. Adding one issues their demo ID (a QR card to print). They check in with their code; at the ID step the iPad uses the demo ID it issued (it does not read the card) and enrolls their face without an ID portrait. Removing one voids the ID and forgets their face enrollment.');
     }
+    if (s.idTest) return idTestPage(s.idTest);
+    const idTestEntry = group('ID card verification', rowEl('<button class="btn-plain" data-act="openIdTest" id="openIdTest">Test ID card verification</button>'),
+      'Scans one side of a specimen card. Apple Vision reads it and Apertus 8B on this iPad checks it. Nothing is sent to the cloud.');
     return `<div class="page-head"><button class="btn btn-plain" data-act="closeSetup">Done</button><span class="headline">Operator setup</span><span style="width:44px"></span></div>
-      <div class="page-body" data-keep-scroll="setup"><div class="inner">${demo}${dev ? issuer + eightB + tests + keera + speech + ui
+      <div class="page-body" data-keep-scroll="setup"><div class="inner">${idTestEntry}${demo}${dev ? issuer + eightB + tests + keera + speech + ui
         : group('More settings', rowEl(`<button class="btn-plain" data-act="present" data-screen="operatorSetup" ${busy ? 'disabled' : ''}>Hotel key, models, keys and speech</button>`))}
       ${s.status && s.message ? `<p class="body">${esc(s.message)}</p>` : ''}</div></div>`;
+  }
+
+  // Operator test: scan one side of an ID card, then the local Apertus 8B assessment (idtest.scan).
+  function idTestPage(t) {
+    const group = (title, rows, foot) => `<div class="group"><div class="group-title">${title}</div><div class="group-card">${rows}</div>${foot ? `<div class="group-foot">${foot}</div>` : ''}</div>`;
+    const rowEl = (inner) => `<div class="row">${inner}</div>`;
+    const busy = t.state === 'scanning' || t.state === 'assessing';
+    const field = (k, ph, extra) => `<input class="text-input" data-idtest="${k}" placeholder="${ph}" value="${esc(t[k] || '')}" autocomplete="off" spellcheck="false" ${busy ? 'disabled' : ''} ${extra}>`;
+    const r = t.result;
+    const VERDICT = { consistent: ['circle-check', 'Consistent: the card matches'], needsReview: ['circle-alert', 'Needs review'], inconsistent: ['x', 'Inconsistent: the card does not match'] };
+    const ISSUE = { nameMismatch: 'Name differs from the expected name', docNumberMismatch: 'Document number ending differs' };
+    const kv = (k, v) => rowEl(`<span class="grow">${k}</span><span class="mono">${esc(v)}</span>`);
+    let out = '';
+    if (r) {
+      out = group('Read from the card (Apple Vision)',
+        kv('Name', r.guestName) + kv('Document ending', '••••' + r.documentEnding) + kv('Portrait found', r.portrait ? 'Yes' : 'No')
+        + kv('Checksums and dates', 'Valid'));
+      const v = r.verdict && VERDICT[r.verdict];
+      out += group('Assessment (Apertus 8B on this iPad)',
+        t.state === 'assessing' ? rowEl(`<span>Checking against ${esc(r.expectedName)} · ••••${esc(r.expectedEnding)}…</span>`)
+        : r.modelError ? rowEl(`${icon('circle-alert')}<span>${esc(r.modelError)}</span>`)
+        : v ? rowEl(`${icon(v[0])}<span class="grow"><b>${v[1]}</b></span>${r.seconds != null ? `<span class="footnote">${r.seconds.toFixed(1)} s</span>` : ''}`)
+          + (r.issues || []).map((i) => rowEl(`<span>${ISSUE[i] || esc(i)}</span>`)).join('')
+          + (r.question ? rowEl(`<span class="footnote">${esc(r.question)}</span>`) : '')
+          + kv('Compared with', `${r.expectedName} · ••••${r.expectedEnding}`) : '');
+    }
+    return `<div class="page-head"><button class="btn btn-plain" data-act="closeIdTest" ${busy ? 'disabled' : ''}>Back</button><span class="headline">Test ID card</span><span style="width:44px"></span></div>
+      <div class="page-body" data-keep-scroll="idtest"><div class="inner">
+      ${group('Expected holder (optional)', rowEl(field('guestName', 'Name, e.g. Alex Morgan', 'maxlength="60"') + field('documentEnding', 'Last 4 of document no.', 'maxlength="4" inputmode="numeric" style="max-width:220px"')),
+        'Leave empty to check the card against what it says. Fill in to test a mismatch.')}
+      ${group('Scan', rowEl(`<button class="btn-plain" data-act="idTestScan" id="idTestScan" ${busy ? 'disabled' : ''}>${t.state === 'scanning' ? 'Scanning…' : r ? 'Scan another card' : 'Scan ID card (photo side)'}</button>`))}
+      ${t.error ? `<p class="body">${esc(t.error)}</p>` : ''}${out}</div></div>`;
+  }
+  async function idTestScan() {
+    const t = S.setup && S.setup.idTest;
+    if (!t) return;
+    t.state = 'scanning'; t.error = ''; t.result = null; render();
+    try {
+      const r = await call('idtest.scan', { guestName: t.guestName || '', documentEnding: t.documentEnding || '' });
+      if (r.status === 'cancelled') { t.state = 'idle'; t.result = null; }
+      else { t.state = 'done'; t.result = r; }
+    } catch (e) { t.state = 'idle'; t.error = errorText(e); }
+    if (S.setup && S.setup.idTest === t) render();
   }
 
   async function loadSetup() {
@@ -2420,6 +2466,7 @@
     if (S.screen === 'home' && g && g.busy) S.screen = 'gate'; // a scan started (e.g. from the native UI)
     if (S.screen === 'gate') render();
   });
+  N.on('idtest.read', (r) => { const t = S.setup && S.setup.idTest; if (t && t.state === 'scanning') { t.state = 'assessing'; t.result = r; render(); } });
   N.on('arrival.state', (a) => { S.arrival = a; if (a.reservation) S.enterReference = false; else S.stayConfirmed = null; if (S.screen === 'gate') render(); });
   window.addEventListener('checkinvoicechange', () => { if (S.screen === 'gate') render(); });
   N.on('session.opened', (p) => openConcierge(p));
@@ -2484,6 +2531,7 @@
     } else if (t.id === 'dropoff') S.sheet.dropoff = t.value;
     else if (t.id === 'speechAddress') S.setup.speechAddress = t.value;
     else if (t.dataset && t.dataset.demo && S.setup) S.setup.demoForm[t.dataset.demo] = t.value;
+    else if (t.dataset && t.dataset.idtest && S.setup && S.setup.idTest) S.setup.idTest[t.dataset.idtest] = t.value;
   });
   app.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && e.target.id === 'bookingReference') { e.preventDefault(); act('lookup', e.target); }
@@ -2616,6 +2664,9 @@
       }
       case 'removeDemoGuest': return setupAction('operator.removeDemoGuest', { reference: el.dataset.ref });
       case 'showDemoID': return showDemoID(el.dataset.ref);
+      case 'openIdTest': S.setup.idTest = { state: 'idle' }; return render();
+      case 'closeIdTest': S.setup.idTest = null; return render();
+      case 'idTestScan': return idTestScan();
       case 'confirmStay': S.stayConfirmed = S.arrival.reservation && S.arrival.reservation.reference; return render();
       case 'printDemoID': return window.print();
       case 'issuerKey': return setupAction('operator.chooseIssuerKey', { staged: !!el.dataset.staged }, (r) => { if (r && r.message) S.setup.issuerStatus = r.message; });

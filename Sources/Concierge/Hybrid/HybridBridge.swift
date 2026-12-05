@@ -255,12 +255,49 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         arrivalSpeech.stop()
     }
 
+    // MARK: ID card test (operator setup): one side, Vision OCR, local Apertus 8B. Nothing leaves the iPad.
+
+    private func idTestScan(_ args: [String: Any]) async throws -> [String: Any] {
+        let outcome = await HybridDocumentCamera.capture(over: try presenter()) { _ in }
+        switch outcome {
+        case .cancelled: return ["status": "cancelled"]
+        case let .failed(message, _): throw HybridFailure(message)
+        case let .read(record, portrait):
+            let passport = DemoPassport(mrz: record)
+            let expectedName = (args["guestName"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let expectedEnding = (args["documentEnding"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let booking = DemoCheckInBooking(guestName: expectedName.isEmpty ? record.guestName : expectedName,
+                                             documentEnding: expectedEnding.isEmpty ? record.documentEnding : expectedEnding)
+            var result: [String: Any] = ["status": "read", "guestName": record.guestName, "documentEnding": record.documentEnding,
+                                         "portrait": !portrait.isEmpty, "expectedName": booking.guestName,
+                                         "expectedEnding": booking.documentEnding]
+            emit("idtest.read", result)
+            let started = ProcessInfo.processInfo.systemUptime
+            do {
+                let assessment = try await engine.assessCheckIn(passport: passport, booking: booking)
+                result["verdict"] = assessment.verdict.rawValue
+                result["issues"] = assessment.issues.map(\.rawValue)
+                result["question"] = assessment.question
+            } catch let failure as ApertusEngine.Failure {
+                switch failure {
+                case .missingEightB, .wrongEightB, .missingModel:
+                    result["modelError"] = "Install the offline Apertus v1.5 8B model in Operator setup, then retry."
+                default: result["modelError"] = failure.localizedDescription
+                }
+            } catch {
+                result["modelError"] = "The on-device check could not finish. Retry."
+            }
+            result["seconds"] = ProcessInfo.processInfo.systemUptime - started
+            return result
+        }
+    }
+
     // MARK: Methods
 
     private func handle(_ method: String, _ args: [String: Any]) async throws -> Any? {
         let holdsWatcher = ["face.begin", "arrival.startSelfie", "arrival.scanID", "arrival.lookup", "arrival.useDemoStay",
                             "arrival.chooseSignedID", "arrival.presentStagedID", "arrival.confirm",
-                            "gate.erase", "session.openSample"].contains(method)
+                            "gate.erase", "session.openSample", "idtest.scan"].contains(method)
         if holdsWatcher { kioskHolds += 1; reconcileKioskWatch() }
         defer { if holdsWatcher { kioskHolds -= 1; reconcileKioskWatch() } }
         switch method {
@@ -344,6 +381,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             previewRect = rect
             return nil
         case "arrival.startSelfie": return try await startSelfie()
+        case "idtest.scan": return try await idTestScan(args)
         case "arrival.lookup": return ["returning": try arrival.lookup(string(args["reference"]), scanner: scanner)]
         case "arrival.scanID":
             let spoken = args["spokenGuidance"] as? Bool == true
