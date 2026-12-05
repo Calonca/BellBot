@@ -20,7 +20,7 @@ enum SpecimenPassportOCR {
             let page = upright.oriented(rotation)
             let observations = try recognize(page, context: context)
             if let transform = try cardTransform(observations, page: page.extent) {
-                return try verifiedEventCard(page, transform: transform, context: context)
+                return try verifiedEventCard(page, transform: transform, lines: observations, context: context)
             }
             do { return (try PassportMRZ.parse(lines: rows(observations)), page) }
             catch PassportMRZ.ReadError.invalidDates { throw PassportMRZ.ReadError.invalidDates }
@@ -30,8 +30,9 @@ enum SpecimenPassportOCR {
         throw lastError
     }
 
-    private static func verifiedEventCard(_ page: CIImage, transform: CGAffineTransform, context: CIContext) throws -> (PassportMRZ, CIImage) {
-        let record = try readEventCard(page, transform: transform, context: context)
+    private static func verifiedEventCard(_ page: CIImage, transform: CGAffineTransform, lines: [ReadLine],
+                                          context: CIContext) throws -> (PassportMRZ, CIImage) {
+        let record = try readEventCard(page, transform: transform, lines: lines, context: context)
         let bounds = CGRect(x: 0, y: 0, width: 1017, height: 644)
         let card = page.transformed(by: transform.inverted()).cropped(to: bounds)
         return (record, card)
@@ -117,8 +118,29 @@ enum SpecimenPassportOCR {
         Field("birth", 0.37, 0.898, 0.66, 0.97, 0.48), Field("expiry", 0.685, 0.898, 0.94, 0.97, 0.59)
     ]
 
-    private static func readEventCard(_ page: CIImage, transform: CGAffineTransform, context: CIContext) throws -> PassportMRZ {
+    private static func readEventCard(_ page: CIImage, transform: CGAffineTransform, lines: [ReadLine],
+                                      context: CIContext) throws -> PassportMRZ {
         let card = page.transformed(by: transform.inverted())
+        // Lines the page pass already isolated, by the field their center falls in. The detector
+        // boxes the print tightly, so these carry no specks of the security pattern.
+        let toCard = transform.inverted(), extent = page.extent
+        let detected: [String?] = fields.map { field in
+            let inside = lines.filter { line in
+                let center = CGPoint(x: extent.minX + line.boundingBox.midX * extent.width,
+                                     y: extent.minY + line.boundingBox.midY * extent.height).applying(toCard)
+                return field.crop.contains(center) && line.confidence >= 0.5
+            }.sorted { $0.boundingBox.minX < $1.boundingBox.minX }
+            // Only a line shaped like the field's value: a printed label in the same box is not one.
+            let candidates = inside.map { $0.string.trimmingCharacters(in: .whitespaces) }
+            return candidates.first { value in
+                switch field.name {
+                case "surname", "givenName": return value.range(of: #"^\p{L}+(?:[ ’'-]\p{L}+)*$"#, options: .regularExpression) != nil
+                case "number": return value.range(of: #"^[A-Z0-9]{6,12}$"#, options: .regularExpression) != nil
+                case "birth", "expiry": return value.range(of: #"^[0-9]{2}[. /-]?[0-9]{2}[. /-]?[0-9]{4}$"#, options: .regularExpression) != nil
+                default: return value.uppercased().contains("SPECIMEN")
+                }
+            }
+        }
         let sharpened = card.clampedToExtent().applyingFilter("CIUnsharpMask", parameters: [kCIInputRadiusKey: 3, kCIInputIntensityKey: 2])
         let crops = try fields.map { field -> (original: CGImage, sharpened: CGImage) in
             guard page.extent.contains(field.crop.applying(transform)),
@@ -132,12 +154,15 @@ enum SpecimenPassportOCR {
         var lastError: Error = PassportMRZ.ReadError.unreadable
         // nil reads the camera pixels as they are; a number binarizes at that ink fraction offset.
         let attempts: [(sharpen: Bool, adjustment: Double?)] = [(false, nil), (false, 0), (true, -0.10), (false, 0.08)]
-        for attempt in attempts {
+        for (number, attempt) in attempts.enumerated() {
             do {
-                let values = try zip(fields, crops).map { field, crop in
+                let values = try zip(fields, crops).enumerated().map { index, pair in
+                    let (field, crop) = pair
+                    // First pass: the page's own lines; a field without one reads its crop.
+                    if number == 0, let line = detected[index] { return line }
                     // Sharpen thin digits and the specimen stamp. It also accents the security
                     // pattern behind the names, so keep the original pixels for those lines.
-                    try fieldText(attempt.sharpen && !field.isName ? crop.sharpened : crop.original,
+                    return try fieldText(attempt.sharpen && !field.isName ? crop.sharpened : crop.original,
                                   field: field, adjustment: attempt.adjustment)
                 }
                 return try HelblingSpecimen.parse(watermark: values[0], surname: values[1], givenName: values[2],
@@ -194,11 +219,11 @@ enum SpecimenPassportOCR {
 }
 
 #if os(iOS)
-import AVFoundation
 import SwiftUI
-import VisionKit
 
-struct PassportDocumentScanner: UIViewControllerRepresentable {
+/// The test-fixture scanner: the app's own document camera (DocAligner edges, PaddleOCR text,
+/// all on this iPad) reading the printed fields without requiring a printed portrait.
+struct PassportDocumentScanner: View {
     let onRead: (PassportMRZ) -> Void
     let onCancel: () -> Void
     let onFailure: (String) -> Void
@@ -212,121 +237,34 @@ struct PassportDocumentScanner: UIViewControllerRepresentable {
     }
     #endif
 
-    func makeUIViewController(context: Context) -> CaptureController {
-        let controller = CaptureController()
-        controller.callbacks = self
-        return controller
+    var body: some View {
+        FrontDocumentCamera(onRead: { record, _ in onRead(record) }, onCancel: onCancel,
+                            onFailure: { message, _ in onFailure(message) }, requiresPortrait: false,
+                            onPhoto: photoHandler)
     }
 
-    func updateUIViewController(_ controller: CaptureController, context: Context) {
-        controller.callbacks = self
-    }
-
-    static func dismantleUIViewController(_ controller: CaptureController, coordinator: ()) {
-        controller.callbacks = nil
-        controller.presentedViewController?.dismiss(animated: false)
-    }
-
-    final class CaptureController: UIViewController, VNDocumentCameraViewControllerDelegate {
-        fileprivate var callbacks: PassportDocumentScanner?
-        private var started = false
-        private var processing = false
-
-        override func viewDidAppear(_ animated: Bool) {
-            super.viewDidAppear(animated)
-            guard !started else { return }
-            started = true
-            guard VNDocumentCameraViewController.isSupported else {
-                callbacks?.onFailure("Document scanning is unavailable on this device.")
-                return
-            }
-            AVCaptureDevice.requestAccess(for: .video) { [weak self] allowed in
-                DispatchQueue.main.async {
-                    guard let self, self.callbacks != nil, self.viewIfLoaded?.window != nil else { return }
-                    guard allowed else {
-                        self.callbacks?.onFailure("Allow camera access in Settings to scan the specimen.")
-                        return
-                    }
-                    let camera = VNDocumentCameraViewController()
-                    camera.delegate = self
-                    camera.modalPresentationStyle = .fullScreen
-                    self.present(camera, animated: true)
-                }
-            }
+    private var photoHandler: ((Data) -> Void)? {
+        #if BELLBOT_TEST_GUEST
+        guard let report = onDiagnosticCapture else { return nil }
+        return { data in
+            let saved = saveDiagnosticSpecimen(data)
+            DispatchQueue.main.async { report(saved) }
         }
-
-        func documentCameraViewControllerDidCancel(_ controller: VNDocumentCameraViewController) {
-            controller.dismiss(animated: true) { self.callbacks?.onCancel() }
-        }
-
-        func documentCameraViewController(_ controller: VNDocumentCameraViewController, didFailWithError error: Error) {
-            controller.dismiss(animated: true) { self.callbacks?.onFailure("The camera could not complete the scan. Please try again.") }
-        }
-
-        func documentCameraViewController(_ controller: VNDocumentCameraViewController, didFinishWith scan: VNDocumentCameraScan) {
-            guard !processing else { return }
-            processing = true
-            guard scan.pageCount == 1 else {
-                controller.dismiss(animated: true) { self.callbacks?.onFailure("Scan exactly one specimen card and try again.") }
-                return
-            }
-            let page = scan.imageOfPage(at: 0)
-            guard let image = page.cgImage else {
-                controller.dismiss(animated: true) { self.callbacks?.onFailure("The image was unreadable. Please scan the specimen again.") }
-                return
-            }
-            let orientation = CGImagePropertyOrientation(page.imageOrientation)
-            controller.dismiss(animated: true) { [self] in
-                self.view.backgroundColor = .systemBackground
-                let spinner = UIActivityIndicatorView(style: .large)
-                spinner.center = CGPoint(x: self.view.bounds.midX, y: self.view.bounds.midY)
-                spinner.accessibilityLabel = "Reading specimen"
-                self.view.addSubview(spinner)
-                spinner.startAnimating()
-                #if BELLBOT_TEST_GUEST
-                let shouldSave = self.callbacks?.onDiagnosticCapture != nil
-                #endif
-                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                    #if BELLBOT_TEST_GUEST
-                    let saved = shouldSave && saveDiagnosticSpecimen(image, orientation: orientation)
-                    #endif
-                    let result = Result { try SpecimenPassportOCR.read(image, orientation: orientation) }
-                    DispatchQueue.main.async {
-                        guard let callbacks = self?.callbacks else { return }
-                        #if BELLBOT_TEST_GUEST
-                        callbacks.onDiagnosticCapture?(saved)
-                        #endif
-                        switch result {
-                        case .success(let record): callbacks.onRead(record)
-                        case .failure(PassportMRZ.ReadError.specimenRequired):
-                            callbacks.onFailure("Scan a fictional hotel card with the SPECIMEN label visible.")
-                        case .failure(PassportMRZ.ReadError.invalidDates):
-                            callbacks.onFailure("The specimen dates are invalid or expired.")
-                        case .failure:
-                            callbacks.onFailure("The printed details could not be verified. Include the entire card and try again.")
-                        }
-                    }
-                }
-            }
-        }
+        #else
+        return nil
+        #endif
     }
 }
 
 #if BELLBOT_TEST_GUEST
-private func saveDiagnosticSpecimen(_ image: CGImage, orientation: CGImagePropertyOrientation) -> Bool {
-    let bytes = NSMutableData()
-    guard let jpeg = CGImageDestinationCreateWithData(bytes, "public.jpeg" as CFString, 1, nil) else { return false }
-    CGImageDestinationAddImage(jpeg, image, [kCGImagePropertyOrientation: orientation.rawValue,
-                                             kCGImageDestinationLossyCompressionQuality: 0.96] as CFDictionary)
-    guard CGImageDestinationFinalize(jpeg) else { return false }
-
+private func saveDiagnosticSpecimen(_ jpeg: Data) -> Bool {
     let files = FileManager.default
     var temporary = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? files.removeItem(at: temporary) }
     do {
         let documents = try files.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
         let destination = documents.appendingPathComponent("bellbot-diagnostic-specimen.jpg")
-        try (bytes as Data).write(to: temporary, options: .completeFileProtection)
+        try jpeg.write(to: temporary, options: .completeFileProtection)
         var attributes = URLResourceValues()
         attributes.isExcludedFromBackup = true
         try temporary.setResourceValues(attributes)
@@ -337,20 +275,4 @@ private func saveDiagnosticSpecimen(_ image: CGImage, orientation: CGImageProper
     }
 }
 #endif
-
-private extension CGImagePropertyOrientation {
-    init(_ orientation: UIImage.Orientation) {
-        switch orientation {
-        case .up: self = .up
-        case .down: self = .down
-        case .left: self = .left
-        case .right: self = .right
-        case .upMirrored: self = .upMirrored
-        case .downMirrored: self = .downMirrored
-        case .leftMirrored: self = .leftMirrored
-        case .rightMirrored: self = .rightMirrored
-        @unknown default: self = .up
-        }
-    }
-}
 #endif

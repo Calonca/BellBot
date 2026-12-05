@@ -1,7 +1,6 @@
 import ARKit
 import AVFoundation
 import UIKit
-import Vision
 
 @MainActor
 final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
@@ -178,8 +177,9 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
                 .first(where: { $0.activationState == .foregroundActive }),
               scene.interfaceOrientation != .unknown else { return }
 
-        // A turned head may lose its TrueDepth anchor. Count only frames where local Vision
-        // also sees no person, with a fresh run of observations after any interruption.
+        // A turned head may lose its TrueDepth anchor. Count only frames where the on-device open
+        // detectors (YOLOX-Tiny people, YuNet faces) also see no one, with a fresh run of observations
+        // after any interruption.
         let display = frame.displayTransform(for: scene.interfaceOrientation, viewportSize: scene.coordinateSpace.bounds.size)
         let x = display.a * display.d - display.b * display.c < 0 ? -display.a : display.a
         let orientation: CGImagePropertyOrientation = abs(x) > abs(display.b)
@@ -191,13 +191,9 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
         lastEmptyCheck = now
         Task { [weak self] in
             let empty = await Task.detached(priority: .utility) {
-                let people = VNDetectHumanRectanglesRequest()
-                people.upperBodyOnly = true
-                let faces = VNDetectFaceRectanglesRequest()
-                let handler = VNImageRequestHandler(cvPixelBuffer: pixels, orientation: orientation)
+                guard let image = OpenVision.image(pixels, orientation: orientation) else { return false }
                 do {
-                    try handler.perform([people, faces])
-                    return people.results?.isEmpty == true && faces.results?.isEmpty == true
+                    return try !OpenVision.containsPerson(image) && OpenVision.faces(in: image).isEmpty
                 } catch { return false }
             }.value
             guard let self, self.emptyCheckID == id else { return }

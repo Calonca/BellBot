@@ -61,3 +61,4 @@ maps-usage.json
 
 # On-device OCR weights (PaddleOCR PP-OCRv5, 6 MB) ship with the app
 !Models/TextRecognition/*.mlpackage/Data/com.apple.CoreML/weights/weight.bin
+!Models/OpenVision/*.mlpackage/Data/com.apple.CoreML/weights/weight.bin

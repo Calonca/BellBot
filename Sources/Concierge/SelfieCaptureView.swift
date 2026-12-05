@@ -1,7 +1,6 @@
 #if os(iOS)
 import AVFoundation
 import SwiftUI
-import Vision
 import ImageIO
 import UniformTypeIdentifiers
 
@@ -26,9 +25,8 @@ private enum SelfiePhoto {
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: 1280
               ] as CFDictionary) else { throw Failure.unreadable }
-        let request = VNDetectFaceRectanglesRequest()
-        try VNImageRequestHandler(cgImage: image).perform([request])
-        guard let faces = request.results, let face = faces.first else { throw Failure.noFace }
+        let faces = try OpenVision.faces(in: image)
+        guard let face = faces.first else { throw Failure.noFace }
         guard faces.count == 1 else { throw Failure.severalFaces }
         guard face.boundingBox.width * CGFloat(image.width) >= 120 else { throw Failure.tooFar }
         // Crop around the detected face in the same aspect ratio as the specimen's portrait frame.

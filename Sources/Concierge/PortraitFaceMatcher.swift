@@ -4,7 +4,6 @@ import CoreML
 import CoreVideo
 import Foundation
 import ImageIO
-import Vision
 
 /// One-to-one comparison of a document portrait and the RGB capture from the depth challenge.
 /// The caller authenticates the document signature and binds the RGB capture to the challenge.
@@ -82,13 +81,11 @@ final class PortraitFaceMatcher {
         let (frame, _) = try Self.oriented(livePixelBuffer, orientation, nil)
         let upright = frame.transformed(by: CGAffineTransform(translationX: -frame.extent.minX, y: -frame.extent.minY))
         guard let visibleImage = context.createCGImage(upright, from: upright.extent) else { throw Failure.invalidEmbedding }
-        let request = VNDetectFaceLandmarksRequest()
-        try VNImageRequestHandler(cgImage: visibleImage, orientation: .up).perform([request])
-        let faces = request.results ?? []
+        let faces = try OpenVision.faces(in: visibleImage)
         return rawCenters.map { point in
             guard let center = try? Self.oriented(livePixelBuffer, orientation, point).1,
                   let face = faces.first(where: { $0.boundingBox.contains(center) }) else { return nil }
-            let rect = VNImageRectForNormalizedRect(face.boundingBox, Int(upright.extent.width), Int(upright.extent.height))
+            let rect = Self.pixelRect(face.boundingBox, upright.extent.size)
             guard min(rect.width, rect.height) >= 40 else { return nil }
             return try? alignedEmbedding(upright, face: face)
         }
@@ -150,15 +147,14 @@ final class PortraitFaceMatcher {
         guard let visibleImage = context.createCGImage(upright, from: upright.extent) else {
             throw Failure.invalidEmbedding
         }
-        let request = VNDetectFaceLandmarksRequest()
-        try VNImageRequestHandler(cgImage: visibleImage, orientation: .up).perform([request])
-        guard let faces = request.results, faces.count == 1 else { throw Failure.faceCount }
+        let faces = try OpenVision.faces(in: visibleImage)
+        guard faces.count == 1 else { throw Failure.faceCount }
         if let center = expectedFaceCenter, !faces[0].boundingBox.contains(center) { throw Failure.faceCount }
         try checkQuality(upright, face: faces[0])
         return try alignedEmbedding(upright, face: faces[0])
     }
 
-    private func alignedEmbedding(_ upright: CIImage, face: VNFaceObservation) throws -> [Double] {
+    private func alignedEmbedding(_ upright: CIImage, face: OpenVision.Face) throws -> [Double] {
         let points = try Self.landmarks(of: face, in: upright.extent.size)
         let aligned = upright.transformed(by: try Self.alignment(from: points))
 
@@ -186,11 +182,11 @@ final class PortraitFaceMatcher {
         return values.map { $0 / norm }
     }
 
-    private func checkQuality(_ image: CIImage, face: VNFaceObservation) throws {
-        let rect = VNImageRectForNormalizedRect(face.boundingBox, Int(image.extent.width), Int(image.extent.height))
+    private func checkQuality(_ image: CIImage, face: OpenVision.Face) throws {
+        let rect = Self.pixelRect(face.boundingBox, image.extent.size)
         guard min(rect.width, rect.height) >= 64 else { throw Failure.smallFace }
-        let angles = [face.yaw, face.pitch, face.roll].compactMap { $0?.doubleValue }
-        guard angles.allSatisfy({ abs($0) <= .pi / 6 }) else { throw Failure.pose }
+        let pose = face.pose(in: image.extent.size)
+        guard [pose.yaw, pose.pitch, pose.roll].allSatisfy({ abs($0) <= .pi / 6 }) else { throw Failure.pose }
         let side = 64
         let sample = image.cropped(to: rect)
             .transformed(by: .init(translationX: -rect.minX, y: -rect.minY))
@@ -216,22 +212,18 @@ final class PortraitFaceMatcher {
         guard edgeEnergy > 12 * (side - 2) * (side - 2) else { throw Failure.blur }
     }
 
-    private static func landmarks(of face: VNFaceObservation, in size: CGSize) throws -> [CGPoint] {
-        guard let landmarks = face.landmarks else { throw Failure.missingLandmarks }
-        // Both Vision's pointsInImage and Core Image use a lower-left origin.
-        func center(_ region: VNFaceLandmarkRegion2D?) -> CGPoint? {
-            guard let points = region?.pointsInImage(imageSize: size), !points.isEmpty else { return nil }
-            return centroid(points)
-        }
-        guard let eyeA = center(landmarks.leftEye), let eyeB = center(landmarks.rightEye),
-              let nose = landmarks.noseCrest?.pointsInImage(imageSize: size).min(by: { $0.y < $1.y }),
-              let lips = landmarks.outerLips?.pointsInImage(imageSize: size),
-              let leftCorner = lips.min(by: { $0.x < $1.x }), let rightCorner = lips.max(by: { $0.x < $1.x }),
-              hypot(eyeA.x - eyeB.x, eyeA.y - eyeB.y) >= 12, rightCorner.x > leftCorner.x else {
-            throw Failure.missingLandmarks
-        }
-        let eyes = [eyeA, eyeB].sorted { $0.x < $1.x }
-        return eyes + [nose, leftCorner, rightCorner]
+    /// YuNet's five points (OpenVision): eyes left to right, nose tip, mouth corners left to right.
+    /// Normalized with a lower-left origin, like Core Image.
+    private static func landmarks(of face: OpenVision.Face, in size: CGSize) throws -> [CGPoint] {
+        let points = face.landmarks.map { CGPoint(x: $0.x * size.width, y: $0.y * size.height) }
+        guard points.count == 5, hypot(points[0].x - points[1].x, points[0].y - points[1].y) >= 12,
+              points[4].x > points[3].x else { throw Failure.missingLandmarks }
+        return points
+    }
+
+    private static func pixelRect(_ normalized: CGRect, _ size: CGSize) -> CGRect {
+        CGRect(x: normalized.minX * size.width, y: normalized.minY * size.height,
+               width: normalized.width * size.width, height: normalized.height * size.height)
     }
 
     private static func centroid(_ points: [CGPoint]) -> CGPoint {

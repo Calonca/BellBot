@@ -2,10 +2,10 @@ import CoreImage
 import Foundation
 import ImageIO
 import OSLog
-import Vision
 import UniformTypeIdentifiers
 
-/// Vision points are normalized to the image and start at its bottom-left corner.
+/// Points are normalized to the image and start at its bottom-left corner. Corners come from the
+/// open DocAligner model in OpenVision, read on this device.
 struct DocumentFrame {
     enum Fit { case clipped, small, ready }
     let corners: [CGPoint]
@@ -13,8 +13,8 @@ struct DocumentFrame {
     let fit: Fit
     private let score: CGFloat
 
-    private init?(_ rect: VNRectangleObservation, size: CGSize) {
-        let points = [rect.topLeft, rect.topRight, rect.bottomRight, rect.bottomLeft]
+    /// Top-left, top-right, bottom-right, bottom-left.
+    private init?(_ points: [CGPoint], size: CGSize) {
         func length(_ a: CGPoint, _ b: CGPoint) -> CGFloat {
             hypot((a.x - b.x) * size.width, (a.y - b.y) * size.height)
         }
@@ -22,36 +22,42 @@ struct DocumentFrame {
         let height = length(points[0], points[3]) + length(points[1], points[2])
         let aspect = min(width, height) / max(width, height)
         guard (0.43...0.92).contains(aspect) else { return nil }
-        bounds = rect.boundingBox
+        let xs = points.map(\.x), ys = points.map(\.y)
+        bounds = CGRect(x: xs.min()!, y: ys.min()!, width: xs.max()! - xs.min()!, height: ys.max()! - ys.min()!)
         let area = abs((points[2].x - points[0].x) * (points[3].y - points[1].y)
                      - (points[2].y - points[0].y) * (points[3].x - points[1].x)) / 2
         guard area > 0.028 else { return nil }
         corners = points
         if !CGRect(x: 0.004, y: 0.004, width: 0.992, height: 0.992).contains(bounds) { fit = .clipped }
-        else { fit = area < 0.085 ? .small : .ready }
+        // DocAligner's outline hugs the card edge (no shadow), so a readable card measures a little smaller.
+        else { fit = area < 0.075 ? .small : .ready }
         // Centering helps choose between objects. An ID at the edge of the guide is still readable.
         score = min(area, 0.55) - 0.65 * abs(aspect - 0.65) - 0.15 * hypot(bounds.midX - 0.5, bounds.midY - 0.5)
     }
 
-    static func find(in handler: VNImageRequestHandler, size: CGSize, stillPhoto: Bool = false) throws -> [DocumentFrame] {
-        let request = VNDetectRectanglesRequest()
-        request.minimumAspectRatio = 0.42
-        request.maximumAspectRatio = 0.94
-        request.minimumSize = 0.14
-        request.minimumConfidence = 0.60
-        request.quadratureTolerance = 35
-        request.maximumObservations = 10
-        try handler.perform([request])
-        var frames = (request.results ?? []).compactMap { DocumentFrame($0, size: size) }
-        if stillPhoto && !frames.contains(where: { $0.fit == .ready }) {
-            let document = VNDetectDocumentSegmentationRequest()
-            if (try? handler.perform([document])) != nil, let outline = document.results?.first,
-               let frame = DocumentFrame(outline, size: size) { frames.append(frame) }
+    /// A card with a corner outside the picture: its outline runs to the image edge.
+    private init(clipped points: [CGPoint]) {
+        let xs = points.map(\.x), ys = points.map(\.y)
+        let box = CGRect(x: xs.min()!, y: ys.min()!, width: xs.max()! - xs.min()!, height: ys.max()! - ys.min()!)
+        bounds = box
+        corners = [CGPoint(x: box.minX, y: box.maxY), CGPoint(x: box.maxX, y: box.maxY),
+                   CGPoint(x: box.maxX, y: box.minY), CGPoint(x: box.minX, y: box.minY)]
+        fit = .clipped
+        score = -1
+    }
+
+    /// DocAligner finds at most one card per picture. Still photos and preview frames use the same model.
+    static func find(in image: CGImage) throws -> [DocumentFrame] {
+        let size = CGSize(width: image.width, height: image.height)
+        let detection = try OpenVision.documentCorners(in: image)
+        if let corners = detection.complete {
+            // Second candidate: the same outline with a 3% margin, so print at the card's edge is not cut.
+            let cx = corners.map(\.x).reduce(0, +) / 4, cy = corners.map(\.y).reduce(0, +) / 4
+            let padded = corners.map { CGPoint(x: min(1, max(0, cx + ($0.x - cx) * 1.03)), y: min(1, max(0, cy + ($0.y - cy) * 1.03))) }
+            return [DocumentFrame(corners, size: size), DocumentFrame(padded, size: size)].compactMap { $0 }
         }
-        return frames.sorted {
-            if ($0.fit == .ready) != ($1.fit == .ready) { return $0.fit == .ready }
-            return $0.score > $1.score
-        }
+        let found = detection.corners.compactMap { $0 }
+        return found.count >= 2 ? [DocumentFrame(clipped: found)] : []
     }
 
     func corrected(_ image: CIImage) -> CIImage {
@@ -80,15 +86,16 @@ enum DocumentPageReader {
     enum Failure: Error { case documentBounds, tooSmall, unreadable, missingPortrait }
     private static let log = Logger(subsystem: "ch.maisonlimmat.concierge", category: "specimen-ocr")
 
-    static func read(_ data: Data, progress: (Progress) -> Void = { _ in }) throws -> PhotoSide {
+    /// `requiresPortrait: false` reads the printed fields only (the test-fixture scanner); the
+    /// returned portrait is then empty.
+    static func read(_ data: Data, requiresPortrait: Bool = true, progress: (Progress) -> Void = { _ in }) throws -> PhotoSide {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let frame = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: 3000
               ] as CFDictionary) else { throw Failure.unreadable }
-        let candidates = try DocumentFrame.find(in: VNImageRequestHandler(cgImage: frame),
-            size: CGSize(width: frame.width, height: frame.height), stillPhoto: true)
+        let candidates = try DocumentFrame.find(in: frame)
         let cards = candidates.filter { $0.fit == .ready }
         guard !cards.isEmpty else {
             log.notice("Photo side: no complete readable-size outline")
@@ -109,6 +116,7 @@ enum DocumentPageReader {
                 continue
             }
 
+            guard requiresPortrait else { return PhotoSide(record: read.record, portrait: Data()) }
             // The OCR crop also bounds the portrait. Never borrow a face from a second object.
             progress(.checkingPortrait)
             log.notice("Photo side: printed fields read")
@@ -121,20 +129,10 @@ enum DocumentPageReader {
     }
 
     private static func printedPortrait(in page: CGImage) throws -> Data? {
-        let faces = VNDetectFaceRectanglesRequest()
-        let handler = VNImageRequestHandler(cgImage: page)
-        do { try handler.perform([faces]) }
-        catch {
-            // Vision can fail to load its accelerated face model even after the OCR succeeded.
-            guard #available(macOS 14, iOS 17, *),
-                  let cpu = try faces.supportedComputeStageDevices[.main]?.first(where: { if case .cpu = $0 { return true }; return false })
-            else { throw error }
-            faces.setComputeDevice(cpu, for: .main)
-            try handler.perform([faces])
-        }
+        let faces = try OpenVision.faces(in: page)
         let print = try PaddleTextReader.textBoxes(page)
         // Swiss-style cards repeat the portrait as a small ghost image: take the main face when every other is much smaller.
-        let boxes = (faces.results ?? []).sorted { $0.boundingBox.width > $1.boundingBox.width }
+        let boxes = faces.sorted { $0.boundingBox.width > $1.boundingBox.width }
         guard let main = boxes.first, boxes.dropFirst().allSatisfy({ $0.boundingBox.width < 0.6 * main.boundingBox.width }),
               let face = Optional(main.boundingBox),
               face.width > 0.045, face.width < 0.52, face.height < 0.88,
@@ -169,13 +167,17 @@ private final class DocumentGuideFrames: NSObject, AVCaptureVideoDataOutputSampl
         guard now - lastAnalysis >= 0.35, let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         lastAnalysis = now
         let size = CGSize(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
-        let handler = VNImageRequestHandler(cvPixelBuffer: buffer)
-        let frame = try? DocumentFrame.find(in: handler, size: size).first
+        guard let image = OpenVision.image(buffer) else { return }
+        let frame = try? DocumentFrame.find(in: image).first
         var printVisible: Bool?
         if let frame, frame.fit == .ready {
-            let text = VNDetectTextRectanglesRequest()
-            text.regionOfInterest = frame.bounds
-            if (try? handler.perform([text])) != nil { printVisible = (text.results?.count ?? 0) >= 2 }
+            // PaddleOCR's detector on the card's own crop: two or more lines of print.
+            let w = CGFloat(image.width), h = CGFloat(image.height)
+            let crop = CGRect(x: frame.bounds.minX * w, y: (1 - frame.bounds.maxY) * h,
+                              width: frame.bounds.width * w, height: frame.bounds.height * h).integral
+            if let card = image.cropping(to: crop), let lines = try? PaddleTextReader.textBoxes(card) {
+                printVisible = lines.count >= 2
+            }
         }
         DispatchQueue.main.async { [report, printVisible] in report(frame, size, printVisible) }
     }
@@ -188,6 +190,10 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
     var onPrompt: ((String) -> Void)? = nil
     /// Take the photo by itself once the edge guide reports a steady, readable card (voice check-in).
     var autoCapture = false
+    /// The test-fixture scanner checks the printed fields without a printed portrait.
+    var requiresPortrait = true
+    /// The captured photo, before it is read (diagnostic saves in test builds).
+    var onPhoto: ((Data) -> Void)? = nil
 
     func makeUIViewController(context: Context) -> CaptureController {
         let controller = CaptureController()
@@ -648,9 +654,12 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
                 guard !self.closed else { return }
                 self.showPrompt("Photo taken. You can lower your ID.", detail: "Looking for the four edges in your photo.", speak: true)
             }
+            let callbacks = Thread.isMainThread ? MainActor.assumeIsolated { self.callbacks } : DispatchQueue.main.sync { self.callbacks }
+            callbacks?.onPhoto?(data)
+            let requiresPortrait = callbacks?.requiresPortrait ?? true
             DispatchQueue.global(qos: .userInitiated).async {
                 let result = Result {
-                    try DocumentPageReader.read(data) { progress in
+                    try DocumentPageReader.read(data, requiresPortrait: requiresPortrait) { progress in
                         DispatchQueue.main.async {
                             guard !self.closed else { return }
                             switch progress {
