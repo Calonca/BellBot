@@ -360,7 +360,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
   // The guest's words still waiting for a reply they heard. A segment that cuts the previous reply before any of
   // it played (barge-in from preparingSpeech) continues the same utterance: it is sent joined to the words before
   // it, and the cancelled reply leaves the history. One sentence split by pauses used to become five turns.
-  type Utterance = { parts: string[]; at: number; liveDone: boolean; ignored: boolean; turnId: string };
+  type Utterance = { parts: string[]; at: number; liveDone: boolean; ignored: boolean; turnId: string; jobs: string[] };
   // One per conversation: two guests talking at once must never join each other's words.
   const openUtterances = new Map<string, Utterance>();
   // The hotel car BellBot reviewed aloud and is waiting for the guest's yes on, one per conversation:
@@ -476,7 +476,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     }
     const history = fullHistory.slice(-4);
     const interrupted = continues ? undefined : cutReply;
-    const mine: Utterance = { parts, at: Date.now(), liveDone: false, ignored: false, turnId };
+    const mine: Utterance = { parts, at: Date.now(), liveDone: false, ignored: false, turnId, jobs: [] };
     openUtterances.set(conversation, mine);
     const ctrl = new AbortController();
     live.abort = () => ctrl.abort();
@@ -520,6 +520,20 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
         else pendingRides.delete(conversation);
       }
       if (event.t === "job") jobOwners.set(event.id, conversation);
+      // Older jobs are replaced, never answered over the new state: a joined turn that starts its own job replaces the job
+      // the turn it joins started (one question, one answer), and a check-in stops every job the guest still had running.
+      const stop = (ids: readonly string[], skip?: string): void => {
+        for (const old of new Set(ids)) {
+          if (old === skip) continue;
+          void orchestrator.jobs.cancel(old).catch(() => false);
+          emit({ t: "job", id: old, action: "cancelled", status: "cancelled", ms: 0 });
+        }
+      };
+      if (event.t === "job" && event.action === "started") {
+        mine.jobs.push(event.id);
+        if (continues && prev) stop(prev.jobs.splice(0), event.id);
+      }
+      if (event.t === "checkin") stop([...(job ? [job] : []), ...jobs]);
       if (event.t === "job" && event.action !== "read") { const j = { id: event.id, action: event.action }; write(() => store.turns.note(turnId, { job: j })); }
       // A map or route opened on the page is part of what the guest saw: recorded on this turn.
       if (event.t === "show") { const s = { kind: event.kind, value: event.value, places: event.places.map((p) => p.name) }; write(() => store.turns.shown(turnId, conversation, s)); }
