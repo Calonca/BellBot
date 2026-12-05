@@ -382,7 +382,7 @@ type DirectoryState = {
   conversations: Record<string, number>;
 };
 
-const DirectoryDoc = defineDoc<DirectoryState>({
+export const DirectoryDoc = defineDoc<DirectoryState>({
   kind: "bellbot.concierge.directory",
   version: 1,
   scope: "session",

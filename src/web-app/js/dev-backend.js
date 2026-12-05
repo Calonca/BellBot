@@ -911,20 +911,40 @@
   const knownAnswers = [];        // what Tier 3 already told the guest: Tier 1 states it as fact
   // The conversation, durably on the server (src/server/src/durable/turns.ts): its id is minted here and kept in
   // localStorage, so a reloaded page asks GET /api/dev/transcript for it and rebuilds the chat, the jobs and the
-  // flow view. A new visit (session.end) starts a new conversation, so the next guest never sees this one.
-  let convo = store.get('conversation', null); // { id, at, visitor, reference }
-  const RESTORE_MS = 30 * 60 * 1000;
+  // flow view. It lives as long as the stay or visitor session: a reload restores it whatever the time. The session's
+  // end (session.end, departure, the visitor idle timeout, checkout) ends it, and the server deletes its rows
+  // (POST /api/dev/conversation/end); the server's TTL sweep deletes one left abandoned.
+  let convo = store.get('conversation', null); // { id, at, visitor, reference, parkedAt? }
   // A page that goes hidden ends the visit (app.phase background, as on the iPad). A reload goes hidden too, so the
-  // conversation is parked, not forgotten: the page that loads within PARK_MS restores it; later, it is gone.
-  const PARK_MS = 15000;
+  // conversation is parked, not ended: the page that loads next restores it. A parked one replaced by a new session
+  // without a reload (the page came back and a new guest started) is ended then.
   const SAFE_ID = /^[A-Za-z0-9._:-]{1,80}$/;
   const mintId = (p) => p + '-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+  let lastTurnId = null; // the last server turn this page opened: a reply the page makes for it is recorded on it
+  function endConversation(id, reason) {
+    if (!id || !SAFE_ID.test(String(id))) return;
+    traceEvent('conversation.end', { conversation: id, reason });
+    fetch('/api/dev/conversation/end', { method: 'POST', headers: { 'Content-Type': 'application/json' }, keepalive: true,
+      body: JSON.stringify({ conversation: id, reason }) }).catch(() => {});
+  }
   function conversationId() {
-    if (!convo || convo.parkedAt || !SAFE_ID.test(String(convo.id))) { convo = { id: mintId('c'), at: Date.now(), visitor: !ledger, reference: ledger ? ledger.stay.confirmationCode : '' }; }
+    if (convo && convo.parkedAt) { endConversation(convo.id, 'replaced'); convo = null; }
+    if (!convo || !SAFE_ID.test(String(convo.id))) { convo = { id: mintId('c'), at: Date.now(), visitor: !ledger, reference: ledger ? ledger.stay.confirmationCode : '' }; }
     convo.at = Date.now();
     store.set('conversation', convo);
     return convo.id;
   }
+  // A reply the page made itself (tour, lost key, a check-in step, a route answer): recorded so the transcript is what
+  // the guest heard and saw. Check-in records carry the step and fixed copy only (app.js decides what to send).
+  function recordPage({ kind, said = '', reply = '', step = '', value = '', onTurn = false } = {}) {
+    if (localOnly || ctl.offline) return;
+    const body = { id: mintId('p'), conversation: conversationId(), kind, said: String(said || ''), reply: String(reply || ''), step: String(step || ''), value: String(value || ''),
+      ...(onTurn && lastTurnId ? { turnId: lastTurnId } : {}) };
+    traceEvent('page.record', { kind, step, onTurn: !!body.turnId });
+    // One at a time, so the record keeps the order the guest saw (a step's words before the prompt they caused).
+    recordChain = recordChain.then(() => fetch('/api/dev/turn/page', { method: 'POST', headers: { 'Content-Type': 'application/json' }, keepalive: true, body: JSON.stringify(body) })).catch(() => {});
+  }
+  let recordChain = Promise.resolve();
   // The flow view's own events, not the server log: a restored turn was traced when it happened.
   const traceLocal = (name, payload) => { for (const fn of traceListeners) { try { fn(name, payload, Math.round(performance.now() - traceT0)); } catch (e) { /* a view */ } } };
   const claimedJobs = new Set();  // a job's answer is spoken once, by whichever stream gets it first
@@ -971,13 +991,15 @@
     return Object.keys(out).length ? out : null;
   }
   async function conciergeAnswer({ text, history, booking, turnId: given }) {
+    // The turn's id is known before anything waits, so a page reply recorded for this turn never lands on the last one.
+    const turnId = SAFE_ID.test(String(given || '')) ? given : mintId('t');
+    lastTurnId = turnId;
     if (ctl.offline || localOnly) fail(OFFLINE);
     await ready;
     if (!server.llm) fail('Enter a valid Keera API key.');
     const ctrl = new AbortController();
     aborts.add(ctrl);
     // The turn's identity: minted here, kept across a retry, and sent so the server dedupes it (no second run, no second job).
-    const turnId = SAFE_ID.test(String(given || '')) ? given : mintId('t');
     const run = { text: '', sentences: [], spoken: 0, speaker: null, done: false, ctrl, firstCut: false, turnId };
     answerAt = performance.now();
     deltaFirst = false;
@@ -1228,7 +1250,14 @@
       if (item.run.done && item.start + done >= item.run.sentences.length) {
         if (j) j.state = 'spoken';
         traceEvent('speech.answer.spoken', { id: item.jobId, ms: j ? Math.round(performance.now() - j.startedAt) : undefined });
-      } else if (item.resumes < 2 && (!j || (j.state !== 'cancelled' && j.state !== 'dropped'))) {
+      } else {
+        // Cut before the end: what was heard and what was not, recorded like a live reply's cut (once per cut).
+        const heardTo = item.start + done, all = item.run.sentences;
+        const cut = { jobId: item.jobId, n: item.resumes, spoken: all.slice(0, heardTo).join(' '), unsaid: all.slice(heardTo).join(' ') + (item.run.done ? '' : ' …'), ...(convo ? { conversation: convo.id } : {}) };
+        traceEvent('speech.answer.truncated', { id: item.jobId, n: item.resumes, heard: heardTo, of: all.length });
+        fetch('/api/dev/turn/truncated', { method: 'POST', headers: { 'Content-Type': 'application/json' }, keepalive: true, body: JSON.stringify(cut) }).catch(() => {});
+      }
+      if (!(item.run.done && item.start + done >= item.run.sentences.length) && item.resumes < 2 && (!j || (j.state !== 'cancelled' && j.state !== 'dropped'))) {
         // Cut before the end (the guest spoke, or a live reply took the floor): the rest comes back later.
         item.run.spoken = item.start + done;
         item.resumes += 1;
@@ -1261,26 +1290,33 @@
   // already told, and the flow view's history. A job still running is watched again; one that finished while the page
   // was away is told now, once; one already delivered is not told again.
   let restored = null;
+  let fetched = null; // the transcript conversation.restorable already read, so the restore does not read it twice
+  const readTranscript = (id) => fetch('/api/dev/transcript?conversation=' + encodeURIComponent(id), { cache: 'no-store' }).then((r) => r.json());
   async function restoreTranscript() {
     if (!convo || !SAFE_ID.test(String(convo.id))) return null;
     if (restored && restored.conversation === convo.id) return restored;
-    let t;
-    try { t = await fetch('/api/dev/transcript?conversation=' + encodeURIComponent(convo.id), { cache: 'no-store' }).then((r) => r.json()); }
-    catch (e) { return null; }
+    let t = fetched && fetched.conversation === convo.id ? fetched : null;
+    fetched = null;
+    if (!t) {
+      try { t = await readTranscript(convo.id); }
+      catch (e) { return null; }
+    }
     if (!t || !t.ok) return null;
     const jobs = new Map((t.jobs || []).map((j) => [j.id, j]));
     const lines = [];
     for (const item of t.items || []) {
       if (item.kind === 'answer') {
-        lines.push({ guest: false, text: item.text, jobId: item.jobId, answered: true });
+        lines.push({ guest: false, text: item.text, jobId: item.jobId, answered: true, truncated: item.truncated || null });
         claimedJobs.add(item.jobId);
         knownAnswers.push(item.text);
         traceLocal('answer.restored', { id: item.jobId, text: item.text });
         continue;
       }
       const turn = item.turn;
-      lines.push({ guest: true, text: turn.text, aside: !!turn.ignored, spoken: true });
-      if (turn.reply && !turn.ignored) lines.push({ guest: false, text: turn.reply.trim(), truncated: turn.truncated || null, interrupted: turn.interrupted || '' });
+      // A page exchange (tour, lost key, check-in step) and a page reply on a server turn show what the page said.
+      if (turn.text) lines.push({ guest: true, text: turn.text, aside: !!turn.ignored, spoken: true });
+      const reply = turn.page ? turn.page.reply : turn.reply;
+      if (reply && !turn.ignored) lines.push({ guest: false, text: reply.trim(), truncated: turn.truncated || null, interrupted: turn.interrupted || '', ...(turn.page ? { page: turn.page.kind } : {}) });
       const lastJob = turn.jobs[turn.jobs.length - 1];
       traceLocal('turn.restored', { ...turn, jobId: lastJob ? lastJob.id : '', jobStatus: lastJob && jobs.get(lastJob.id) ? jobs.get(lastJob.id).status : '' });
       for (const j of turn.jobs) {
@@ -2479,9 +2515,12 @@ function lookSignals(faces, video, matched) {
     return { keyId: key.keyId, room, issuedAt: new Date(now).toISOString(), invalidated: previous ? previous.keyId : null };
   }
 
+  let endReason = '';
   function clearVisit() {
     const closing = stayIsDurable() ? durableCall('session.end', {
       reference: ledger.stay.confirmationCode,
+      // Hidden: a reload parks the conversation, so the server keeps the stay's turns (departure or the TTL ends them).
+      parked: document.hidden,
       requestId: requestIdFor('session.end:' + ledger.stay.confirmationCode + ':' + visitEpoch),
     }).catch((e) => console.warn('[dev] durable session.end failed:', e.message)) : null;
     visitEpoch++;
@@ -2489,8 +2528,11 @@ function lookSignals(faces, video, matched) {
     recognizer.as = null;
     if (pendingChooser) pendingChooser(null);
     if (gate.busy || gate.resetting) stop('Scan ended.');
-    // A new visit is a new conversation: the next guest's page never restores this one.
-    store.set('conversation', convo && document.hidden ? { ...convo, parkedAt: Date.now() } : null);
+    // A new visit is a new conversation: the next guest's page never restores this one, and the server deletes it.
+    // A page that only went hidden (a reload) parks it instead: the page that loads next restores it.
+    if (convo && document.hidden) store.set('conversation', { ...convo, parkedAt: Date.now() });
+    else { if (convo) endConversation(convo.id, endReason || 'session.end'); store.set('conversation', null); }
+    endReason = '';
     convo = null; restored = null; claimedJobs.clear(); knownAnswers.length = 0;
     cancelConcierge(); voiceStop(); speech.items.length = 0; jobsById.clear(); pendingJob = null; liveJobs = []; ledger = null; localOnly = false; sessionFaceVerified = false; proposals.clear(); sessionModel = null; choseModel = false;
     voice.useHotelSpeech = false;
@@ -2828,11 +2870,28 @@ function lookSignals(faces, video, matched) {
     'concierge.cancel': () => { dropAnswer(); cancelConcierge(); },
     'concierge.answer': (args) => conciergeAnswer(args),
     'concierge.transcript': () => restoreTranscript(),
-    // A reload in the middle of a conversation: which session it was in, if it is recent enough to restore.
-    'conversation.restorable': () => {
-      const fresh = convo && SAFE_ID.test(String(convo.id)) && Date.now() - (convo.at || 0) < RESTORE_MS &&
-        (!convo.parkedAt || Date.now() - convo.parkedAt < PARK_MS);
-      if (!fresh) { if (convo && !ledger) { convo = null; store.set('conversation', null); } return null; }
+    // The page made a reply itself: recorded (app.js sends the step and fixed copy only for check-in).
+    'concierge.record': (args) => recordPage(args),
+    // The session ended for a reason the backend does not see by itself (the kiosk saw the guest leave).
+    'conversation.end': ({ reason } = {}) => {
+      if (!convo) return false;
+      endConversation(convo.id, String(reason || 'departure'));
+      convo = null; restored = null; store.set('conversation', null);
+      return true;
+    },
+    // A reload in the middle of a conversation: which session it was in, whatever the time, as long as its session has
+    // not ended (a session end clears it here) and the server still holds it (a TTL sweep may have deleted it).
+    'conversation.restorable': async () => {
+      if (!convo || !SAFE_ID.test(String(convo.id))) return null;
+      let t = null;
+      try { t = await readTranscript(convo.id); } catch (e) { t = null; }
+      if (!t || !t.ok || !t.known) {
+        traceEvent('conversation.gone', { conversation: convo.id, known: !!(t && t.known) });
+        if (!ledger) { convo = null; store.set('conversation', null); }
+        return null;
+      }
+      fetched = t;
+      traceEvent('conversation.restorable', { conversation: convo.id, idleMs: Date.now() - (convo.at || 0), parkedMs: convo.parkedAt ? Date.now() - convo.parkedAt : 0, entries: t.entries });
       return { id: convo.id, visitor: !!convo.visitor, reference: convo.reference || '' };
     },
     'session.restore': async () => {

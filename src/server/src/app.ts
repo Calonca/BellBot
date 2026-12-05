@@ -12,7 +12,8 @@
 import { config, roots as defaultRoots, type Config } from "./config.ts";
 import { DurableStore } from "./durable/store.ts";
 import { start, type Route, type Started } from "./http/server.ts";
-import { log } from "./log.ts";
+import { log, trace } from "./log.ts";
+import { compactUtilities, sqliteShredder } from "./durable/retention.ts";
 import { createGateway, type Gateway } from "./model/gateway.ts";
 import { startLocalLlm, type LocalLlm } from "./model/local-llm.ts";
 import { modelRoutes } from "./model/routes.ts";
@@ -56,8 +57,28 @@ export const createApp = async (options: AppOptions = {}): Promise<App> => {
   const orchestrator = await openOrchestrator(storage, { cfg, maps, ...(options.models === undefined ? {} : { models: options.models }) });
   // The visit state reads and writes through the Harness's Session; it never closes it.
   const store = DurableStore.over(orchestrator.session, cfg.storePath);
+  // Retention: a purge deletes the rows on the same file; finished jobs go with the conversation that started them.
+  store.turns.retention({
+    shred: sqliteShredder(cfg.storePath, orchestrator.session),
+    jobs: async (id) => {
+      const view = await orchestrator.jobs.get(id);
+      return view ? { conversationId: view.conversationId, status: view.status } : undefined;
+    },
+    compact: () => compactUtilities(cfg.storePath, orchestrator.session),
+    onPurge: (result) => {
+      trace("turns.purged", { ...result });
+      log(`turns: purged ${result.conversation} (${result.reason}): ${result.turns} turn(s), ${result.jobs} job(s)${result.jobsKept.length ? `, ${result.jobsKept.length} running job(s) kept` : ""}, rows ${JSON.stringify(result.rows)}`);
+    },
+  });
   // Turns a crash left open are closed with what they heard (turn.interrupted), before the first guest.
   const recovered = await store.turns.recover();
+  // A purge a crash interrupted finishes now; then the TTL sweep (abandoned conversations), and every hour after.
+  const ttlMs = Number(process.env.BELLBOT_TURNS_TTL_MS) > 0 ? Number(process.env.BELLBOT_TURNS_TTL_MS) : 24 * 3600_000;
+  const sweep = (): void => { void store.turns.sweep(ttlMs).catch((error) => log("turns: sweep failed:", error instanceof Error ? error.message : String(error))); };
+  await store.turns.resumePurges().catch((error) => log("turns: resume purges failed:", error instanceof Error ? error.message : String(error)));
+  sweep();
+  const sweeper = setInterval(sweep, Math.min(3600_000, Math.max(5_000, Math.floor(ttlMs / 4))));
+  sweeper.unref();
   if (recovered.closed.length || recovered.dropped.length) log(`turns: ${recovered.closed.length} open turn(s) closed after the restart (${recovered.closed.join(", ")}), ${recovered.dropped.length} dropped`);
   // Tier 3's read-only booking tool reads the same stay ledger the page does.
   orchestrator.jobs.setBookingReader((reference) => store.call("stay.snapshot" as never, { reference }));
@@ -96,6 +117,7 @@ export const createApp = async (options: AppOptions = {}): Promise<App> => {
       } catch (error) {
         log("server close failed:", error instanceof Error ? error.message : String(error));
       }
+      clearInterval(sweeper);
       localLlm.close();
       await orchestrator.close();
     },

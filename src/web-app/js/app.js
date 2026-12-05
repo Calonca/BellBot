@@ -1340,6 +1340,9 @@
     render();
   }
   function kioskDeparture() {
+    // The guest left: their conversation ends (the server deletes its turns), so the next person never restores it.
+    if (N.backend === 'dev') call('conversation.end', { reason: 'departure' }).catch(() => {});
+    else endNativeConversation('departure');
     S.recognize.spokenInvite = '';
     clearGuestUI();
     S.gate = { loaded: true };
@@ -1551,6 +1554,9 @@
     vci.said = sayKey;
     const c = S.chat, mine = vci;
     c.lines.push({ ...line(false, text), local: true });
+    // Recorded with its step: fixed copy, or the booking's name, room and nights (never anything read from the ID).
+    if (vci.flushTurn) vci.flushTurn();
+    recordPage({ kind: 'checkin', reply: text, step: key });
     vtrace('checkin.say', { key, step: VCI_STEP[key] || 0, text });
     mine.chain = mine.chain.then(async () => {
       for (let i = 0; i < 40 && c.audio && !c.playback; i++) await sleep(150);
@@ -1600,11 +1606,13 @@
     if (S.gate?.busy) call('face.cancel').catch(() => {});
     const copy = (VCI_COPY[vci.lang] || VCI_COPY.en).cancelled;
     vtrace('checkin.leave', { step: VCI_STEP[vci.key] || 0 });
+    if (vci.flushTurn) vci.flushTurn();
     vci = null;
     S.stayConfirmed = null; S.reference = ''; S.note = '';
     call(S.gate?.checkedInGuest ? 'gate.startNewArrival' : 'arrival.startOver').catch(() => {});
     S.screen = 'concierge';
     c.lines.push({ ...line(false, copy), local: true });
+    recordPage({ kind: 'checkin', reply: copy, step: 'cancelled' });
     render();
     play(copy);
   }
@@ -1614,7 +1622,12 @@
     c.lines.push(guestLine);
     let action = '';
     const said = vci.said;
-    if (VCI.cancel.test(t)) { action = 'cancel'; leaveCheckIn(); }
+    // The guest's words are kept for the booking steps only; at the ID and face steps only the action is (words
+    // there could carry ID data, which is never stored). Recorded before the step's reply, so the order holds.
+    let recorded = false;
+    const record = () => { if (recorded) return; recorded = true; if (vci && vci.flushTurn === record) vci.flushTurn = null; recordPage({ kind: 'checkin', said: step <= 2 ? text : '', step: key, value: action || 'side' }); };
+    vci.flushTurn = record; // a prompt this turn causes is recorded after it (vciSay, leaveCheckIn flush it first)
+    if (VCI.cancel.test(t)) { action = 'cancel'; record(); leaveCheckIn(); }
     else if (VCI.over.test(t)) { action = 'startOver'; vciStartOver(); }
     else if (VCI.back.test(t)) {
       action = 'back';
@@ -1626,6 +1639,7 @@
       if (reference) {
         action = 'lookup';
         S.reference = reference;
+        record();
         await runArrival('arrival.lookup', { reference });
         if (vci && S.note) { vciSay('notFound', true); S.note = ''; }
       } else if (spokenDigits(text).length) { action = 'notFound'; vciSay('notFound', true); }
@@ -1652,6 +1666,7 @@
     }
     // Anything else at a step is not for the check-in (side talk, a remark): kept on record, not answered.
     if (!action) guestLine.aside = true;
+    record();
     vtrace('checkin.turn', { step, key, action: action || 'side', by: 'rules' });
     render();
     // Nothing to say back: the microphone goes on listening.
@@ -1861,6 +1876,9 @@
   }
   let lineSeq = 0;
   const line = (guest, text, action) => ({ id: ++lineSeq, guest, text, action: action || null });
+  // A reply the page made itself goes to the conversation's record too (browser backend; the iPad's server records its own path).
+  function recordPage(args) { if (N.backend === 'dev') call('concierge.record', args).catch(() => {}); }
+  const newReplies = (c, from) => c.lines.slice(from).filter((l) => !l.guest && l.text).map((l) => l.text).join(' ');
 
   async function submit(text, readAloud, restoreDraft, spoken = false) {
     // Full duplex: "mhm", "yeah", "ok" heard while BellBot talks is listening, not a turn. No line, no
@@ -1891,12 +1909,19 @@
     const about = hotelTourIntent(text);
     if (about) {
       c.working = false;
-      return hotelTour(about);
+      const from = c.lines.length;
+      hotelTour(about);
+      recordPage({ kind: 'tour', said: text, reply: newReplies(c, from), value: about });
+      return;
     }
     const lost = lostKeyIntent(text);
     if (lost) {
       c.working = false;
-      return lostKey(lost, readAloud);
+      const from = c.lines.length;
+      const done = lostKey(lost, readAloud, text);
+      const reply = newReplies(c, from);
+      if (reply) recordPage({ kind: 'lostKey', said: text, reply, value: lost });
+      return done;
     }
     try {
       // Apertus writes a free answer (streamed) while it also picks an action; open questions get the answer.
@@ -1907,13 +1932,15 @@
         checkIn: st?.checkIn || '', checkOut: st?.checkOut || '', nightlyRateCHF: st?.nightlyRateCHF || 0 } : undefined;
       const answer = N.backend === 'dev' ? call('concierge.answer', { text, history, booking }).catch((e) => ({ error: e }))
         // On the iPad the hosted server answers open questions, with its map tools.
-        : viaNative() && mapsLive() ? serverPost('/api/dev/answer', { text, history, booking }, 30000).catch((e) => ({ error: e })) : null;
+        : viaNative() && mapsLive() ? serverPost('/api/dev/answer', { text, history, booking, turnId: mintTurnId(), conversation: nativeConversation() }, 30000).catch((e) => ({ error: e })) : null;
       const action = await call('concierge.route', { text, history, model: S.models && S.models.selected });
       if (token !== c.token) return;
       const indoor = indoorTarget(action, text);
       if (indoor) {
         if (answer) call('concierge.dropAnswer').catch(() => {});
+        const from = c.lines.length;
         offerIndoor(indoor, readAloud && c.readVoiceReplies);
+        recordPage({ kind: 'indoor', said: text, reply: newReplies(c, from), value: indoor, onTurn: !!answer });
       } else if (answer && (action.kind === 'clarify' || action.kind === 'chat') && !(await Promise.race([answer, Promise.resolve(null)]))?.error) {
         const ln = line(false, '');
         c.lines.push(ln);
@@ -1938,7 +1965,10 @@
         if ((res.error || N.backend === 'native') && readAloud) play(ln.text);
       } else {
         if (answer) call('concierge.dropAnswer').catch(() => {});
+        const from = c.lines.length;
         respond(action);
+        // The route answer is what the guest saw, on the server turn that heard the words (its live reply was dropped).
+        recordPage({ kind: 'route', said: text, reply: newReplies(c, from), value: action.kind + (action.value ? ':' + action.value : ''), onTurn: !!answer });
         if (readAloud && c.readVoiceReplies) play(c.lines[c.lines.length - 1].text);
       }
     } catch (e) {
@@ -2014,7 +2044,12 @@
     setTimeout(() => { if (S.chat === c && c.key === k) { c.key = null; render(); } }, KEY_READY_MS);
     render();
   }
-  async function printRoomKey(reason, readAloud = true) {
+  async function printRoomKey(reason, readAloud = true, said = '') {
+    const c0 = S.chat, from = c0 ? c0.lines.length : 0;
+    try { return await printRoomKeyLines(reason, readAloud); }
+    finally { if (c0 && S.chat === c0) { const reply = newReplies(c0, from); if (reply) recordPage({ kind: 'key', said, reply, value: reason }); } }
+  }
+  async function printRoomKeyLines(reason, readAloud) {
     const c = S.chat, session = S.session;
     if (!c || !session?.guest) return;
     let room = stayRoom(session);
@@ -2071,10 +2106,10 @@
     const left = KEY_PRINT_MS - (Date.now() - k.at);
     setTimeout(give, Math.max(0, left));
   }
-  function lostKey(reason, readAloud) {
+  function lostKey(reason, readAloud, said = '') {
     const c = S.chat, session = S.session;
     if (session?.visitor) return checkInFirst('key', readAloud);
-    if (session?.faceAuth) return printRoomKey(reason, readAloud && c.readVoiceReplies);
+    if (session?.faceAuth) return printRoomKey(reason, readAloud && c.readVoiceReplies, said);
     const text = 'I can print a new key at reception, but first I need a quick face check to make sure it’s you.';
     const ref = session?.guest?.bookingReference;
     c.lines.push(line(false, text, ref ? { kind: 'keyFaceCheck', value: ref, reason } : null));
@@ -2587,6 +2622,22 @@
   // The iPad loads this page from its bundle (file:), so it reaches the hosted server through the native
   // bridge (server.post, token in the Keychain); a browser served by the server calls it on its own origin.
   const viaNative = () => N.backend === 'native' && S.info.server === true;
+  // The iPad's plain-text path (HotelServer -> /api/dev/answer without tiers): the server records each exchange under
+  // this conversation id. A session end or a departure ends it, and the server deletes its turns (durable/turns.ts).
+  const NATIVE_CONVO = 'bellbot.native.conversation';
+  const SAFE_ID = /^[A-Za-z0-9._:-]{1,80}$/;
+  const mintTurnId = (p = 't') => p + '-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+  function nativeConversation() {
+    let id = '';
+    try { id = localStorage.getItem(NATIVE_CONVO) || ''; } catch (e) { /* no storage */ }
+    if (!SAFE_ID.test(id)) { id = mintTurnId('n'); try { localStorage.setItem(NATIVE_CONVO, id); } catch (e) { /* no storage */ } }
+    return id;
+  }
+  function endNativeConversation(reason) {
+    let id = '';
+    try { id = localStorage.getItem(NATIVE_CONVO) || ''; localStorage.removeItem(NATIVE_CONVO); } catch (e) { /* no storage */ }
+    if (id && viaNative()) serverPost('/api/dev/conversation/end', { conversation: id, reason }).catch(() => {});
+  }
   async function serverPost(path, body, timeout = 12000) {
     const data = viaNative() ? await call('server.post', { path, body })
       : await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
@@ -3417,6 +3468,7 @@
   function endSession(close = S.session?.sampleChat) {
     const leaving = S.session?.guest?.bookingReference;
     call('session.end').catch(() => {});
+    if (N.backend === 'native') endNativeConversation('session.end');
     clearGuestUI();
     S.gate = { loaded: true };
     if (leaving) S.recognize.greeted[leaving] = Date.now();

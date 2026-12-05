@@ -607,6 +607,9 @@ export class DurableStore implements DurableState {
       /* endSession(): the stay stays durable; only the pending proposals go, as in the app. */
       case "session.end": {
         const reference = requireReference(args);
+        // The stay's conversations on this kiosk end with the session (their turns and finished jobs are deleted),
+        // except when the page only went hidden (a reload parks the conversation; departure or the TTL ends it).
+        if (args.parked !== true) void this.turns.purgeReference(reference, "session.end").catch(() => {});
         return this.#once("session.end", args, async (tx, index) => {
           const record = await tx.doc(StayDoc, reference, { reference });
           record.proposals = [];
