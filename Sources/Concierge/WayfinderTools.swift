@@ -227,6 +227,10 @@ struct WayfinderRouter {
     private static func action(_ name: String, fields: [String: Any]) throws -> WayfinderAction {
         guard let tool = Tool(rawValue: name) else { throw Failure.selection }
         if tool == .stay && fields.isEmpty { return .stay }
+        // Thinking models sometimes choose clarify without the question: ask a plain one instead of failing.
+        if tool == .clarify, ((fields["value"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return .clarify("Sorry, could you say that again? I can help with directions, nearby places, a ride, or your stay.")
+        }
         guard fields.count == 1, let raw = fields["value"] as? String,
               !raw.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { throw Failure.selection }
         let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
