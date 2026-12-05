@@ -41,7 +41,7 @@ type Settled = { status: "done"; answer?: unknown; detail?: unknown } | { status
 import type { Context } from "@earendil-works/chord/context";
 import type { Config } from "../config.ts";
 import { log, trace } from "../log.ts";
-import { DOING_LINE, ECHO_YES, deaccent, sessionLang } from "./lang.ts";
+import { DOING_LINE, ECHO_YES, deaccent, detectLang, sessionLang } from "./lang.ts";
 import { HOTEL, placesForModel, type Destination, type Maps, type Place, type Route } from "../maps/google.ts";
 
 /* ------------------------------------------------------------------------------------ prompt */
@@ -692,6 +692,7 @@ const COMMON_NAMES = new Set(("basel bale switzerland swiss rhine rhein kleinbas
   // German capitalises every noun: these are words of a German answer, never place names.
   "minute minuten gehminuten stunde stunden öffis tram trams bus busse fuß fussweg fußweg nähe stadt altstadt innenstadt küche option optionen alternative " +
   "restaurantplatz restaurants lokal lokale ort orte platz weg fahrt essen abend auto taxi rezeption zentrum spaziergang tipp wahl hotel hotels " +
+  "öffnungszeiten oeffnungszeiten uhr preise montag dienstag mittwoch donnerstag freitag samstag sonntag montags freitags wochentags tage tag " +
   "reception hotel lobby breakfast wi-fi sbb tram christmas december january february march april may june july august september " +
   "october november monday tuesday wednesday thursday friday saturday sunday mondays tuesdays wednesdays thursdays fridays saturdays sundays english german french italian " +
   // Countries and regions are not venues a guest walks to: the guard is about places to go.
@@ -700,7 +701,9 @@ const COMMON_NAMES = new Set(("basel bale switzerland swiss rhine rhein kleinbas
 const OPENERS = new Set(("start begin then next after afterwards finally for if you your the a an end enjoy head walk take visit return " +
   "stroll explore cross try both or and from in on at this that it its kids children grab finish wrap round continue stop follow " +
   "climb make spend have let when while there here is are we our i good great perfect also just with to by as so " +
-  "i’ll i'll i’m i'm i’d i'd we’ll we'll you’ll you'll it’s it's let’s let's ill im id well youll its lets").split(" "));
+  "i’ll i'll i’m i'm i’d i'd we’ll we'll you’ll you'll it’s it's let’s let's ill im id well youll its lets " +
+  // German, French and Italian articles open a name the way "the" does: "Die SBB Kantine" is the SBB Kantine.
+  "der die das den dem des ein eine einen einem le la les un une il lo gli una").split(" "));
 export const GUARD_LINE = "Opening hours and prices are worth checking before you go.";
 export const PLACE_LINE = "I only suggest places from the hotel's own city guide.";
 export const RECEPTION_LINE = "Whether it is open, and what is nearest, is worth checking at reception.";
@@ -759,6 +762,9 @@ const PLACE_NOUNS = new Set(("museum museums restaurant cafe café bar bridge vi
 /** Names in a sentence that the facts do not contain. `places` are the guide's names and aliases, normalised. */
 export const unknownPlaces = (sentence: string, source: string, places: readonly string[] = []): string[] => {
   const out: string[] = [];
+  // German capitalises every noun ("auf direktem Wege", "in Frage", "der Industriekante"): in a German sentence a
+  // lone capitalised word with no place noun in it is a noun, not a venue; multi-word names are still checked.
+  const german = detectLang(sentence) === "de";
   for (const match of sentence.matchAll(NAME)) {
     const words = match[0].split(/\s+/);
     const opening = sentence.trimStart().startsWith(match[0]);
@@ -778,6 +784,7 @@ export const unknownPlaces = (sentence: string, source: string, places: readonly
       continue;
     }
     if (parts.every((w) => new RegExp(`\\b${w}\\b`).test(source))) continue;
+    if (german && words.length === 1) continue;
     out.push(name);
   }
   return out;
