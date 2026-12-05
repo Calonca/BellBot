@@ -7,13 +7,13 @@ const scenario = process.argv[3] ?? "all";
 const short = (s, n = 140) => String(s).replace(/\s+/g, " ").trim().slice(0, n);
 
 /** One turn; `stopWhen(event)` closes the stream early (the guest spoke again). */
-async function turn(label, text, { job, stopWhen } = {}) {
+async function turn(label, text, { job, stopWhen, extra = {} } = {}) {
   const t0 = performance.now();
   const at = () => Math.round(performance.now() - t0);
   const ctrl = new AbortController();
   const out = { live: "", spoken: "", events: [], job: job ?? null };
   console.log(`\n## ${label}: "${text}"${job ? ` (pending ${job})` : ""}`);
-  const r = await fetch(`${base}/api/dev/answer`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text, job }), signal: ctrl.signal });
+  const r = await fetch(`${base}/api/dev/answer`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text, job, ...extra }), signal: ctrl.signal });
   const reader = r.body.getReader();
   const dec = new TextDecoder();
   let buf = "", firstD;
@@ -29,7 +29,8 @@ async function turn(label, text, { job, stopWhen } = {}) {
         out.events.push({ at: at(), ...e });
         if (e.t === "d") { out.live += e.text; if (firstD === undefined) { firstD = at(); console.log(`${firstD} ms  first live token`); } continue; }
         if (e.t === "r") { if (!out.spoken) console.log(`${at()} ms  job answer, first spoken token`); out.spoken += e.text; continue; }
-        if (e.t === "live-done") console.log(`${at()} ms  live done: "${short(out.live)}"`);
+        if (e.t === "backchannel") console.log(`${at()} ms  backchannel: no turn`);
+        else if (e.t === "live-done") console.log(`${at()} ms  live done: "${short(out.live)}"`);
         else if (e.t === "decision") console.log(`${at()} ms  decision ${e.decision}/${e.by} (server ${e.ms} ms${e.beforeFirstToken ? ", before first token" : ""})`);
         else if (e.t === "job") { out.job = e.id; console.log(`${at()} ms  job ${e.action} ${e.id} status=${e.status}${e.readMs !== undefined ? ` read ${e.readMs} ms` : ""}`); }
         else if (e.t === "progress") console.log(`${at()} ms  progress: ${e.text}`);
@@ -55,10 +56,18 @@ async function poll(id, until = (j) => j.status !== "running", timeoutMs = 90000
 const plan = "Plan me an evening in Basel with kids, starting at the hotel.";
 if (scenario === "delegate" || scenario === "all") await turn("delegate", plan);
 if (scenario === "update" || scenario === "all") {
-  const a = await turn("update 1/2 delegate, guest talks on", "What should we do tomorrow with two kids if it rains?", { stopWhen: (e) => e.t === "live-done" });
-  await turn("update 2/2 ask", "Any update?", { job: a.job });
+  const a = await turn("update 1/3 delegate, guest talks on", "What should we do tomorrow with two kids if it rains?", { stopWhen: (e) => e.t === "live-done" });
+  await turn("update 2/3 ask while running", "Any update?", { job: a.job });
   const j = await poll(a.job);
-  console.log(`job ${a.job} later: ${j.job?.status} "${short(j.job?.answer ?? "", 200)}"`);
+  console.log(`job ${a.job} later: ${j.job?.status} "${short(j.job?.answer ?? "", 300)}"`);
+  await turn("update 3/3 ask when done", "Any news on that?", { job: a.job });
+}
+if (scenario === "duplex" || scenario === "all") {
+  await turn("duplex 1/3 backchannel during the reply", "mhm", { extra: { duringReply: true } });
+  await turn("duplex 2/3 same word, no reply playing", "ok", { extra: { duringReply: false } });
+  await turn("duplex 3/3 real interruption", "Wait, is the gym open right now?", { extra: {
+    history: [{ guest: true, text: "What's there to do around here tonight?" }, { guest: false, text: "Walk to the Mittlere Brücke for the river lights. Then climb to the Pfalz terrace behind the cathedral. Confiserie Schiesser across the square has hot chocolate." }],
+    interrupted: { spoken: "Walk to the Mittlere Brücke for the river lights.", unsaid: "Then climb to the Pfalz terrace behind the cathedral. Confiserie Schiesser across the square has hot chocolate." } } });
 }
 if (scenario === "steer" || scenario === "all") {
   const a = await turn("steer 1/2 delegate", "Recommend a museum for this afternoon.", { stopWhen: (e) => e.t === "progress" || e.t === "live-done" });

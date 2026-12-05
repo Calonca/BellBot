@@ -801,6 +801,11 @@
   // The turn resolves when the live reply is done; the job's part of the stream carries on in the
   // background, survives barge-in and later turns, and is only stopped by "never mind".
   let answerRun = null;
+  // Full duplex: the reply playing now (its sentences and how many were heard), and the last one the
+  // guest cut off. A backchannel during a reply is no turn; a real interruption sends what was heard.
+  let replying = null, lastReply = null, cutByGuest = false;
+  const BACKCHANNEL = /^\s*(m+h?m+|hm+|uh[- ]?huh|mhm|yeah|yes|yep|yup|ja|oui|si|ok(ay)?|right|sure|i see|cool|great|nice|alright|all right|got it|aha|ah|oh|wow|really|good)[\s.!?,]*$/i;
+  const replyActive = () => !!replying;
   let pendingJob = null;          // the job still working for this guest; sent with every turn
   const knownAnswers = [];        // what Tier 3 already told the guest: Tier 1 states it as fact
   const claimedJobs = new Set();  // a job's answer is spoken once, by whichever stream gets it first
@@ -841,7 +846,10 @@
     answerRun = run;
     let liveDone, liveFailed;
     const live = new Promise((res, rej) => { liveDone = res; liveFailed = rej; });
-    const body = { text, history: (history || []).slice(-6), lang: guestLang, known: knownAnswers.slice(-3), ...(pendingJob ? { job: pendingJob } : {}) };
+    const interrupted = lastReply && lastReply.truncated && !lastReply.sent ? { spoken: lastReply.spoken, unsaid: lastReply.unsaid } : null;
+    if (interrupted) lastReply.sent = true;
+    const body = { text, history: (history || []).slice(-6), lang: guestLang, known: knownAnswers.slice(-3), duringReply: replyActive(),
+      ...(interrupted ? { interrupted } : {}), ...(pendingJob ? { job: pendingJob } : {}) };
     (async () => {
       let r;
       try {
@@ -1042,6 +1050,7 @@
   function bargeIn() {
     const was = voice.state;
     if (!micAlive() || !['idle', 'preparingSpeech', 'speaking'].includes(was)) return;
+    cutByGuest = true; // the reply that stops now was cut by the guest: its heard part goes with the next turn
     stopPlayback();
     rec.sent = 0;
     rec.from = 0;      // transcribe the pre-roll, so the first words of the interruption are kept
@@ -1329,10 +1338,19 @@
     const kokoro = server.tts === true && !localOnly && KOKORO_LANGS.has(guestLang);
     const queue = [], urls = [];
     let ended = false, playing = false, audio = null, closed = false, resolveFinished;
+    // What the guest actually heard: sentences pushed, started and finished (reply.truncated).
+    const heard = { texts: [], started: 0, done: 0 };
+    replying = heard;
     const finished = new Promise((r) => { resolveFinished = r; });
     const close = () => {
       if (closed) return;
       closed = true;
+      if (replying === heard) replying = null;
+      if (cutByGuest && heard.done < heard.texts.length) {
+        lastReply = { spoken: heard.texts.slice(0, heard.started).join(' '), unsaid: heard.texts.slice(heard.started).join(' '), truncated: true, sent: false };
+        emit('reply.truncated', { spoken: lastReply.spoken, unsaid: lastReply.unsaid });
+      }
+      cutByGuest = false;
       urls.forEach((u) => URL.revokeObjectURL(u));
       if (playback && playback.id === current) playback = null;
       if (current === voiceAttempt) restVoice();
@@ -1342,8 +1360,10 @@
     const started = () => { if (current === voiceAttempt && voice.state !== 'speaking') setVoice('speaking'); };
     const next = async () => {
       if (closed || current !== voiceAttempt) return;
+      if (playing) heard.done = Math.min(heard.started, heard.done + 1);
       if (!queue.length) { playing = false; if (ended) close(); return; }
       playing = true;
+      heard.started += 1;
       const item = queue.shift();
       if (!kokoro) {
         const u = new SpeechSynthesisUtterance(item);
@@ -1361,7 +1381,7 @@
     };
     return {
       finished,
-      push(sentence) { queue.push(kokoro ? renderTts(sentence) : sentence); if (!playing) next(); },
+      push(sentence) { heard.texts.push(String(sentence)); queue.push(kokoro ? renderTts(sentence) : sentence); if (!playing) next(); },
       end() { ended = true; if (!playing) close(); },
     };
   }
@@ -2002,6 +2022,8 @@
     },
     'concierge.cancel': () => { dropAnswer(); cancelConcierge(); },
     'concierge.answer': (args) => conciergeAnswer(args),
+    // "mhm" while BellBot talks: the guest is listening. app.js makes no turn of it.
+    'concierge.isBackchannel': ({ text }) => replyActive() && BACKCHANNEL.test(String(text || '')),
     'concierge.speakAnswer': () => speakAnswer(),
     'concierge.dropAnswer': () => dropAnswer(),
     'voice.status': async () => { await ready; return voiceStatus(); },
