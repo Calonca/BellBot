@@ -46,6 +46,7 @@
   function traceEvent(name, raw) {
     const payload = traceSafe(name, raw);
     const t = Math.round(performance.now() - traceT0);
+    if (name === 'voice.speechLevel') return;
     if (name === 'voice.level') { if (t - traceLevelAt < 1000) return; traceLevelAt = t; }
     if (name === 'concierge.delta') {
       const text = String((payload && payload.text) || '');
@@ -1657,6 +1658,19 @@
     src.connect(gain).connect(ac.destination);
     const tapOut = tapNode();
     if (tapOut) gain.connect(tapOut);
+    // BellBot's mouth follows this level (voice.speechLevel), about 30 times a second while the clip plays.
+    const meter = ac.createAnalyser();
+    meter.fftSize = 512;
+    gain.connect(meter);
+    const meterBuf = new Float32Array(meter.fftSize);
+    let meterRaf = 0;
+    const meterTick = () => {
+      meter.getFloatTimeDomainData(meterBuf);
+      let sum = 0;
+      for (const v of meterBuf) sum += v * v;
+      emit('voice.speechLevel', { level: Math.min(1, Math.sqrt(sum / meterBuf.length) * 5) });
+      meterRaf = setTimeout(meterTick, 33);
+    };
     gain.gain.setValueAtTime(0.0001, ac.currentTime);
     const id = ++clipSeq;
     const stat = clipStats(buffer);
@@ -1693,7 +1707,8 @@
         gain.gain.linearRampToValueAtTime(1, t + CLIP_RAMP);
         gainTo(1, Math.round(CLIP_RAMP * 1000), 'fade-in');
         clip.scheduleTail();
-        src.onended = () => { if (!clip.stopped) { clip.stopped = true; onEnded && onEnded(); } };
+        src.onended = () => { clearTimeout(meterRaf); emit('voice.speechLevel', { level: 0 }); if (!clip.stopped) { clip.stopped = true; onEnded && onEnded(); } };
+        meterTick();
         src.start(t);
         src.stop(t + clip.dur + 0.02);
       },

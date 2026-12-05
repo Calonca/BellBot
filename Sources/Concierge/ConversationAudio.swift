@@ -290,6 +290,8 @@ final class ConversationAudioPlane {
     var onEndpoint: (() -> Void)?
     var onResumed: (() -> Void)?
     var onLevel: ((Float) -> Void)?
+    /// BellBot's own voice level (0…1), about 30 times a second while it plays: the page's mouth follows it.
+    var onSpeechLevel: ((Float) -> Void)?
     /// Five seconds in and nothing said: the microphone stays open and the screen only shows that we wait.
     var onStandby: (() -> Void)?
     /// The turn was opened but nothing was ever said, and the standby window ran out.
@@ -635,6 +637,7 @@ final class ConversationAudioPlane {
         let id = playID
         isSpeaking = true
         idleUntil = ProcessInfo.processInfo.systemUptime + Self.idleTimeout + 30
+        meterSpeech(samples, sampleRate: sampleRate, id: id)
         return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
             playbackFinish = { finished in continuation.resume(returning: finished) }
             player.scheduleBuffer(buffer, at: nil, options: [], completionCallbackType: .dataPlayedBack) { [weak self] _ in
@@ -660,6 +663,31 @@ final class ConversationAudioPlane {
         }
     }
     private var routedFormat: AVAudioFormat?
+    /// Plays the clip's loudness envelope (33 ms windows) alongside the audio, for the face's lip sync.
+    private func meterSpeech(_ samples: [Float], sampleRate: Int, id: Int) {
+        guard onSpeechLevel != nil else { return }
+        let window = max(1, sampleRate / 30)
+        var envelope: [Float] = []
+        envelope.reserveCapacity(samples.count / window + 1)
+        var index = 0
+        while index < samples.count {
+            let end = min(samples.count, index + window)
+            var sum: Float = 0
+            for sample in samples[index..<end] { sum += sample * sample }
+            envelope.append(min(1, (sum / Float(end - index)).squareRoot() * 5))
+            index = end
+        }
+        let start = ProcessInfo.processInfo.systemUptime
+        Task { @MainActor [weak self] in
+            while let self, self.playID == id, self.isSpeaking {
+                let frame = Int((ProcessInfo.processInfo.systemUptime - start) * 30)
+                guard frame < envelope.count else { break }
+                self.onSpeechLevel?(envelope[frame])
+                try? await Task.sleep(for: .milliseconds(33))
+            }
+            self?.onSpeechLevel?(0)
+        }
+    }
 
     private func finishPlayback(_ finished: Bool, id: Int? = nil) {
         // Stopping the player also calls the buffer's completion: only the current buffer may end it.

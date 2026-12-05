@@ -45,7 +45,13 @@
   const dayLabel = (day) => dateFmt.format(new Date(day + 'T12:00:00Z'));
   const timeLabel = (min) => String(Math.floor(min / 60)).padStart(2, '0') + ':' + String(min % 60).padStart(2, '0');
   const errorText = (e) => (e && e.message) || String(e || 'Something went wrong.');
-  const call = (method, args) => N.call(method, args);
+  // Every line BellBot says also shows on its face (BellBotAvatar.say picks the feeling from the words).
+  let saidAt = 0;
+  const call = (method, args) => {
+    if (method === 'voice.speak' && window.BellBotAvatar) { saidAt = Date.now(); window.BellBotAvatar.say(args && args.text); }
+    return N.call(method, args);
+  };
+  const avatarReact = (what) => { if (window.BellBotAvatar) window.BellBotAvatar.react(what); };
 
   /* ------------------------------------------------------------ 2D / 3D view */
   function initialView() {
@@ -1450,6 +1456,7 @@
   const firstName = (g) => String(g.guestName || '').split(' ')[0] || 'there';
   function onJoined(g) {
     S.recognize.greeted[g.reference] = Date.now();
+    avatarReact('arrive');
     const c = S.chat;
     if (!c) return;
     const text = g.checkedIn
@@ -1469,6 +1476,7 @@
     const greeting = r.checkedIn || others.length
       ? { text: `Hi ${together}!` }
       : { text: `Welcome, ${r.guestName}, shall we check you in?`, action: { kind: 'checkin', value: r.reference } };
+    avatarReact('arrive');
     try {
       if (S.session) {
         clearGuestUI();
@@ -1484,7 +1492,9 @@
   // An unfamiliar face never opens check-in by itself: BellBot's face stays, with a line and a Check in button.
   function onUnknown() {
     if (S.screen === 'gate') return;
+    const fresh = !S.recognize.invite; // the loop may report the same visitor again: react once
     if (S.screen !== 'home' || S.session) { clearGuestUI(); S.screen = 'home'; }
+    if (fresh) avatarReact('arrive');
     invite(visitorChat() ? 'Hello! I don’t think we’ve met. Tap Check in to start, or just ask me.'
       : 'Hello! I don’t think we’ve met. Tap Check in to start.');
     render();
@@ -1494,6 +1504,7 @@
     if (N.backend === 'dev') call('conversation.end', { reason: 'departure' }).catch(() => {});
     else endNativeConversation('departure');
     S.recognize.spokenInvite = '';
+    avatarReact('leave');
     clearGuestUI();
     S.gate = { loaded: true };
     S.recognize.quietUntil = 0;
@@ -3670,6 +3681,7 @@
     if (!known) return onUnknown();
     clearGuestUI();
     if (N.backend === 'native') setView('2d', true);
+    avatarReact('arrive');
     invite('Welcome back! Tap Check in to verify your face and open your stay.');
   });
   N.on('gate.state', (g) => {
@@ -3683,7 +3695,15 @@
   N.on('arrival.state', (a) => { S.arrival = a; if (a.reservation) S.enterReference = false; else S.stayConfirmed = null; if (S.screen === 'gate') render(); });
   window.addEventListener('checkinvoicechange', () => { if (S.screen === 'gate') render(); });
   N.on('session.opened', (p) => openConcierge(p));
-  N.on('voice.state', (v) => { if (S.chat) { Object.assign(S.chat.voice, v); chatActiveAt = Date.now(); render(); } });
+  N.on('voice.state', (v) => {
+    if (!S.chat) return;
+    // A streamed reply starts speaking without voice.speak: show the feeling of its latest line.
+    if (v && v.state === 'speaking' && S.chat.voice.state !== 'speaking' && Date.now() - saidAt > 1500 && window.BellBotAvatar) {
+      const bot = [...S.chat.lines].reverse().find((l) => !l.guest && l.text);
+      if (bot) window.BellBotAvatar.say(bot.text);
+    }
+    Object.assign(S.chat.voice, v); chatActiveAt = Date.now(); render();
+  });
   // Tier 3's job: its progress, then its answer, as one bot line of its own (the next turn).
   N.on('concierge.next', (p) => {
     const c = S.chat;

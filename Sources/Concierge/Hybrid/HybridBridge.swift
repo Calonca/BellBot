@@ -1005,6 +1005,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             guard let self, self.voice?.state == .recording else { return }
             self.emit("voice.level", ["level": Double(level)])
         }
+        created.onSpeechLevel = { [weak self] level in self?.emit("voice.speechLevel", ["level": Double(level)]) }
         created.onResume = { [weak self] in self?.emit("voice.resumed", [String: Any]()) }
         // A guest can interrupt a reply before ever pressing Talk, and that turn ends like any other.
         created.turnHandler = { [weak self] in self?.emit("voice.endpoint", ["state": "recorded"]) }

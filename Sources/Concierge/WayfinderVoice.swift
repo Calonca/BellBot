@@ -91,6 +91,8 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
     var turnHandler: (() -> Void)?
     /// Speech level, about twenty times a second, while the guest talks.
     var onLevel: ((Float) -> Void)?
+    /// BellBot's own playback level while it talks (lip sync).
+    var onSpeechLevel: ((Float) -> Void)?
     /// The guest spoke again inside the grace window: their turn is not over.
     var onResume: (() -> Void)?
     private var requestSession: URLSession?
@@ -312,6 +314,7 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
         guard !planeConfigured else { return }
         planeConfigured = true
         plane.onLevel = { [weak self] level in self?.onLevel?(level) }
+        plane.onSpeechLevel = { [weak self] level in self?.onSpeechLevel?(level) }
         plane.onSpeechStarted = { [weak self] _ in
             guard let self else { return }
             // Standing by, the guest's first word simply opens their turn: the plane already holds the
