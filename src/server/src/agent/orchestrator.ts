@@ -247,7 +247,7 @@ const classifyExtension = (): Extension => defineExtension({
 
 /* ------------------------------------------------------------------------------------- answer */
 export const HOTEL_FACTS = `${HOTEL.name} (demo hotel), at ${HOTEL.site}, ${HOTEL.address}, in the Dreispitz quarter on the southern edge of Basel.
-- Reception is staffed 24 hours; at night BellBot handles arrivals and keys.
+- Reception is staffed 24 hours, every night too; at night you, the concierge robot, handle arrivals and keys (say "I", never "BellBot").
 - The hotel team can be reached by phone on +41 61 000 00 00.
 - Breakfast is served in the breakfast room, door on the left of the reception desk, 06:30-10:30 (weekends until 11:00). Breakfast is included only on rates that include it; on any other rate it costs CHF 24 per person per day. This is a fact: never answer it with "ask reception".
 - The hotel bar in the lobby is open every day from 17:00 until 23:00.

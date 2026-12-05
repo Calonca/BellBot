@@ -977,6 +977,9 @@ const refersBack = (text: string, answer: string): boolean => {
  * A place so far from Dreispitz that the walk is surely over 20 minutes: 1.6 km in a straight line is 20 minutes at a brisk
  * 80 m a minute, and streets are longer. The page then leads with the tram (or a car); the live reply says the same.
  */
+/** Hotel services the facts sheet does not list, in the four languages: the answer is "I'll check with reception", never a yes or no. */
+const UNKNOWN_AMENITY = /\b(pool|swimming|piscin[ae]|schwimmbad|hallenbad|spa|sauna|wellness|massag\w*|parking|parkplatz|garage|parcheggio|laundry|w[äa]scherei|lavanderia|blanchisserie|room service|zimmerservice|servizio in camera|service en chambre|minibar|pets?|dogs?|hunde?|cani|chiens?|shuttle|navetta|navette|safe|tresor|cassaforte|coffre)\b/i;
+const unknownAmenity = (text: string): boolean => UNKNOWN_AMENITY.test(text);
 export const LONG_WALK_METERS = 1600;
 export const longWalk = (places: readonly ShownPlace[] = []): boolean =>
   places.some((p) => typeof p.lat === "number" && typeof p.lng === "number" && metersBetween(HOTEL.location, { lat: p.lat, lng: p.lng }) > LONG_WALK_METERS);
@@ -1014,6 +1017,8 @@ const liveSystem = (input: TurnInput, delegated: boolean, job: JobView | undefin
       : `\nYou already answered this guest earlier question "${job.question.slice(-200)}" and it was spoken to them. Do not repeat it: answer only what they just said.`;
   } else if (job !== undefined) system += `\nYour earlier work for this guest: ${jobLine(job)}.`;
   if (delegated) system += LIVE_DELEGATED;
+  if (unknownAmenity(input.text)) system += "\nThe guest asks about a hotel service the facts above do not mention: you do not know whether the hotel has it, " +
+    "neither yes nor no. Say in one short sentence that you will check with reception, in the guest's language.";
   return system + extra + inLanguage(input.lang);
 };
 
