@@ -15,7 +15,7 @@
   const NODES = ['mic', 'stt', 't2', 't1', 't3', 'tts', 'spk'];
   const EDGES = ['mic>stt', 'stt>t2', 't2>t1', 't1>t3', 't3>t1', 't1>tts', 'tts>spk', 'spk>mic'];
   const DECISIONS = ['none', 'unclear', 'delegate', 'side', 'noise', 'map', 'navigate', 'nearby', 'ride', 'stay', 'checkin'];
-  const LABEL = { mic: 'Mic &middot; VAD', stt: 'STT', t2: 'Decision', t1: 'Live reply', t3: 'Thinking', tts: 'TTS', spk: 'Speaker' };
+  const LABEL = { mic: 'Mic &middot; VAD', stt: 'STT', t2: 'Decision', t1: 'Live reply', t3: 'Big model', tts: 'TTS', spk: 'Speaker' };
   const ROLE = {
     mic: 'Microphone and voice activity detection: when the guest spoke, how long, and the words as they were heard.',
     stt: 'Speech to text, on this machine (Parakeet). One final transcript per turn, after the endpoint.',
@@ -126,9 +126,15 @@
     dirty();
     return cur;
   }
-  function say(who, text) {
+  function say(who, text, id) {
     if (!text) return;
-    const entry = { who, text: String(text) };
+    // One spoken line per job: each streamed chunk and the final line carry the whole text so far, and a reload
+    // restores it again, so the line is updated in place, never added twice.
+    if (id) {
+      const had = chat.find((c) => c.who === who && c.id === id);
+      if (had) { if (had.text !== String(text)) { had.text = String(text); dirty(); } return; }
+    }
+    const entry = { who, text: String(text), ...(id ? { id } : {}) };
     // The live reply reads before the job it handed off: the job's transcript stays below it.
     const last = chat[chat.length - 1];
     if (who === 'live' && last && last.who === 'job' && !last.lived) { last.lived = true; chat.splice(chat.length - 1, 0, entry); }
@@ -501,7 +507,8 @@
         node('t3', { state: 'done', ms: t.job, text: text.slice(0, 90), full: text });
         node('t1', { state: 'done', text: text.slice(0, 90), full: text });
         edgeFlash('t3>t1', 'answer');
-        say('thinking', text);
+        // What BellBot said aloud from the job's answer: not the model's reasoning (that is the job's Thought row).
+        say('said', text, String(p.id || t.jobId || ''));
         return;
       }
       case 'speech.ready': {
@@ -561,7 +568,7 @@
         if (t.jobId) jobEntry(t.jobId);
         return;
       }
-      case 'answer.restored': say('thinking', String(p.text || '')); return;
+      case 'answer.restored': say('said', String(p.text || ''), String(p.id || '')); return;
       default:
         if (failNode[name]) {
           const why = String(p.error || 'failed');
@@ -665,7 +672,7 @@
     if (sig === lastChat) return;
     lastChat = sig;
     chatEl.innerHTML = chat.length ? chat.map((c) => c.who === 'job' ? '<li data-jobslot="' + esc(c.id) + '"></li>' : '<li class="vf-msg" data-who="' + c.who + (c.ignored ? ' ignored' : '') + '">' +
-      '<span class="vf-who">' + (c.who === 'guest' ? 'Guest' : c.who === 'live' ? 'Live reply' : c.who === 'thinking' ? 'Thinking' : c.who === 'side' ? 'Side talk' : c.who === 'checkin' ? 'Check-in (fixed copy)' : 'Noise') +
+      '<span class="vf-who">' + (c.who === 'guest' ? 'Guest' : c.who === 'live' ? 'Live reply' : c.who === 'said' ? 'BellBot said (job answer)' : c.who === 'side' ? 'Side talk' : c.who === 'checkin' ? 'Check-in (fixed copy)' : 'Noise') +
       (c.joined ? ' <i class="vf-flag">joined:' + c.joined + '</i>' : '') + (c.interrupted ? ' <i class="vf-flag">interrupted</i>' : '') + '</span>' +
       '<span class="vf-said">' + esc(c.text.slice(0, 300)) + '</span></li>').join('')
       : '<li class="vf-msg vf-empty">Nothing yet: the guest\u2019s line and the reply land here.</li>';
