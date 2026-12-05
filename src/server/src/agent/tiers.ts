@@ -25,7 +25,7 @@
  */
 import { HOTEL_FACTS } from "./orchestrator.ts";
 import { bookingPrompt, type BookingInput } from "./booking.ts";
-import { HOTEL_WHERE, THIRD_PERSON, accentTest, guardFacts, nothingNearClaim, tidySentence, type Distance, type JobDebug, type JobStatus, type JobView, type Jobs } from "./jobs.ts";
+import { HOTEL_WHERE, LABEL_DUMP, META_LEAK, THIRD_PERSON, accentTest, guardFacts, nothingNearClaim, tidySentence, type Distance, type JobDebug, type JobStatus, type JobView, type Jobs } from "./jobs.ts";
 import { HOTEL, metersBetween } from "../maps/google.ts";
 import { log, trace } from "../log.ts";
 import { ACK_LINE, COMING_LINE, DELIVER_MOVED_OPENER, DELIVER_OPENERS, DOING_LINE, ECHO_YES, FALLBACK_LINE, OFFER_TO_CHECK, PROGRESS_LINE, STILL_LINE, STOPPED_LINE, TOO_LINE, confirmedAsk, deaccent, inLang, line, sessionLang } from "./lang.ts";
@@ -52,7 +52,8 @@ export const inLanguage = (heard: string | undefined): string => {
   if (name === undefined) return "\nLANGUAGE: reply in the language of the guest's last message." + speaks;
   return `\nLANGUAGE: the guest is speaking ${name} now. Write your whole reply in ${name} only, even when earlier turns of this ` +
     `conversation were in another language; never mix languages and never translate the guest's words into another language.` + speaks +
-    (lang === "de" ? " Write Standard German (Hochdeutsch) spelling only, even when the guest's words are Swiss German: \"Wo isch dr Bahnhof?\" is answered \"Der Bahnhof ...\", never \"Dr Bahnhof ...\"." : "") +
+    (lang === "de" ? " Write Standard German (Hochdeutsch) spelling only, even when the guest's words are Swiss German: \"Wo isch dr Bahnhof?\" is answered \"Der Bahnhof ...\", never \"Dr Bahnhof ...\"." +
+      " Write every word in full, never an abbreviation (\"Telefonnummer\", never \"Anrufnr\"). Articles: it is \"die Bar\", never \"der Bar\"." : "") +
     (lang && SAY_AGAIN_IN[lang] ? ` Only for broken words that cannot be read, say ${JSON.stringify(SAY_AGAIN_IN[lang])}; when the guest stopped mid-sentence, ask how it goes on instead.` : "");
 };
 
@@ -67,6 +68,9 @@ export const LIVE_SYSTEM = "You are BellBot, the night concierge robot at Maison
   "For anything about the hotel use only the facts below. If the guest asks for a hotel fact that is not below " +
   "(a time, price, name, number, service or availability), you do not know it, neither yes nor no: say you will check " +
   "with reception. Never guess and never promise to bring, send or arrange anything. " +
+  "Breakfast (hours and price, and whether it is in their rate), the bar's hours, reception being staffed around the clock, " +
+  "and the tram from the hotel are facts below: state them, never send the guest to reception for them, and never guess a " +
+  "different number. " +
   "If answering needs planning, recommendations or knowledge beyond these facts, say in one short natural sentence " +
   "what you will look into, using only the words of what they asked, and do not attempt the answer. " +
   "Only state facts that appear in the hotel facts below, the guest's booking, or the answers handed to you; anything else you do " +
@@ -84,6 +88,11 @@ export const LIVE_SYSTEM = "You are BellBot, the night concierge robot at Maison
   "A question about you yourself (your name, your surname, where you are, what you are) is always meaningful: " +
   "answer it from the facts, never ask them to say it again. " +
   "Never name a tool, a function, an API or a service: you are speaking aloud to a guest, so say only what you can tell them or check for them. " +
+  "Your reply is spoken aloud exactly as you write it: never narrate the request or your own thinking (\"The user is asking me…\", \"I need to…\", " +
+  "\"Sie fragen nach…\", \"L'utente chiede…\"), never describe what you are about to do, and never write a fact sheet (\"Name: … Location: …\"): " +
+  "your very first word is already the spoken answer. " +
+  "A question asking how one says a word (\"Wie sagt man Frühstück?\", \"come si dice colazione?\", \"how do you say breakfast?\") is a translation " +
+  "question: answer with the word in the language they name, or in the other languages you speak when they name none — never the same word back. " +
   "Never say you booked, ordered, reserved or arranged anything, and never give directions yourself. " +
   "Never say you are showing, opening or displaying a map, a route, a photo or anything on the screen unless you are told below " +
   "that the guest's screen is showing it this turn; otherwise say you can show it on the map if they want. " +
@@ -99,7 +108,8 @@ export const BIG_SYSTEM = `You are the planning mind behind BellBot, the night c
   "in the first person, and never name BellBot in the third person. " +
   "Answer in at most four short spoken sentences, plain text, no lists or markdown. " +
   "You may use general knowledge of Basel; say when opening hours or prices are worth checking. " +
-  "For the hotel use only these facts. Never say you booked, ordered or reserved anything: rides and " +
+  "For the hotel use only these facts, exactly as written: breakfast, the bar's hours, the 24-hour reception and the tram " +
+  "from the hotel are all answered here, never with \"worth checking\". Never say you booked, ordered or reserved anything: rides and " +
   "bookings are offered separately by the kiosk.\n" + HOTEL_FACTS;
 
 export const DECISION_SYSTEM = "You triage one speech segment heard by a hotel concierge robot at its kiosk. Answer the first question first: was this said TO BellBot?\n" +
@@ -173,6 +183,10 @@ export const DELEGATE_FALLBACK = "I couldn't put a good answer together just now
 export type Decided = { decision: Decision; value: string; by: "rules" | "model" | "live" | "live-promise" | "fallback"; ms: number; job?: string };
 
 const HOTEL_FACT = /\b(breakfast|wi-?fi|wireless|internet|password|check-?in|check-?out|checkout|gym|lift|elevator|reception|lounge|room \d{3}|key|towel|luggage|parking|pool|spa|sauna|laundry|minibar|pillow|where are you|address|surname)\b/i;
+/** The hotel's own bar, definite ("the bar", "die Bar", "il bar", "le bar" — never "a bar" or "un bar carino", which are a search). */
+const HOTEL_BAR = /\b(the|die|il|le|l['’]|hotel|nostr[ao]|notre|unsere?|ihre?)\s*bar\b|\bbar\s+(dell'hotel|dell’hotel|de l'h[ôo]tel|des hotels|im hotel|of the hotel)\b/i;
+/** A definite ask about the hotel's own bar (hours, open or not): a hotel fact, never a place search. */
+const hotelBarAsk = (text: string): boolean => HOTEL_BAR.test(text) && !SEARCH_ASK.test(text) && !NEEDS_THINKING_INTL.test(text);
 const SMALL_TALK = /^(hi|hello|hey|hallo|gr[üu]ezi|bonjour|ciao|good (morning|afternoon|evening|night)|thanks?|thank you|merci|danke|ok(ay)?|cool|great|nice|bye|goodbye|see you|how are you|how('s| is) it going|how are things|who are you|what('s| is) your (name|surname|job)|where are you( from| located| based)?|where (is|are) (the hotel|this|it)|what can you do|are you (a robot|real|human|there|listening|awake)|yes|no|sure|((can|do) you (still )?(hear|heard|see|understand) me|you (there|ok\b))|hello[?.!]*$)/i;
 const NEEDS_THINKING = /\b(plan|itinerary|schedule|recommend|suggest|ideas?|compare|difference between|explain|why|history|tell me (about|more)|what should (i|we) do|where should (i|we)|things to do|spend (a|the|my|our)|day trip|with (kids|children|a baby|my family)|romantic|budget|rainy day|best (way|place|time|restaurant|museum))\b/i;
 /** A question about the conversation itself: recalled, repeated, or confirmed. Always a live reply. */
@@ -195,7 +209,7 @@ export const LOOKING_INTO = new RegExp([
 const LANGUAGE = /\b(speak|language|languages|english|german|deutsch|hochdeutsch|schweizerdeutsch|schwiizerd[üu]tsch|baseldytsch|dialekt|french|fran[cç]ais|italian|italiano|spanish|espa[nñ]ol|translate)\b/i;
 const ROOM_STAY = /\b(my room|which room|what room|room number|my booking|my reservation|my stay|reservation|booking|check-?in|check-?out|checkout|late check|extend|extra night|nights?|my bill|invoice)\b/i;
 /** A hotel fact, a language or a room/stay question: pinned to Tier 1 and code; nothing may delegate it. */
-export const staysLocal = (text: string): boolean => HOTEL_FACT.test(text) || LANGUAGE.test(text) || ROOM_STAY.test(text);
+export const staysLocal = (text: string): boolean => HOTEL_FACT.test(text) || hotelBarAsk(text) || LANGUAGE.test(text) || ROOM_STAY.test(text);
 
 /** A place category to search for, in English, Italian, French and German. */
 const PLACE_CATEGORY = /\b(burgers?|pizza|sushi|kebab|coffee|caff[eè]|kaffee|drinks?|mangiar\w*|cenare|pranzare|eat|dinner|lunch|manger|d[îi]ner|abendessen|mittagessen|restaurants?|ristorant[ei]|trattori[ae]|pizzeri[ae]|osteri[ae]|caf[ée]s?|bars?|pubs?|museums?|muse[io]|mus[ée]es?|shops?|negozi|boutiques?|gesch[äa]ft\w*|bakery|panifici\w*|boulangeri\w*|b[äa]ckerei\w*|places? to eat|somewhere to eat|dove mangiare|o[ùu] manger|wo (man )?essen|food|cibo|essen|bouffe|cuisine|cucina|k[üu]che|ristorazione|gaststätte\w*|lokal\w*)\b/i;
@@ -285,7 +299,7 @@ export const ruleDecision = (text: string): "none" | "delegate" | undefined => {
   const t = text.trim();
   if (isRecall(t)) return "none";
   // "Italian food nearby" names a language but asks a search: the search wins over the language pin.
-  if (concreteRequest(t) && !HOTEL_FACT.test(t) && !ROOM_STAY.test(t)) return "delegate";
+  if (concreteRequest(t) && !HOTEL_FACT.test(t) && !hotelBarAsk(t) && !ROOM_STAY.test(t)) return "delegate";
   if (staysLocal(t)) return "none";
   if (NEEDS_THINKING.test(t) && !META_TALK.test(t)) return "delegate";
   if (HOTEL_FACT.test(t)) return "none";
@@ -485,6 +499,83 @@ export const stripLiveMarker = (text: string, partial = false): string | undefin
   if (partial && head.length < 14 && LIVE_MARKERS.some((m) => m.startsWith(head))) return undefined;
   if (partial && LIVE_MARKERS.some((m) => head.startsWith(m)) && !/[.!?](\s|$)/.test(head.slice(head.indexOf(":")))) return undefined;
   return text.replace(LIVE_MARKER, "");
+};
+
+/* ----------------------------------------------------------- the planning-leak guard (live stream) */
+/**
+ * How a leaked planning sentence opens, in the four languages ("The user is asking…", "Sie fragen nach…",
+ * "I need to provide…", "Devo fornire…", "You can use the area tools…"). A live sentence whose first words
+ * run into one of these stems is never released; a fragment that is still a prefix of a stem is held back
+ * until enough words have arrived to tell ("The bar…" clears as soon as no stem starts with it).
+ */
+const META_STEMS: readonly string[] = [
+  // English
+  "the user", "the guest", "the customer", "the client", "this user", "i need to", "i should", "i must", "i have to", "i will now", "i'll now",
+  "you can use", "use the area", "use the tools", "the area tools", "the instructions", "my instructions", "the system", "the prompt",
+  "the request", "this request", "the question", "as instructed", "we need to", "let me think", "first, i",
+  // German
+  "sie fragen", "der gast", "der nutzer", "die nutzerin", "der benutzer", "die frage", "ich muss", "ich soll", "ich werde jetzt",
+  "die anweisungen", "laut den anweisungen", "laut anweisung", "das system", "das werkzeug", "die werkzeuge",
+  // Italian
+  "l'utente", "l’utente", "l'ospite", "l’ospite", "il cliente", "la cliente", "devo", "le istruzioni", "gli strumenti", "lo strumento",
+  "il sistema", "puoi usare", "può usare", "la domanda", "la richiesta",
+  // French
+  "l'utilisateur", "l’utilisateur", "le client", "la cliente", "l'invité", "je dois", "les instructions", "les outils", "l'outil",
+  "le système", "vous pouvez utiliser", "la question", "la demande",
+  // A fact-sheet dump read aloud, or the plan for one ("Key facts to include: …")
+  "name:", "location:", "facts:", "hotel facts", "answer:", "reply:", "response:",
+  "key facts", "facts to", "main facts", "important facts", "facts about", "the facts", "fakten", "wichtige fakten", "wichtigsten fakten",
+  "fatti", "informazioni", "principali informazioni", "faits", "informations", "points cl[ée]s", "les points",
+];
+const normFrag = (s: string): string => s.toLowerCase().replace(/[‘’]/g, "'").replace(/^[\s"“„»«'‘’]+/, "").replace(/\s+/g, " ");
+/** How the start of one sentence reads: "meta" planning talk, "clean" guest-facing, or still "unclear" (a prefix of a stem). */
+const fragClass = (frag: string): "meta" | "clean" | "unclear" => {
+  const f = normFrag(frag);
+  if (f === "") return "unclear";
+  let unclear = false;
+  for (const stem of META_STEMS) {
+    if (f.startsWith(stem) && (f.length === stem.length || /^[\s.,!?'’]/.test(f.slice(stem.length, stem.length + 1)))) return "meta";
+    if (stem.startsWith(f)) unclear = true;
+  }
+  return unclear ? "unclear" : "clean";
+};
+const SENT_END = /^[\s\S]*?[.!?](?=\s|$)/;
+/**
+ * German template abbreviations the model wrote instead of a word ("Möchten Sie eine Anrufnr für ein Taxi"):
+ * repaired in the whole sentence before it is released, so the guest hears "Telefonnummer".
+ */
+const ABBREV: readonly [RegExp, string][] = [
+  [/\bAnrufnr\.?\b/gi, "Telefonnummer"], [/\bTel\.?-?Nr\.?\b/g, "Telefonnummer"], [/\bRufnr\.?\b/gi, "Telefonnummer"],
+  [/\bNr\.(?=\s)/g, "Nummer"], [/\bStr\.(?=\s|$)/g, "Straße"],
+];
+const repairAbbrev = (s: string): string => ABBREV.reduce((acc, [re, word]) => acc.replace(re, word), s);
+/**
+ * The live reply as the guest may hear it: marker lines stripped, and planning or instruction sentences
+ * (META_LEAK, in any of the four languages) dropped whole. While the reply streams (`partial`), a sentence
+ * start that can still turn into planning talk is held back — once it is clearly meta it never goes out,
+ * and once it is clearly clean it streams on. Dropped text never enters the output, so the output only grows.
+ */
+export const cleanLiveOutput = (raw: string, partial = false): string | undefined => {
+  const marked = stripLiveMarker(raw, partial);
+  if (marked === undefined) return undefined;
+  let out = "";
+  let rest = marked;
+  for (;;) {
+    const m = rest.match(SENT_END);
+    if (!m) break;
+    const rawSentence = m[0];
+    const sentence = repairAbbrev(rawSentence);
+    if (fragClass(sentence) !== "meta" && !META_LEAK.test(sentence) && !LABEL_DUMP.test(sentence)) out += out === "" ? sentence.trimStart() : sentence;
+    rest = rest.slice(rawSentence.length);
+  }
+  if (!rest.trim()) return out;
+  const cls = fragClass(rest);
+  const meta = cls === "meta" || META_LEAK.test(rest) || LABEL_DUMP.test(rest);
+  const repaired = partial ? rest : repairAbbrev(rest);
+  const piece = out === "" ? repaired.trimStart() : repaired;
+  if (!partial) return meta ? out : out + piece;
+  if (meta || cls === "unclear") return out;
+  return out + piece;
 };
 const ROUTE_OFFER = /\b(route|map|directions?|way there|walk(ing)? (route|directions|path)|show you|the way|wegbeschreibung|karte|itinéraire|carte|percorso|mappa)\b/i;
 const PLACE_KIND = "Restaurant|Ristorante|Trattoria|Pizzeria|Osteria|Caf[ée]|Bar|Brasserie|Bistro|Gasthaus|Gasthof|Wirtshaus|Hotel|Museum|Kunstmuseum|Galerie|Gallery|Park|Kirche|Church|Theater|Theatre|Markthalle|Bäckerei|Konditorei|Club|Pub|Zoo";
@@ -1157,7 +1248,7 @@ export const deliver = async (
       // The first sentence never echoes the guest's yes or restates what BellBot is doing; every sentence is in the session language.
       let s = sentence;
       if (text === "") { s = s.replace(ECHO_YES, ""); if (DOING_LINE.test(s)) s = ""; else s = s.charAt(0).toUpperCase() + s.slice(1); }
-      const tidy = s && inLang(s, lang) && !THIRD_PERSON.test(s) && guardFacts(s, evidence, job.question).dropped.length === 0
+      const tidy = s && inLang(s, lang) && !THIRD_PERSON.test(s) && !META_LEAK.test(s) && !LABEL_DUMP.test(s) && guardFacts(s, evidence, job.question).dropped.length === 0
         ? tidySentence(s, job.distances ?? [], { first: text === "", names: 2 }) : "";
       if (tidy) out((text ? " " : "") + tidy);
       if (!m) return;
@@ -1488,7 +1579,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
     const flush = (final = false): void => {
       while (open && pending.length > 0) {
         rawLive += pending.shift() as string;
-        const clean = stripLiveMarker(rawLive, !final);
+        const clean = cleanLiveOutput(rawLive, !final);
         if (clean === undefined || clean.length <= liveText.length) continue;
         const delta = clean.slice(liveText.length);
         timings.firstTokenMs ??= since();
@@ -1497,7 +1588,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
         emit({ t: "d", text: delta });
       }
       if (final && open && rawLive !== "") {
-        const clean = stripLiveMarker(rawLive) ?? "";
+        const clean = cleanLiveOutput(rawLive) ?? "";
         if (clean.length > liveText.length && clean.startsWith(liveText)) { emit({ t: "d", text: clean.slice(liveText.length) }); liveText = clean; }
       }
     };
