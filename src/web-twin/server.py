@@ -672,10 +672,10 @@ class LidWorker:
         with self.lock:
             self._start()
 
-    def detect(self, wav):
+    def detect(self, wav, frames=None):
         with self.lock:
             self._start()
-            self.proc.stdin.write(json.dumps({"wav": wav}) + "\n")
+            self.proc.stdin.write(json.dumps({"wav": wav, **({"frames": frames} if frames else {})}) + "\n")
             self.proc.stdin.flush()
             out = json.loads(self.proc.stdout.readline() or "{}")
         return out if out.get("ok") else None
@@ -683,6 +683,83 @@ class LidWorker:
     def close(self):
         if self.proc:
             self.proc.kill()
+
+
+# How long a final may wait for LID once Parakeet is done: 0, the final never blocks on language ID (owner, #210).
+LID_GRACE = float(os.environ.get("LID_GRACE_MS", "0")) / 1000
+# The mel window for a clip of 3 s or less (a short final with no partial): smaller is faster (see the lang-eval note).
+LID_SHORT_FRAMES = int(os.environ.get("LID_SHORT_FRAMES", "0") or 0)
+
+
+class LidTurns:
+    """Language ID off the final's critical path (#210): the page sends ?turn=<id> with its partials and its final.
+    Each partial's audio goes to the warm LID worker in the background while the guest is still speaking (the newest
+    clip wins; one runs at a time), and the result is kept per turn. The final reads it. A turn with no usable
+    partial (a short "Danke.") runs LID on the final beside Parakeet, and the final waits at most LID_GRACE after
+    Parakeet; a late LID keeps the session language (staying was 100% right on the lang-eval set)."""
+
+    def __init__(self, worker):
+        self.worker = worker
+        self.cv = threading.Condition()
+        self.turns = collections.OrderedDict()  # turn -> {"res", "sec", "want"}
+        self.running, self.pending = False, None
+
+    def submit(self, turn, wav_bytes, sec):
+        with self.cv:
+            e = self.turns.get(turn)
+            if e is None:
+                e = self.turns[turn] = {"res": None, "sec": 0.0, "want": 0.0}
+                while len(self.turns) > 64:
+                    self.turns.popitem(last=False)
+            e["want"] = max(e["want"], sec)
+            if self.running:
+                self.pending = (turn, wav_bytes, sec)  # newer audio replaces the queued clip
+                return
+            self.running = True
+        threading.Thread(target=self._run, args=(turn, wav_bytes, sec), daemon=True).start()
+
+    def _run(self, turn, wav_bytes, sec):
+        while True:
+            res = None
+            try:
+                with tempfile.NamedTemporaryFile(prefix="twin-lid-", suffix=".wav") as f:
+                    f.write(wav_bytes)
+                    f.flush()
+                    res = self.worker.detect(f.name, LID_SHORT_FRAMES if LID_SHORT_FRAMES and sec <= 3.0 else None)
+            except Exception:
+                res = None
+            with self.cv:
+                e = self.turns.get(turn)
+                if e is not None and res and sec >= e["sec"]:
+                    e["res"], e["sec"] = res, sec
+                self.cv.notify_all()
+                if self.pending:
+                    turn, wav_bytes, sec = self.pending
+                    self.pending = None
+                    continue
+                self.running = False
+                return
+
+    def get(self, turn):
+        with self.cv:
+            e = self.turns.get(turn)
+            return (e["res"], e["sec"]) if e else (None, 0.0)
+
+    def wait(self, turn, sec, deadline):
+        """The turn's LID once it covers sec seconds of audio, waiting until deadline (monotonic); else the best so far."""
+        with self.cv:
+            while True:
+                e = self.turns.get(turn)
+                if e and e["res"] and e["sec"] >= sec:
+                    return e["res"], True
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return (e["res"] if e else None), False
+                self.cv.wait(left)
+
+
+def wav_seconds(audio):
+    return max(0, len(audio) - 44) / 32000.0  # 16 kHz mono PCM16 behind a 44-byte header
 
 
 def decide_lang(text, lid, hint, engine):
@@ -797,7 +874,23 @@ class ParakeetSTT:
         except Exception:
             return False
 
-    def transcribe(self, audio, lang, partial=False):
+    def lid_turns(self):
+        if self.lid and self.lid.available:
+            if getattr(self, "_lid_turns", None) is None or self._lid_turns.worker is not self.lid:
+                self._lid_turns = LidTurns(self.lid)
+            return self._lid_turns
+        return None
+
+    def transcribe(self, audio, lang, partial=False, turn=""):
+        turns = self.lid_turns() if turn else None
+        lid_sec = wav_seconds(audio)
+        if turns and self._is_16k_mono(audio):
+            # Partial: language ID on the audio so far, in the background. Final: only when no partial covered it.
+            cached, csec = turns.get(turn)
+            if partial or not cached or csec < min(2.0, 0.6 * lid_sec):
+                turns.submit(turn, audio, lid_sec)
+        else:
+            turns = None
         with self.cond:
             if partial and (self.busy or self.finals_waiting):
                 return None  # stale by the time it would run: the next partial or the final has newer audio
@@ -824,7 +917,7 @@ class ParakeetSTT:
                 self._start()
                 # Language ID runs beside the first decode (its own worker and threads), finals only.
                 lid_box, lid_thread = {}, None
-                if not partial and self.lid and self.lid.available:
+                if not partial and not turns and self.lid and self.lid.available:
                     def _lid():
                         try:
                             lid_box["r"] = self.lid.detect(wav)
@@ -832,11 +925,21 @@ class ParakeetSTT:
                             lid_box["r"] = None
                     lid_thread = threading.Thread(target=_lid, daemon=True)
                     lid_thread.start()
-                reply = self._ask({"wav": wav, "lang": lang or ""})
-                lid = None
-                if lid_thread:
-                    lid_thread.join(2.0)
+                pre = turns.get(turn)[0] if turns and not partial else None
+                # A sure language from the partials picks the model up front (no second decode).
+                pre_sure = bool(pre and pre.get("top") in HOTEL_LANGS and pre.get("p", 0) >= LID_SURE)
+                reply = self._ask({"wav": wav, "lang": (pre["lang"] if pre_sure else lang) or ""})
+                lid, self.lid_late = None, False
+                if lid_thread:  # no turn id: LID on the final only, still at most LID_GRACE after Parakeet
+                    lid_thread.join(LID_GRACE)
                     lid = lid_box.get("r")
+                    self.lid_late = lid is None and lid_thread.is_alive()
+                elif turns and not partial:
+                    cached, csec = turns.get(turn)
+                    need = min(lid_sec, csec if cached and csec >= min(2.0, 0.6 * lid_sec) else lid_sec)
+                    lid, fresh = turns.wait(turn, need, time.monotonic() + LID_GRACE)
+                    if not fresh and not lid:
+                        self.lid_late = True  # keep the session language
                 # The voice says another language than the model the hint picked: decode once more on the right one.
                 # (English model on an Italian turn, Swiss model on a French one, 0.6B on a German one.)
                 sure_voice = bool(lid and lid.get("top") in HOTEL_LANGS and lid.get("p", 0) >= LID_SURE)
@@ -884,7 +987,9 @@ class ParakeetSTT:
         self.last_lid, self.last_sure, self.last_by = None, None, ""
         if not partial and text:
             lid = lid if self.lid else None
-            if lid:
+            if getattr(self, "lid_late", False) and not lid:
+                self.last_sure, self.last_by = False, "lid-late"
+            elif lid:
                 heard, _, self.last_sure, self.last_by = decide_lang(text, lid, hint, self.last_engine)
                 self.last_lid = {"lang": lid["lang"], "p": lid["p"], "top": lid.get("top"), "mass": lid.get("mass"),
                                  "ms": lid.get("ms")}
@@ -1219,7 +1324,8 @@ class Handler(SimpleHTTPRequestHandler):
         if blocked:
             return self._json({"ok": False, "error": blocked[1]}, blocked[0])
         t0 = time.perf_counter()
-        out = t.stt.transcribe(audio, lang, partial="partial=1" in self.path)
+        turn = re.search(r"[?&]turn=([A-Za-z0-9_-]{1,64})", self.path)
+        out = t.stt.transcribe(audio, lang, partial="partial=1" in self.path, turn=turn.group(1) if turn else "")
         if out is None:  # a live partial skipped while another clip decodes: no words this time
             return self._json({"ok": True, "text": "", "language": "", "segments": [], "skipped": True,
                                "latencyMs": round((time.perf_counter() - t0) * 1000)})

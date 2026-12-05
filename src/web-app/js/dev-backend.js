@@ -1463,6 +1463,7 @@
     r.sent = 0;
     r.from = 0;
     r.partialLang = '';
+    r.lidTurn = '';
     r.spoke = false;
     r.speechMs = 0;
     r.startedAt = performance.now();
@@ -1847,7 +1848,7 @@
     try {
       // A partial only needs the last few seconds: re-sending the whole turn grows without bound on an
       // always-open microphone (it once passed the server's 1 MiB body limit and every request failed).
-      const res = await transcribeSwiss(r.capture.wav(Math.max(r.from, r.sent - 8 * 16000)), true, r.partialLang);
+      const res = await transcribeSwiss(r.capture.wav(Math.max(r.from, r.sent - 8 * 16000)), true, r.partialLang, lidTurnOf(r));
       const words = res.ok ? heardWords(res, r) : '';
       // The language this turn is being spoken in, from its partials: the final transcript is decoded with it as
       // the hint, so a French turn in an English session goes to the multilingual model, not the English one.
@@ -2106,7 +2107,7 @@
         if (current !== voiceAttempt) fail('Cancelled.');
       } else {
         let res;
-        try { res = await transcribeSwiss(turnWav, false, r.partialLang); } catch (e) { res = { ok: false }; }
+        try { res = await transcribeSwiss(turnWav, false, r.partialLang, lidTurnOf(r)); } catch (e) { res = { ok: false }; }
         mark('stt-final', { text: res && res.text });
         // The guest's language, as speech recognition heard it: the answer and BellBot's voice follow it.
         // Parakeet reports none of its own (#134), so a turn with no language leaves the last one in place.
@@ -2217,14 +2218,16 @@
   }
   /* lang-decision:end */
   // A partial may be skipped by the server while another clip decodes (Parakeet), so finals never wait for it.
-  async function transcribeSwiss(wav, partial, turnLang) {
+  // One id per spoken turn: the twin runs language ID on the partials under it, so the final only reads it (#210).
+  function lidTurnOf(r) { if (!r.lidTurn) r.lidTurn = 'v' + Math.random().toString(36).slice(2, 12); return r.lidTurn; }
+  async function transcribeSwiss(wav, partial, turnLang, turn) {
     const t0 = performance.now();
     // This turn's own language (from its partials) beats the session's: a fr partial means a fr final.
     const hint = turnLang || guestLang;
     // The guest's current language goes with the clip as the hint: the speech server decodes a known
     // non-English language on its multilingual model at once instead of trying the English one first, and
     // a turn in another language still wins, because the words decide (twin server.py, guess_lang).
-    const query = (partial ? '?partial=1&' : '?') + 'lang=' + hint;
+    const query = (partial ? '?partial=1&' : '?') + 'lang=' + hint + (turn ? '&turn=' + turn : '');
     const res = await (await fetch('/api/stt' + query, { method: 'POST', body: wav })).json();
     const seg = (x) => (Array.isArray(x.segments) ? x.segments.map((g) => [+(g.noSpeechProb || 0).toFixed(2), +(g.avgLogprob || 0).toFixed(2)]) : []);
     traceEvent('stt.result', { ms: Math.round(performance.now() - t0), bytes: wav.size || wav.byteLength, ok: res.ok, partial: !!partial, lang: res.language, hint, engine: res.engine, text: res.text, seg: seg(res) });

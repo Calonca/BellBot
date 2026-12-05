@@ -57,8 +57,12 @@ WINDOW = (0.5 - 0.5 * np.cos(2 * np.pi * np.arange(N_FFT) / N_FFT)).astype(np.fl
 
 
 def log_mel(audio, frames):
-    """Whisper's log_mel_spectrogram(audio, padding=30 s)[:, :frames]."""
-    audio = np.concatenate([audio[-SR * 30:], np.zeros(SR * 30, dtype=np.float32)])
+    """Whisper's log_mel_spectrogram(audio, padding=30 s)[:, :frames], computed on the window only: the STFT used to
+    run over the clip plus 30 s of padding (3000+ frames) to keep 1000 of them. Same output for a clip shorter than
+    the window (the zero padding never sets the max)."""
+    a = audio[-SR * 30:][:frames * HOP]
+    audio = np.zeros(frames * HOP, dtype=np.float32)
+    audio[:len(a)] = a
     x = np.pad(audio, N_FFT // 2, mode="reflect")
     n = 1 + (len(x) - N_FFT) // HOP
     idx = np.arange(N_FFT)[None, :] + HOP * np.arange(n)[:, None]
@@ -95,8 +99,8 @@ class LID:
         self.hotel = [tokens[codes.index(c)] for c in HOTEL]
         self.frames = frames
 
-    def detect(self, audio):
-        mel = log_mel(audio, self.frames)[None]
+    def detect(self, audio, frames=None):
+        mel = log_mel(audio, frames or self.frames)[None]
         k, v = self.enc.run(None, {self.enc.get_inputs()[0].name: mel})
         cache = np.zeros((self.n_layer, 1, self.n_ctx, self.n_state), dtype=np.float32)
         feeds = {"tokens": np.array([[self.sot]], dtype=np.int64), "in_n_layer_self_k_cache": cache,
@@ -126,7 +130,7 @@ def main():
         try:
             req = json.loads(line)
             t = time.perf_counter()
-            out = lid.detect(read_wav(req["wav"]))
+            out = lid.detect(read_wav(req["wav"]), req.get("frames"))
             out.update(ok=True, ms=round((time.perf_counter() - t) * 1000))
             print(json.dumps(out), flush=True)
         except Exception as e:  # keep serving
