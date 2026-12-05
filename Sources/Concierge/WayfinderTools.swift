@@ -158,24 +158,47 @@ struct WayfinderRouter {
     }
 
     static func decode(_ data: Data, model: KeeraModel) throws -> WayfinderAction {
-        guard data.count <= 131_072, let body = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+        guard data.count <= 131_072, let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let choices = body["choices"] as? [[String: Any]], choices.count == 1,
               let message = choices[0]["message"] as? [String: Any], message["role"] as? String == "assistant",
               message["function_call"] == nil || message["function_call"] is NSNull else { throw Failure.selection }
         let finish = choices[0]["finish_reason"] as? String
         if !model.usesNativeTools {
-            guard finish == "stop", message["tool_calls"] == nil || message["tool_calls"] is NSNull || (message["tool_calls"] as? [Any])?.isEmpty == true,
-                  let content = message["content"] as? String,
-                  let obj = try JSONSerialization.jsonObject(with: Data(content.utf8)) as? [String: Any],
-                  Set(obj.keys) == ["name", "arguments"], let name = obj["name"] as? String,
-                  let fields = obj["arguments"] as? [String: Any] else { throw Failure.selection }
-            return try action(name, fields: fields)
+            guard finish == "stop" || finish == "length", message["tool_calls"] == nil || message["tool_calls"] is NSNull || (message["tool_calls"] as? [Any])?.isEmpty == true,
+                  let content = message["content"] as? String else { throw Failure.selection }
+            // Thinking models wrap the object in reasoning and code fences; take the one JSON object out.
+            let visible = Self.strippingReasoning(content)
+            if let obj = Self.jsonObject(in: visible), Set(obj.keys) == ["name", "arguments"], let name = obj["name"] as? String,
+               let fields = obj["arguments"] as? [String: Any], let picked = try? action(name, fields: fields) {
+                return picked
+            }
+            // No tool in the reply: small talk. Answer with the model's own words rather than an error.
+            guard !visible.isEmpty, !visible.contains("{") else { throw Failure.selection }
+            return .reply(String(visible.prefix(600)))
         }
         guard finish == "tool_calls", let calls = message["tool_calls"] as? [[String: Any]], calls.count == 1,
               calls[0]["type"] as? String == "function", let function = calls[0]["function"] as? [String: Any],
               let name = function["name"] as? String, let args = function["arguments"] as? String,
-              let fields = try JSONSerialization.jsonObject(with: Data(args.utf8)) as? [String: Any] else { throw Failure.selection }
+              let fields = (try? JSONSerialization.jsonObject(with: Data(args.utf8))) as? [String: Any] else { throw Failure.selection }
         return try action(name, fields: fields)
+    }
+
+    /// The reply without `<think>…</think>` reasoning (an unclosed one drops everything after it).
+    static func strippingReasoning(_ content: String) -> String {
+        var text = content
+        while let open = text.range(of: "<think>") {
+            if let close = text.range(of: "</think>", range: open.upperBound..<text.endIndex) {
+                text.removeSubrange(open.lowerBound..<close.upperBound)
+            } else { text.removeSubrange(open.lowerBound..<text.endIndex) }
+        }
+        if let close = text.range(of: "</think>") { text.removeSubrange(text.startIndex..<close.upperBound) }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// The first `{` to the last `}` of `text`, parsed, or nil.
+    static func jsonObject(in text: String) -> [String: Any]? {
+        guard let start = text.firstIndex(of: "{"), let end = text.lastIndex(of: "}"), start < end else { return nil }
+        return (try? JSONSerialization.jsonObject(with: Data(text[start...end].utf8))) as? [String: Any]
     }
 
     private static func action(_ name: String, fields: [String: Any]) throws -> WayfinderAction {

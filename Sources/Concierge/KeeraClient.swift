@@ -157,14 +157,14 @@ struct KeeraClient: Sendable {
     }
 
     static func content(from data: Data) throws -> String {
-        guard let body = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+        guard let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let choices = body["choices"] as? [[String: Any]], choices.count == 1,
               let choice = choices.first, choice["finish_reason"] as? String == "stop",
               let message = choice["message"] as? [String: Any], message["role"] as? String == "assistant",
               message["function_call"] == nil || message["function_call"] is NSNull,
               message["tool_calls"] == nil || message["tool_calls"] is NSNull || (message["tool_calls"] as? [Any])?.isEmpty == true,
               let content = message["content"] as? String else { throw Failure.response }
-        let reply = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        let reply = WayfinderRouter.strippingReasoning(content)
         guard !reply.isEmpty else { throw Failure.response }
         return reply
     }
