@@ -26,6 +26,7 @@ Parakeet runs in the one named by "stt": {"python": ...} (sherpa-onnx installed;
 voice_setup.ensure_parakeet() provisions in .build-voice/), provisioned in the background on start.
 """
 import argparse
+import collections
 import datetime as dt
 import io
 import json
@@ -348,6 +349,7 @@ class KokoroTTS:
             self.py, self.model, self.voices = voice_setup.default_kokoro()
         self.proc = None
         self.lock = threading.Lock()
+        self.cache = collections.OrderedDict()  # (text, voice) -> (wav,), LRU, 256 phrases
         self.available = self._usable()
         self.state, self.warm_ms = "loading", None  # "loading" until warm() has rendered once
 
@@ -379,6 +381,19 @@ class KokoroTTS:
 
     def synth(self, text, lang):
         espeak, voice = KOKORO_VOICES.get(lang, KOKORO_VOICES["en"])
+        # Phrase cache: a hold line, a greeting or a repeated answer is spoken again at no cost.
+        key = (text, voice)
+        hit = self.cache.get(key)
+        if hit is not None:
+            self.cache.move_to_end(key)
+            return hit[0], 0, voice
+        wav, seconds, voice = self._synth(text, espeak, voice)
+        self.cache[key] = (wav,)
+        while len(self.cache) > 256:
+            self.cache.popitem(last=False)
+        return wav, seconds, voice
+
+    def _synth(self, text, espeak, voice):
         with self.lock:
             self._start()
             fd, out = tempfile.mkstemp(suffix=".wav", prefix="twin-tts-")

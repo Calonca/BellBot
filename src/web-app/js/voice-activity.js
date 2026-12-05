@@ -41,10 +41,10 @@
 
   /** Records `stream` as 16 kHz PCM and calls onFrame({ prob, end }) for each 32 ms frame: prob is Silero's
       speech probability (null without the model), end the frame's last sample index. */
-  function capture(stream, onFrame) {
+  function capture(stream, onFrame, onLevel) {
     const ac = new AudioContext();
     const src = ac.createMediaStreamSource(stream);
-    const node = ac.createScriptProcessor(4096, 1, 1);
+    const node = ac.createScriptProcessor(1024, 1, 1) /* 21 ms at 48 kHz: barge-in reacts within a few frames */;
     const mute = ac.createGain();
     mute.gain.value = 0;
     src.connect(node); node.connect(mute); mute.connect(ac.destination);
@@ -72,6 +72,7 @@
     node.onaudioprocess = (e) => {
       if (stopped) return;
       const input = e.inputBuffer.getChannelData(0);
+      if (onLevel) { let s = 0; for (let i = 0; i < input.length; i++) s += input[i] * input[i]; onLevel(Math.sqrt(s / input.length)); }
       // Linear resampling to 16 kHz. `pos` runs from -1 (the previous buffer's last sample) and carries
       // its fraction across buffers.
       for (; pos < input.length - 1; pos += step) {
