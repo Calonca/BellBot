@@ -49,6 +49,8 @@ export type TurnRecord = {
   text: string;
   /** What the guest said in this segment alone. */
   said: string;
+  /** The session language the page sent with the turn (en/it/fr/de); every spoken line of the turn follows it. */
+  lang?: string;
   /** Earlier turns this one continued (their words are in `text`); the transcript supersedes them. */
   joins: string[];
   decision: string;
@@ -115,8 +117,8 @@ const TurnEntry = defineEntry<JsonObject>("bellbot.turns");
 /* The vocabulary, and the only keys each verb may carry. Nothing else is ever written: a partial or a
    level has no verb and no key to travel in. */
 const VERBS = {
-  "turn.committed": ["turnId", "seq", "text", "said", "joins", "decision", "by", "reply", "jobs", "ignored", "aborted", "startedAt"],
-  "turn.interrupted": ["turnId", "seq", "text", "said", "joins", "decision", "by", "reply", "jobs", "reason", "startedAt"],
+  "turn.committed": ["turnId", "seq", "text", "said", "lang", "joins", "decision", "by", "reply", "jobs", "ignored", "aborted", "startedAt"],
+  "turn.interrupted": ["turnId", "seq", "text", "said", "lang", "joins", "decision", "by", "reply", "jobs", "reason", "startedAt"],
   "turn.superseded": ["turnId", "by"],
   "turn.job": ["turnId", "jobId", "action"],
   "reply.truncated": ["turnId", "spoken", "unsaid"],
@@ -157,6 +159,8 @@ export type TranscriptTurn = {
   startedAt: string;
   text: string;
   said: string;
+  /** The session language of the turn. */
+  lang?: string;
   joins: string[];
   decision: string;
   by: string;
@@ -374,7 +378,7 @@ export class TurnJournal {
    * nothing: that is the dedupe a retry relies on. A turn that joins earlier ones supersedes them.
    */
   /** Throws ConversationEnded for a conversation already purged: the turn runs, unrecorded. */
-  async open(turnId: string, conversation: string, start: { text: string; said: string; joins?: readonly string[]; reference?: string }): Promise<OpenResult> {
+  async open(turnId: string, conversation: string, start: { text: string; said: string; joins?: readonly string[]; reference?: string; lang?: string }): Promise<OpenResult> {
     const result = await this.#session.commit(async (tx) => {
       const record = await tx.doc(TurnDoc, turnId, { turnId });
       if (record.conversation) return { created: false as const, record: plain(record) as TurnRecord };
@@ -386,7 +390,7 @@ export class TurnJournal {
       if (start.reference && validId(start.reference) && known.reference !== start.reference) known.reference = start.reference;
       Object.assign(record, {
         conversation, state: "open", seq: known.seq, startedAt: new Date().toISOString(),
-        text: clip(start.text), said: clip(start.said), joins: (start.joins ?? []).filter(validId).slice(0, 4),
+        text: clip(start.text), said: clip(start.said), joins: (start.joins ?? []).filter(validId).slice(0, 4), lang: (start.lang ?? "").slice(0, 3),
       });
       index.open = [...index.open, turnId];
       for (const earlier of record.joins) await this.#append(tx, index, conversation, "turn.superseded", { turnId: earlier, by: turnId });
@@ -505,7 +509,7 @@ export class TurnJournal {
       if (final.drop) { record.state = "dropped"; return; }
       record.state = "committed";
       await this.#append(tx, index, record.conversation, "turn.committed", {
-        turnId, seq: record.seq, text: record.text, said: record.said, joins: record.joins, decision: record.decision, by: record.by,
+        turnId, seq: record.seq, text: record.text, said: record.said, lang: record.lang ?? "", joins: record.joins, decision: record.decision, by: record.by,
         reply: record.reply, jobs: record.jobs, ignored: record.ignored, aborted: record.aborted, startedAt: record.startedAt,
       });
     }, this.#ctx);
@@ -556,7 +560,7 @@ export class TurnJournal {
         if (!record.text.trim()) { record.state = "dropped"; dropped.push(turnId); continue; }
         record.state = "interrupted";
         await this.#append(tx, index, record.conversation, "turn.interrupted", {
-          turnId, seq: record.seq, text: record.text, said: record.said, joins: record.joins, decision: record.decision, by: record.by,
+          turnId, seq: record.seq, text: record.text, said: record.said, lang: record.lang ?? "", joins: record.joins, decision: record.decision, by: record.by,
           reply: record.reply, jobs: record.jobs, reason: "restart", startedAt: record.startedAt,
         });
         closed.push(turnId);
@@ -607,7 +611,7 @@ export class TurnJournal {
       else if (type === "turn.committed" || type === "turn.interrupted") {
         const turn: TranscriptTurn = {
           ...blank(turnId, line),
-          text: String(line.text ?? ""), said: String(line.said ?? ""), joins: (line.joins as string[] | undefined) ?? [],
+          text: String(line.text ?? ""), said: String(line.said ?? ""), lang: String(line.lang ?? ""), joins: (line.joins as string[] | undefined) ?? [],
           decision: String(line.decision ?? ""), by: String(line.by ?? ""), reply: String(line.reply ?? ""),
           jobs: ((line.jobs as TurnJob[] | undefined) ?? []).map((j) => ({ ...j })), ignored: String(line.ignored ?? ""),
           aborted: line.aborted === true, interrupted: type === "turn.interrupted" ? String(line.reason ?? "restart") : "",

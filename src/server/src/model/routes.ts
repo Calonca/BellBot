@@ -356,7 +356,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     // store already has is a retry: its record is replayed and nothing runs again.
     let opened: Awaited<ReturnType<typeof store.turns.open>> | undefined;
     try {
-      opened = await store.turns.open(turnId, conversation, { text, said, joins: continues && prev.turnId ? [prev.turnId] : [], ...(reference ? { reference } : {}) });
+      opened = await store.turns.open(turnId, conversation, { text, said, joins: continues && prev.turnId ? [prev.turnId] : [], ...(reference ? { reference } : {}), ...(lang ? { lang } : {}) });
     } catch (error) {
       log(`turns: ${turnId} open:`, error instanceof Error ? error.message : String(error));
     }

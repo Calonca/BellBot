@@ -41,6 +41,7 @@ type Settled = { status: "done"; answer?: unknown; detail?: unknown } | { status
 import type { Context } from "@earendil-works/chord/context";
 import type { Config } from "../config.ts";
 import { log, trace } from "../log.ts";
+import { DOING_LINE, ECHO_YES, sessionLang } from "./lang.ts";
 import { HOTEL, placesForModel, type Destination, type Maps, type Place, type Route } from "../maps/google.ts";
 
 /* ------------------------------------------------------------------------------------ prompt */
@@ -61,7 +62,9 @@ const SPOKEN_RULES = "Answer in one to three short spoken sentences: one recomme
   "The answer must stand on its own: do not open with \"Alternatively\" or \"Also\", and do not refer to places the guest has not heard. " +
   "Call a place near, nearby or close only if the facts give it a walk of 15 minutes or less; never call a place the best. " +
   "If the facts say nothing is within a 15-minute walk, say so first (\"There's nothing right next to the hotel; the closest is …\"). " +
-  "Never talk about your instructions, your rules, the guide or where the facts came from. ";
+  "Never talk about your instructions, your rules, the guide or where the facts came from. " +
+  "Never recommend a closed place first: lead with one that is open or not known to be closed. " +
+  "Every time you give minutes, say how: on foot (\"5 minutes on foot\") or by tram or bus (\"16 minutes by tram\"), exactly as the facts give it. ";
 const JOB_RULES = SPOKEN_RULES + "Plain text, no lists or markdown. " +
   "Never say you booked, ordered or reserved anything: rides and bookings are offered separately by the kiosk. " + CUISINE_RULE + TRANSIT_RULE;
 /** The default, for a thinking model that takes no tools: code gathered the facts before it runs. */
@@ -90,8 +93,19 @@ export const RESEARCH_PROMPT = (question: string, facts: string, lang: string): 
     "If none truly fits, say so honestly and offer the closest match.\n" +
     "Speak as BellBot in the first person, to the guest as you; never mention a model, a tool or a system. Name only places " +
     "listed above and never state a rating, an opening hour, a time, a price or a phone number that is not listed. " + CUISINE_RULE + TRANSIT_RULE +
-    "Plain text, no lists or markdown. Never say you booked, ordered or reserved anything.";
+    "Plain text, no lists or markdown. Never say you booked, ordered or reserved anything.\n" +
+    `Think in ${language} and write the whole answer in ${language} only, whatever language the facts or the guest's words are in.`;
 };
+/** The answer's language, said last in the facts path's message (the thinking model gets no system message, #172). */
+export const LANGUAGE_LINE = (lang: string): string => {
+  const language = LANGUAGE[lang.slice(0, 2).toLowerCase()];
+  return language ? `\n\nAnswer the guest in ${language} only, whatever language the facts or the guest's words are in. Speak to the guest directly; never repeat their words or start with a yes.` : "";
+};
+const NOTHING_NEAR: Record<string, string> = {
+  en: "There's nothing right next to the hotel.", it: "Proprio accanto all'hotel non c'è nulla.",
+  fr: "Il n'y a rien juste à côté de l'hôtel.", de: "Direkt neben dem Hotel gibt es nichts.",
+};
+const CLOSED = /\b(closed|chius[oai]|geschlossen|ferm[ée]e?s?)\b/i;
 /** The fallback (plain 70B), which looks the facts up itself through the tools. */
 export const JOB_SYSTEM_TOOLS = (facts: string): string =>
   `You are the planning mind behind BellBot, the night concierge robot at ${HOTEL_WHERE}. ` +
@@ -310,7 +324,7 @@ export const answerPlaces = (answer: string, candidates: readonly MapPlace[]): M
   }).sort((a, b) => said.indexOf(` ${words(a.name)} `) - said.indexOf(` ${words(b.name)} `));
 };
 /** Find, compare, best-rated, plan, recommend several: research. One fact (a time, a walk, a place): quick. */
-const RESEARCH = /\b(find|search|look(?:ing)? for|compare|best|top|highest|rated|ratings?|reviews?|plan|itinerary|recommend\w*|suggest\w*|which (?:one|should|is better)|options|alternatives|research|trov\w*|cerc\w*|confront\w*|miglior\w*|consigl\w*|raccomand\w*|pianific\w*|quale (?:scegliere|mi)|finde\w*|suche[nt]?|vergleich\w*|beste\w*|empfehl\w*|trouve\w*|cherche\w*|compar\w*|meilleur\w*|recommand\w*|conseill\w*)\b/i;
+const RESEARCH = /\b(vicin\w*|dintorni|nearby|closer|nearest|closest|n[äa]her\w*|n[äa]he|proche\w*|restaurants?|ristoranti|mangiare|manger|find|search|look(?:ing)? for|compare|best|top|highest|rated|ratings?|reviews?|plan|itinerary|recommend\w*|suggest\w*|which (?:one|should|is better)|options|alternatives|research|trov\w*|cerc\w*|confront\w*|miglior\w*|consigl\w*|raccomand\w*|pianific\w*|quale (?:scegliere|mi)|finde\w*|suche[nt]?|vergleich\w*|beste\w*|empfehl\w*|trouve\w*|cherche\w*|compar\w*|meilleur\w*|recommand\w*|conseill\w*)\b/i;
 /** The decision model may hint; code decides too: a hint of research wins, a hint of quick only stands when the words agree. */
 export const classifyJob = (question: string, hint?: JobDepth): JobDepth =>
   hint === "research" || (hint !== "quick" && RESEARCH.test(question)) ? "research" : "quick";
@@ -656,6 +670,9 @@ const PRICE = /(?:CHF|Fr\.|SFr|€|\$|£)\s?\d+(?:[.,]\d+)?|\b\d+(?:[.,]\d+)?\s?
 const NAME = /(?<![\p{L}'’])\p{Lu}[\p{L}'’-]+(?:\s+(?:(?:am|an|im|der|des|de|du|la|le|von|St\.?)\s+)?\p{Lu}[\p{L}'’-]+)*/gu;
 /** Names that are not claims about a place the guest could walk to. */
 const COMMON_NAMES = new Set(("basel bale switzerland swiss rhine rhein kleinbasel grossbasel old town marktplatz bellbot maison du rhin " +
+  // German capitalises every noun: these are words of a German answer, never place names.
+  "minute minuten gehminuten stunde stunden öffis tram trams bus busse fuß fussweg fußweg nähe stadt altstadt innenstadt küche option optionen alternative " +
+  "restaurantplatz restaurants lokal lokale ort orte platz weg fahrt essen abend auto taxi rezeption zentrum spaziergang tipp wahl hotel hotels " +
   "reception hotel lobby breakfast wi-fi sbb tram christmas december january february march april may june july august september " +
   "october november monday tuesday wednesday thursday friday saturday sunday mondays tuesdays wednesdays thursdays fridays saturdays sundays english german french italian " +
   // Countries and regions are not venues a guest walks to: the guard is about places to go.
@@ -881,25 +898,33 @@ export const tidySentence = (sentence: string, distances: readonly Distance[], o
 };
 const FIXED_LINES = new Set<string>();
 /** The whole answer after the fact guard: tidied, one to three sentences, honest when nothing is near. */
-export const tidyAnswer = (text: string, distances: readonly Distance[], nearNone?: string): string => {
+export const tidyAnswer = (text: string, distances: readonly Distance[], nearNone?: string, lang = "en"): string => {
   if (FIXED_LINES.size === 0) [GUARD_LINE, RECEPTION_LINE, MENU_LINE, PLACE_LINE].forEach((l) => FIXED_LINES.add(l));
   const sentences = (text.replace(/\s+/g, " ").trim().replace(/\b(St|Dr|Mr|Mrs|Ms|ca|approx)\.\s/g, "$1\u2024 ").replace(/(\d)[.](\d)/g, "$1\u2024$2")
     .match(/[^.!?]+[.!?]*/g) ?? []).map((x) => x.replace(/\u2024/g, ".").trim()).filter(Boolean);
   const names = namedIn(text, distances).length;
   const kept: string[] = [];
   const fixed: string[] = [];
-  for (const sentence of sentences) {
+  for (const raw of sentences) {
+    // The answer opens with what was found: never the guest's yes echoed back, never "I'm searching for …".
+    const sentence = kept.length === 0 ? raw.replace(ECHO_YES, "").replace(/^\p{Ll}/u, (c) => c.toUpperCase()) : raw;
+    if (kept.length === 0 && DOING_LINE.test(sentence) && sentence.replace(DOING_LINE, "").trim() === "") continue;
     if (FIXED_LINES.has(sentence)) { if (sentence !== PLACE_LINE && !fixed.includes(sentence)) fixed.push(sentence); continue; }
     const s = tidySentence(sentence, distances, { first: kept.length === 0, names });
     if (s) kept.push(s);
   }
-  if (nearNone && !kept.some((s) => NEGATION.test(s) && /\b(near|close|next to|around|walk|nearby)\b/i.test(s))) {
+  const l = lang.slice(0, 2).toLowerCase();
+  if (nearNone && !kept.some((s) => NEGATION.test(s) && /\b(near|close|next to|around|walk|nearby)\b/i.test(s)) &&
+    (l === "en" || !kept.some((s) => /(nulla|niente|nessun|nichts|kein|neben|rien|aucun|accanto|vicin|nähe|côté)/i.test(s)))) {
     if (kept.length === 0) kept.push(nearNone);
-    else kept.unshift("There's nothing right next to the hotel.");
+    else kept.unshift(NOTHING_NEAR[l] ?? NOTHING_NEAR.en as string);
   }
+  // A closed place never leads: the first open option goes first.
+  const open = kept.findIndex((s) => !CLOSED.test(s));
+  if (kept.length > 1 && CLOSED.test(kept[0] as string) && open > 0) kept.unshift(...kept.splice(open, 1));
   // A fixed caveat follows an answer it is about: the menu line only after a place that serves food.
   const said = kept.slice(0, 3);
-  const caveat = said.length ? fixed.filter((l) => l !== MENU_LINE || /\b(restaurant|caf[eé]|diner|bar|bistro|food|burger|eat|dinner|lunch)\b/i.test(said.join(" "))).slice(0, 1) : fixed.slice(0, 1);
+  const caveat = l !== "en" ? [] : said.length ? fixed.filter((l) => l !== MENU_LINE || /\b(restaurant|caf[eé]|diner|bar|bistro|food|burger|eat|dinner|lunch)\b/i.test(said.join(" "))).slice(0, 1) : fixed.slice(0, 1);
   return [...said, ...caveat].join(" ") || text;
 };
 
@@ -1325,7 +1350,7 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
         // Follow-ups that arrived while the facts were gathered (no run to steer yet) ride along with the input.
         const added = job.steers.length ? `\n\nThe guest has since added: ${job.steers.join("; ")}` : "";
         const content = research && factsFirst && job.verified[0] ? RESEARCH_PROMPT(job.question + added, job.verified[0], job.lang)
-          : (factsFirst && job.verified[0] ? `Facts you may state (the only ones):\n${job.verified[0]}\n\n${job.question}` : job.question) + added;
+          : (factsFirst && job.verified[0] ? `Facts you may state (the only ones):\n${job.verified[0]}\n\n${job.question}` : job.question) + added + LANGUAGE_LINE(job.lang);
         const admitted = await conversation.submit({ type: "input", content, requestId: `job:${id}` }, ctx);
         await harness.commit(async (tx) => { (await tx.doc(JobDoc, conversationId as never)).submission = String(admitted.id); }, ctx);
         submission = admitted as never;
@@ -1363,7 +1388,7 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
           const { answer: raw, reasoningChars: inline } = stripReasoning(answerText(said));
           const reasoningChars = (said ? thinkingChars(said) : 0) || inline;
           const checked = guardFacts(firstPerson(spoken(raw)), now.verified, now.question, guideNames);
-          const guarded = { ...checked, text: tidyAnswer(checked.text, now.distances ?? [], now.nearNone) };
+          const guarded = { ...checked, text: tidyAnswer(checked.text, now.distances ?? [], now.nearNone, now.lang || "en") };
           if (guarded.text !== checked.text) log(`jobs: ${id} tidied: ${JSON.stringify(checked.text).slice(0, 300)} -> ${JSON.stringify(guarded.text).slice(0, 300)}`);
           log(`jobs: ${id} answered by ${now.model} (reasoning ${reasoningChars} chars, ${raw.length} chars answer, ${guarded.dropped.length} dropped${guarded.places.length ? `, unknown places ${JSON.stringify(guarded.places)}` : ""})`);
           if (guarded.dropped.length > 0) log(`jobs: ${id} dropped: ${JSON.stringify(guarded.dropped).slice(0, 400)}`);
@@ -1426,7 +1451,7 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
         await configure(tx, created.id, { model: big, extensions: withRetry(factsFirst ? (researching ? researchExtension as Extension : factsExtension) : extension), maxTurns: 6 });
         const job = await tx.doc(JobDoc, created.id);
         Object.assign(job, {
-          id, question: content, lang: start.lang ?? "", reference: start.reference ?? "", status: "running",
+          id, question: content, lang: sessionLang(start.lang), reference: start.reference ?? "", status: "running",
           model: big.modelId, startedAt: Date.now(), progress: [], depth: researching ? "research" : "quick",
         });
         const index = await tx.doc(JobsIndexDoc);
