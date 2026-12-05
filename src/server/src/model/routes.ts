@@ -228,6 +228,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     })).filter((h) => h.content);
     const known = (Array.isArray(body.known) ? body.known : []).map((k) => String(k).slice(0, 600)).slice(-3);
     const job = typeof body.job === "string" && body.job ? body.job.slice(0, 80) : undefined;
+    const jobs = (Array.isArray(body.jobs) ? body.jobs : []).filter((j): j is string => typeof j === "string" && j !== "").map((j) => j.slice(0, 80)).slice(-4);
     const reference = typeof body.reference === "string" && body.reference ? body.reference.slice(0, 40) : undefined;
     const duringReply = body.duringReply === true;
     // The kiosk's cheap signals for this segment (face count, facing, proximity, time since BellBot spoke,
@@ -245,11 +246,11 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     // Token deltas are not traced one by one; the turn's live and spoken text close it.
     const turn = `turn-${++turnSeq}`;
     let liveText = "", spokenText = "";
-    trace("turn.start", { turn, text, ...(job ? { job } : {}), duringReply: body.duringReply === true, interrupted: interrupted !== undefined, ...(segment ? { segment } : {}) });
+    trace("turn.start", { turn, text, ...(job ? { job } : {}), ...(jobs.length ? { jobs } : {}), duringReply: body.duringReply === true, interrupted: interrupted !== undefined, ...(segment ? { segment } : {}) });
     const emit = (event: TurnEvent): void => {
       if (event.t === "d") liveText += event.text;
       else if (event.t === "r") spokenText += event.text;
-      else trace(event.t === "decision" ? "tier2.decision" : event.t === "job" ? `tier3.${event.action}` : `turn.${event.t}`, { turn, ...event });
+      else trace(event.t === "decision" ? "tier2.decision" : event.t === "job" ? `tier3.${event.action}` : event.t === "route" ? "tier2.route" : `turn.${event.t}`, { turn, ...event });
       if (event.t === "live-done") trace("tier1.live", { turn, text: liveText });
       if (!response.writableEnded) response.write(JSON.stringify(event) + "\n");
     };
@@ -260,7 +261,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
         text, history, known, signal: ctrl.signal, duringReply, pageDelivers,
         ...(interrupted ? { interrupted } : {}),
         ...(segment ? { segment } : {}),
-        ...(lang ? { lang } : {}), ...(job ? { job } : {}), ...(reference ? { reference } : {}), ...(booking ? { booking } : {}),
+        ...(lang ? { lang } : {}), ...(job ? { job } : {}), ...(jobs.length ? { jobs } : {}), ...(reference ? { reference } : {}), ...(booking ? { booking } : {}),
       }, emit);
       trace("turn.done", { turn, ...timings, ...(spokenText ? { spoken: spokenText } : {}) });
       log(`answer: decision=${timings.decision?.decision}/${timings.decision?.by}@${timings.decision?.ms}${timings.ignored ? ` ignored=${timings.ignored}` : ""} first=${timings.firstTokenMs} clause=${timings.firstClauseMs}` +

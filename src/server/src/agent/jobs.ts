@@ -90,6 +90,10 @@ export type JobState = {
   reason: string;
   /** The submission whose settlement carries the answer: the input, or the fallback's `continue`. */
   submission: string;
+  /** Follow-ups that resumed this job after it had answered, on the same conversation (round = 1 + their count). */
+  followups?: string[];
+  /** Earlier answers of this job, oldest first, before each resume. */
+  answers?: string[];
 };
 export type JobView = Readonly<JobState> & { conversationId: number };
 
@@ -456,6 +460,11 @@ export type Jobs = {
   get(id: string): Promise<JobView | undefined>;
   /** Fold a follow-up into a running job. False when the job is no longer running. */
   steer(id: string, text: string): Promise<boolean>;
+  /**
+   * Continue a job that already answered with a follow-up, on the same pi-durable conversation (its earlier
+   * question, facts and answer stay in context). A running job is steered instead. False when unknown.
+   */
+  resume(id: string, text: string): Promise<boolean>;
   cancel(id: string): Promise<boolean>;
   /** Append one code-written status line (what a tool does on each step). */
   progress(id: string, text: string): Promise<void>;
@@ -694,6 +703,37 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
       }
       await update(conversationId, (j) => { j.steers.push(text.slice(0, 600)); });
       await progress(conversationId, "Adjusting to what you just added");
+      return true;
+    },
+    resume: async (id, text) => {
+      const conversationId = await conversationOf(id);
+      if (conversationId === undefined) return false;
+      const job = await read(conversationId);
+      if (job === undefined) return false;
+      if (job.status === "running") return jobs.steer(id, text);
+      const conversation = await harness.conversation(conversationId as never, ctx);
+      if (conversation === undefined) return false;
+      const follow = text.trim().slice(0, 600);
+      const round = (job.followups?.length ?? 0) + 1;
+      await update(conversationId, (j) => {
+        j.answers = [...(j.answers ?? []), j.answer].slice(-4);
+        j.followups = [...(j.followups ?? []), follow];
+        j.question = `${j.question.slice(-1500)}\n\nYou answered: ${j.answer.slice(0, 600)}\n\nThe guest follows up: ${follow}`;
+        j.status = "running"; j.answer = ""; j.reason = ""; j.doneAt = 0; j.startedAt = Date.now(); j.submission = ""; j.progress = [];
+      });
+      trace("job.resumed", { id, round, text: follow });
+      void (async () => {
+        let content = `The guest follows up on your answer: ${follow}\nAnswer the follow-up, keeping what you already told them in mind.`;
+        if (factsFirst) {
+          const facts = await gatherFacts(guide, deps, follow, job.reference, (line) => progress(conversationId, line));
+          await update(conversationId, (j) => { j.verified.push(facts.text); });
+          content = `More facts you may state (the only new ones):\n${facts.text}\n\n${content}`;
+        }
+        await progress(conversationId, "Putting the follow-up answer together");
+        const admitted = await conversation.submit({ type: "input", content, requestId: `resume:${id}:${round}` }, ctx);
+        await update(conversationId, (j) => { j.submission = String(admitted.id); });
+        await track(id, conversationId);
+      })().catch((error) => log(`jobs: ${id} could not resume:`, error instanceof Error ? error.message : String(error)));
       return true;
     },
     cancel: async (id) => {
