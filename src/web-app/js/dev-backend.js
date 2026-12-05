@@ -56,7 +56,7 @@
     const t = String(text || '').trim();
     if (!t) return { kind: 'chat', value: '' };
     const place = (window.FloorPlan && window.FloorPlan.placeFor(t)) || null;
-    if (/\b(reservation|booking|my stay|my room|checkout|check-out|check out|late check)\b/i.test(t)) return { kind: 'stay', value: '' };
+    if (/\b(reservation|booking|my stay|my room|which room|what room|room number|checkout|check-out|check out|late check)\b/i.test(t)) return { kind: 'stay', value: '' };
     if (/\b(ride|taxi|cab|car|chauffeur|driver|transfer|pick me up)\b/i.test(t)) {
       const dest = placeValue(t, place);
       return dest ? { kind: 'ride', value: dest } : { kind: 'clarify', value: 'Where should the car take you?' };
@@ -810,46 +810,170 @@
   /* ------------------------------------------------------------ concierge */
   function cancelConcierge() { for (const c of aborts) c.abort(); aborts.clear(); }
 
-  /* ------------------------------------------------------------ free-form answers, streamed */
-  // Apertus's answer arrives in pieces; complete sentences are queued for the voice as soon as they end.
+  /* ------------------------------------------------------------ free-form answers, streamed (the live tiers) */
+  // One turn through src/server's live tiers (agent/tiers.ts), as NDJSON: Tier 1's deltas (d) start
+  // the voice on the first clause; Tier 2's decision; and when the turn delegates, Tier 3's durable
+  // job: progress lines, a hold line after 8 s, and its answer spoken by Tier 1 as the next line (r).
+  // The turn resolves when the live reply is done; the job's part of the stream carries on in the
+  // background, survives barge-in and later turns, and is only stopped by "never mind".
   let answerRun = null;
+  // Full duplex: the reply playing now (its sentences and how many were heard), and the last one the
+  // guest cut off. A backchannel during a reply is no turn; a real interruption sends what was heard.
+  let replying = null, lastReply = null, cutByGuest = false;
+  const BACKCHANNEL = /^\s*(m+h?m+|hm+|uh[- ]?huh|mhm|yeah|yes|yep|yup|ja|oui|si|ok(ay)?|right|sure|i see|cool|great|nice|alright|all right|got it|aha|ah|oh|wow|really|good)[\s.!?,]*$/i;
+  const replyActive = () => !!replying;
+  let pendingJob = null;          // the job still working for this guest; sent with every turn
+  const knownAnswers = [];        // what Tier 3 already told the guest: Tier 1 states it as fact
+  const claimedJobs = new Set();  // a job's answer is spoken once, by whichever stream gets it first
+  let lastReadAloud = false;
+  // First clause as soon as it ends (a comma will do once there are a few words), then sentences.
+  function cutClauses(run, pending, final) {
+    let m;
+    if (!run.sentences.length && !run.firstCut && (m = pending.match(/^([\s\S]{12,}?[,;:.!?])\s+([\s\S]*)$/))) {
+      run.firstCut = true; run.sentences.push(m[1].trim()); pending = m[2];
+    }
+    while ((m = pending.match(/^([\s\S]*?[.!?])\s+([\s\S]*)$/))) { if (m[1].trim()) run.sentences.push(m[1].trim()); pending = m[2]; }
+    if (final && pending.trim()) { run.sentences.push(pending.trim()); pending = ''; }
+    return pending;
+  }
+  async function readNdjson(response, onEvent) {
+    const reader = response.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (line) { let e = null; try { e = JSON.parse(line); } catch (err) { /* one bad line */ } if (e) onEvent(e); }
+      }
+    }
+  }
   async function conciergeAnswer({ text, history }) {
     if (ctl.offline || localOnly) fail(OFFLINE);
     await ready;
-    if (server.llm !== true) await serverStatus();
-    if (server.llm === 'preparing') fail('BellBot is still starting its local model. Try again in a moment.');
-    if (server.llm !== true) fail('Enter a valid Keera API key.');
+    if (!server.llm) fail('Enter a valid Keera API key.');
     const ctrl = new AbortController();
     aborts.add(ctrl);
-    const run = { text: '', sentences: [], spoken: 0, speaker: null, done: false, ctrl };
+    const run = { text: '', sentences: [], spoken: 0, speaker: null, done: false, ctrl, firstCut: false };
     answerRun = run;
-    try {
-      const r = await fetch('/api/dev/answer', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text, history: (history || []).slice(-6), lang: guestLang }), signal: ctrl.signal });
-      if (!r.ok || !r.body) { const j = await r.json().catch(() => ({})); fail(j.error || 'Keera couldn’t answer right now.'); }
-      const reader = r.body.getReader();
-      const dec = new TextDecoder();
-      let pending = '';
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        const piece = dec.decode(value, { stream: true });
-        run.text += piece;
-        pending += piece;
-        if (answerRun === run) emit('concierge.delta', { text: run.text });
-        let m;
-        while ((m = pending.match(/^([\s\S]*?[.!?])\s+([\s\S]*)$/))) { if (m[1].trim()) run.sentences.push(m[1].trim()); pending = m[2]; }
+    let liveDone, liveFailed;
+    const live = new Promise((res, rej) => { liveDone = res; liveFailed = rej; });
+    const interrupted = lastReply && lastReply.truncated && !lastReply.sent ? { spoken: lastReply.spoken, unsaid: lastReply.unsaid } : null;
+    if (interrupted) lastReply.sent = true;
+    const body = { tiers: true, text, history: (history || []).slice(-6), lang: guestLang, known: knownAnswers.slice(-3), duringReply: replyActive(),
+      ...(interrupted ? { interrupted } : {}), ...(pendingJob ? { job: pendingJob } : {}) };
+    (async () => {
+      let r;
+      try {
+        r = await fetch('/api/dev/answer', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: ctrl.signal });
+        if (!r.ok || !r.body) { const j = await r.json().catch(() => ({})); throw new Error(j.error || 'Keera couldn’t answer right now.'); }
+      } catch (e) { aborts.delete(ctrl); run.done = true; if (run.speaker) run.speaker.end(); return liveFailed(e.name === 'AbortError' ? new Error('Cancelled.') : e); }
+      let pending = '', isLive = true;
+      const job = { id: null, text: '', pending: '', run: null };
+      const endLive = () => {
+        if (!isLive) return;
+        isLive = false;
+        pending = cutClauses(run, pending, true);
+        run.done = true;
         feedAnswer(run);
+        // From here on the stream is the job's: a new turn's cancel must not cut it.
+        aborts.delete(ctrl);
+        liveDone({ text: run.text.trim() });
+      };
+      try {
+        await readNdjson(r, (e) => {
+          if (e.t === 'd') {
+            if (!isLive) return;
+            run.text += e.text; pending += e.text;
+            if (answerRun === run) emit('concierge.delta', { text: run.text });
+            pending = cutClauses(run, pending, false);
+            feedAnswer(run);
+          } else if (e.t === 'live-done') endLive();
+          else if (e.t === 'decision') emit('concierge.decision', e);
+          else if (e.t === 'job') {
+            if (e.action === 'started' || e.action === 'steered') pendingJob = e.id;
+            if (e.action === 'cancelled' && pendingJob === e.id) pendingJob = null;
+            emit('concierge.job', e);
+          } else if (e.t === 'progress') { if (!claimedJobs.has(e.id)) emit('concierge.next', { id: e.id, text: e.text + '…', progress: true }); }
+          else if (e.t === 'hold') { if (!claimedJobs.has(e.id)) { emit('concierge.next', { id: e.id, text: e.text, progress: true }); speakLine(e.text); } }
+          else if (e.t === 'job-done') { if (pendingJob === e.id) pendingJob = null; }
+          else if (e.t === 'r') {
+            if (job.id !== e.id) {
+              if (claimedJobs.has(e.id)) return;
+              claimedJobs.add(e.id); job.id = e.id;
+              job.run = { sentences: [], spoken: 0, speaker: null, done: false, firstCut: false };
+              startDelivery(job.run);
+            }
+            job.text += e.text; job.pending += e.text;
+            job.pending = cutClauses(job.run, job.pending, false);
+            feedAnswer(job.run);
+            emit('concierge.next', { id: e.id, text: job.text.trim() });
+          }
+        });
+      } catch (e) { /* closed: the guest spoke, or the page cancelled */ }
+      endLive();
+      if (job.run) {
+        job.pending = cutClauses(job.run, job.pending, true);
+        job.run.done = true;
+        feedAnswer(job.run);
+        knownAnswers.push(job.text.trim());
+        if (pendingJob === job.id) pendingJob = null;
+        emit('concierge.next', { id: job.id, text: job.text.trim(), final: true });
+      } else if (pendingJob) watchJob(pendingJob);
+    })();
+    return live;
+  }
+  // A job whose stream closed before it finished (the guest spoke): ask after it until it settles.
+  const JOB_FALLBACK = 'I couldn\'t put a good answer together just now. Reception can help you with that.';
+  const watching = new Set();
+  async function watchJob(id) {
+    if (watching.has(id)) return;
+    watching.add(id);
+    try {
+      for (let i = 0; i < 180 && pendingJob === id; i++) {
+        await new Promise((r) => setTimeout(r, 700));
+        if (claimedJobs.has(id)) return;
+        const j = await fetch('/api/dev/job?id=' + encodeURIComponent(id)).then((r) => r.json()).catch(() => null);
+        if (!j || !j.ok || j.job.status === 'running') continue;
+        if (claimedJobs.has(id)) return;
+        claimedJobs.add(id);
+        if (pendingJob === id) pendingJob = null;
+        if (j.job.status !== 'done') {
+          if (j.job.status !== 'cancelled') { emit('concierge.next', { id, text: JOB_FALLBACK, final: true }); speakLine(JOB_FALLBACK); }
+          return;
+        }
+        const r = await fetch('/api/dev/deliver', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, lang: guestLang }) });
+        if (!r.ok || !r.body) return;
+        const run = { sentences: [], spoken: 0, speaker: null, done: false, firstCut: false };
+        startDelivery(run);
+        let text = '', pending = '';
+        await readNdjson(r, (e) => {
+          if (e.t !== 'r') return;
+          text += e.text; pending = cutClauses(run, pending + e.text, false); feedAnswer(run);
+          emit('concierge.next', { id, text: text.trim() });
+        }).catch(() => {});
+        cutClauses(run, pending, true); run.done = true; feedAnswer(run);
+        knownAnswers.push(text.trim());
+        emit('concierge.next', { id, text: text.trim(), final: true });
+        return;
       }
-      if (pending.trim()) run.sentences.push(pending.trim());
-      run.done = true;
-      feedAnswer(run);
-      return { text: run.text.trim() };
-    } catch (e) {
-      run.done = true;
-      if (run.speaker) run.speaker.end();
-      if (e.name === 'AbortError') fail('Cancelled.');
-      throw e;
-    } finally { aborts.delete(ctrl); }
+    } finally { watching.delete(id); }
+  }
+  // The job's answer is the next turn: it waits for the guest to finish speaking, then takes the voice.
+  async function startDelivery(run) {
+    if (!lastReadAloud) return;
+    for (let i = 0; i < 100 && (voice.state === 'recording' || (answerRun && !answerRun.done)); i++) await new Promise((r) => setTimeout(r, 200));
+    run.speaker = streamSpeaker();
+    feedAnswer(run);
+  }
+  function speakLine(text) {
+    if (!lastReadAloud || voice.state === 'recording') return;
+    const speaker = streamSpeaker();
+    speaker.push(text); speaker.end();
   }
   function feedAnswer(run) {
     if (!run.speaker) return;
@@ -857,6 +981,7 @@
     if (run.done) run.speaker.end();
   }
   function speakAnswer() {
+    lastReadAloud = true;
     const run = answerRun;
     if (!run) return;
     run.speaker = streamSpeaker();
@@ -941,6 +1066,7 @@
   function bargeIn() {
     const was = voice.state;
     if (!micAlive() || !['idle', 'preparingSpeech', 'speaking'].includes(was)) return;
+    cutByGuest = true; // the reply that stops now was cut by the guest: its heard part goes with the next turn
     stopPlayback();
     rec.sent = 0;
     rec.from = 0;      // transcribe the pre-roll, so the first words of the interruption are kept
@@ -1234,10 +1360,19 @@
     const kokoro = server.tts === true && !localOnly && KOKORO_LANGS.has(guestLang);
     const queue = [], urls = [];
     let ended = false, playing = false, audio = null, closed = false, resolveFinished;
+    // What the guest actually heard: sentences pushed, started and finished (reply.truncated).
+    const heard = { texts: [], started: 0, done: 0 };
+    replying = heard;
     const finished = new Promise((r) => { resolveFinished = r; });
     const close = () => {
       if (closed) return;
       closed = true;
+      if (replying === heard) replying = null;
+      if (cutByGuest && heard.done < heard.texts.length) {
+        lastReply = { spoken: heard.texts.slice(0, heard.started).join(' '), unsaid: heard.texts.slice(heard.started).join(' '), truncated: true, sent: false };
+        emit('reply.truncated', { spoken: lastReply.spoken, unsaid: lastReply.unsaid });
+      }
+      cutByGuest = false;
       urls.forEach((u) => URL.revokeObjectURL(u));
       if (playback && playback.id === current) playback = null;
       if (current === voiceAttempt) restVoice();
@@ -1247,8 +1382,10 @@
     const started = () => { if (current === voiceAttempt && voice.state !== 'speaking') setVoice('speaking'); };
     const next = async () => {
       if (closed || current !== voiceAttempt) return;
+      if (playing) heard.done = Math.min(heard.started, heard.done + 1);
       if (!queue.length) { playing = false; if (ended) close(); return; }
       playing = true;
+      heard.started += 1;
       const item = queue.shift();
       if (!kokoro) {
         const u = new SpeechSynthesisUtterance(item);
@@ -1266,7 +1403,7 @@
     };
     return {
       finished,
-      push(sentence) { queue.push(kokoro ? renderTts(sentence) : sentence); if (!playing) next(); },
+      push(sentence) { heard.texts.push(String(sentence)); queue.push(kokoro ? renderTts(sentence) : sentence); if (!playing) next(); },
       end() { ended = true; if (!playing) close(); },
     };
   }
@@ -1907,6 +2044,8 @@
     },
     'concierge.cancel': () => { dropAnswer(); cancelConcierge(); },
     'concierge.answer': (args) => conciergeAnswer(args),
+    // "mhm" while BellBot talks: the guest is listening. app.js makes no turn of it.
+    'concierge.isBackchannel': ({ text }) => replyActive() && BACKCHANNEL.test(String(text || '')),
     'concierge.speakAnswer': () => speakAnswer(),
     'concierge.dropAnswer': () => dropAnswer(),
     'voice.status': async () => { await ready; return voiceStatus(); },
