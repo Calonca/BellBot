@@ -975,3 +975,52 @@ body:has(.sheet.gm) #cameraDebug[open][data-voice-flow] { width: clamp(300px, 30
   .gm-map { order: -1; }
   .gm-panel { border-right: 0; border-radius: 18px 18px 0 0; margin-top: -18px; position: relative; box-shadow: 0 -2px 10px rgba(26, 48, 41, .18); }
 }
+
+/* 3D HUD: the voice state in screen space (the robot's screen is a small texture in the Third person view).
+   Top-right, over the lobby wall: clear of the robot, the guest, the view switch (bottom-left) and Debug (bottom-right). */
+.hud3d { position: fixed; z-index: 85; top: max(14px, env(safe-area-inset-top)); right: max(14px, env(safe-area-inset-right)); width: clamp(260px, 27vw, 360px);
+  display: flex; flex-direction: column; gap: 8px; pointer-events: none; font-family: var(--sans); color: #fff; }
+.hud3d[hidden], .hud3d [hidden] { display: none !important; }
+body:has(#cameraDebug[open]) .hud3d { right: calc(clamp(220px, 26vw, 300px) + 26px); }
+.hud3d > * { margin: 0; border-radius: 14px; background: var(--stage); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .14), 0 6px 22px rgba(0, 0, 0, .28);
+  -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px); animation: hud-in .22s ease-out; }
+@keyframes hud-in { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
+.hud-ready { padding: 10px 12px; transition: opacity .9s ease .6s; }
+.hud-ready.done { opacity: 0; }
+.hud-ready.failed { box-shadow: inset 0 0 0 1px rgba(255, 149, 0, .7), 0 6px 22px rgba(0, 0, 0, .28); }
+.hud-ready-head { display: flex; justify-content: space-between; gap: 10px; font: 600 13px/18px var(--sans); }
+.hud-ready-ms { font-weight: 500; opacity: .6; font-variant-numeric: tabular-nums; }
+.hud-gates { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 7px; }
+.hud-ready-note { margin: 7px 0 0; font: 500 12px/16px var(--sans); color: rgba(255, 255, 255, .7); }
+.hud-ready-note:empty { display: none; }
+.hud-gate { display: grid; grid-template-columns: 1fr auto; gap: 4px 4px; min-width: 0; font: 500 11px/14px var(--sans); color: rgba(255, 255, 255, .78); }
+.hud-gate span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hud-gate b { font-weight: 600; opacity: .7; font-variant-numeric: tabular-nums; }
+.hud-gate-bar { grid-column: 1 / -1; height: 3px; border-radius: 2px; background: rgba(255, 255, 255, .18); overflow: hidden; }
+.hud-gate-bar i { display: block; height: 100%; width: 0; background: rgba(255, 255, 255, .6); transition: width .18s linear; }
+.hud-gate.done { color: #fff; } .hud-gate.done b { color: var(--mint); opacity: 1; } .hud-gate.done .hud-gate-bar i { background: var(--mint); }
+.hud-gate.failed b, .hud-gate.failed { color: #ffb35c; } .hud-gate.failed .hud-gate-bar i { background: #ff9500; }
+.hud-turn { display: flex; align-items: center; gap: 12px; padding: 12px 14px; }
+.hud-icon { flex: none; width: 38px; height: 38px; border-radius: 50%; display: grid; place-items: center; background: rgba(255, 255, 255, .1); color: rgba(255, 255, 255, .8); }
+.hud-icon svg { width: 20px; height: 20px; }
+.hud-turn-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.hud-title { font: 600 16px/20px var(--sans); }
+.hud-sub { font: 500 12px/16px var(--sans); color: rgba(255, 255, 255, .66); }
+.hud-sub:empty { display: none; }
+.hud-level { display: none; align-items: center; gap: 3px; height: 26px; }
+.hud-level i { width: 4px; height: 26px; border-radius: 2px; background: var(--mint); transform: scaleY(.18); transition: transform .08s linear; }
+.hud-turn.listening { box-shadow: inset 0 0 0 1.5px rgba(143, 245, 230, .75), 0 6px 22px rgba(0, 0, 0, .28); }
+.hud-turn.listening .hud-icon { background: var(--mint); color: var(--glass); animation: hud-pulse 1.6s ease-in-out infinite; }
+.hud-turn.listening .hud-level { display: flex; }
+.hud-turn.speaking .hud-icon { background: #fff; color: var(--glass); }
+.hud-turn.thinking .hud-icon .spinner { width: 18px; height: 18px; }
+.hud-turn.standby { background: rgba(19, 31, 48, .72); }
+.hud-turn.standby .hud-title { font-size: 14px; color: rgba(255, 255, 255, .85); }
+@keyframes hud-pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(143, 245, 230, .5); } 50% { box-shadow: 0 0 0 7px rgba(143, 245, 230, 0); } }
+.hud-job { padding: 8px 14px; font: 500 13px/18px var(--sans); color: rgba(255, 255, 255, .85); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hud-heard, .hud-said { padding: 9px 14px; font: 500 14px/19px var(--sans); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+.hud-heard { background: rgba(19, 31, 48, .78); color: rgba(255, 255, 255, .86); }
+.hud-heard-k { display: block; font: 600 11px/14px var(--sans); letter-spacing: .04em; text-transform: uppercase; color: var(--mint); margin-bottom: 2px; }
+.hud-heard.live .hud-heard-t { font-style: italic; }
+.hud-said { -webkit-line-clamp: 4; font: 500 15px/20px var(--sans); }
+@media (prefers-reduced-motion: reduce) { .hud3d > *, .hud-turn.listening .hud-icon { animation: none; } }
