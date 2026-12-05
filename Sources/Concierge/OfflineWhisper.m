@@ -15,9 +15,26 @@ NSString *BBTranscribeAudioWithVAD(NSString *modelPath, NSString *vadModelPath, 
     for (size_t i = 0; i < count; ++i) energy += samples[i] * samples[i];
     if (!isfinite(energy) || energy / count < 1e-8) return nil;
 
-    struct whisper_context_params config = whisper_context_default_params();
-    config.use_gpu = false;
-    struct whisper_context *context = whisper_init_from_file_with_params(modelPath.fileSystemRepresentation, config);
+    // The model stays loaded between turns: large-v3-turbo is ~550 MB, too slow to reopen per sentence.
+    // One context, one decode at a time (whisper contexts are not reentrant).
+    static struct whisper_context *cached = NULL;
+    static NSString *cachedPath = nil;
+    static NSObject *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSObject new]; });
+    @synchronized (lock) {
+    if (!cached || ![cachedPath isEqualToString:modelPath]) {
+        if (cached) { whisper_free(cached); cached = NULL; }
+        struct whisper_context_params config = whisper_context_default_params();
+        config.use_gpu = true; // Metal on the iPad; turbo on CPU alone is several seconds per turn
+        cached = whisper_init_from_file_with_params(modelPath.fileSystemRepresentation, config);
+        if (!cached) {
+            config.use_gpu = false;
+            cached = whisper_init_from_file_with_params(modelPath.fileSystemRepresentation, config);
+        }
+        cachedPath = cached ? [modelPath copy] : nil;
+    }
+    struct whisper_context *context = cached;
     if (!context) return nil;
     struct whisper_full_params options = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
     options.n_threads = 4;
@@ -48,11 +65,11 @@ NSString *BBTranscribeAudioWithVAD(NSString *modelPath, NSString *vadModelPath, 
     NSMutableString *result = [NSMutableString string];
     if (status == 0) {
         for (int i = 0; i < whisper_full_n_segments(context); ++i) {
-            if (whisper_full_get_segment_no_speech_prob(context, i) > 0.85f) continue;
+            if (whisper_full_get_segment_no_speech_prob(context, i) > 0.6f) continue;
             const char *segment = whisper_full_get_segment_text(context, i);
             if (segment) [result appendString:[NSString stringWithUTF8String:segment]];
         }
     }
-    whisper_free(context);
     return [result stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    }
 }

@@ -16,8 +16,8 @@ What it does, in order:
   2. An already provisioned cache: <repo>/.build-voice/ for the server binary, <repo>/Models/ for the
      model. Both are git-ignored.
   3. Otherwise it downloads whisper.cpp v1.8.2, builds only the whisper-server example, and fetches
-     the app's own pinned ggml-tiny.en-q5_1.bin into Models/ (the same file and the same place as
-     scripts/prepare-speech.sh, which the iPad app builds from).
+     the pinned multilingual ggml-base-q5_1.bin into Models/ (the iPad app pins its own model in
+     scripts/prepare-speech.sh).
 
 Every download is checked against a pinned sha256 before it is used, and written to .part then
 renamed. The whole provisioning is bounded (TIMEOUT) and its progress is observable through the
@@ -50,10 +50,12 @@ BUILD_LOG = os.path.join(CACHE, "build.log")
 WHISPER_VERSION = "v1.8.2"
 WHISPER_URL = "https://codeload.github.com/ggml-org/whisper.cpp/tar.gz/refs/tags/v1.8.2"
 WHISPER_SHA256 = "bcee25589bb8052d9e155369f6759a05729a2022d2a8085c1aa4345108523077"
-MODEL_NAME = "ggml-tiny.en-q5_1.bin"
+# Multilingual (en/de/fr/it, the languages Basel guests speak): tiny.en transcribed Italian as English
+# nonsense. The iPad keeps its own pin in scripts/prepare-speech.sh.
+MODEL_NAME = "ggml-base-q5_1.bin"
 MODEL_URL = ("https://huggingface.co/ggerganov/whisper.cpp/resolve/"
-             "5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny.en-q5_1.bin")
-MODEL_SHA256 = "c77c5766f1cef09b6b7d47f21b546cbddd4157886b3b5d6d4f709e91e66c7c2b"
+             "5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base-q5_1.bin")
+MODEL_SHA256 = "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898"  # 59,707,625 bytes
 # The whole first run: download, build, model. Generous because the app's model comes from Hugging
 # Face, and a slow link can spend most of this on that one file (measured: about 15 minutes here);
 # the download itself is streamed, so a stopped network still fails fast.
@@ -394,7 +396,7 @@ def default_whisper():
     back to default_kokoro(): the Python server that used to hand it these paths is gone (#99).
     """
     return (os.path.join(CACHE, "src", "build", "bin", "whisper-server"),
-            os.path.join(MODELS, "ggml-tiny.en-q5_1.bin"))
+            os.path.join(MODELS, MODEL_NAME))
 
 
 def default_kokoro():
@@ -864,12 +866,63 @@ def serve_llm(port=None):
     os.execv(server, command)
 
 
+# ---------------------------------------------------------------------------------------------- browser models
+# The page's microphone gate (Silero VAD) and face recognition (YuNet + SFace) run in the browser from
+# src/web-app/face-models/ (git-ignored), the same files scripts/get-face-models.sh fetches. Without
+# silero_vad.onnx the page falls back to a loudness gate, so the twin fetches them at start: a fresh
+# clone hears. (name, url, sha256); the sha256 is of what these URLs serve today.
+FACE_MODELS_DIR = os.path.join(REPO, "src", "web-app", "face-models")
+_ORT = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.17.3/dist/"
+_ZOO = "https://github.com/opencv/opencv_zoo/raw/main/models/"
+FACE_MODELS = [
+    ("silero_vad.onnx", "https://github.com/snakers4/silero-vad/raw/v5.1.2/src/silero_vad/data/silero_vad.onnx",
+     "2623a2953f6ff3d2c1e61740c6cdb7168133479b267dfef114a4a3cc5bdd788f"),
+    ("ort.wasm.min.js", _ORT + "ort.wasm.min.js", "654435ead2d823e56d5893ec53be49f6ddb7e827096561aae63501071470cf23"),
+    ("ort-wasm-simd.wasm", _ORT + "ort-wasm-simd.wasm", "6783fcd6647ce1b426a527c31412a9c40894552faa609e9c931b3239a3438071"),
+    ("ort-wasm.wasm", _ORT + "ort-wasm.wasm", "969afd00c79afead28a90b6acd01bd64abe4b5ac8bc9650c3dee3aefc6e0cea6"),
+    ("yunet.onnx", _ZOO + "face_detection_yunet/face_detection_yunet_2023mar.onnx",
+     "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"),
+    ("sface.onnx", _ZOO + "face_recognition_sface/face_recognition_sface_2021dec.onnx",
+     "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79"),
+]
+_FACE_LOCK = threading.Lock()
+
+
+def ensure_face_models(progress=None, directory=None):
+    """Fetch the browser's VAD and face models into src/web-app/face-models/. Returns None or a short error.
+
+    A file already there is kept when its sha256 is the pinned one (or it is a symlink, a teammate's
+    shared copy); anything else is downloaded to .part, checked, then renamed. The VAD comes first.
+    """
+    progress = progress or Progress()
+    directory = directory or FACE_MODELS_DIR
+    deadline = time.monotonic() + TIMEOUT
+    with _FACE_LOCK:
+        try:
+            for i, (name, url, sha) in enumerate(FACE_MODELS):
+                dest = os.path.join(directory, name)
+                if os.path.islink(dest) and os.path.exists(dest):
+                    continue
+                if _matches(dest, sha):
+                    continue
+                span = (i * 100 // len(FACE_MODELS), (i + 1) * 100 // len(FACE_MODELS))
+                _download(url, dest, sha, progress, name, span, deadline, "browser model setup")
+        except _SetupError as e:
+            progress.update(phase="error", message=str(e))
+            return str(e)
+    progress.update(phase="ready", percent=100, message="browser models ready in " + _rel(directory))
+    return None
+
+
 if __name__ == "__main__":  # python3 src/web-twin/voice_setup.py: provision, and say where things landed
     if "--serve-llm" in sys.argv:
         port = None
         if "--port" in sys.argv:
             port = sys.argv[sys.argv.index("--port") + 1]
         raise SystemExit(serve_llm(port))
+    browser = Progress()
+    browser_failure = ensure_face_models(browser)
+    print("browser models: %s" % (browser_failure or browser.snapshot()["message"]))
     status = Progress()
     server_bin, model_file, failure = ensure_whisper(status)
     print(status.snapshot()["message"])

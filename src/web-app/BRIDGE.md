@@ -200,6 +200,9 @@ AttemptRecord = {
 | `session.opened` | `{ snapshot: Snapshot, guest: { guestName, bookingReference }, localOnly, sampleChat, demoGuest? }`, or for a visitor `{ snapshot: null, guest: null, visitor: true, localOnly, sampleChat: false }` | A verified stay, selfie stay or Alex Morgan sample chat opened. Browser: sample chat shows a "Chatting as Alex Morgan" dev pill, a demo guest (`demoGuest: true`) a "Demo guest · name" pill; and returns to the lobby when locked. |
 | `voice.state` | `VoiceStatus` | Voice state changes. `standby`: the microphone is open and nothing is being recorded; a turn is abandoned only after a minute. |
 | `concierge.delta` | `{ text }` | While `concierge.answer` streams: the answer so far |
+| `concierge.next` | `{ id, text, progress?, final? }` | Tier 3's durable job `id`: a progress line (`progress`), then its answer spoken as the next turn; one bot line per job |
+| `concierge.job` | `{ id, action, status }` | A job was started, steered, read or cancelled by this turn |
+| `concierge.decision` | `{ decision, value, by, ms, beforeFirstToken }` | Tier 2's decision for this turn (rules, model or the live model's own "let me look into that") |
 | `voice.partial` | `{ text }` | While recording: the words heard so far (replaces the previous partial) |
 | `voice.endpoint` | iPad: `{ state: "recorded" }`, browser: `{}` | Ends a spoken turn after 400 ms of silence. On iPad the audio so far is ready for `voice.finish`; capture goes on for the resume window, so a guest who only drew breath can take the turn back. The hotel speech service path still ends a turn on its own 1.2 s of silence and has no resume window. |
 | `voice.resumed` | `{}` | The guest spoke again inside the resume window: the turn is not over, and the `voice.finish` in flight is abandoned. Keep listening. |

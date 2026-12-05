@@ -8,6 +8,24 @@ enum TurnChange: Equatable {
     case resumed
 }
 
+/// Who may open a turn. The always-on microphone hears the whole lobby; a turn starts only when the
+/// speech is close (loud enough) and, while the kiosk camera is watching, a face is in front of it.
+/// Words after the start are not gated, so a guest's quieter end of a sentence still counts.
+@MainActor
+enum SpeechGate {
+    /// The kiosk camera's presence: true or false while it watches, nil when it cannot (no gate then).
+    static var facePresent: Bool?
+    /// Minimum RMS for the frames that open a turn. ~0.015 is a guest at arm's length speaking normally;
+    /// someone across the room lands well under it. `defaults write … BellBotSpeechOnsetLevel -float 0.01` tunes it.
+    static var onsetLevel: Float {
+        let set = UserDefaults.standard.float(forKey: "BellBotSpeechOnsetLevel")
+        return set > 0 ? set : 0.015
+    }
+    static func mayOpenTurn(level: Float) -> Bool {
+        level >= onsetLevel && facePresent != false
+    }
+}
+
 /// Energy gate with an adaptive floor, so a quiet room and a busy lobby both work.
 struct EnergyVoiceDetector {
     private(set) var floor: Float = 0.005
@@ -646,7 +664,9 @@ final class ConversationAudioPlane {
             onLevel?(min(1, level * 14))
         }
         let gated = now < gateUntil
-        let voiced = detector.isVoiced(level: level, multiplier: gated ? 3 : 1)
+        let heard = detector.isVoiced(level: level, multiplier: gated ? 3 : 1)
+        // Before a turn has speech, only close speech with a face in view may open it (SpeechGate).
+        let voiced = heard && (gate.hasSpeech || SpeechGate.mayOpenTurn(level: level))
         trace.frame(level: level, voiced: voiced, at: now)
         append(samples)
         let playing = isSpeaking

@@ -1362,7 +1362,10 @@
     const live = caption ? `<div class="live-caption" aria-live="polite">${esc(caption)}</div>` : '';
     // Nothing is transcribed while the turn stands by, so the guest is told the microphone is still
     // theirs rather than being asked to say it again (the iPad draws the same line).
-    const hint = st === 'standby'
+    // Until the speech models are warm the first turns are slow (6-11 s after a restart): say why.
+    const hint = S.speechReady && !S.speechReady.warm
+      ? `<div class="voice-hint caption" id="guestWarming" style="color:var(--muted);text-align:center">Getting ready… (speech models loading)</div>`
+      : st === 'standby'
       ? `<div class="voice-hint caption" id="guestStandby" style="color:var(--muted);text-align:center;display:flex;gap:10px;align-items:center;justify-content:center">Listening — speak whenever you are ready.<button class="guide-link" data-act="stopListening" id="guestListenStop" aria-label="Stop listening">Stop</button></div>`
       : '';
     const voice = `<div class="voice">${live}${voiceBtn}${stateLine}${hint}</div>`;
@@ -1406,6 +1409,9 @@
   const line = (guest, text, action) => ({ id: ++lineSeq, guest, text, action: action || null });
 
   async function submit(text, readAloud, restoreDraft, spoken = false) {
+    // Full duplex: "mhm", "yeah", "ok" heard while BellBot talks is listening, not a turn. No line, no
+    // answer, no decision, no job steer; the reply carries on (the voice layer only ducked it).
+    if (spoken && N.backend === 'dev' && await call('concierge.isBackchannel', { text }).catch(() => false)) return;
     chatActiveAt = Date.now();
     const c = S.chat;
     if (!canSubmit()) return;
@@ -2770,6 +2776,20 @@
   window.addEventListener('checkinvoicechange', () => { if (S.screen === 'gate') render(); });
   N.on('session.opened', (p) => openConcierge(p));
   N.on('voice.state', (v) => { if (S.chat) { Object.assign(S.chat.voice, v); chatActiveAt = Date.now(); render(); } });
+  // Tier 3's job: its progress, then its answer, as one bot line of its own (the next turn).
+  N.on('concierge.next', (p) => {
+    const c = S.chat;
+    if (!c || !p || !p.id) return;
+    let ln = c.lines.find((l) => l.jobId === p.id);
+    if (!ln) { ln = { ...line(false, ''), jobId: p.id }; c.lines.push(ln); }
+    // A late progress line never replaces the answer.
+    if (p.progress && ln.answered) return;
+    if (!p.progress) ln.answered = true;
+    ln.text = String(p.text || '');
+    ln.pending = !!p.progress;
+    chatActiveAt = Date.now();
+    render();
+  });
   N.on('concierge.delta', (p) => { if (S.chat && S.chat.streamLine) { S.chat.streamLine.text = String(p && p.text || ''); render(); } });
   N.on('voice.partial', (p) => { if (S.chat && S.chat.voice.state === 'recording') { S.chat.partial = String(p && p.text || ''); render(); } });
   N.on('voice.endpoint', (event) => {
@@ -2795,6 +2815,7 @@
     render();
   });
   N.on('models.state', (m) => { S.models = m; render(); });
+  N.on('speech.ready', (p) => { const was = S.speechReady && S.speechReady.warm; S.speechReady = p; if (was !== p.warm) render(); });
   N.on('models.downloads', (d) => { S.downloads = d || { models: [] }; syncDownloads(); });
   N.on('operator.import', (p) => {
     if (!S.setup) return;

@@ -122,6 +122,10 @@ export const UPSELL_INSTRUCTION = "For any question about the guest's own stay, 
   "checkout, a room upgrade), with its price. Never push more than one offer per reply, never pretend it is booked; " +
   "say reception or the screen can add it.";
 
+export const UPSELL_LIVE = "Answer questions about their stay, room, breakfast, dates or price from this booking. When it fits naturally, " +
+  "end with one short invitation to one of the offers, with its price (a spa evening, a night longer, breakfast, late or early checkout, an upgrade). " +
+  "Never more than one offer, never claim it is booked: reception or the stay screen can add it.";
+
 export const bookingTool = (booking: () => BookingInput | undefined) => defineTool({
   name: "get_booking",
   description: "The guest's current hotel booking: room type and number, bed, view, dates, nights, rate, breakfast, extras, and upsell offers available to them.",

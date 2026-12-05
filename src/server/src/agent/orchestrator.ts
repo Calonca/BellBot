@@ -37,6 +37,7 @@ import {
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { KEERA_MODEL_IDS, LIVE_MODEL_ID, config, type Config } from "../config.ts";
+import { delegateExtension, delegateFactsExtension, openJobs, type JobDeps, type Jobs } from "./jobs.ts";
 import { log } from "../log.ts";
 import { UPSELL_INSTRUCTION, bookingTool, type BookingInput } from "./booking.ts";
 import { HOTEL, MapsError, placesForModel, routeForModel, type Maps, type Place, type Route, type TravelMode } from "../maps/google.ts";
@@ -401,6 +402,8 @@ export type TurnOptions = {
 };
 
 export type Orchestrator = {
+  /** Tier 3: durable delegations to the big model, one conversation each (agent/jobs.ts). */
+  readonly jobs: Jobs;
   /** `concierge.route`: one durable turn that chooses a tool and answers with its action. */
   route(text: string, options?: TurnOptions): Promise<ConciergeAction>;
   /** `concierge.classify`: the stay-intent label, or null for the in-band `unknown` label. */
@@ -427,6 +430,8 @@ export type Orchestrator = {
 };
 
 export type OrchestratorOptions = {
+  /** Re-acquire the jobs a previous process left running (default true). */
+  resumeJobs?: boolean;
   /** Test or host-supplied pi-ai collection. Production defaults to endpointModels(cfg). */
   models?: unknown;
   routeJsonForm?: boolean;
@@ -439,14 +444,16 @@ export type OrchestratorOptions = {
 };
 
 const PROVIDER_ID = "bellbot-openai";
+/** Tier 3's provider: `config.bigBaseUrl` with `config.bigApiKey`. */
+export const BIG_PROVIDER_ID = "bellbot-big";
 
-const endpointModel = (cfg: Config, id: string): Model<"openai-completions"> => ({
+const endpointModel = (cfg: Config, id: string, provider = PROVIDER_ID, base: () => string = () => cfg.modelBaseUrl): Model<"openai-completions"> => ({
   id,
   name: id,
   api: "openai-completions",
-  provider: PROVIDER_ID,
+  provider,
   // Read per request: the operator's saved key moves the endpoint to Keera without a restart.
-  get baseUrl(): string { return cfg.modelBaseUrl; },
+  get baseUrl(): string { return base(); },
   reasoning: id.toLowerCase().includes("thinking"),
   input: ["text"],
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -487,8 +494,28 @@ export const endpointModels = (cfg: Config = config): Models => {
     models: ids.map((id) => endpointModel(cfg, id)),
     api: openAICompletionsApi(),
   });
+  // Tier 3 has its own endpoint, key and model (config.big*): a separate provider, so a delegation
+  // can run on another gateway than the live model.
+  const big = createProvider({
+    id: BIG_PROVIDER_ID,
+    name: "BellBot big model (Tier 3)",
+    baseUrl: cfg.bigBaseUrl,
+    auth: {
+      apiKey: {
+        name: "BELLBOT_BIG_API_KEY",
+        resolve: async () => ({
+          auth: { apiKey: cfg.bigApiKey || "bellbot-keyless-local" },
+          source: cfg.bigApiKey ? "BELLBOT_BIG_API_KEY or LLM_API_KEY" : "keyless endpoint (placeholder)",
+        }),
+      },
+    },
+    models: [...new Set([cfg.bigModel, cfg.bigFallbackModel, ...KEERA_MODEL_IDS, LIVE_MODEL_ID])]
+      .map((id) => endpointModel(cfg, id, BIG_PROVIDER_ID, () => cfg.bigBaseUrl)),
+    api: openAICompletionsApi(),
+  });
   const models = createModels();
   models.setProvider(provider);
+  models.setProvider(big);
   return models;
 };
 
@@ -631,6 +658,12 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
   registry.install(router);
   registry.install(classifier);
   registry.install(answerer);
+  // Tier 3: one conversation per delegation, on this Harness (agent/jobs.ts).
+  const jobDeps: JobDeps = { facts: HOTEL_FACTS, webRoot: cfg.webRoot, changed: () => {}, ...(options.maps ? { maps: options.maps } : {}) };
+  const delegate = delegateExtension(jobDeps);
+  const delegateFacts = delegateFactsExtension();
+  registry.install(delegate);
+  registry.install(delegateFacts);
 
   const listeners = new Map<string, Set<(delta: string) => void>>();
   /** Set for the duration of one `answer()` turn; read by the answer extension's section. */
@@ -650,6 +683,17 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
   const harness = await Harness.open(storage, { models, registry }, BACKGROUND_CONTEXT);
   harness.resume();
   const ctx = BACKGROUND_CONTEXT;
+  const jobs = await openJobs({
+    harness: harness as never,
+    ctx,
+    cfg,
+    big: { provider: BIG_PROVIDER_ID, modelId: cfg.bigModel },
+    fallback: { provider: BIG_PROVIDER_ID, modelId: cfg.bigFallbackModel },
+    extension: delegate,
+    factsExtension: delegateFacts,
+    deps: jobDeps,
+    ...(options.resumeJobs === false ? { resume: false } : {}),
+  });
 
   const modelRef = (modelId: string | undefined): ModelRef => {
     if (modelId !== undefined) {
@@ -746,6 +790,7 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
 
   return {
     session: harness,
+    jobs,
     route: async (text, routeOptions = {}) => {
       assertOpen();
       const input = text.trim();
