@@ -512,7 +512,9 @@ export const routeJob = (text: string, views: readonly JobView[], now = Date.now
     // A finished job is resumed only on a fresh follow-up that is about it (or opens like one, within 10 min).
     const recent = views.filter((v) => v.status === "done" && now - (v.doneAt || 0) < 10 * 60_000);
     const job = targetJob(text, recent);
-    if (job && (refersBack(text, job.question + " " + job.answer) || /^(?:and |also |what about|how about|and what about|then what|after that)/i.test(text.trim()))) {
+    // Within three minutes any follow-up cue continues the newest answered job ("actually, make it vegetarian").
+    if (job && (refersBack(text, job.question + " " + job.answer) || now - (job.doneAt || 0) < 3 * 60_000 ||
+      /^(?:and |also |what about|how about|and what about|then what|after that)/i.test(text.trim()))) {
       return { kind: "followup", job, by: "rules" };
     }
   }
@@ -879,7 +881,10 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
     following = intoJob(route.job);
     if (route.job.status === "running") say(STEER_ACK[(input.lang ?? "en").slice(0, 2)] ?? STEER_ACK.en as string);
     else {
-      try { for await (const delta of streamChat(eps.live, ackMessages(input), { maxTokens: 40, signal: input.signal })) say(delta); } catch { /* the job still runs */ }
+      // The ack knows what it continues, so it cannot invent a trip the guest never asked about.
+      const ack = ackMessages(input);
+      (ack[0] as Message).content += `\nThis continues the guest's earlier request, which you already answered: "${route.job.question.replace(/\s+/g, " ").slice(-240)}".`;
+      try { for await (const delta of streamChat(eps.live, ack, { maxTokens: 40, signal: input.signal })) say(delta); } catch { /* the job still runs */ }
       if (!liveText.trim()) say("Let me look into that too.");
     }
   } else if (askedUpdate && job !== undefined && !cancelled && job.status === "running") {

@@ -578,7 +578,9 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
         ? await (harness as unknown as { submission(id: string, ctx: Context): Promise<{ wait(ctx: Context): Promise<Settled> } | undefined> }).submission((/^\d+$/.test(job.submission) ? Number(job.submission) : job.submission) as never, ctx)
         : undefined;
       if (submission === undefined) {
-        const content = factsFirst && job.verified[0] ? `Facts you may state (the only ones):\n${job.verified[0]}\n\n${job.question}` : job.question;
+        // Follow-ups that arrived while the facts were gathered (no run to steer yet) ride along with the input.
+        const added = job.steers.length ? `\n\nThe guest has since added: ${job.steers.join("; ")}` : "";
+        const content = (factsFirst && job.verified[0] ? `Facts you may state (the only ones):\n${job.verified[0]}\n\n${job.question}` : job.question) + added;
         const admitted = await conversation.submit({ type: "input", content, requestId: `job:${id}` }, ctx);
         await harness.commit(async (tx) => { (await tx.doc(JobDoc, conversationId as never)).submission = String(admitted.id); }, ctx);
         submission = admitted as never;
@@ -695,6 +697,12 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
       const job = await read(conversationId);
       const conversation = await harness.conversation(conversationId as never, ctx);
       if (job?.status !== "running" || conversation === undefined) return false;
+      if (job.submission === "") {
+        // Still gathering facts, so there is no run to steer: the follow-up is kept and goes in with the input.
+        await update(conversationId, (j) => { j.steers.push(text.slice(0, 600)); });
+        await progress(conversationId, "Taking what you just added into account");
+        return true;
+      }
       try {
         await conversation.submit({ type: "input", content: `The guest adds: ${text.slice(0, 600)}`, whenBusy: "steer", whenIdle: "reject", requestId: `steer:${id}:${job.steers.length}` }, ctx);
       } catch (error) {
@@ -715,6 +723,7 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
       if (conversation === undefined) return false;
       const follow = text.trim().slice(0, 600);
       const round = (job.followups?.length ?? 0) + 1;
+      const steersAt = job.steers.length;
       await update(conversationId, (j) => {
         j.answers = [...(j.answers ?? []), j.answer].slice(-4);
         j.followups = [...(j.followups ?? []), follow];
@@ -730,6 +739,8 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
           content = `More facts you may state (the only new ones):\n${facts.text}\n\n${content}`;
         }
         await progress(conversationId, "Putting the follow-up answer together");
+        const later = (await read(conversationId))?.steers.slice(steersAt) ?? [];
+        if (later.length) content += `\nThe guest has since added: ${later.join("; ")}`;
         const admitted = await conversation.submit({ type: "input", content, requestId: `resume:${id}:${round}` }, ctx);
         await update(conversationId, (j) => { j.submission = String(admitted.id); });
         await track(id, conversationId);
