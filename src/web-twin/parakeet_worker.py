@@ -94,7 +94,7 @@ def main():
             if swiss and (req.get("model") == "swiss" or hint in ("de", "gsw")):
                 text, lp = decode(swiss, samples)
                 engine, lang = "parakeet-swiss", ""  # it also writes en/fr/it: server.py reads the words
-            elif english and hint in ("", "en", "auto"):
+            elif english and hint in ("", "en", "auto") and req.get("model") != "multi":
                 text, lp = decode(english, samples)
                 engine, lang = "parakeet-110m-en", "en"
                 if text and (lp is None or lp < UNSURE):

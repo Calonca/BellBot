@@ -30,6 +30,29 @@ const TURNS = [
   { lang: 'fr', text: 'Merci beaucoup, et à quelle heure est le petit-déjeuner ?' },
 ];
 
+// --recorded: real people instead of synthesized voices, from the lang-eval set (scripts/lang-eval/build-set.py:
+// MINDS-14 callers and LibriSpeech readers in it/fr/de/en, Swiss German speakers, and ?audiodebug=1 guest turns
+// when labelled). Italian and French alternate, because each was heard as the other (#196). A recorded short turn
+// may keep the session or switch to its own language, never to a third one. --set <dir> picks another set.
+import { readFileSync, existsSync } from 'node:fs';
+import { join, resolve, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+const RECORDED = [
+  ['it', 'minds14-it-IT-02'], ['fr', 'minds14-fr-FR-03'], ['it', 'mls-it-01'], ['fr', 'minds14-fr-FR-11'],
+  ['it', 'minds14-it-IT-12'], ['it', 'tts-short-it-01', 'short'], ['fr', 'mls-fr-02'], ['fr', 'tts-short-fr-00', 'short'],
+  ['de', 'minds14-de-DE-04'], ['de', 'gsw-zh'], ['de', 'tts-short-de-01', 'short'], ['en', 'minds14-en-US-01'],
+  ['en', 'tts-short-en-04', 'short'], ['it', 'minds14-it-IT-15'], ['fr', 'minds14-fr-FR-15'],
+];
+function recordedTurns(setArg) {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const set = [setArg, process.env.LANG_EVAL_DIR, resolve(here, '..', '.build-voice', 'lang-eval'), resolve(here, '..', '..', 'BellBot', '.build-voice', 'lang-eval')]
+    .find((p) => p && existsSync(join(p, 'manifest.jsonl')));
+  if (!set) return null;
+  const byId = Object.fromEntries(readFileSync(join(set, 'manifest.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).map((e) => [e.id, e]));
+  const guest = Object.values(byId).filter((e) => e.source === 'guest').map((e) => [e.lang, e.id, e.short ? 'short' : '']);
+  return [...RECORDED, ...guest].filter(([, id]) => byId[id]).map(([lang, id, kind]) => ({ lang, text: byId[id].text, file: join(set, byId[id].file), id, recorded: true, short: kind === 'short' }));
+}
+
 // The page's own guess, mirrored: the reply's words decide its language ("" when they do not).
 const WORDS = {
   en: 'the is are was what where when how can could would you your my it to of for and do this that please thanks thank yes hello have sorry here there with about from tonight help need want know think breakfast room'.split(' '),
@@ -99,9 +122,12 @@ export async function runLanguage({ playwright, executablePath, origin, args }) 
     };
   });
   const only = args.only ? String(args.only).split(',').map(Number) : null;
-  const turns = TURNS.filter((_, i) => !only || only.includes(i + 1));
+  const script = args.recorded ? recordedTurns(args.set) : TURNS;
+  if (!script) { console.error('language: --recorded needs the lang-eval set (python3 scripts/lang-eval/build-set.py --out .build-voice/lang-eval)'); await browser.close(); return 2; }
+  const turns = script.filter((_, i) => !only || only.includes(i + 1));
   const wavs = {};
   for (const t of turns) {
+    if (t.file) { wavs[t.text] = readFileSync(t.file).toString('base64'); continue; }
     const r = await fetch(origin + '/api/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: t.text, lang: t.voice || t.lang }) });
     if (!r.ok) { console.error('language: /api/tts failed for "' + t.text + '"'); await browser.close(); return 2; }
     wavs[t.text] = Buffer.from(await r.arrayBuffer()).toString('base64');
@@ -138,7 +164,8 @@ export async function runLanguage({ playwright, executablePath, origin, args }) 
     const stt = log.find((x) => x.k === 'stt') || {};
     const ans = log.find((x) => x.k === 'answer') || {};
     const tts = log.filter((x) => x.k === 'tts');
-    const expectSession = turn.oneWord ? session : turn.lang;
+    // A recorded short turn may keep the session or switch to its own language: never a third language.
+    const expectSession = turn.oneWord ? session : turn.short && ans.lang === session ? session : turn.lang;
     const reply = ans.reply || '';
     const rl = replyLang(reply);
     const ttsMismatch = tts.filter((x) => { const own = replyLang(x.text); return own && own !== x.lang; });
@@ -154,7 +181,7 @@ export async function runLanguage({ playwright, executablePath, origin, args }) 
     if (/schweizerdeutsch nicht|kein schweizerdeutsch|nur (englisch|hochdeutsch)|only (speak )?english/i.test(reply)) problems.push('denies Swiss German');
     if (turn.unasserted && problems.length) problems.unshift('(unasserted)');
     if (problems.some((p) => p !== 'silent' && !p.startsWith('(')) && !turn.unasserted) failures++;
-    rows.push({ turn: turn.lang + (turn.oneWord ? '*' : ''), said: turn.text, stt: (stt.engine || '') + ':' + (stt.hint || '') + '>' + (stt.lang || '') + ' ' + JSON.stringify(stt.text || ''), asked: ans.lang || '-', reply: reply.slice(0, 90), replyLang: rl || '?', voice: [...new Set(tts.map((x) => x.lang))].join('/') || 'text', ok: problems.length ? 'FAIL ' + problems.join('; ') : 'ok', voiced: tts.map((x) => x.lang + ':' + x.text.slice(0, 50)) });
+    rows.push({ turn: turn.lang + (turn.oneWord ? '*' : turn.short ? '~' : '') + (turn.recorded ? ' rec' : ''), said: turn.text, stt: (stt.engine || '') + ':' + (stt.hint || '') + '>' + (stt.lang || '') + ' ' + JSON.stringify(stt.text || ''), asked: ans.lang || '-', reply: reply.slice(0, 90), replyLang: rl || '?', voice: [...new Set(tts.map((x) => x.lang))].join('/') || 'text', ok: problems.length ? 'FAIL ' + problems.join('; ') : 'ok', voiced: tts.map((x) => x.lang + ':' + x.text.slice(0, 50)) });
   }
   await browser.close();
   if (args.json) console.log(JSON.stringify({ rows, errors }, null, 1));

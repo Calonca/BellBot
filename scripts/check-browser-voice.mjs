@@ -32,6 +32,8 @@
 //   language    one session in French, Italian, German and English with one-word turns between: every reply is in
 //               the turn's language, every sentence is voiced in its own language, and one word never switches
 //               the session language (scripts/voice-language-phase.mjs; no --wav needed; --only 1,3,5).
+//               --recorded replays real recordings from the lang-eval set instead (scripts/lang-eval: people
+//               speaking it/fr/de/en and Swiss German, Italian and French alternating; --set <dir>).
 //   latency     per-turn timings over --turns (default 6) spoken turns and --barges (default 5) barge-ins.
 //               The microphone is a Web Audio stream the harness plays Kokoro-rendered lines into, so the
 //               true end of the guest's speech is known to the millisecond (no --wav needed). Rows:

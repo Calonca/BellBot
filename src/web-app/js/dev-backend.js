@@ -2091,17 +2091,11 @@
         // Parakeet reports none of its own (#134), so a turn with no language leaves the last one in place.
         // The transcriber's own verdict when the words agree with it; Parakeet's English model always says
         // "en", so the words decide there and the reply, and its voice, follow the guest.
-        const heard = res && res.ok ? guessLang(spokenText(res.text)) : '';
-        const lang = heard || (res && SWISS_LANGS.has(res.language) ? res.language : '');
-        // Hysteresis: the session language is sticky. One short word ("Hello?", "Okay", "Mm-hmm", "Merci") does not
-        // switch it (one "Hello?" flipped a French session to English); a turn of three words or more does, or two
-        // when the words themselves name the language. The first turn of a session switches on any signal.
-        const nWords = spokenText(res && res.text).split(/\s+/).filter(Boolean).length;
-        if (lang && nWords && lang !== guestLang) {
-          const sure = nWords >= 3 || (heard && nWords >= 2) || guestTurns === 0;
-          traceEvent('voice.language', { from: guestLang, to: sure ? lang : guestLang, heard: lang, words: nWords, engine: res.engine, by: heard ? 'words' : 'stt', kept: !sure });
-          if (sure) guestLang = lang;
+        const nextLang = sessionLangAfter(res, guestLang, guestTurns);
+        if (res && res.ok && res.language && res.language !== guestLang) {
+          traceEvent('voice.language', { from: guestLang, to: nextLang, heard: res.language, words: spokenText(res.text).split(/\s+/).filter(Boolean).length, engine: res.engine, by: res.by || 'words', lid: res.lid || null, sure: res.sure, kept: nextLang === guestLang });
         }
+        guestLang = nextLang;
         if (current !== voiceAttempt) fail('Cancelled.');
         // The dev server's own sentence (still preparing, or why whisper is missing) beats a guess.
         if (!res.ok) { voiceStop(); fail(res.error || 'The microphone couldn’t record. Try again or type your message.'); }
@@ -2180,6 +2174,27 @@
     const [best, n] = ranked[0];
     return n >= 2 && n > ranked[1][1] ? best : '';
   }
+  /* lang-decision:start */
+  /* The session language after a turn (scripts/lang-eval replays the eval set through this same function).
+     The twin hears the language from the voice (Whisper language ID over en/it/fr/de, #196) and says whether the
+     turn is sure: a confident voice switches even on a short turn ("Come?", "Danke schön"), an unsure one, a turn
+     of loanwords only ("Hello?", "Merci") or a voice outside the four (Swedish, Dutch) keeps the session. Without
+     language ID (res.sure absent) the words decide: three words, or two clear words, switch; one never does. The
+     first turn of a session switches on any signal. */
+  function sessionLangAfter(res, session, turns) {
+    if (!res || !res.ok) return session;
+    const n = spokenText(res.text).split(/\s+/).filter(Boolean).length;
+    if (!n) return session;
+    if (typeof res.sure === 'boolean') {
+      const lang = SWISS_LANGS.has(res.language) ? res.language : '';
+      return lang && lang !== session && (res.sure || turns === 0) ? lang : session;
+    }
+    const heard = guessLang(spokenText(res.text));
+    const lang = heard || (SWISS_LANGS.has(res.language) ? res.language : '');
+    if (!lang || lang === session) return session;
+    return n >= 3 || (heard && n >= 2) || turns === 0 ? lang : session;
+  }
+  /* lang-decision:end */
   // A partial may be skipped by the server while another clip decodes (Parakeet), so finals never wait for it.
   async function transcribeSwiss(wav, partial, turnLang) {
     const t0 = performance.now();
