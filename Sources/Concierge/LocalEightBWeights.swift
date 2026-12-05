@@ -5,7 +5,7 @@ import Foundation
 actor LocalEightBWeights {
     static let shared = LocalEightBWeights()
     private static var expectedSize: Int64 { DefaultModels.eightB.file.size }
-    private static var expectedDigest: String { DefaultModels.eightB.file.sha256 }
+    private static var expectedDigest: String { DefaultModels.eightB.file.sha256 ?? "" }
 
     static var installedURL: URL? {
         let url = LocalApertusModel.eightBModelURL
