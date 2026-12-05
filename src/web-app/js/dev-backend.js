@@ -1042,7 +1042,7 @@
     if (lastLevel > 0) out.loud = Math.round(lastLevel * 100) / 100;
     return Object.keys(out).length ? out : null;
   }
-  async function conciergeAnswer({ text, history, booking, keyState, turnId: given }) {
+  async function conciergeAnswer({ text, history, booking, keyState, indoor, turnId: given }) {
     // The turn's id is known before anything waits, so a page reply recorded for this turn never lands on the last one.
     const turnId = SAFE_ID.test(String(given || '')) ? given : mintId('t');
     lastTurnId = turnId;
@@ -1068,6 +1068,7 @@
     // last spoke, how loud the room was. The server triages "was this said to me?" with them (agent/tiers.ts).
     const segment = segmentSignals();
     const body = { tiers: true, text, history: (history || []).slice(-6), lang: guestLang, known: knownAnswers.slice(-3), duringReply: replyActive(), ...(booking ? { booking, reference: booking.reference } : {}), ...(keyState ? { keyState } : {}),
+      ...(indoor && indoor.place ? { indoor: { place: String(indoor.place), name: String(indoor.name || indoor.place) } } : {}),
       ...(segment ? { segment } : {}), ...(interrupted ? { interrupted } : {}), ...(interruptedTurnId ? { interruptedTurnId } : {}), ...(pendingJob ? { job: pendingJob } : {}), ...(liveJobs.length ? { jobs: liveJobs.slice() } : {}), pageDelivers: true,
       turnId, conversation: conversationId() };
     traceEvent('turn.id', { turnId, conversation: body.conversation, retry: !!given, ...(pendingMic ? { mic: pendingMic } : {}) });
@@ -1103,7 +1104,7 @@
         feedAnswer(run);
         // From here on the stream is the job's: a new turn's cancel must not cut it.
         aborts.delete(ctrl);
-        liveDone({ text: run.text.trim(), ...(run.ignored ? { ignored: true, reason: run.ignored } : {}), ...(run.key ? { key: run.key } : {}) });
+        liveDone({ text: run.text.trim(), ...(run.ignored ? { ignored: true, reason: run.ignored } : {}), ...(run.key ? { key: run.key } : {}), ...(run.indoor ? { indoor: run.indoor } : {}) });
         pumpSpeech();
       };
       const onLine = (e) => {
@@ -1135,6 +1136,10 @@
             run.key = e.value || 'get';
             if (run.spoken > 0 || run.sentences.length) stopPlayback();
             traceEvent('concierge.key', e);
+          } else if (e.t === 'indoor') {
+            // The guest's yes or no to the walk the page offered: the page walks or closes the floor plan on it.
+            run.indoor = e.action;
+            traceEvent('concierge.indoor', e);
           } else if (e.t === 'live-done') endLive();
           else if (e.t === 'decision') emit('concierge.decision', e);
           else if (e.t === 'models') emit('concierge.models', e);

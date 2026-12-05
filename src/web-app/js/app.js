@@ -2703,9 +2703,10 @@
       if (reply) recordPage({ kind: 'lostKey', said: text, reply, value: lost });
       return done;
     }
+    // A place inside the hotel (the lobby, reception, the lifts) is the floor plan's, never a cloud maps question.
     // Words first (instant); otherwise the on-device model, told to prefer navigation, decides (the iPad only).
-    const maps = mapsIntent(text) || (N.backend === 'native' && !hotelTourIntent(text) && !checkinIntent(text)
-      && await call('concierge.isMaps', { text, model: S.models && S.models.selected }).catch(() => false) === true);
+    const maps = !FP.placeFor(text) && (mapsIntent(text) || (N.backend === 'native' && !hotelTourIntent(text) && !checkinIntent(text)
+      && await call('concierge.isMaps', { text, model: S.models && S.models.selected }).catch(() => false) === true));
     if (token !== c.token) return;
     if (maps && !S.cloudMapsOk) {
       c.working = false;
@@ -2723,9 +2724,25 @@
       const st = S.session?.snapshot?.stay, ref = S.session?.guest?.bookingReference || st?.confirmationCode || S.reference;
       const booking = st || ref ? { reference: ref || '', guestName: st?.guestName || S.session?.guest?.guestName || '', roomName: st?.roomName || '', roomNumber: S.session ? stayRoom(S.session) : '',
         checkIn: st?.checkIn || '', checkOut: st?.checkOut || '', nightlyRateCHF: st?.nightlyRateCHF || 0 } : undefined;
-      const answer = N.backend === 'dev' ? call('concierge.answer', { text, history, booking, keyState: keyStateOf() }).catch((e) => ({ error: e }))
+      // The walk BellBot offered is still open: the server resolves the guest's yes or no (rules, then the decision model's "walk").
+      const indoorOpen = c.indoor && c.indoor.state === 'offer' ? { place: c.indoor.place, name: FP.NAMES[c.indoor.place] || c.indoor.place } : null;
+      const answer = N.backend === 'dev' ? call('concierge.answer', { text, history, booking, keyState: keyStateOf(), ...(indoorOpen ? { indoor: indoorOpen } : {}) }).catch((e) => ({ error: e }))
         // On the iPad the hosted server answers open questions, with its map tools.
         : viaNative() && mapsLive() ? serverPost('/api/dev/answer', { text, history, booking, turnId: mintTurnId(), conversation: nativeConversation() }, 30000).catch((e) => ({ error: e })) : null;
+      if (indoorOpen && answer) {
+        const res = await answer;
+        if (token !== c.token) return;
+        if (res && res.indoor && c.indoor && c.indoor.place === indoorOpen.place && c.indoor.state === 'offer') {
+          call('concierge.dropAnswer').catch(() => {});
+          c.working = false;
+          const said = (res.text || '').trim();
+          if (said) { c.lines.push(line(false, said)); if (readAloud && c.readVoiceReplies) play(said); }
+          recordPage({ kind: 'indoor', said: text, reply: said, value: res.indoor + ':' + indoorOpen.place, onTurn: true });
+          if (res.indoor === 'go') indoorGo();
+          else { c.indoor = null; render(); }
+          return;
+        }
+      }
       const selectedModel = S.models && S.models.selected;
       const action = maps
         ? await call('concierge.route', { text, history, booking, model: CLOUD_MAPS_MODEL })
@@ -3040,7 +3057,7 @@
     try { const api = scene.contentWindow && scene.contentWindow.bellbot; route = api && api.plan && api.plan(place); } catch (e) { /* not reachable */ }
     c.indoor = { place, state: 'offer', robot, guest: robot.gx !== undefined ? { x: robot.gx, z: robot.gz } : null, route: route || FP.route([robot.x, robot.z], place) };
     if (!reopen) {
-      const text = `I can take you to ${FP.NAMES[place]}. The way is on the map.`;
+      const text = `I can take you to ${FP.NAMES[place]}. The way is on the map. Shall I take you there?`;
       c.lines.push(line(false, text, { kind: 'indoor', value: place }));
       if (readAloud) play(text);
     }

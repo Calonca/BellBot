@@ -140,15 +140,31 @@ export const DECISION_SYSTEM = "You triage one speech segment heard by a hotel c
   "A hotel question that only mentions the key (\"is the gym open with the room key?\") is none.\n" +
   "value = the place, category or destination for map, navigate, nearby and ride; empty otherwise. Reply with JSON only.";
 
-export const DECISIONS = ["none", "delegate", "unclear", "side", "noise", "map", "navigate", "nearby", "ride", "stay", "checkin", "followup", "status", "key"] as const;
+export const DECISIONS = ["none", "delegate", "unclear", "side", "noise", "map", "navigate", "nearby", "ride", "stay", "checkin", "followup", "status", "key", "walk"] as const;
 /** The key decision's closed value: the model labels, the page acts on the label and the guest's state. */
 export const KEY_VALUES = ["get", "lost", "broken"] as const;
 /** The guest's state, as facts for the decision model (checked in, room, key). */
-export const decisionState = (input: { booking?: BookingInput; reference?: string; keyState?: string }): string => {
+export const decisionState = (input: { booking?: BookingInput; reference?: string; keyState?: string; indoor?: IndoorOffer }): string => {
   const room = input.booking?.roomNumber ? String(input.booking.roomNumber) : "";
   const inStay = Boolean(input.booking?.reference || input.reference);
-  return `\nGuest state: ${inStay ? `checked in${room ? `, room ${room}` : ""}` : "not checked in"}; room key ${input.keyState === "ready" ? "printed, waiting at reception" : input.keyState === "printing" ? "printing at reception" : "not printed yet"}.`;
+  return `\nGuest state: ${inStay ? `checked in${room ? `, room ${room}` : ""}` : "not checked in"}; room key ${input.keyState === "ready" ? "printed, waiting at reception" : input.keyState === "printing" ? "printing at reception" : "not printed yet"}.` +
+    (input.indoor ? `\nBellBot has just offered to walk the guest to ${input.indoor.name} inside the hotel (the way is on the screen) and is waiting for their answer: ` +
+      "walk = the guest, talking to BellBot, accepts that offer in any language (\"yes\", \"let's go\", \"take me there\", \"lead the way\", \"show me\", \"andiamo\", \"gehen wir\", \"allons-y\"). " +
+      "A no or \"not now\" is none. Never walk without this offer open." : "");
 };
+/** The walk inside the hotel BellBot just offered on the page (the floor plan's "Take me there"), waiting for the guest's answer. */
+export type IndoorOffer = { place: string; name: string };
+/** Spoken when the guest accepts the walk (code-written, never the live model, which invented corridors and lifts). */
+export const WALK_GO: Readonly<Record<Lang, string>> = {
+  en: "Follow me, I'll take you there.", de: "Folgen Sie mir, ich bringe Sie hin.", fr: "Suivez-moi, je vous y emmène.", it: "Mi segua, la accompagno.",
+};
+/** Spoken when the guest declines the walk. */
+export const WALK_STAY: Readonly<Record<Lang, string>> = {
+  en: "All right, I'll stay here. The way is on the screen.", de: "Gut, ich bleibe hier. Der Weg ist auf dem Bildschirm.",
+  fr: "D'accord, je reste ici. Le chemin est à l'écran.", it: "Va bene, resto qui. Il percorso è sullo schermo.",
+};
+/** A bare no in the four languages. */
+export const isNo = (text: string): boolean => /^\s*(no|nope|nein|non|niente|nichts|rien|not now|nicht jetzt|pas maintenant|non ora)[\s.!,]*(thanks?|thank you|danke|merci|grazie)?[\s.!]*$/i.test(text);
 /**
  * The open jobs, numbered for the decision model: with them it can route a segment to a job (a follow-up that
  * goes into that job's conversation, or a status question about it) instead of a new job or a live answer.
@@ -922,6 +938,8 @@ export type TurnInput = {
   job?: string;
   /** The hotel car BellBot just reviewed for this guest and is waiting for a yes on (server-kept, per conversation). */
   ride?: RideOffer;
+  /** The walk inside the hotel the page just offered, waiting for the guest's yes or no. */
+  indoor?: IndoorOffer;
   /** Every job the page still holds for this guest (running or recently answered), newest last: routing targets. */
   jobs?: readonly string[];
   /** The guest spoke while BellBot's reply was still playing (ducked, not stopped). */
@@ -948,6 +966,7 @@ export type TurnEvent =
   /** The guest asked to check in: the page moves into its check-in steps (rules and page state only). */
   | { t: "checkin"; lang: string; by: Decided["by"]; ms: number; text?: string }
   | { t: "key"; value: string; by: Decided["by"]; ms: number }
+  | { t: "indoor"; action: "go" | "stay"; place: string; by: Decided["by"]; ms: number }
   | { t: "live-done"; ms: number }
   // Which models this turn runs, so the page can name them: the decision, the live reply, the big job.
   | { t: "models"; decision: string; live: string; big: string }
@@ -1503,10 +1522,10 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
    * is an answer to BellBot, whatever the decision model reads it as: a guest confirming the thing BellBot just
    * said gets a line, never dead air.
    */
-  const yesNo = isConfirm(input.text, input.lang) || /^\s*(no|nope|nein|non|niente|nichts|rien)[\s.!]*$/i.test(input.text);
+  const yesNo = isConfirm(input.text, input.lang) || isNo(input.text);
   // A backchannel during the reply is not a turn: the reply goes on and nothing else runs. A yes to a question
   // BellBot just asked — or to the ride review — is a real answer, never a backchannel.
-  if (isBackchannel(input.text, input.duringReply === true) && !answering && input.ride === undefined) {
+  if (isBackchannel(input.text, input.duringReply === true) && !answering && input.ride === undefined && input.indoor === undefined) {
     emit({ t: "backchannel" });
     return timings;
   }
@@ -1525,6 +1544,21 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
     emit({ t: "route", target: "live", by: "rules", ms: since() });
     timings.firstTokenMs = timings.firstClauseMs = timings.liveDoneMs = since();
     emit({ t: "d", text: spoken });
+    emit({ t: "live-done", ms: timings.liveDoneMs });
+    return timings;
+  }
+  // The yes or no to the walk BellBot just offered inside the hotel: the page walks (or closes the floor plan) on the
+  // label, and the line is fixed copy. A plain yes/no is known at 0 ms; anything else goes to the decision model ("walk").
+  if (input.indoor !== undefined && (isConfirm(input.text, input.lang) || isNo(input.text))) {
+    const go = isConfirm(input.text, input.lang);
+    const lang = sessionLang(input.lang);
+    timings.decision = { decision: go ? "walk" : "none", value: input.indoor.place, by: "rules", ms: since() };
+    timings.decisionBeforeFirstToken = true;
+    emit({ t: "decision", decision: go ? "walk" : "none", value: input.indoor.place, by: "rules", ms: since(), beforeFirstToken: true });
+    emit({ t: "indoor", action: go ? "go" : "stay", place: input.indoor.place, by: "rules", ms: since() });
+    emit({ t: "route", target: "live", by: "rules", ms: since() });
+    timings.firstTokenMs = timings.firstClauseMs = timings.liveDoneMs = since();
+    emit({ t: "d", text: (go ? WALK_GO : WALK_STAY)[lang] });
     emit({ t: "live-done", ms: timings.liveDoneMs });
     return timings;
   }
@@ -1585,6 +1619,8 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
     // A short answer to a question BellBot just asked (an offer, a confirmation, the check-in prompt) — or a bare
     // name — answers BellBot: the model's side/noise read of it never stands, so the turn is never dead air.
     if ((d.decision === "side" || d.decision === "noise") && (answering || yesNo || nameOnly !== undefined)) d = { ...d, decision: "none" };
+    // A walk with no walk on offer is nothing to act on.
+    if (d.decision === "walk" && input.indoor === undefined) d = { ...d, decision: "none" };
     decided = d;
     timings.decision = d;
     timings.decisionBeforeFirstToken = timings.firstTokenMs === undefined;
@@ -1606,6 +1642,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
       if (target) { route = { kind: "status", job: target, by: "model" }; emit({ t: "route", target: "status", job: target.id, by: "model", ms: since() }); }
     } else if (d.decision === "checkin") emit({ t: "route", target: "checkin", by: d.by, ms: since() });
     else if (d.decision === "key") { emit({ t: "key", value: d.value, by: d.by, ms: since() }); emit({ t: "route", target: "key", by: d.by, ms: since() }); }
+    else if (d.decision === "walk" && input.indoor) { emit({ t: "indoor", action: "go", place: input.indoor.place, by: d.by, ms: since() }); emit({ t: "route", target: "live", by: d.by, ms: since() }); }
     else if (!route) emit({ t: "route", target: "live", by: d.by, ms: since() });
   };
 
@@ -1887,6 +1924,14 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
           pending.push(target.status === "running" ? STEER_ACK[(input.lang ?? "en").slice(0, 2)] ?? STEER_ACK.en as string : line(TOO_LINE, input.lang));
           flush();
         }
+      } else if (shaped === "walk" && input.indoor) {
+        // The guest accepted the walk: fixed copy, never Tier 1's own directions.
+        liveCtrl.abort();
+        await primary;
+        pending.length = 0;
+        open = true;
+        pending.push(WALK_GO[sessionLang(input.lang)]);
+        flush();
       } else if (shaped === "key") {
         // The room key is the page's: it acts on the label and the guest's state, in the session language. Not a word of Tier 1.
         liveCtrl.abort();
