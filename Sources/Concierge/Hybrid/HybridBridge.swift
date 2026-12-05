@@ -842,10 +842,11 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         var rows: [[String: Any]] = [
             ["id": "local:mini", "name": LocalApertusModel.mini.displayName, "short": LocalApertusModel.mini.shortLabel,
              "label": LocalApertusModel.mini.displayName, "cloud": false, "available": LocalApertusModel.mini.installed,
-             "pickerLabel": LocalApertusModel.mini.installed ? "Apertus Mini 1.5B · On this iPad" : "Apertus Mini · Missing from app"],
+             "pickerLabel": LocalApertusModel.mini.pickerLabel, "default": LocalApertusModel.mini.isDefault],
             ["id": "local:eightB", "name": LocalApertusModel.eightB.displayName, "short": LocalApertusModel.eightB.shortLabel,
              "label": LocalApertusModel.eightB.displayName, "cloud": false, "available": LocalEightBWeights.isInstalled,
-             "pickerLabel": LocalEightBWeights.isInstalled ? "Apertus v1.5 8B · On this iPad" : "Apertus v1.5 8B · Downloading for this iPad"]
+             "pickerLabel": LocalApertusModel.eightB.pickerLabel, "default": LocalApertusModel.eightB.isDefault,
+             "quantization": LocalApertusModel.eightB.quantization ?? ""]
         ]
         for cloud in catalog.models where !localOnly {
             rows.append(["id": "cloud:" + cloud.rawValue, "name": cloud.label, "short": cloud.label, "label": cloud.label,
