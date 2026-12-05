@@ -25,7 +25,7 @@ export async function runHandoff({ playwright, executablePath, origin, args }) {
   const scenarios = [
     { name: 'plan', steps: [[PLAN, 0]] },
     // The second line goes in once the acknowledgement has been said and the job is running.
-    { name: 'smalltalk', steps: [[PLAN2, 0], [SMALL, 'after-ack']] },
+    { name: 'smalltalk', steps: [[PLAN2, 0], [SMALL, 'after-job']] },
     { name: 'um', steps: [[PLAN3, 0], [UM, 'after-ack']] },
   ].filter((s) => !args.only || String(args.only).split(',').includes(s.name));
   let failed = 0;
@@ -89,7 +89,16 @@ export async function runHandoff({ playwright, executablePath, origin, args }) {
     await page.waitForTimeout(Number(args.warm || 3000));
     const tl = () => page.evaluate(() => window.__tl.slice());
     for (const [text, when] of sc.steps) {
-      if (when === 'after-ack') {
+      if (when === 'after-job') {
+        // the job is running: the guest asks something else 1.2 s after it started (over the acknowledgement)
+        const t = Date.now();
+        while (Date.now() - t < 20000) {
+          const ev = await tl();
+          if (ev.some((e) => e.name === 'concierge.job')) break;
+          await page.waitForTimeout(50);
+        }
+        await page.waitForTimeout(1200);
+      } else if (when === 'after-ack') {
         // the acknowledgement played and ended, and the job has not been spoken yet
         const t = Date.now();
         while (Date.now() - t < 20000) {

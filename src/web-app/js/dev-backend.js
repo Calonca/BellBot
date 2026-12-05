@@ -1105,7 +1105,8 @@
     const speaker = streamSpeaker({ onClose: (heard) => itemClosed(item, heard) });
     if (item.kind === 'progress') { speaker.push(item.text); speaker.end(); return; }
     item.prefix = 0;
-    if (item.resumes > 0) { speaker.push(RESUME[guestLang] || RESUME.en); item.prefix = 1; }
+    // "As I was saying" only when part of it was heard; an answer cut in its first words starts again.
+    if (item.resumes > 0 && item.run.spoken > 0) { speaker.push(RESUME[guestLang] || RESUME.en); item.prefix = 1; }
     item.start = item.run.spoken;
     item.run.speaker = speaker;
     feedAnswer(item.run);
