@@ -23,12 +23,14 @@ Then open <http://localhost:8790/> (`--port` to change it).
 
 - The Keera key: `LLM_API_KEY` in the environment, or in the git-ignored `.env` at the repo root,
   or in the `.env` named by `LLM_ENV_FILE`. It stays in the server process: never sent to the browser, never logged.
-- Optional voice (Kokoro, CPU) and push-to-talk (whisper.cpp + ffmpeg). Kokoro still needs paths
-  (`twin.example.json` copied to the git-ignored `twin.local.json`); whisper does not, when this server
-  is reached through `src/web-app/dev_server.py` — see "Whisper" below. Without Kokoro: text only.
+- Optional voice, open weights only (Kokoro for en/fr/it/es/pt, Piper for German, both CPU) and
+  push-to-talk (whisper.cpp + ffmpeg). Kokoro still needs paths (`twin.example.json` copied to the
+  git-ignored `twin.local.json`); whisper does not, when this server is reached through
+  `src/web-app/dev_server.py` — see "Whisper" below. Without a voice for the language: text only.
+  The browser's own voice (`speechSynthesis`) is never used.
 - Chrome or Firefox; the lobby needs WebGL.
 - Tests: `python3 -m unittest discover src/web-twin` (standard library, no key needed).
-- Kokoro has no German voice: German lines are shown as text.
+- German: Kokoro has no German voice, so German is Piper's `de_DE-thorsten-medium` — see "German voice" below.
 
 ## Whisper
 
@@ -56,6 +58,28 @@ in `"sttDetail"` — `cmake is not installed`, `no C/C++ compiler is installed`,
 `WHISPER_SERVER` and `WHISPER_MODEL` (environment or `twin.local.json`) are used as they are when both
 are set, and skip the provisioning. Running this server on its own, without the dev server, still needs
 them: `twin.example.json` stays valid but is no longer required for the web app.
+
+## German voice
+
+Kokoro has no German, so `/api/tts` with `"lang": "de"` uses a Piper voice (`piper_worker.py`):
+
+- Model: `de_DE-thorsten-medium` (Piper 1.5, medium, 22,050 Hz, about 63 MB), from
+  `rhasspy/piper-voices` at revision `0e65c26a`, sha256-pinned.
+- Licence: CC0 dataset (Thorsten-Voice) and CC0 base model (rdh), so the whole chain is CC0.
+- Fetch: `sh scripts/get-face-models.sh` puts it in `Models/piper/` (git-ignored).
+- Runtime: the Kokoro Python environment is enough (onnxruntime, numpy, phonemizer, espeakng_loader).
+  `PIPER_PYTHON` picks another one; `PIPER_MODEL` another `.onnx` (with its `.onnx.json` beside it).
+- Speed here: about 0.1–0.4 s per sentence on 4 CPU threads.
+- `/api/dev/status` and `/api/config` list the spoken languages in `"ttsLangs"`.
+
+Alternatives (same licence check needed before switching):
+
+- `de_DE-kerstin-medium`: female, Piper 1.5, CC0 data, fine-tuned from Hi-Fi TTS speaker 92 (CC BY 4.0).
+  Matches Kokoro's female English/French/Italian voices better.
+- `de_DE-thorsten-high`: Piper 1.0, about 6 s per sentence on this CPU, fine-tuned from lessac
+  (Blizzard 2013 Lessac data, non-commercial licence), so not used.
+- Swiss German: no Piper voice. `swordi/SwissDial-TTS` on Hugging Face is a VITS model trained on
+  SwissDial; its licence and SwissDial's are not checked yet.
 
 ## Parakeet (optional)
 

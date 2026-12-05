@@ -24,17 +24,26 @@ struct VoiceModelSpec: Identifiable {
 }
 
 enum VoiceModelCatalog {
+    /// Apple's closed system voice, for comparison only. BellBot speaks with open-weights voices at runtime, so
+    /// this is hidden unless a developer turns it on: launch argument `-BellBotDevSystemVoice YES`.
     static let system = VoiceModelSpec(
-        id: .system, name: "iPad system voice", summary: "Play a sample using the voice installed on this iPad.",
+        id: .system, name: "iPad system voice (dev only, closed)",
+        summary: "Dev comparison only: Apple's closed voice. BellBot never uses it for guests.",
         computeNote: "", voices: [VoiceOption(key: "default", name: "iPad default", languages: Set(VoiceLanguage.allCases))],
         files: [], makeEngine: nil, unavailableReason: nil)
 
     static let all: [VoiceModelSpec] = [system, kokoroInt8, kokoroFP32, chatterboxQ4, chatterboxCommunity, qwen3]
 
+    /// Off by default; the launch argument `-BellBotDevSystemVoice YES` turns it on for one launch.
+    static var systemVoiceAllowed: Bool { UserDefaults.standard.bool(forKey: "BellBotDevSystemVoice") }
+
+    /// What the voice screen offers: the open models, plus the system voice only when a developer allowed it.
+    static var choices: [VoiceModelSpec] { all.filter { $0.id != .system || systemVoiceAllowed } }
+
     /// BellBot's voice on the iPad: Kokoro v1.0 int8, speaker af_heart, on the CPU. It sounds far more natural
     /// than the compact system voice, needs 160 MB (fp32: 372 MB), has no token loop, and keeps all speech on the
     /// iPad. Chatterbox's CPU token loop is too slow for live replies, and Qwen3-TTS has no engine here.
-    /// The app downloads it at launch (`GuestVoiceDefault`); until it arrives, replies use the system voice.
+    /// The app downloads it at launch (`GuestVoiceDefault`); until it arrives, replies are text only (no closed voice).
     static let guestDefault = kokoroInt8
     static let guestDefaultVoiceKey = "3" // af_heart (US, female)
 

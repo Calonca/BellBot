@@ -44,3 +44,5 @@ issuer.private
 
 # Browser face models (scripts/get-face-models.sh)
 src/web-app/face-models/
+# Piper German voice for the dev server (scripts/get-face-models.sh)
+Models/piper/

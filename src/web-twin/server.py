@@ -7,7 +7,7 @@ Serves the twin page, the 3D lobby (src/robot-sim) and a small JSON API:
   GET  /api/config   models, fixture stay, which optional services are available
   POST /api/assess   C2 identity assessment on Apertus (team grammar + prompt), facts built here
   POST /api/chat     a free-form concierge reply (the app's conversation instruction)
-  POST /api/tts      Kokoro speech as WAV (optional)
+  POST /api/tts      speech as WAV (optional): Kokoro for en/fr/it/es/pt, Piper for de
   POST /api/stt      transcription of a recorded clip (optional): whisper.cpp, or Parakeet TDT v3 on
                      sherpa-onnx with "stt": {"engine": "parakeet", ...} (?partial=1 marks a live
                      partial, which is skipped rather than queued while another clip is decoding)
@@ -19,8 +19,9 @@ Settings come from environment variables, or from twin.local.json next to this f
 the .env named by LLM_ENV_FILE (default: the repo-root .env). It stays in this process: never sent to the browser,
 never logged, never written anywhere.
 
-Standard library only. Kokoro runs in its own Python environment (KOKORO_PYTHON), and Parakeet in the
-one named by "stt": {"python": ...} (sherpa-onnx installed; default: this interpreter).
+Standard library only. Kokoro runs in its own Python environment (KOKORO_PYTHON); Piper, the German
+voice, runs in PIPER_PYTHON (default: the same environment) from Models/piper/ (scripts/get-voice-models.sh).
+Parakeet runs in the one named by "stt": {"python": ...} (sherpa-onnx installed; default: this interpreter).
 """
 import argparse
 import datetime as dt
@@ -80,6 +81,11 @@ REASONS = ["mrzCheckDigit", "nameMismatch", "dobMismatch", "expired", "docNumber
 VERDICTS = ["consistent", "needsReview", "inconsistent"]
 KOKORO_VOICES = {"en": ("en-us", "af_heart"), "fr": ("fr-fr", "ff_siwis"), "it": ("it", "if_sara"),
                  "es": ("es", "ef_dora"), "pt": ("pt-br", "pf_dora")}
+# Kokoro has no German. German is Piper's open de_DE-thorsten-medium (Piper 1.5, CC0 data and base),
+# fetched into the git-ignored Models/piper/ by scripts/get-voice-models.sh; PIPER_MODEL picks another.
+PIPER_LANGS = ("de",)
+PIPER_DEFAULT_MODEL = os.path.join(os.path.dirname(os.path.dirname(HERE)), "Models", "piper",
+                                   "de_DE-thorsten-medium.onnx")
 
 
 def _today():
@@ -114,7 +120,7 @@ def load_config():
         with open(local) as f:
             cfg = json.load(f)
     for k in ("LLM_ENV_FILE", "LLM_BASE_URL", "ATTEMPTS_FILE", "KOKORO_PYTHON", "KOKORO_MODEL",
-              "KOKORO_VOICES", "WHISPER_SERVER", "WHISPER_MODEL"):
+              "KOKORO_VOICES", "PIPER_PYTHON", "PIPER_MODEL", "WHISPER_SERVER", "WHISPER_MODEL"):
         if os.environ.get(k):
             cfg[k] = os.environ[k]
     # "stt": {"engine": "whisper" | "parakeet", "model_dir", "python", "provider", "threads"};
@@ -366,6 +372,69 @@ class KokoroTTS:
             self.proc.kill()
 
 
+class PiperTTS(KokoroTTS):
+    """German: a Piper voice in its own worker (piper_worker.py), same protocol as Kokoro's."""
+
+    def __init__(self, cfg):
+        self.py = cfg.get("PIPER_PYTHON") or cfg.get("KOKORO_PYTHON")
+        self.model = cfg.get("PIPER_MODEL") or PIPER_DEFAULT_MODEL
+        self.voice = os.path.basename(self.model)[:-len(".onnx")] if self.model.endswith(".onnx") else "piper"
+        self.proc = None
+        self.lock = threading.Lock()
+        self.available = bool(self.py and os.path.exists(self.py) and os.path.exists(self.model)
+                              and os.path.exists(self.model + ".json"))
+
+    def _start(self):
+        if self.proc and self.proc.poll() is None:
+            return
+        self.proc = subprocess.Popen([self.py, "-I", os.path.join(HERE, "piper_worker.py"), self.model],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                     text=True, bufsize=1)
+        if not self.proc.stdout.readline().startswith('{"ready"'):
+            self.proc.kill()
+            self.proc = None
+            raise RuntimeError("Piper worker failed to start")
+
+    def synth(self, text, lang):
+        with self.lock:
+            self._start()
+            fd, out = tempfile.mkstemp(suffix=".wav", prefix="twin-tts-")
+            os.close(fd)
+            try:
+                self.proc.stdin.write(json.dumps({"text": text, "out": out}) + "\n")
+                self.proc.stdin.flush()
+                reply = json.loads(self.proc.stdout.readline() or "{}")
+                if not reply.get("ok"):
+                    raise RuntimeError(reply.get("error", "Piper failed"))
+                with open(out, "rb") as f:
+                    return f.read(), reply.get("seconds", 0), self.voice
+            finally:
+                os.unlink(out)
+
+
+class SpeechTTS:
+    """The server's voices, all open weights: Kokoro for its languages, Piper for German."""
+
+    def __init__(self, cfg):
+        self.kokoro = KokoroTTS(cfg)
+        self.piper = PiperTTS(cfg)
+        self.langs = sorted(([l for l in KOKORO_VOICES] if self.kokoro.available else [])
+                            + ([l for l in PIPER_LANGS] if self.piper.available else []))
+        self.available = bool(self.langs)
+
+    def engine(self, lang):
+        if lang in PIPER_LANGS:
+            return self.piper if self.piper.available else None
+        return self.kokoro if self.kokoro.available and lang in KOKORO_VOICES else None
+
+    def synth(self, text, lang):
+        return self.engine(lang).synth(text, lang)
+
+    def close(self):
+        self.kokoro.close()
+        self.piper.close()
+
+
 # ---------------------------------------------------------------------------------------------- STT
 
 class WhisperSTT:
@@ -578,7 +647,7 @@ class Twin:
         self.cfg = load_config()
         self.secrets = Secrets(self.cfg)
         self.keera = Keera(self.secrets)
-        self.tts = KokoroTTS(self.cfg)
+        self.tts = SpeechTTS(self.cfg)
         self.stt = make_stt(self.cfg)
         # Three-strike counter, keyed by booking reference and written to disk: it outlives
         # both the page and this process. Default location is git-ignored; ATTEMPTS_FILE
@@ -629,7 +698,7 @@ class Handler(SimpleHTTPRequestHandler):
             t = self.twin
             return self._json({
                 "models": MODELS, "defaultModel": DEFAULT_MODEL, "llm": t.secrets.available,
-                "tts": t.tts.available, "stt": t.stt.available, "fixture": fixture(),
+                "tts": t.tts.available, "ttsLangs": t.tts.langs, "stt": t.stt.available, "fixture": fixture(),
                 "contract": {"system": C2_SYSTEM, "grammar": t.keera.grammar, "chatSystem": CHAT_SYSTEM},
             })
         return super().do_GET()
@@ -746,9 +815,9 @@ class Handler(SimpleHTTPRequestHandler):
         t = self.twin
         text = str(req.get("text") or "").strip()[:600]
         lang = req.get("lang") or "en"
-        if not t.tts.available or not text or lang not in KOKORO_VOICES:
-            return self._json({"ok": False, "error": "no Kokoro voice for this language" if t.tts.available
-                               else "Kokoro is not configured"}, 404)
+        if not text or not t.tts.engine(lang):
+            return self._json({"ok": False, "error": "no voice for this language" if t.tts.available
+                               else "no speech voice is configured (Kokoro, Piper)"}, 404)
         t0 = time.perf_counter()
         wav, synth_s, voice = t.tts.synth(text, lang)
         self.send_response(200)
@@ -787,9 +856,9 @@ def main():
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     print("BellBot web twin on http://%s:%d/" % (args.host if args.host != "0.0.0.0" else "localhost", args.port))
-    print("  Apertus: %s · Kokoro: %s · %s: %s" % (
+    print("  Apertus: %s · voices (Kokoro, Piper): %s · %s: %s" % (
         "ready" if twin.secrets.available else "no key (set LLM_API_KEY, or put it in the repo-root .env)",
-        "ready" if twin.tts.available else "off", (twin.cfg.get("stt") or {}).get("engine") or "whisper",
+        ", ".join(twin.tts.langs) or "off", (twin.cfg.get("stt") or {}).get("engine") or "whisper",
         "ready" if twin.stt.available else "off"), flush=True)
     try:
         srv.serve_forever()

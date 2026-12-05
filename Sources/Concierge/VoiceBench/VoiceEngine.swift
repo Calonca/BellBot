@@ -159,6 +159,9 @@ actor VoiceBenchWorker {
         let output: SynthesisOutput
         do {
             if model == .system {
+                guard VoiceModelCatalog.systemVoiceAllowed else {
+                    throw VoiceBenchError("The system voice is dev only (launch argument -BellBotDevSystemVoice YES).")
+                }
                 output = try await SystemVoiceEngine.synthesize(text: text, language: language)
             } else if model == loaded, let engine {
                 output = try engine.synthesize(text: text, language: language, voice: voice)

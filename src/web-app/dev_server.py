@@ -16,7 +16,7 @@ js/dev-backend.js uses where the iPad would run something on the device or in th
   POST /api/dev/classify  the dashboard request label (KeeraClient.classify)
   POST /api/dev/test      the operator's "Test selected model" prompt
   GET  /api/dev/models    the Keera model catalog, filtered to chat models
-  POST /api/tts           Kokoro speech as WAV (from the web twin)
+  POST /api/tts           speech as WAV (from the web twin): Kokoro, Piper for German
   POST /api/stt           whisper.cpp transcription (from the web twin)
 
 Everything else (ID reading and assessment, TrueDepth, Keychain, reservations) is faked in the browser.
@@ -61,7 +61,7 @@ NO_STATIC = {"dev_server.py"}
 DURABLE_URL = os.environ.get("BELLBOT_DURABLE_URL", "http://127.0.0.1:8792").rstrip("/")
 
 TWIN_SETTINGS = ("LLM_ENV_FILE", "LLM_BASE_URL", "KOKORO_PYTHON", "KOKORO_MODEL", "KOKORO_VOICES",
-                 "WHISPER_SERVER", "WHISPER_MODEL")
+                 "PIPER_PYTHON", "PIPER_MODEL", "WHISPER_SERVER", "WHISPER_MODEL")
 
 
 def load_twin():
@@ -270,7 +270,7 @@ class DevHandler(twin.Handler):
                 t = self.twin
                 voice = self.voice.status()
                 return self._json({"llm": t.secrets.available, "tts": t.tts.available,
-                                   "stt": voice["stt"], "sttDetail": voice["sttDetail"],
+                                   "ttsLangs": t.tts.langs, "stt": voice["stt"], "sttDetail": voice["sttDetail"],
                                    "models": MODELS, "defaultModel": "apertus-v1-5-70b"})
             if self.path == "/api/dev/version":
                 # Live reload: the newest change time of the served web files; the page reloads when it moves.
@@ -604,10 +604,9 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     print("BellBot web app (dev backend) on http://%s:%d/web-app/" % (
         "localhost" if args.host in ("127.0.0.1", "0.0.0.0") else args.host, args.port))
-    print("  Apertus: %s · Kokoro: %s · %s: %s" % (
+    print("  Apertus: %s · voices (Kokoro, Piper): %s · %s: %s" % (
         "ready" if t.secrets.available else "no key (set LLM_API_KEY, or put it in the repo-root .env)",
-        "ready" if t.tts.available else "off", t.cfg["stt"].get("engine") or "whisper",
-        "preparing"), flush=True)
+        ", ".join(t.tts.langs) or "off", t.cfg["stt"].get("engine") or "whisper", "preparing"), flush=True)
     voice.start()  # whisper: first run downloads and builds whisper-server; parakeet: loads the model; never blocks the page
     try:
         srv.serve_forever()

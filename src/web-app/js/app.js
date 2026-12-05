@@ -1236,7 +1236,7 @@
         const ln = line(false, '');
         c.lines.push(ln);
         c.streamLine = ln;
-        if (readAloud) call('concierge.speakAnswer').catch(() => {});
+        if (readAloud) call('concierge.speakAnswer').catch((e) => { if (e?.textOnly && S.chat === c) { c.notice = errorText(e); render(); } });
         render();
         const res = await answer;
         c.streamLine = null;

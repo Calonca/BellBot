@@ -16,3 +16,16 @@ Runtime: https://github.com/ggml-org/whisper.cpp/releases/tag/v1.8.2
 Face verification uses Intel Open Model Zoo face-reidentification-retail-0095,
 converted to Core ML. The Apache 2.0 license accompanies the model.
 https://github.com/openvinotoolkit/open_model_zoo/tree/master/models/intel/face-reidentification-retail-0095
+
+Spoken replies use only open-weights voices; the system voice is never used for guests.
+English guest voice: Kokoro-82M v1.0 (hexgrad), Apache License 2.0, int8 ONNX for sherpa-onnx by csukuangfj.
+Model: https://huggingface.co/hexgrad/Kokoro-82M
+Downloaded model: https://huggingface.co/csukuangfj/kokoro-int8-multi-lang-v1_0 (revision 57adb37fc0e8d4bd430cfc1b8f8c2294945b9af2)
+Runtime: sherpa-onnx v1.13.8 (Apache License 2.0) with ONNX Runtime 1.28.2 (MIT License) and espeak-ng data (GPL-3.0).
+
+German voice (BellBot dev server; not yet bundled in this app): Piper de_DE-thorsten-medium,
+Piper 1.5 voice, quality medium, 22,050 Hz. Dataset: Thorsten-Voice by Thorsten Müller, CC0 1.0.
+Fine-tuned from the Piper rdh base model (nl_BE, CC0). Voice released by the Open Home Foundation.
+Model: https://huggingface.co/rhasspy/piper-voices/tree/0e65c26a78e9a841beb05f417d0240aca74d38cb/de/de_DE/thorsten/medium
+Engine: Piper (https://github.com/OHF-Voice/piper1-gpl); the dev server runs the ONNX graph with ONNX Runtime
+and phonemizes with espeak-ng.

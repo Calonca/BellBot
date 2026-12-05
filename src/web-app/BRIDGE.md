@@ -147,8 +147,8 @@ AttemptRecord = {
 | `arrival.scanID` | `{ spokenGuidance?: bool }` | `{ status: "read" \| "returning" \| "cancelled" }` | Presents `FrontDocumentCamera` natively; then `readScannedPassport` logic. Failure → reject with the scanner's or the lookup's message. |
 | `arrival.chooseSignedID` | – | `{ status: "accepted" \| "cancelled" }` | Document picker + `importID` logic (`SignedHotelID.verify`); starts the assessment. Reject "This ID could not be verified for this booking. Choose a current hotel-signed ID or ask reception." |
 | `arrival.presentStagedID` | – | `{ status: "accepted" }` | `importID(DemoIDImport.staged("bellbot-demo-guest.bellbotid"))` |
-| `arrival.promptAvailable` | – | `bool` | Checks for an installed Kokoro model or English system voice. |
-| `arrival.speakPrompt` | `{ text }` | `bool` | Starts a fixed check-in instruction with the local guest voice. Returns false when the check-in screen cannot speak. |
+| `arrival.promptAvailable` | – | `bool` | True once the open Kokoro guest voice is installed. Never the system voice; the page asks again on `models.downloads`. In a browser, `checkin-voice.js` asks the dev server's `/api/tts` instead. |
+| `arrival.speakPrompt` | `{ text }` | `bool` | Starts a fixed check-in instruction with the local guest voice. Returns false when the check-in screen cannot speak or the guest voice is still downloading. |
 | `arrival.stopPrompt` | – | – | Stops the current check-in instruction. |
 | `arrival.rescan` | – | – | `rescan()`: reset the assessment and the signed ID |
 | `arrival.startOver` | – | – | `startOver()`: also clears the reservation |
@@ -163,7 +163,7 @@ AttemptRecord = {
 | `models.list` | – | `Models` | `BellBotModel`, `BellBotCatalog.shared`, default `BellBotModel.localDefault` |
 | `models.select` | `{ id }` | – | Remembered for the session |
 | `models.refresh` | – | `Models` | `BellBotCatalog.shared.refresh()` |
-| `models.downloads` | – | `Downloads` | `DefaultModelDownloads.shared`: the default models the app fetches by itself (native); the dev backend replays the same progress, since a browser cannot install one |
+| `models.downloads` | – | `Downloads` | `DefaultModelDownloads.shared`: the default models the app fetches by itself (native), then a `BellBot voice` row for the Kokoro guest voice (`ModelDownloader`); the dev backend replays the same progress, since a browser cannot install one |
 | `concierge.route` | `{ text, history: [{ guest, text }], model }` | `Action` | `WayfinderRouter().route(text, model:, engine:, history:, localModel:)` |
 | `concierge.answer` | `{ text, history }` | `{ text }` | Free-form answer from Apertus, streamed as `concierge.delta` events; used when `concierge.route` returns `clarify`. Native: not yet (the UI then falls back to the clarify text). |
 | `concierge.speakAnswer` | – | resolves when spoken | Speaks the streaming answer sentence by sentence as it arrives |
@@ -173,7 +173,7 @@ AttemptRecord = {
 | `voice.status` | – | `VoiceStatus` | `WayfinderVoice` |
 | `voice.start` | – | – | `WayfinderVoice.startRecording()`: opens the audio plane (microphone and speaker together, echo-subtracted); 400 ms after the guest stops speaking the turn ends by itself and the transcript follows |
 | `voice.finish` | – | `{ text }` | `WayfinderVoice.finishRecording()` |
-| `voice.speak` | `{ text }` | – (resolves when playback ends, the guest takes the floor, or playback stops) | `WayfinderVoice.speak(text)`: clause by clause through the audio plane (the resident Kokoro voice, else AVSpeech via OfflineSpeech). The microphone stays open while it talks, so an interruption is already being recorded when the call returns |
+| `voice.speak` | `{ text }` | – (resolves when playback ends, the guest takes the floor, or playback stops) | `WayfinderVoice.speak(text)`: clause by clause through the audio plane (the resident Kokoro voice only; until it has downloaded the reply is text only, never AVSpeech). The microphone stays open while it talks, so an interruption is already being recorded when the call returns |
 | `voice.stop` | – | – | `WayfinderVoice.stop()` |
 | `voice.setHotelSpeech` | `{ on }` | `VoiceStatus` | `WayfinderVoice.useHotelSpeech` |
 | `native.present` | `{ screen: "operatorSetup" \| "modelTest" \| "voiceModels", model? }` | – | On iPad, presents the native operator form at arrival or the selected model test / voice bench during a guest session. The browser emulator uses its own operator form and test sheets. |

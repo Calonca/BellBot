@@ -212,6 +212,13 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
         let current = attempt
         state = .preparingSpeech
         do {
+            if !useHotelSpeech && !VoiceBenchWorker.hasInstalledGuestVoice {
+                // Open voices only: until the Kokoro guest voice has downloaded (its progress is in
+                // models.downloads), the reply is text only. No fallback to the system voice.
+                GuestVoiceDefault.start()
+                stop()
+                return
+            }
             if !useHotelSpeech {
                 // Clause by clause: the first words leave while the rest is still being synthesized,
                 // and the microphone stays open so the guest can take the floor back.
@@ -288,33 +295,12 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
         }
     }
 
-    /// One clause of the reply: the resident guest voice, else the iPad's own voice.
+    /// One clause of the reply, in the resident open guest voice (Kokoro). Never the iPad's own (closed) voice:
+    /// a clause the guest voice cannot render is skipped, and the reply's text stays on screen.
     private static func synthesizeClause(_ text: String) async throws -> (samples: [Float], sampleRate: Int)? {
-        if let output = try? await VoiceBenchWorker.guestVoice.synthesizeGuestReply(text), !output.samples.isEmpty {
-            return (output.samples, output.sampleRate)
-        }
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".caf")
-        defer { try? FileManager.default.removeItem(at: url) }
-        try await OfflineSpeech.render(try OfflineSpeech.utterance(for: text), to: url)
-        return try samples(at: url)
-    }
-
-    private static func samples(at url: URL) throws -> (samples: [Float], sampleRate: Int) {
-        let file = try AVAudioFile(forReading: url)
-        guard file.length > 0, let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat,
-                                                            frameCapacity: AVAudioFrameCount(file.length)) else {
-            throw VoiceError.invalidAudio
-        }
-        try file.read(into: buffer)
-        guard let channels = buffer.floatChannelData, buffer.frameLength > 0 else { throw VoiceError.invalidAudio }
-        let frames = Int(buffer.frameLength)
-        let channelCount = Int(buffer.format.channelCount)
-        var mix = [Float](repeating: 0, count: frames)
-        for channel in 0..<channelCount {
-            let data = channels[channel]
-            for index in 0..<frames { mix[index] += data[index] / Float(channelCount) }
-        }
-        return (mix, Int(buffer.format.sampleRate))
+        guard let output = try? await VoiceBenchWorker.guestVoice.synthesizeGuestReply(text),
+              !output.samples.isEmpty else { return nil }
+        return (output.samples, output.sampleRate)
     }
 
     func audioRecorderDidFinishRecording(_ recorder: AVAudioRecorder, successfully flag: Bool) {
