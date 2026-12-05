@@ -147,7 +147,7 @@ private struct GoogleWalkingRouteClient {
     }
 
     // Public pedestrian entrances shared with src/web-app/js/places.js.
-    private static let origin = Coordinate(47.55843, 7.58767)
+    private static let origin = Coordinate(47.5326, 7.6104)  // FHNW Campus Dreispitz, as places.js and maps/google.ts
     private static let entrances: [String: Coordinate] = [
         "Basel SBB": .init(47.54746, 7.58970),
         "Kunstmuseum Basel": .init(47.554317, 7.594012),

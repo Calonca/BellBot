@@ -51,7 +51,7 @@ Run the walkthrough from the repository. After setup it works offline, without a
 scripts/demo-local.sh --walkthrough
 ```
 
-BellBot uses Apertus Mini for conversation and its bundled guide for 11 Basel destinations. Walks start at Maison du Rhin, a fictional hotel on Marktplatz. Distances and walking times are estimates. The walkthrough also reviews a ride and reopens the local booking before and after confirmation. [Marktplatz](https://www.basel.com/de/attraktionen/marktplatz-d1f7e6b024) · [Basel SBB](https://www.basel.com/de/attraktionen/bahnhof-basel-sbb-3c8249bc4d)
+BellBot uses Apertus Mini for conversation and its bundled guide for 11 Basel destinations. Walks start at Maison du Rhin, a fictional hotel that FHNW Campus Dreispitz stands in for. The offline walking directions still trace central Basel and are estimates. The walkthrough also reviews a ride and reopens the local booking before and after confirmation. [Basel SBB](https://www.basel.com/de/attraktionen/bahnhof-basel-sbb-3c8249bc4d)
 
 For interactive chat, run `scripts/demo-local.sh`. Try “Directions to Basel SBB”, “Find nearby cafés” or “Book a car to EuroAirport Basel”. Type `confirm` to save a reviewed ride. Interactive bookings persist under `.build-local-demo/interactive/basel/`. Each scripted walkthrough starts with a fresh stay. Guest check-in, TrueDepth and voice are available in the iPad app.
 
