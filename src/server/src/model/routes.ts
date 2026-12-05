@@ -332,6 +332,17 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     { method: "POST", path: "/api/maps/route", handle: mapsRoute },
     { method: "GET", path: "/api/dev/status", handle: status },
     { method: "GET", path: "/api/dev/version", handle: async () => ({ version: await webVersion(roots) }) },
+    {
+      method: "POST",
+      path: "/api/dev/trace",
+      // The page's voice trace, batched: state changes, partials, endpoints, barge-in marks, errors.
+      // One journal line per event so a live session can be read back from the server log.
+      handle: (input: unknown) => {
+        const events = Array.isArray((input as { events?: unknown })?.events) ? (input as { events: unknown[] }).events : [];
+        for (const e of events.slice(0, 200)) console.log("trace " + JSON.stringify(e).slice(0, 1200));
+        return { ok: true };
+      },
+    },
     { method: "GET", path: "/api/dev/models", handle: models },
     { method: "POST", path: "/api/dev/route", handle: route },
     { method: "POST", path: "/api/dev/classify", handle: classify },
