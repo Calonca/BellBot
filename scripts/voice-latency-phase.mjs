@@ -125,7 +125,7 @@ export async function runLatency({ playwright, executablePath, origin, args }) {
   }
 
   page.on('console', (m) => { if (/vad|rror/i.test(m.text())) console.log('  console: ' + m.text().slice(0, 200)); });
-  await page.goto(origin + '/web-app/?tablet=1&view=2d', { waitUntil: 'networkidle' });
+  await page.goto(origin + '/web-app/?tablet=1&view=2d&debug=1' + (args.query ? '&' + args.query : ''), { waitUntil: 'networkidle' });
   await page.waitForTimeout(1500);
   for (const text of lines) await page.evaluate(([n, b]) => window.__mic.load(n, b), [text, wavs[text]]);
   await page.evaluate(() => {
@@ -200,8 +200,10 @@ export async function runLatency({ playwright, executablePath, origin, args }) {
     const delegateStart = marks.find((m) => m.name === 'bb:delegate' && m.t >= endpoint - 50);
     const transcript = marks.find((m) => m.name === 'bb:stt-final' && m.t >= endpoint - 2000)?.d?.text
       ?? ev.filter((x) => x.name === 'stt-res' && x.t >= endpoint - 50).map((x) => x.d.text)[0] ?? '';
+    // A pause while the reply plays and nobody speaks is a false barge (the guest's line ended 300 ms before).
+    const falsePauses = marks.filter((m) => m.name === 'bb:barge-stop' && m.t > end + 300).length;
     rows.push({
-      text, transcript, filler: filler?.d?.text || '',
+      text, transcript, filler: filler?.d?.text || '', falsePauses,
       endpointLag: endpoint - end,
       firstAudio: firstAudio - endpoint,
       sttFinal: sttFinal - endpoint,
@@ -215,7 +217,7 @@ export async function runLatency({ playwright, executablePath, origin, args }) {
   // Barge-in: BellBot reads a long line; 700 ms into its audio the guest speaks over it.
   const bargeRows = [];
   for (let i = 0; i < barges; i++) {
-    await waitState(listening, 30000);
+    await waitState((s) => s === 'standby', 30000);
     await page.waitForTimeout(600);
     page.evaluate((t) => window.bellbotNative.call('voice.speak', { text: t }).catch(() => {}), LONG_REPLY);
     const t0 = Date.now();
@@ -236,6 +238,18 @@ export async function runLatency({ playwright, executablePath, origin, args }) {
     await waitState(listening, 30000);
     await page.evaluate(() => window.bellbotNative.call('concierge.cancel', {}).catch(() => {}));
   }
+  // Quiet replies: BellBot reads the long line with nobody speaking; every pause is a false one.
+  let quietPauses = 0, quietReplies = 0;
+  for (let i = 0; i < Number(args.quiet ?? 2); i++) {
+    await waitState((s) => s === 'standby', 30000);
+    const from = await page.evaluate(() => performance.now());
+    await page.evaluate((t) => window.bellbotNative.call('voice.speak', { text: t }).catch(() => {}), LONG_REPLY);
+    await page.waitForTimeout(1000);
+    await waitState((s) => s === 'standby', 40000);
+    const { marks } = await events();
+    quietPauses += marks.filter((m) => m.name === 'bb:barge-stop' && m.t > from).length;
+    quietReplies++;
+  }
   await browser.close();
 
   const lines2 = [
@@ -250,14 +264,15 @@ export async function runLatency({ playwright, executablePath, origin, args }) {
     ['barge onset → confirmed', bargeRows.map((r) => r.confirm)],
   ];
   const fmt = (v) => (Number.isFinite(v) ? String(Math.round(v)).padStart(6) : '     -');
-  const report = { origin, rows, bargeRows, errors, summary: lines2.map(([name, xs]) => ({ name, p50: q(xs, 0.5), max: Math.max(...xs.filter(Number.isFinite)), n: xs.filter(Number.isFinite).length, of: xs.length })) };
+  const report = { origin, rows, bargeRows, errors, quietPauses, quietReplies, falsePauses: rows.reduce((a, r) => a + r.falsePauses, 0), summary: lines2.map(([name, xs]) => ({ name, p50: q(xs, 0.5), p95: q(xs, 0.95), max: Math.max(...xs.filter(Number.isFinite)), n: xs.filter(Number.isFinite).length, of: xs.length })) };
   if (args.json) console.log(JSON.stringify(report, null, 1));
   else {
     console.log('check-browser-voice: latency · ' + origin + ' · ' + turns + ' turns, ' + barges + ' barge-ins');
     for (const r of rows) console.log('  turn ' + JSON.stringify(r.text) + ' → ' + JSON.stringify(r.transcript) + (r.filler ? ' (filler ' + JSON.stringify(r.filler) + ')' : '') + ' · endpoint ' + fmt(r.endpointLag) + ' · audio ' + fmt(r.firstAudio) + ' · stt ' + fmt(r.sttFinal) + ' · tok ' + fmt(r.llmFirst) + ' · reply ' + fmt(r.replyAudio));
     for (const b of bargeRows) console.log('  barge stop ' + fmt(b.stop) + ' ms · confirmed ' + fmt(b.confirm) + ' ms ' + (b.note || ''));
-    console.log('\n  budget line                    p50 ms   max ms   n');
-    for (const s of report.summary) console.log('  ' + s.name.padEnd(28) + fmt(s.p50) + '   ' + fmt(s.max) + '   ' + s.n + '/' + s.of);
+    console.log('\n  budget line                    p50 ms   p95 ms   max ms   n');
+    for (const s of report.summary) console.log('  ' + s.name.padEnd(28) + fmt(s.p50) + '   ' + fmt(s.p95) + '   ' + fmt(s.max) + '   ' + s.n + '/' + s.of);
+    console.log('  false pauses: ' + report.falsePauses + ' during ' + rows.length + ' replies after a turn, ' + quietPauses + ' during ' + quietReplies + ' quiet replies');
     for (const e of errors) console.log('  page error: ' + e);
   }
   return 0;
