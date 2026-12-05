@@ -1,6 +1,11 @@
 # Known issues
 
-Problems we know about, have documented and are not fixing in BellBot. Each one has a GitHub issue labelled `known-bug`.
+Problems we know about, have documented and are not fixing in BellBot. Each one has a GitHub issue labelled `known-bug`. The **For the presentation** paragraphs are the talking points for the pitch: collect new ones here.
+
+| Issue | Where it comes from | In one line |
+|---|---|---|
+| [#162](https://github.com/Calonca/BellBot/issues/162) | model | 70B-thinking can spend its whole token budget thinking and return no answer |
+| [#172](https://github.com/Calonca/BellBot/issues/172) | model or gateway | any system message switches 70B-thinking's reasoning off |
 
 ## 70B-thinking can stop mid-thought and return no answer ([#162](https://github.com/Calonca/BellBot/issues/162))
 
@@ -16,3 +21,13 @@ Problems we know about, have documented and are not fixing in BellBot. Each one 
 - 70B-thinking stays the big model. The bug stays listed here: the model still runs out of tokens, and the retry only recovers from it.
 
 **For the presentation.** The thinking variant can spend its whole token budget thinking and return nothing. A reasoning-budget parameter, or forcing the thinking block closed at the limit, would fix it at the source.
+
+## Any system message switches 70B-thinking's reasoning off ([#172](https://github.com/Calonca/BellBot/issues/172))
+
+**Model or gateway side.** On Keera, `apertus-v1-5-70b-thinking` reasons only when the request has no system message. With any system message, even a single line, it answers directly with zero reasoning. No request parameter changes this: `reasoning_effort`, `enable_thinking`, `chat_template_kwargs` and `/think` were all tried.
+
+**Evidence.** While building research jobs (#167), the same research request reasoned for 6,577–7,225 characters (about 35 s) as a single user message, and not at all with a one-line system prompt in front.
+
+**What BellBot does.** Research jobs send one user message that carries the instructions and the gathered facts, with no system prompt. Quick jobs keep their system prompt on purpose, because they should answer directly.
+
+**For the presentation.** Reasoning is switched by whether a system message is present, not by a documented parameter. Most agent frameworks always send a system message, so they silently get the non-thinking behaviour. An explicit reasoning switch, or a chat template that keeps thinking on with a system prompt, would fix it.
