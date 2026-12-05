@@ -63,24 +63,55 @@ const q = (xs, p) => { const s = [...xs].sort((a, b) => a - b); return s.length 
 // --pairs: two sessions per clip, its own language (must stay) and its usual confusion (must switch): it<->fr,
 // de->en, en->fr. Half the calls of all four sessions, and the cases that broke live.
 const PARTNER = { it: 'fr', fr: 'it', de: 'en', en: 'fr' };
-export async function evaluate({ stt, set, page, sessions = LANGS, only = '', limit = 0, every = 1, pairs = false, log = console.log }) {
+// --partials: replay each clip like the page does, in (scaled, --speed) real time: a partial of the last 8 s every
+// 1.3 s while the clip "is spoken", then the final 0.7 s after its end, all under one ?turn= id. Several --stt URLs
+// (comma-separated) get the same turn at the same time, so before/after share the host's load.
+const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms)));
+function pcmOf(wav) {
+  let o = 12;
+  while (o + 8 <= wav.length) { const id = wav.toString('ascii', o, o + 4), n = wav.readUInt32LE(o + 4); if (id === 'data') return wav.subarray(o + 8, o + 8 + n); o += 8 + n + (n & 1); }
+  return wav.subarray(44);
+}
+function wav16k(pcm) {
+  const h = Buffer.alloc(44);
+  h.write('RIFF', 0); h.writeUInt32LE(36 + pcm.length, 4); h.write('WAVEfmt ', 8); h.writeUInt32LE(16, 16); h.writeUInt16LE(1, 20); h.writeUInt16LE(1, 22);
+  h.writeUInt32LE(16000, 24); h.writeUInt32LE(32000, 28); h.writeUInt16LE(2, 32); h.writeUInt16LE(16, 34); h.write('data', 36); h.writeUInt32LE(pcm.length, 40);
+  return Buffer.concat([h, pcm]);
+}
+async function oneTurn(stt, wav, s, partials, speed) {
+  const turn = 'e' + Math.random().toString(36).slice(2, 12);
+  const post = async (q, body) => { try { return await (await fetch(`${stt}/api/stt?${q}`, { method: 'POST', body })).json(); } catch (err) { return { ok: false, error: String(err) }; } };
+  if (partials) {
+    const pcm = pcmOf(wav), dur = pcm.length / 32000, start = Date.now();
+    for (let t = 1.3; t < dur; t += 1.3) {
+      await sleep(start + (t * 1000) / speed - Date.now());
+      const n = Math.floor(t * 16000) * 2;
+      await post(`partial=1&lang=${s}&turn=${turn}`, wav16k(pcm.subarray(Math.max(0, n - 8 * 32000), n)));
+    }
+    await sleep(start + ((dur + 0.7) * 1000) / speed - Date.now());
+  }
+  const t0 = Date.now();
+  const res = await post(`lang=${s}${partials ? '&turn=' + turn : ''}`, wav);
+  return { res, ms: Date.now() - t0 };
+}
+export async function evaluate({ stt, set, page, sessions = LANGS, only = '', limit = 0, every = 1, pairs = false, partials = false, speed = 1, log = console.log }) {
   const manifest = readFileSync(join(set, 'manifest.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
     .filter((e) => !only || (only === 'short' ? e.short : only === 'long' ? !e.short : e.source === only));
   const items = (limit ? manifest.slice(0, limit) : manifest).filter((_, i) => i % every === 0);
   const decision = pageDecision(page);
   const rows = [];
+  const stts = String(stt).split(',');
   for (const e of items) {
     const wav = readFileSync(join(set, e.file));
     for (const s of pairs ? [e.lang, PARTNER[e.lang]] : sessions) {
-      const t0 = Date.now();
-      let res;
-      try { res = await (await fetch(`${stt}/api/stt?lang=${s}`, { method: 'POST', body: wav })).json(); } catch (err) { res = { ok: false, error: String(err) }; }
-      const ms = Date.now() - t0;
+     const outs = await Promise.all(stts.map((u) => oneTurn(u, wav, s, partials, speed)));
+     for (const [k, { res, ms }] of outs.entries()) {
       const words = norm(res.text);
       const loan = words.length > 0 && words.every((w) => LOANWORDS.has(w.replace(/'/g, '')));
       const target = (norm(e.text).every((w) => LOANWORDS.has(w.replace(/'/g, ''))) ? s : e.lang);
       const reply = decision.decide(res, s, 1);
-      rows.push({ id: e.id, lang: e.lang, dialect: e.dialect || '', short: !!e.short, source: e.source, session: s, text: res.text || '', stt: res.language || '', engine: res.engine || '', lid: res.lid || null, sure: res.sure, by: res.by || '', reply, target, ms, serverMs: res.latencyMs || 0, wer: e.dialect ? null : wer(e.text, res.text), loan });
+      rows.push({ twin: stts[k], id: e.id, lang: e.lang, dialect: e.dialect || '', short: !!e.short, source: e.source, session: s, text: res.text || '', stt: res.language || '', engine: res.engine || '', lid: res.lid || null, sure: res.sure, by: res.by || '', reply, target, ms, serverMs: res.latencyMs || 0, wer: e.dialect ? null : wer(e.text, res.text), loan });
+     }
     }
   }
   return { rows, kind: decision.kind };
@@ -126,7 +157,13 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
   const set = args.set || defaultSet();
   if (!set) { console.error('no lang-eval set: run scripts/lang-eval/build-set.py first'); process.exit(2); }
   const page = args.page || join(repo, 'src', 'web-app', 'js', 'dev-backend.js');
-  const { rows, kind } = await evaluate({ stt: args.stt || 'http://127.0.0.1:8815', set, page, sessions: args.sessions ? String(args.sessions).split(',') : LANGS, only: args.only || '', limit: Number(args.limit || 0), every: Number(args.every || 1), pairs: !!args.pairs });
+  const { rows, kind } = await evaluate({ stt: args.stt || 'http://127.0.0.1:8815', set, page, sessions: args.sessions ? String(args.sessions).split(',') : LANGS, only: args.only || '', limit: Number(args.limit || 0), every: Number(args.every || 1), pairs: !!args.pairs, partials: !!args.partials, speed: Number(args.speed || 1) });
   if (args.json) writeFileSync(args.json, JSON.stringify({ kind, rows }, null, 1));
-  console.log(report(rows, `${args.title || args.stt || ''} (page decision: ${kind})`));
+  const titles = String(args.title || '').split(',');
+  String(args.stt || 'http://127.0.0.1:8815').split(',').forEach((u, k) => {
+    const rs = rows.filter((x) => x.twin === u);
+    const ms = rs.map((x) => x.serverMs);
+    console.log(report(rs, `${titles[k] || u} (page decision: ${kind})`));
+    console.log(`STT final server p50/p95 ms: ${q(ms, 0.5)}/${q(ms, 0.95)}; client p50/p95: ${q(rs.map((x) => x.ms), 0.5)}/${q(rs.map((x) => x.ms), 0.95)}; by: ${JSON.stringify(rs.reduce((a, x) => ((a[x.by || '-'] = (a[x.by || '-'] || 0) + 1), a), {}))}\n`);
+  });
 }
