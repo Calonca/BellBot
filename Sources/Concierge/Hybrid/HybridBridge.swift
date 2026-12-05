@@ -559,6 +559,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             emit("models.state", state)
             return state
         case "concierge.route": return try await route(args)
+        case "concierge.isMaps": return try await isMaps(args)
         case "concierge.classify": return try await classify(args)
         case "concierge.cancel": cancelInference(); return nil
         case "voice.status": return voiceStatus()
@@ -1077,6 +1078,29 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             ("room number", field("roomNumber")), ("check-in", field("checkIn")), ("check-out", field("checkOut")),
             ("nightly rate CHF", field("nightlyRateCHF"))]
         return parts.filter { !$0.1.isEmpty }.map { "\($0.0) \($0.1)" }.joined(separator: ", ")
+    }
+
+    /// The on-device model decides whether a turn is a maps or directions question (yes/no, grammar-constrained),
+    /// so the page can send it to the cloud model after the guest's consent. The words never leave the iPad here.
+    private func isMaps(_ args: [String: Any]) async throws -> Bool {
+        guard hasSession else { return false }
+        let text = string(args["text"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.count <= 600 else { return false }
+        let chosen = model(string(args["model"])) ?? selection
+        let localModel = (chosen.local ?? .mini).runnable
+        let engine = engine
+        let quoted = String(decoding: try JSONEncoder().encode(text), as: UTF8.self)
+        let prompt = """
+            A hotel guest in Basel said: \(quoted)
+            Prefer yes. Answer yes if they want to go, travel, walk or get somewhere (any city, country, station, \
+            restaurant, shop or landmark, near or far), ask where a place is, how far it is, how to get there, or want \
+            places nearby. Answer no only for hotel services, their stay, small talk or general questions.
+            Is this a navigation or maps question?
+            """
+        let answer = try await runInference {
+            try await engine.reply(to: prompt, grammar: #"root ::= "yes" | "no""#, localModel: localModel)
+        }
+        return answer.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("yes")
     }
 
     private func route(_ args: [String: Any]) async throws -> [String: Any] {

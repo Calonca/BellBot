@@ -2703,7 +2703,10 @@
       if (reply) recordPage({ kind: 'lostKey', said: text, reply, value: lost });
       return done;
     }
-    const maps = mapsIntent(text);
+    // Words first (instant); otherwise the on-device model, told to prefer navigation, decides (the iPad only).
+    const maps = mapsIntent(text) || (N.backend === 'native' && !hotelTourIntent(text) && !checkinIntent(text)
+      && await call('concierge.isMaps', { text, model: S.models && S.models.selected }).catch(() => false) === true);
+    if (token !== c.token) return;
     if (maps && !S.cloudMapsOk) {
       c.working = false;
       const ask = line(false, CLOUD_MAPS_ASK, { kind: 'cloudMaps', value: text });
