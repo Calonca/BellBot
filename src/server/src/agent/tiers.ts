@@ -37,8 +37,10 @@ const inLanguage = (lang: string | undefined): string => {
 };
 
 export const LIVE_SYSTEM = "You are BellBot, the night concierge robot at Maison du Rhin in Basel, speaking aloud to a guest. " +
-  "The guest's words come from speech recognition and can be garbled. If they are not a meaningful sentence or question " +
-  "(broken grammar, words that do not fit together), reply exactly " + JSON.stringify("Sorry, could you say that again?") + " and nothing else. " +
+  "The guest's words come from speech recognition and can be garbled. Only when the transcript is unreadable (broken words " +
+  "that do not fit together at all), reply exactly " + JSON.stringify("Sorry, could you say that again?") + " and nothing else. " +
+  "A fluent sentence is never unreadable, however plain or odd: if the guest says something was not clear, that the audio " +
+  "or the microphone was unclear, or complains about what you said, answer that instead and offer to repeat yourself. " +
   "Reply in one or two short sentences of plain spoken text, no lists or markdown. Small talk is welcome. " +
   "For anything about the hotel use only the facts below. If the guest asks for a hotel fact that is not below " +
   "(a time, price, name, number, service or availability), you do not know it, neither yes nor no: say you will check " +
@@ -97,8 +99,8 @@ export const DELEGATE_FALLBACK = "I couldn't put a good answer together just now
 /* ---------------------------------------------------------------------------- tier 2 rules */
 export type Decided = { decision: Decision; value: string; by: "rules" | "model" | "live" | "fallback"; ms: number };
 
-const HOTEL_FACT = /\b(breakfast|wi-?fi|wireless|internet|password|check-?in|check-?out|checkout|gym|lift|elevator|reception|lounge|room \d{3}|key|towel|luggage|parking|pool|spa|sauna|laundry|minibar|pillow)\b/i;
-const SMALL_TALK = /^(hi|hello|hey|hallo|gr[üu]ezi|bonjour|ciao|good (morning|afternoon|evening|night)|thanks?|thank you|merci|danke|ok(ay)?|cool|great|nice|bye|goodbye|see you|how are you|how('s| is) it going|how are things|who are you|what('s| is) your name|what can you do|are you a robot|yes|no|sure|((can|do) you (still )?(hear|heard|see|understand) me|are you (there|listening|awake)|you (there|ok\b))|hello[?.!]*$)/i;
+const HOTEL_FACT = /\b(breakfast|wi-?fi|wireless|internet|password|check-?in|check-?out|checkout|gym|lift|elevator|reception|lounge|room \d{3}|key|towel|luggage|parking|pool|spa|sauna|laundry|minibar|pillow|where are you|address|surname)\b/i;
+const SMALL_TALK = /^(hi|hello|hey|hallo|gr[üu]ezi|bonjour|ciao|good (morning|afternoon|evening|night)|thanks?|thank you|merci|danke|ok(ay)?|cool|great|nice|bye|goodbye|see you|how are you|how('s| is) it going|how are things|who are you|what('s| is) your (name|surname|job)|where are you( from| located| based)?|where (is|are) (the hotel|this|it)|what can you do|are you (a robot|real|human|there|listening|awake)|yes|no|sure|((can|do) you (still )?(hear|heard|see|understand) me|you (there|ok\b))|hello[?.!]*$)/i;
 const NEEDS_THINKING = /\b(plan|itinerary|schedule|recommend|suggest|ideas?|compare|difference between|explain|why|history|tell me (about|more)|what should (i|we) do|where should (i|we)|things to do|spend (a|the|my|our)|day trip|with (kids|children|a baby|my family)|romantic|budget|rainy day|best (way|place|time|restaurant|museum))\b/i;
 /** Hotel facts, language, room and stay: Tier 1 answers from the facts and never promises to look further. */
 export const LIVE_PINNED = "\nAnswer this yourself from the hotel facts. Never say you will look into it. If the facts do not have it, " +
@@ -259,6 +261,28 @@ const ADDRESSES_BELLBOT = /\b(you|your|yours|yourself|bellbot|bot|please|could y
  */
 export const sidePrior = (text: string, segment: SegmentSignals | undefined): boolean =>
   addresseeInDoubt(segment) && !ADDRESSES_BELLBOT.test(text);
+
+/** Only fillers: "and um", "sorry. so um", "mhm ok". Nothing to answer, nothing to ask again. */
+const FILLER_ONLY = /^(?:(?:and|so|but|or|um+|uh+|er+|ah+|oh|hmm+|mm|okay|ok|yeah|well|sorry|right|like|hey there)[\s,.:;!?…-]*)+$/i;
+/** A sentence that stops mid-way ("that's the", "and then the"): the guest is still going. */
+const OPEN_ENDED = /\b(the|a|an|and|or|but|to|of|in|on|at|for|with|from|is|was|are|were|that|this|my|your|it|just|even)$/i;
+
+/**
+ * Not a message yet: a filler ("and um") or a fragment that stops mid-sentence ("that's the"). It is triaged as
+ * noise, so nothing is spoken and nothing is asked again: "sorry, could you say that again?" is exactly wrong for
+ * a guest who has not finished.
+ */
+export const noisePrior = (text: string): boolean => {
+  const t = text.trim();
+  if (t === "") return true;
+  const bare = t.replace(/[.!?…]+$/, "").trim();
+  if (FILLER_ONLY.test(bare)) return true;
+  return !/\?$/.test(t) && bare.split(/\s+/).length <= 4 && OPEN_ENDED.test(bare);
+};
+
+/** The zero-latency triage: a segment the kiosk can rule out before any model call. */
+export const triageEarly = (text: string, segment: SegmentSignals | undefined): "side" | "noise" | undefined =>
+  noisePrior(text) ? "noise" : sidePrior(text, segment) ? "side" : undefined;
 /** Tier 2's one call: `{decision, value}` under a JSON schema, temperature 0, a handful of tokens. */
 export const modelDecision = async (ep: Endpoint, text: string, segment?: SegmentSignals, signal?: AbortSignal): Promise<{ decision: Decision; value: string }> => {
   const response = await fetch(`${ep.baseUrl}/chat/completions`, {
@@ -499,7 +523,9 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
   // delegates while the addressee is in doubt (two faces, none turned to the kiosk): two people talking to each
   // other must not start a 70B job on one phrase, so the model decides inside the window instead.
   const ruledByRule = cancelled || askedUpdate ? "none" : ruleDecision(input.text);
-  const ruled = ruledByRule === "delegate" && addresseeInDoubt(input.segment) ? undefined : ruledByRule;
+  // A filler or a half sentence is no message yet ("and um", "that's the"): noise, so nothing is said.
+  const early = cancelled || askedUpdate ? undefined : triageEarly(input.text, input.segment);
+  const ruled = early !== undefined ? undefined : ruledByRule === "delegate" && addresseeInDoubt(input.segment) ? undefined : ruledByRule;
   const pinned = !cancelled && !askedUpdate && staysLocal(input.text);
   let decided: Decided | undefined;
   let following: Promise<void> | undefined;
@@ -577,10 +603,11 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
     }
   };
 
+  if (early !== undefined) announce({ decision: early, value: "", by: "rules", ms: since() });
   if (ruled !== undefined) announce({ decision: ruled, value: "", by: "rules", ms: since() });
 
   // Tier 2, the model half: beside Tier 1, never in front of it.
-  const decision = ruled !== undefined ? Promise.resolve() : modelDecision(eps.decision, input.text, input.segment, input.signal)
+  const decision = ruled !== undefined || early !== undefined ? Promise.resolve() : modelDecision(eps.decision, input.text, input.segment, input.signal)
     .then((d) => announce({ ...d, by: "model", ms: since() }))
     .catch(() => { /* advisory: Tier 1 has answered either way */ });
 
