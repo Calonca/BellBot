@@ -86,6 +86,7 @@ const toPlace = (raw: any): Place => {
     id: `osm:${String(raw.osm_type ?? "node").charAt(0).toUpperCase()}${raw.osm_id}`,
     name: raw.name || String(raw.display_name ?? "").split(",")[0] || humanize(raw.type ?? "place"),
     category: humanize(raw.type ?? raw.category ?? "place"),
+    ...(tags.cuisine ? { cuisine: String(tags.cuisine).split(/[;,]/).map((c) => humanize(c.trim())).filter(Boolean).slice(0, 3).join(" · ") } : {}),
     address: [street, town].filter(Boolean).join(", "),
     location,
     meters: metersBetween(HOTEL.location, location),

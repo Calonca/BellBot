@@ -23,6 +23,8 @@ export type Place = {
   id: string;
   name: string;
   category: string;
+  /** What the kitchen serves, from OSM's cuisine tag ("Swiss · Fondue"); OSM only. */
+  cuisine?: string;
   address: string;
   location: LatLng;
   /** Straight-line metres from the hotel. */
