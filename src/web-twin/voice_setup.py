@@ -914,6 +914,150 @@ def ensure_face_models(progress=None, directory=None):
     return None
 
 
+# ---------------------------------------------------------------------------------------------- Parakeet STT
+# Two resident recognizers, int8 ONNX through sherpa-onnx (k2-fsa, Apache-2.0), both NVIDIA Parakeet TDT
+# (CC-BY-4.0): the 110M English model answers an English turn in ~60 ms; the 0.6B v3 model (25 European
+# languages, German, French and Italian included) takes the turn when the guest's language is not English
+# or the English model is unsure. Measured on this host under CI load (0.6B v3): "hello there" 0.17-0.21 s,
+# German 0.38-0.43 s, Italian 0.32 s, all word-exact; whisper base took 0.9-5 s for the same clips.
+# Each archive is pinned by sha256, and each extracted file by size and sha256; a marker records the
+# verification so a restart does not hash 650 MB again.
+ASR_VENV = os.path.join(CACHE, "asr-venv")
+ASR_MARKER = os.path.join(ASR_VENV, ".bellbot-pins")
+ASR_INSTALL_LOG = os.path.join(CACHE, "asr-install.log")
+# sherpa-onnx 2.0.3 ships cp314 aarch64/x86_64 and macOS wheels; numpy is what it imports.
+ASR_PINS = ("sherpa-onnx==2.0.3", "sherpa-onnx-core==2.0.3", "numpy==2.5.5")
+_ASR_BASE = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
+PARAKEET_MODELS = {
+    "en": ("sherpa-onnx-nemo-parakeet_tdt_transducer_110m-en-36000-int8",
+           "f628312e9fdf8686374cb01a69425c41732529d540860311f16f37cbc32cfe9b", 108035095, (
+               ("encoder.int8.onnx", 131113202, "0f35509ddeb9b39002fb077d979a9fe74f06eb0bc4dd5c34f512f82e5111d657"),
+               ("decoder.int8.onnx", 3955863, "f7c331c5504c2e593c76ed22b728e3f554af6c4a383dde862e719ced08b1da19"),
+               ("joiner.int8.onnx", 1411403, "bf7dff69e9f2cdbe9943d70da358f38b361c115ba0105bae7e908e0d6ec782f6"),
+               ("tokens.txt", 9953, "450e56bd2f036fe5b6aa821865838cc5aa9d8b0106134ce9a9ba0664abe6cd10"))),
+    "multi": ("sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8",
+              "1495e91b59d7fc53ddca91f3431758ec99f8fa253fdb0e1e851be0f72b14b0f9", 487211443, (
+                  ("encoder.int8.onnx", 652282294, "1afbe69c1ffdabee94755f42e4daf1d93549131a3da11356bda84fcef0f2c479"),
+                  ("decoder.int8.onnx", 11845274, "0222a86147299d4dee90edf95b6d13827edb42ad8b7c9cf0b2582f030937c0b5"),
+                  ("joiner.int8.onnx", 6355277, "cbd02f3696e9944970111fb439d9c3fd365a80374565f13f2b9c7007d253fc98"),
+                  ("tokens.txt", 93939, "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"))),
+}
+ASR_TIMEOUT = 1800
+_ASR_LOCK = threading.Lock()
+
+
+def asr_python():
+    return os.path.join(ASR_VENV, "bin", "python")
+
+
+def default_parakeet():
+    """(python, english_dir, multilingual_dir) where provisioning puts them, whether or not they exist yet."""
+    return (asr_python(), os.path.join(MODELS, PARAKEET_MODELS["en"][0]), os.path.join(MODELS, PARAKEET_MODELS["multi"][0]))
+
+
+def _asr_digest():
+    return hashlib.sha256("\n".join(ASR_PINS).encode()).hexdigest()
+
+
+def _model_marker(directory):
+    return os.path.join(directory, ".bellbot-verified")
+
+
+def _model_ready(key):
+    name, tar_sha, _size, files = PARAKEET_MODELS[key]
+    directory = os.path.join(MODELS, name)
+    try:
+        with open(_model_marker(directory)) as f:
+            if f.read().strip() != tar_sha:
+                return False
+    except OSError:
+        return False
+    return all(os.path.isfile(os.path.join(directory, n)) and os.path.getsize(os.path.join(directory, n)) == size
+               for n, size, _ in files)
+
+
+def _provision_model(key, progress, span, deadline):
+    name, tar_sha, _size, files = PARAKEET_MODELS[key]
+    directory = os.path.join(MODELS, name)
+    os.makedirs(MODELS, exist_ok=True)
+    # Files already in place (a teammate's copy, an interrupted run) count when every one is the pinned file.
+    if not all(_sized(os.path.join(directory, n), sha, size) for n, size, sha in files):
+        tarball = os.path.join(CACHE, name + ".tar.bz2")
+        os.makedirs(CACHE, exist_ok=True)
+        if not _matches(tarball, tar_sha):
+            _download(_ASR_BASE + name + ".tar.bz2", tarball, tar_sha, progress, name, span, deadline,
+                      "speech recognition setup")
+        progress.update(message="unpacking " + name)
+        with tarfile.open(tarball, "r:bz2") as archive:
+            wanted = {name + "/" + n for n, _, _ in files}
+            members = [m for m in archive.getmembers() if m.name in wanted and m.isfile()]
+            for m in members:
+                m.name = os.path.basename(m.name)
+            os.makedirs(directory, exist_ok=True)
+            archive.extractall(directory, members=members, filter="data")
+        for n, size, sha in files:
+            if not _sized(os.path.join(directory, n), sha, size):
+                raise _SetupError("%s/%s does not match its pinned sha256" % (name, n))
+        _unlink(tarball)
+    with open(_model_marker(directory), "w") as f:
+        f.write(tar_sha + "\n")
+
+
+def _provision_asr_venv(progress, deadline):
+    python = asr_python()
+    if not os.path.isfile(python):
+        host = sys.executable or shutil.which("python3")
+        progress.update(phase="venv", message="creating the speech recognition environment")
+        os.makedirs(CACHE, exist_ok=True)
+        subprocess.run([host, "-m", "venv", ASR_VENV], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=_remaining(deadline, ASR_TIMEOUT), check=True)
+    progress.update(phase="install", message="installing sherpa-onnx")
+    command = [python, "-m", "pip", "install", "--disable-pip-version-check", "--no-input", "--no-cache-dir"] + list(ASR_PINS)
+    with open(ASR_INSTALL_LOG, "wb") as log:
+        try:
+            subprocess.run(command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                           timeout=_remaining(deadline, ASR_TIMEOUT), check=True)
+        except subprocess.CalledProcessError:
+            raise _SetupError("pip could not install sherpa-onnx, see %s" % _rel(ASR_INSTALL_LOG)) from None
+    probe = subprocess.run([python, "-c", "import sherpa_onnx, numpy"], stdin=subprocess.DEVNULL, capture_output=True,
+                           timeout=_remaining(deadline, ASR_TIMEOUT))
+    if probe.returncode != 0:
+        raise _SetupError("sherpa-onnx does not import in %s" % _rel(ASR_VENV))
+    with open(ASR_MARKER, "w") as f:
+        f.write(_asr_digest() + "\n")
+
+
+def ensure_parakeet(progress=None):
+    """Return (python, english_dir, multilingual_dir, error): the venv and both pinned Parakeet models.
+
+    Safe to call repeatedly and from a thread. error is None on success, a short sentence otherwise.
+    """
+    progress = progress or Progress()
+    with _ASR_LOCK:
+        python, en_dir, multi_dir = default_parakeet()
+        deadline = time.monotonic() + ASR_TIMEOUT
+        try:
+            try:
+                with open(ASR_MARKER) as f:
+                    venv_ok = f.read().strip() == _asr_digest() and os.path.isfile(python)
+            except OSError:
+                venv_ok = False
+            if not venv_ok:
+                _provision_asr_venv(progress, deadline)
+            if not _model_ready("en"):
+                _provision_model("en", progress, (10, 30), deadline)
+            if not _model_ready("multi"):
+                _provision_model("multi", progress, (30, 95), deadline)
+        except _SetupError as e:
+            progress.update(phase="failed", message=str(e))
+            return None, None, None, str(e)
+        except Exception as e:  # never a traceback in the status
+            progress.update(phase="failed", message="Parakeet setup failed: %s" % e)
+            return None, None, None, "Parakeet setup failed: %s" % e
+        progress.update(phase="ready", percent=100, message="Parakeet ready")
+        return python, en_dir, multi_dir, None
+
+
 if __name__ == "__main__":  # python3 src/web-twin/voice_setup.py: provision, and say where things landed
     if "--serve-llm" in sys.argv:
         port = None
@@ -923,6 +1067,9 @@ if __name__ == "__main__":  # python3 src/web-twin/voice_setup.py: provision, an
     browser = Progress()
     browser_failure = ensure_face_models(browser)
     print("browser models: %s" % (browser_failure or browser.snapshot()["message"]))
+    asr = Progress()
+    asr_python_bin, en_dir, multi_dir, asr_failure = ensure_parakeet(asr)
+    print("parakeet: %s" % (asr_failure or asr.snapshot()["message"]))
     status = Progress()
     server_bin, model_file, failure = ensure_whisper(status)
     print(status.snapshot()["message"])

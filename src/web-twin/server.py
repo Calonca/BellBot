@@ -115,7 +115,7 @@ def load_config():
         with open(local) as f:
             cfg = json.load(f)
     for k in ("LLM_ENV_FILE", "LLM_BASE_URL", "ATTEMPTS_FILE", "KOKORO_PYTHON", "KOKORO_MODEL",
-              "KOKORO_VOICES", "WHISPER_SERVER", "WHISPER_MODEL"):
+              "KOKORO_VOICES", "WHISPER_SERVER", "WHISPER_MODEL", "STT_ENGINE"):
         if os.environ.get(k):
             cfg[k] = os.environ[k]
     return {k: (os.path.expanduser(v) if isinstance(v, str) else v) for k, v in cfg.items()}
@@ -418,6 +418,8 @@ class KokoroTTS:
 # ---------------------------------------------------------------------------------------------- STT
 
 class WhisperSTT:
+    name = "whisper"
+
     def __init__(self, cfg):
         self.bin = cfg.get("WHISPER_SERVER")
         self.model = cfg.get("WHISPER_MODEL")
@@ -489,21 +491,7 @@ class WhisperSTT:
             print("  whisper: warm-up failed — %s" % e, flush=True)
 
     def transcribe(self, audio, lang):
-        # The page already sends 16 kHz mono 16-bit WAV: no ffmpeg process for it (a fork and exec per
-        # request, 50-300 ms on a loaded host). Anything else is converted as before.
-        if (len(audio) > 44 and audio[:4] == b"RIFF" and audio[8:12] == b"WAVE" and audio[12:16] == b"fmt "
-                and struct.unpack("<HHI", audio[20:28]) == (1, 1, 16000) and struct.unpack("<H", audio[34:36])[0] == 16
-                and audio[36:40] == b"data"):
-            wav_bytes = audio
-        else:
-            with tempfile.TemporaryDirectory(prefix="twin-stt-") as tmp:
-                src, wav = os.path.join(tmp, "in.bin"), os.path.join(tmp, "in.wav")
-                with open(src, "wb") as f:
-                    f.write(audio)
-                subprocess.run([self.ffmpeg, "-loglevel", "error", "-y", "-i", src, "-ac", "1", "-ar", "16000", wav],
-                               check=True, timeout=30)
-                with open(wav, "rb") as f:
-                    wav_bytes = f.read()
+        wav_bytes = to_16k_wav(audio, self.ffmpeg)
         bd = "----webtwin"
         dur = max(0.0, (len(wav_bytes) - 44) / 32000)
         fields = [("response_format", "verbose_json"), ("temperature", "0.0"), ("temperature_inc", "0.2"),
@@ -547,6 +535,105 @@ class WhisperSTT:
             self.proc.terminate()
 
 
+# ---------------------------------------------------------------------------------------------- Parakeet STT
+
+class ParakeetSTT:
+    """Parakeet TDT through sherpa-onnx (asr_worker.py), both models resident, the same transcribe() shape as
+    WhisperSTT plus a language picked per turn. Provisioned by voice_setup.ensure_parakeet()."""
+
+    name = "parakeet"
+
+    def __init__(self, python, en_dir, multi_dir, ffmpeg):
+        self.py, self.en_dir, self.multi_dir, self.ffmpeg = python, en_dir, multi_dir, ffmpeg
+        self.proc = None
+        self.lock = threading.Lock()
+        self.state, self.warm_ms = "loading", None
+        self.available = all(p and os.path.exists(p) for p in (python, en_dir, multi_dir))
+
+    def _start(self):
+        if self.proc and self.proc.poll() is None:
+            return
+        self.proc = subprocess.Popen([self.py, "-I", os.path.join(HERE, "asr_worker.py"), self.en_dir, self.multi_dir],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                     text=True, bufsize=1)
+        ready = self.proc.stdout.readline()
+        if not ready.startswith('{"ready"'):
+            self.proc.kill()
+            self.proc = None
+            raise RuntimeError("the Parakeet worker failed to start")
+
+    def warm(self):
+        """Load both models and decode once (the worker decodes half a second of silence on each at start)."""
+        t0 = time.perf_counter()
+        try:
+            with self.lock:
+                self._start()
+            self.warm_ms = round((time.perf_counter() - t0) * 1000)
+            self.state = "warm"
+            print("  parakeet: warm (%.1f s)" % (self.warm_ms / 1000), flush=True)
+        except Exception as e:
+            self.state = "failed"
+            print("  parakeet: warm-up failed — %s" % e, flush=True)
+
+    def transcribe(self, audio, lang):
+        wav_bytes = to_16k_wav(audio, self.ffmpeg)
+        fd, path = tempfile.mkstemp(suffix=".wav", prefix="twin-asr-")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(wav_bytes)
+            with self.lock:
+                for attempt in (0, 1):  # one retry if the worker died
+                    self._start()
+                    try:
+                        self.proc.stdin.write(json.dumps({"wav": path, "lang": lang or ""}) + "\n")
+                        self.proc.stdin.flush()
+                        line = self.proc.stdout.readline()
+                        if not line:
+                            raise BrokenPipeError("the Parakeet worker exited")
+                        reply = json.loads(line)
+                        break
+                    except (BrokenPipeError, OSError):
+                        self.proc = None
+                        if attempt:
+                            raise
+        finally:
+            os.unlink(path)
+        if not reply.get("ok"):
+            raise RuntimeError(reply.get("error", "Parakeet failed"))
+        text = " ".join((reply.get("text") or "").split())
+        # The same no-repetition guarantee as whisper: a sentence or word repeated back to back is said once.
+        text = re.sub(r"(\b[^.!?]+[.!?])(?:\s+\1)+", r"\1", text, flags=re.I)
+        text = re.sub(r"\b(\w+)(?:\s+\1\b)+", r"\1", text, flags=re.I)
+        if re.fullmatch(r"[\s.\-_,!?…]*", text):
+            text = ""
+        # One segment in whisper's shape, so the page's filter reads it; Parakeet's log probabilities sit near
+        # -0.1 for clear speech, far above whisper's -1.0 cut, and it has no no-speech probability.
+        segments = [{"noSpeechProb": 0.0, "avgLogprob": reply.get("avgLogprob") or 0.0}] if text else []
+        self.last = {"engine": reply.get("engine"), "ms": reply.get("ms")}
+        return text, reply.get("language") or (lang or "en"), segments
+
+    def close(self):
+        if self.proc:
+            self.proc.kill()
+
+
+def to_16k_wav(audio, ffmpeg):
+    """The page already sends 16 kHz mono 16-bit WAV: used as is, with no ffmpeg process (a fork and exec per
+    request, 50-300 ms on a loaded host). Anything else is converted."""
+    if (len(audio) > 44 and audio[:4] == b"RIFF" and audio[8:12] == b"WAVE" and audio[12:16] == b"fmt "
+            and struct.unpack("<HHI", audio[20:28]) == (1, 1, 16000) and struct.unpack("<H", audio[34:36])[0] == 16
+            and audio[36:40] == b"data"):
+        return audio
+    with tempfile.TemporaryDirectory(prefix="twin-stt-") as tmp:
+        src, wav = os.path.join(tmp, "in.bin"), os.path.join(tmp, "in.wav")
+        with open(src, "wb") as f:
+            f.write(audio)
+        subprocess.run([ffmpeg, "-loglevel", "error", "-y", "-i", src, "-ac", "1", "-ar", "16000", wav],
+                       check=True, timeout=30)
+        with open(wav, "rb") as f:
+            return f.read()
+
+
 # ---------------------------------------------------------------------------------------------- HTTP
 
 class Twin:
@@ -556,6 +643,7 @@ class Twin:
         self.keera = Keera(self.secrets)
         self.tts = KokoroTTS(self.cfg)
         self.stt = WhisperSTT(self.cfg)
+        self.stt_next = ""  # what the Parakeet setup is doing while whisper still serves
         # Three-strike counter, keyed by booking reference and written to disk: it outlives
         # both the page and this process. Default location is git-ignored; ATTEMPTS_FILE
         # (twin.local.json or the environment) can point somewhere else.
@@ -605,6 +693,7 @@ class Handler(SimpleHTTPRequestHandler):
             # Readiness per speech model: "loading" until its warm-up ran once, then "warm" (or "failed"/"off").
             t = self.twin
             return self._json({"stt": t.stt.state if t.stt.available else "off", "sttWarmMs": t.stt.warm_ms,
+                               "sttEngine": t.stt.name, "sttNext": t.stt_next,
                                "tts": t.tts.state if t.tts.available else "off", "ttsWarmMs": t.tts.warm_ms})
         if self.path == "/api/config":
             t = self.twin
@@ -748,9 +837,13 @@ class Handler(SimpleHTTPRequestHandler):
         if not t.stt.available:
             return self._json({"ok": False, "error": "whisper is not configured"}, 404)
         t0 = time.perf_counter()
-        text, detected, segments = t.stt.transcribe(audio, lang)
-        return self._json({"ok": True, "text": text, "language": detected, "segments": segments,
-                           "latencyMs": round((time.perf_counter() - t0) * 1000)})
+        stt = t.stt  # the engine may be swapped mid-request; this request finishes on the one it started
+        text, detected, segments = stt.transcribe(audio, lang)
+        out = {"ok": True, "text": text, "language": detected, "segments": segments, "engine": stt.name,
+               "latencyMs": round((time.perf_counter() - t0) * 1000)}
+        if getattr(stt, "last", None):
+            out["engine"] = stt.last.get("engine") or stt.name
+        return self._json(out)
 
 
 def main():
@@ -774,6 +867,35 @@ def main():
     # whisper too: the first transcription after a start paid the model load (6-10 s measured live).
     if twin.stt.available:
         threading.Thread(target=twin.stt.warm, name="whisper-warm", daemon=True).start()
+    # Parakeet (pinned, both models resident) replaces whisper as soon as it is provisioned and warm; whisper
+    # serves until then. STT_ENGINE=whisper keeps whisper.
+    if (twin.cfg.get("STT_ENGINE") or "parakeet") == "parakeet":
+        def parakeet():
+            progress = voice_setup.Progress()
+            def watch():
+                while not twin.stt_next.startswith(("ready", "failed")):
+                    snap = progress.snapshot()
+                    if twin.stt_next.startswith(("ready", "failed")):
+                        break
+                    twin.stt_next = "parakeet: " + snap["message"]
+                    time.sleep(1)
+            threading.Thread(target=watch, daemon=True).start()
+            python, en_dir, multi_dir, failure = voice_setup.ensure_parakeet(progress)
+            if failure:
+                twin.stt_next = "failed: " + failure
+                print("  parakeet: not available — %s (whisper keeps transcribing)" % failure, flush=True)
+                return
+            engine = ParakeetSTT(python, en_dir, multi_dir, twin.stt.ffmpeg)
+            engine.warm()
+            if engine.state != "warm":
+                twin.stt_next = "failed: warm-up"
+                return
+            old, twin.stt = twin.stt, engine
+            twin.stt_next = "ready"
+            print("  speech recognition: Parakeet (whisper stopped)", flush=True)
+            with old.lock:
+                old.close()
+        threading.Thread(target=parakeet, name="parakeet", daemon=True).start()
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     print("BellBot web twin on http://%s:%d/" % (args.host if args.host != "0.0.0.0" else "localhost", args.port))

@@ -301,8 +301,8 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     try {
       const r = await fetch(new URL("/api/ready", base), { signal: AbortSignal.timeout(400) });
       if (!r.ok) return {};
-      const j = (await r.json()) as { stt?: string; tts?: string; sttWarmMs?: number; ttsWarmMs?: number };
-      return { sttWarm: j.stt, ttsWarm: j.tts, sttWarmMs: j.sttWarmMs, ttsWarmMs: j.ttsWarmMs };
+      const j = (await r.json()) as { stt?: string; tts?: string; sttWarmMs?: number; ttsWarmMs?: number; sttEngine?: string; sttNext?: string };
+      return { sttWarm: j.stt, ttsWarm: j.tts, sttWarmMs: j.sttWarmMs, ttsWarmMs: j.ttsWarmMs, sttEngine: j.sttEngine, sttNext: j.sttNext };
     } catch {
       return {};
     }
