@@ -26,7 +26,7 @@ final class PassportAssessmentSession: ObservableObject {
         state = .reading
         let trace = id.uuidString
         let osVersion = ProcessInfo.processInfo.operatingSystemVersionString
-        log.notice("attempt=\(trace, privacy: .public) event=start model=Apertus-v1.5-8B-Q4_K_M os=\(osVersion, privacy: .public)")
+        log.notice("attempt=\(trace, privacy: .public) event=start model=Apertus-v1.5-8B-IQ3_M os=\(osVersion, privacy: .public)")
         task = Task {
             // Consume progress in order and drain it before publishing the decision.
             let (events, continuation) = AsyncStream.makeStream(of: CheckInInferenceMetrics.self)
@@ -64,7 +64,7 @@ final class PassportAssessmentSession: ObservableObject {
                     instruction = "Ask the operator to import the offline Apertus 8B model in Operator setup, then retry."
                 case .wrongEightB:
                     reason = "wrong_weights"
-                    instruction = "Ask the operator to replace the installed model with the Apertus v1.5 8B Q4_K_M file in Operator setup, then retry."
+                    instruction = "Ask the operator to replace the installed model with the Apertus v1.5 8B IQ3_M file in Operator setup, then retry."
                 default:
                     reason = "assessment_failed"
                     instruction = "The on-device check could not finish. Retry or ask the operator for help."
@@ -117,7 +117,7 @@ final class PassportAssessmentSession: ObservableObject {
     }
 
     var diagnostics: String {
-        var lines = ["Apertus v1.5 8B · Q4_K_M"]
+        var lines = ["Apertus v1.5 8B · IQ3_M"]
         if let attempt { lines.append("Attempt " + attempt.uuidString) }
         lines.append(metrics.map(Self.summary(for:)) ?? "Awaiting engine measurements.")
         return lines.joined(separator: "\n")

@@ -104,6 +104,14 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             print("[route]", detail)
             Task { @MainActor in self?.emit("debug.route", ["detail": detail]) }
         }
+        MemoryDiagnostics.onReport = { [weak self] detail in
+            Task { @MainActor in
+                guard let self else { return }
+                let summary = MemoryDiagnostics.shortSummary()
+                self.emit("debug.memory", ["detail": detail, "summary": summary])
+                self.emit("models.state", self.models())
+            }
+        }
         kioskWatcher.onLabels = { [weak self] faces in
             guard let self, self.kioskPageReady else { return }
             self.emit("face.debugLabels", ["faces": faces])
@@ -823,7 +831,8 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
                          "pickerLabel": cloud.label + (offline ? " · Cloud offline" : " · Keera cloud")])
         }
         return ["models": rows, "selected": modelID(selection), "refreshing": catalog.refreshing,
-                "error": catalog.error.map { $0 as Any } ?? NSNull(), "forcedOffline": offline]
+                "error": catalog.error.map { $0 as Any } ?? NSNull(), "forcedOffline": offline,
+                "memory": MemoryDiagnostics.shortSummary()]
     }
 
     /// Moves the session onto the default model when it arrives and nobody chose another one.

@@ -35,8 +35,10 @@ struct ModelSelectionSetup: View {
                 }
                 SignedIssuerSetupSection()
                 Section {
-                    Label(eightBInstalled ? "Installed on this iPad" : "Not installed · 5.06 GB",
+                    Label(eightBInstalled ? "Installed on this iPad" : "Not installed · \(ByteCountFormatter.string(fromByteCount: DefaultModels.eightB.totalBytes, countStyle: .file))",
                           systemImage: eightBInstalled ? "checkmark.circle" : "internaldrive")
+                    Text("Memory: \(MemoryDiagnostics.shortSummary())")
+                        .font(.footnote).foregroundStyle(.secondary)
                     DefaultModelRow(model: DefaultModels.eightB)
                     if importTask != nil {
                         ProgressView(value: Double(importProgress), total: 100) {
