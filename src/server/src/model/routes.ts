@@ -29,6 +29,7 @@ import { SelectionError, type Orchestrator } from "../agent/orchestrator.ts";
 import { HOTEL, MapsError, type Destination, type Maps, type TravelMode } from "../maps/google.ts";
 import { TILE_ATTRIBUTION, loadTiles } from "../maps/tiles.ts";
 import { deliver, hollowAnswer, runTurn, type SegmentSignals, type TierEndpoints, type TurnEvent } from "../agent/tiers.ts";
+import { validId, type TurnRecord } from "../durable/turns.ts";
 
 /** The guest-facing rejection, re-exported: it is the router's text wherever it is read. */
 export { SELECTION_ERROR } from "../agent/orchestrator.ts";
@@ -208,10 +209,54 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
    * may close the stream at any time (the guest spoke again): the live reply stops, the job does not.
    */
   let turnSeq = 0;
+  // A turn in flight, by its page-minted id: every line it streamed so far, and who is reading it. A retry of the
+  // same id attaches here (or, once it finished, is replayed from the durable record): no second model run, no
+  // second job. The run stops only when its last reader leaves (the guest spoke again).
+  type LiveTurn = { lines: string[]; readers: Set<ServerResponse>; done: boolean; abort: () => void };
+  const liveTurns = new Map<string, LiveTurn>();
+  const send = (live: LiveTurn, line: string): void => {
+    live.lines.push(line);
+    for (const r of live.readers) if (!r.writableEnded) r.write(line);
+  };
+  const finish = (live: LiveTurn): void => {
+    live.done = true;
+    for (const r of live.readers) if (!r.writableEnded) r.end();
+    live.readers.clear();
+  };
+  const ndjsonHead = (response: ServerResponse, turnId: string, replayed: boolean): void => {
+    response.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-store", Connection: "close",
+      "X-Bellbot-Turn-Id": turnId, ...(replayed ? { "X-Bellbot-Turn-Replayed": "1" } : {}) });
+    response.flushHeaders();
+  };
+  const attach = (live: LiveTurn, response: ServerResponse): void => {
+    for (const line of live.lines) response.write(line);
+    if (live.done) { response.end(); return; }
+    live.readers.add(response);
+    response.on("close", () => {
+      live.readers.delete(response);
+      if (!live.done && live.readers.size === 0) live.abort();
+    });
+  };
+  /** A finished turn asked for again: what it said and did, from the durable record. Nothing runs. */
+  const replayLines = async (record: TurnRecord): Promise<string[]> => {
+    const out: unknown[] = [{ t: "models", decision: cfg.decisionModel, live: cfg.answerModel, big: cfg.bigModel, replayed: true, turnId: record.turnId, state: record.state }];
+    if (record.state === "dropped") out.push({ t: "backchannel" });
+    else {
+      if (record.decision) out.push({ t: "decision", decision: record.decision, value: "", by: record.by || "replay", ms: 0, beforeFirstToken: false });
+      for (const job of record.jobs) {
+        const view = await orchestrator.jobs.get(job.id);
+        out.push({ t: "job", id: job.id, action: job.action, status: view?.status ?? "running", ms: 0 });
+      }
+      if (record.ignored) out.push({ t: "ignored", reason: record.ignored, ms: 0 });
+      else if (record.reply) out.push({ t: "d", text: record.reply });
+      out.push({ t: "live-done", ms: 0 });
+    }
+    return out.map((e) => JSON.stringify(e) + "\n");
+  };
   // The guest's words still waiting for a reply they heard. A segment that cuts the previous reply before any of
   // it played (barge-in from preparingSpeech) continues the same utterance: it is sent joined to the words before
   // it, and the cancelled reply leaves the history. One sentence split by pauses used to become five turns.
-  type Utterance = { parts: string[]; at: number; liveDone: boolean; ignored: boolean };
+  type Utterance = { parts: string[]; at: number; liveDone: boolean; ignored: boolean; turnId: string };
   let openUtterance: Utterance | undefined;
   const RESUME_WINDOW_MS = 12_000;
   const norm = (s: string): string => s.toLowerCase().replace(/\s+/g, " ").trim();
@@ -231,6 +276,19 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     // one-shot answer with main's area tools. The browser page asks for the tiers.
     const booking = isRecord(body.booking) ? body.booking as BookingInput : undefined;
     if (body.tiers !== true) return legacyAnswer(text, lang, response, booking);
+    // The turn's identity is the page's, kept across a retry or a resume (a caller without one still gets a durable
+    // turn). The same id is the same turn: attached while it runs, replayed from the store once it finished.
+    const turnId = validId(body.turnId) ? body.turnId : `srv-${crypto.randomUUID()}`;
+    const conversation = validId(body.conversation) ? body.conversation : "kiosk";
+    const running = liveTurns.get(turnId);
+    if (running) {
+      trace("turn.retry", { turn: turnId, attached: true, done: running.done });
+      ndjsonHead(response, turnId, true);
+      attach(running, response);
+      return;
+    }
+    const live: LiveTurn = { lines: [], readers: new Set([response]), done: false, abort: () => {} };
+    liveTurns.set(turnId, live);
     let fullHistory = (Array.isArray(body.history) ? body.history : []).filter(isRecord).map((h) => ({
       role: h.guest ? "user" as const : "assistant" as const, content: String(h.text ?? "").slice(0, 600),
     })).filter((h) => h.content);
@@ -245,6 +303,11 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     const pageDelivers = body.pageDelivers === true;
     const cut = isRecord(body.interrupted) ? body.interrupted : undefined;
     const cutReply = cut ? { spoken: String(cut.spoken ?? "").slice(0, 1200), unsaid: String(cut.unsaid ?? "").slice(0, 1200) } : undefined;
+    // The previous reply's cut belongs to that turn, durably (the page also reports it the moment it happens).
+    if (cutReply && validId(body.interruptedTurnId)) {
+      const cutTurn = body.interruptedTurnId;
+      void store.turns.truncate(cutTurn, cutReply).catch((error) => log(`turns: ${cutTurn} truncate:`, error instanceof Error ? error.message : String(error)));
+    }
     // Nothing of the last reply was heard (or its stream was closed before the live reply finished and no audio was
     // reported): this segment continues the guest's previous words.
     const prev = openUtterance;
@@ -253,8 +316,24 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     // Capped at the immediately previous unanswered words: a chain of cut replies must not re-join the same earlier
     // text again and again ("Which is like America. … Which is like America. …").
     const parts = continues ? [prev.parts[prev.parts.length - 1] as string, said] : [said];
+    if (continues) text = parts.join(" ").slice(-1200);
+    // The exchange opens durably before anything runs: the joined words, and the earlier turn it supersedes. An id the
+    // store already has is a retry: its record is replayed and nothing runs again.
+    let opened: Awaited<ReturnType<typeof store.turns.open>> | undefined;
+    try {
+      opened = await store.turns.open(turnId, conversation, { text, said, joins: continues && prev.turnId ? [prev.turnId] : [] });
+    } catch (error) {
+      log(`turns: ${turnId} open:`, error instanceof Error ? error.message : String(error));
+    }
+    if (opened && !opened.created) {
+      trace("turn.retry", { turn: turnId, state: opened.record.state, replayed: true });
+      ndjsonHead(response, turnId, true);
+      for (const line of await replayLines(opened.record)) send(live, line);
+      finish(live);
+      liveTurns.delete(turnId);
+      return;
+    }
     if (continues) {
-      text = parts.join(" ").slice(-1200);
       // The earlier fragments and the replies nobody heard leave the history: the joined text replaces them.
       const left = prev.parts.map(norm);
       let i = fullHistory.length;
@@ -269,30 +348,57 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     }
     const history = fullHistory.slice(-4);
     const interrupted = continues ? undefined : cutReply;
-    const mine: Utterance = { parts, at: Date.now(), liveDone: false, ignored: false };
+    const mine: Utterance = { parts, at: Date.now(), liveDone: false, ignored: false, turnId };
     openUtterance = mine;
     const ctrl = new AbortController();
-    response.on("close", () => { if (!response.writableFinished) ctrl.abort(); });
-    response.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-store", Connection: "close" });
+    live.abort = () => ctrl.abort();
+    response.on("close", () => {
+      live.readers.delete(response);
+      if (!live.done && live.readers.size === 0) ctrl.abort();
+    });
     // Headers go out now: the page's first byte must not wait for the model.
-    response.flushHeaders();
+    ndjsonHead(response, turnId, false);
     // Server trace, one journal line per tier event: the decision, each job step, the update reads.
     // Token deltas are not traced one by one; the turn's live and spoken text close it.
-    const turn = `turn-${++turnSeq}`;
-    let liveText = "", spokenText = "";
-    trace("turn.start", { turn, text, ...(job ? { job } : {}), ...(jobs.length ? { jobs } : {}), duringReply: body.duringReply === true, interrupted: cutReply !== undefined, ...(continues ? { joined: parts.length, said } : {}), ...(segment ? { segment } : {}) });
+    const seq = ++turnSeq;
+    let liveText = "", spokenText = "", spokenJob = "", liveDone = false, liveAborted = false, decided = false, backchannel = false;
+    // The durable record, written in order and never in the guest's way: the decision, the reply per clause (never per
+    // token), the jobs, and the commit once the live reply is done and the decision is known.
+    let writes: Promise<void> = Promise.resolve();
+    const write = (step: () => Promise<unknown>): void => {
+      writes = writes.then(step).then(() => {}, (error) => log(`turns: ${turnId}:`, error instanceof Error ? error.message : String(error)));
+    };
+    const commitWhenDone = (): void => {
+      if (liveDone && decided) write(() => store.turns.commit(turnId, { reply: liveText, aborted: liveAborted }));
+    };
+    trace("turn.start", { turn: turnId, seq, conversation, text, ...(job ? { job } : {}), ...(jobs.length ? { jobs } : {}), duringReply: body.duringReply === true, interrupted: cutReply !== undefined, ...(continues ? { joined: parts.length, said, joins: prev.turnId } : {}), ...(segment ? { segment } : {}) });
     // `joined`/`interrupted` ride the first event so the page's flow view can label the guest's turn.
-    const emit = (event: TurnEvent & { joined?: number; interrupted?: boolean }): void => {
-      if (event.t === "d") liveText += event.text;
-      else if (event.t === "r") spokenText += event.text;
-      else trace(event.t === "decision" ? "tier2.decision" : event.t === "job" ? `tier3.${event.action}` : event.t === "route" ? "tier2.route" : `turn.${event.t}`, { turn, ...event });
-      if (event.t === "live-done") { mine.liveDone = true; trace("tier1.live", { turn, text: liveText }); }
+    const emit = (event: TurnEvent & { joined?: number; interrupted?: boolean; turnId?: string }): void => {
+      if (event.t === "d") {
+        liveText += event.text;
+        if (/[,.!?;:]/.test(event.text)) { const reply = liveText; write(() => store.turns.note(turnId, { reply })); }
+      } else if (event.t === "r") { spokenText += event.text; spokenJob = event.id; }
+      else trace(event.t === "decision" ? "tier2.decision" : event.t === "job" ? `tier3.${event.action}` : event.t === "route" ? "tier2.route" : `turn.${event.t}`, { turn: turnId, ...event });
+      if (event.t === "backchannel") backchannel = true;
+      if (event.t === "decision") {
+        const { decision, by } = event;
+        decided = true;
+        write(() => store.turns.note(turnId, { decision, by, ...(decision === "side" || decision === "noise" ? { ignored: decision } : {}) }));
+        commitWhenDone();
+      }
+      if (event.t === "ignored") { const reason = event.reason; write(() => store.turns.note(turnId, { ignored: reason })); }
+      if (event.t === "job" && event.action !== "read") { const j = { id: event.id, action: event.action }; write(() => store.turns.note(turnId, { job: j })); }
+      if (event.t === "live-done") {
+        mine.liveDone = true; liveDone = true; liveAborted = ctrl.signal.aborted;
+        trace("tier1.live", { turn: turnId, text: liveText });
+        commitWhenDone();
+      }
       if ((event.t === "decision" && (event.decision === "side" || event.decision === "noise")) || event.t === "ignored" || event.t === "backchannel") mine.ignored = true;
-      if (!response.writableEnded) response.write(JSON.stringify(event) + "\n");
+      send(live, JSON.stringify(event) + "\n");
     };
     try {
       // The three models behind the tiers, before anything waits on them: the flow names each step.
-      emit({ t: "models", decision: cfg.decisionModel, live: cfg.answerModel, big: cfg.bigModel,
+      emit({ t: "models", decision: cfg.decisionModel, live: cfg.answerModel, big: cfg.bigModel, turnId,
         ...(continues ? { joined: parts.length } : {}), ...(cutReply ? { interrupted: true } : {}) });
       const timings = await runTurn(tierEndpoints(), {
         text, history, known, signal: ctrl.signal, duringReply, pageDelivers,
@@ -300,13 +406,19 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
         ...(segment ? { segment } : {}),
         ...(lang ? { lang } : {}), ...(job ? { job } : {}), ...(jobs.length ? { jobs } : {}), ...(reference ? { reference } : {}), ...(booking ? { booking } : {}),
       }, emit);
-      trace("turn.done", { turn, ...timings, ...(spokenText ? { spoken: spokenText } : {}) });
+      trace("turn.done", { turn: turnId, ...timings, ...(spokenText ? { spoken: spokenText } : {}) });
       log(`answer: decision=${timings.decision?.decision}/${timings.decision?.by}@${timings.decision?.ms}${timings.ignored ? ` ignored=${timings.ignored}` : ""} first=${timings.firstTokenMs} clause=${timings.firstClauseMs}` +
         ` live=${timings.liveDoneMs}${timings.jobReadMs !== undefined ? ` jobRead=${timings.jobReadMs}` : ""}${timings.jobDoneMs !== undefined ? ` job=${timings.jobStatus}@${timings.jobDoneMs} spoken=${timings.deliverDoneMs}` : ""}`);
     } catch (error) {
       log("answer:", error instanceof Error ? error.message : String(error));
     }
-    response.end();
+    // A turn that ended without its commit (a backchannel, a failure, a stream closed early) is closed here; a
+    // committed one is left as it is. A job answer the stream spoke itself is recorded as delivered.
+    write(() => store.turns.commit(turnId, { reply: liveText, aborted: liveAborted || !liveDone, drop: backchannel }));
+    if (spokenText && spokenJob) { const text = spokenText, id = spokenJob; write(() => store.turns.answer(id, { status: "done", text, conversation })); }
+    await writes;
+    finish(live);
+    liveTurns.delete(turnId);
   };
 
   /** The one-shot plain-text answer (orchestrator.answer), as main had it, for callers that read plain text. */
@@ -375,7 +487,52 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     const t0 = performance.now();
     const spoken = await deliver(tierEndpoints(), view, lang, ctrl.signal, (event) => { if (!response.writableEnded) response.write(JSON.stringify(event) + "\n"); }, false, request.moved === true);
     trace("job.delivered", { id: view.id, moved: request.moved === true, firstTokenMs: spoken.firstTokenMs, ms: Math.round(performance.now() - t0), text: spoken.text });
+    // The answer as the guest got it, in the conversation next to the turn that asked.
+    if (spoken.text.trim()) {
+      await store.turns.answer(view.id, { status: view.status, text: spoken.text, ...(validId(request.conversation) ? { conversation: request.conversation } : {}) })
+        .catch((error) => log(`turns: ${view.id} answer:`, error instanceof Error ? error.message : String(error)));
+    }
     response.end();
+  };
+
+  /** `/api/dev/turn/truncated`: a barge-in cut this turn's reply. The full text stays; what was heard and what was not is added. */
+  const truncated = async (body: unknown): Promise<unknown> => {
+    const request = isRecord(body) ? body : {};
+    if (!validId(request.turnId)) return { ok: false, error: "A turnId is required." };
+    const recorded = await store.turns.truncate(request.turnId, { spoken: String(request.spoken ?? ""), unsaid: String(request.unsaid ?? "") });
+    trace("turn.truncated", { turn: request.turnId, recorded, spoken: String(request.spoken ?? "").slice(0, 200), unsaid: String(request.unsaid ?? "").slice(0, 200) });
+    return { ok: true, recorded };
+  };
+
+  /**
+   * `/api/dev/transcript?conversation=`: the conversation as the store holds it, for a page that reloaded: every
+   * exchange (joined, superseded ones left out, cuts and jobs attached), the job answers as delivered, and each job's
+   * live state so status, follow-up and resume keep working. Same origin only; the id is the page's own.
+   */
+  const transcript = async (_body: unknown, request: IncomingMessage, response: ServerResponse): Promise<void> => {
+    if (refusedOrigin(request)) { json(response, { ok: false, error: "Origin not allowed." }, 403); return; }
+    const conversation = new URL(request.url ?? "/", "http://localhost").searchParams.get("conversation") ?? "";
+    if (!validId(conversation)) { json(response, { ok: false, error: "A conversation id is required." }, 400); return; }
+    const folded = await store.turns.transcript(conversation);
+    const ids = new Set<string>();
+    for (const item of folded.items) {
+      if (item.kind === "answer") ids.add(item.jobId);
+      else for (const j of item.turn.jobs) ids.add(j.id);
+    }
+    for (const turn of folded.open) for (const j of turn.jobs) ids.add(j.id);
+    const jobs = [];
+    for (const id of ids) {
+      const view = await orchestrator.jobs.get(id);
+      if (!view) continue;
+      const hollow = view.status === "done" && hollowAnswer(view.answer);
+      jobs.push({
+        id, status: hollow ? "cancelled" : view.status, question: view.question.slice(-400), progress: view.progress.map((p) => p.text),
+        answer: view.status === "done" && !hollow ? view.answer : "", followups: view.followups ?? [], places: view.places ?? [],
+        startedAt: view.startedAt, doneAt: view.doneAt, reason: view.reason,
+        delivered: folded.items.filter((i) => i.kind === "answer" && i.jobId === id).length,
+      });
+    }
+    json(response, { ok: true, ...folded, jobs });
   };
 
   const models = async (): Promise<unknown> => {
@@ -586,6 +743,8 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     { method: "POST", path: "/api/dev/answer", handle: answer },
     { method: "GET", path: "/api/dev/job", handle: jobState },
     { method: "POST", path: "/api/dev/deliver", handle: deliverJob },
+    { method: "POST", path: "/api/dev/turn/truncated", handle: truncated },
+    { method: "GET", path: "/api/dev/transcript", handle: transcript },
     { method: "POST", path: "/api/tts", handle: tts },
     { method: "POST", path: "/api/stt", handle: stt, binary: true },
     ...bridgeRoutes(store, orchestrator)

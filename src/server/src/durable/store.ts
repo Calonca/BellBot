@@ -22,13 +22,14 @@ import type { ConversationId, EntryId, JsonObject, Session, Tx } from "@earendil
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { blocked, guestText, MAX_STRIKES, type AttemptView } from "../bridge/contract.ts";
 import type { Method } from "../bridge/contract.ts";
+import { TurnJournal } from "./turns.ts";
 
 const require = createRequire(import.meta.url);
 export const PI_DURABLE_VERSION = (require("@earendil-works/pi-durable/package.json") as { version: string }).version;
 
 export const MAX_HISTORY = 100; // entries kept per stay, oldest dropped first
 export const MAX_REQUESTS = 200; // request ids remembered for exactly-once
-export const OWNS = ["attempts", "stay"] as const;
+export const OWNS = ["attempts", "stay", "turns"] as const;
 
 /** A rejection the bridge carries as `{ ok: false, error: "<user-facing message>" }`. */
 export class BridgeError extends Error {
@@ -286,6 +287,8 @@ export type GateLoad = { loaded: true; stays: AttemptView[]; requests: number };
 
 export interface DurableState {
   readonly path: string;
+  /** The conversation: one exchange per turn, in its own journal (./turns.ts). */
+  readonly turns: TurnJournal;
   /** `gate.load`: every stay record this store knows. */
   load(): Promise<GateLoad>;
   /** The append-only stay history, oldest first: a pi-durable conversation's entries. */
@@ -303,11 +306,13 @@ export class DurableStore implements DurableState {
   readonly #path: string;
   readonly #owns: boolean;
   readonly #ctx: Context = BACKGROUND_CONTEXT;
+  readonly turns: TurnJournal;
 
   private constructor(session: Session, storePath: string, owns: boolean) {
     this.#session = session;
     this.#path = storePath;
     this.#owns = owns;
+    this.turns = new TurnJournal(session, this.#ctx);
   }
 
   /** Open (or create) the SQLite file and a pi-durable Session over it. */

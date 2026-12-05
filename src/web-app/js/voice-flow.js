@@ -363,6 +363,21 @@
         if (cur) cur.ended = true;
         return;
       case 'reply.truncated': node('spk', { text: 'cut off, ' + String(p.unsaid || '').split(/\s+/).filter(Boolean).length + ' words unsaid' }); return;
+      // A reloaded page: the conversation as the server's turn journal holds it (GET /api/dev/transcript), one
+      // finished turn each, so the history survives the reload. Timings were not kept; the words and choices were.
+      case 'turn.restored': {
+        const t = begin();
+        Object.assign(t, { guest: String(p.text || ''), guestDone: true, ended: true, busy: true, decWhat: String(p.decision || ''),
+          decBy: String(p.by || '') + ' \u00b7 restored', reply: String(p.reply || ''), jobId: String(p.jobId || ''), jobStatus: String(p.jobStatus || ''),
+          joined: Array.isArray(p.joins) && p.joins.length ? p.joins.length + 1 : 0, interrupted: !!p.truncated || !!p.interrupted });
+        say('guest', t.guest);
+        const last = chat[chat.length - 1];
+        if (last && last.who === 'guest') { last.joined = t.joined; last.interrupted = t.interrupted; }
+        if (p.ignored) { if (last) last.ignored = true; say(p.ignored, p.ignored === 'side' ? 'side talk, not answered' : 'noise, not answered'); }
+        else if (t.reply) say('live', t.reply);
+        return;
+      }
+      case 'answer.restored': say('thinking', String(p.text || '')); return;
       default:
         if (failNode[name]) {
           const why = String(p.error || 'failed');

@@ -56,6 +56,9 @@ export const createApp = async (options: AppOptions = {}): Promise<App> => {
   const orchestrator = await openOrchestrator(storage, { cfg, maps, ...(options.models === undefined ? {} : { models: options.models }) });
   // The visit state reads and writes through the Harness's Session; it never closes it.
   const store = DurableStore.over(orchestrator.session, cfg.storePath);
+  // Turns a crash left open are closed with what they heard (turn.interrupted), before the first guest.
+  const recovered = await store.turns.recover();
+  if (recovered.closed.length || recovered.dropped.length) log(`turns: ${recovered.closed.length} open turn(s) closed after the restart (${recovered.closed.join(", ")}), ${recovered.dropped.length} dropped`);
   // Tier 3's read-only booking tool reads the same stay ledger the page does.
   orchestrator.jobs.setBookingReader((reference) => store.call("stay.snapshot" as never, { reference }));
   const gateway = createGateway(cfg);

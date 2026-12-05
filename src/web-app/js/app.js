@@ -2924,8 +2924,15 @@
       : keyWait && keyWait.until > Date.now() && keyWait.reference === payload.guest?.bookingReference ? keyWait.reason
         : faceKind === 'checkIn' ? 'checkIn' : null;
     if (greeting) S.chat.lines.push(line(false, greeting.text, greeting.action));
-    const [models, voice] = await Promise.all([call('models.list').catch(() => null), call('voice.status').catch(() => null)]);
+    // The browser backend keeps the conversation on the server (its turn journal): after a reload the chat comes back
+    // as it was, and the jobs it started keep working.
+    const [models, voice, past] = await Promise.all([call('models.list').catch(() => null), call('voice.status').catch(() => null),
+      N.backend === 'dev' ? call('concierge.transcript').catch(() => null) : null]);
     if (S.session !== payload) return;
+    if (past && Array.isArray(past.lines) && past.lines.length) {
+      S.chat.lines = past.lines.map((l) => ({ ...line(!!l.guest, String(l.text || '')), aside: !!l.aside, spoken: !!l.spoken,
+        ...(l.jobId ? { jobId: l.jobId, answered: !!l.answered } : {}) })).concat(S.chat.lines);
+    }
     S.models = models;
     Object.assign(S.chat.voice, voice);
     render();
@@ -3396,6 +3403,11 @@
   (async () => {
     try { Object.assign(S.info, await call('app.info')); } catch (e) { /* defaults */ }
     if (S.info.openTablet && !S.tabletOpen) openTablet();
+    // Reloaded mid-conversation: reopen the same session, and openConcierge restores the conversation from the server.
+    if (N.backend === 'dev' && !S.session) {
+      const past = await call('conversation.restorable').catch(() => null);
+      if (past && !S.session) { if (!S.tabletOpen) openTablet(); await call('session.restore').catch(() => {}); }
+    }
     if (S.info.visitorChat && S.screen === 'home') render(); // shows the Ask BellBot mic
   })();
   (async () => {
