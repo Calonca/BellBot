@@ -13,7 +13,16 @@ public struct DemoPassport: Equatable, Sendable {
 
     public var guestName: String { [givenName, surname].filter { !$0.isEmpty }.joined(separator: " ") }
 
-    public var reversedName: String { [surname, givenName].filter { !$0.isEmpty }.joined(separator: " ") }
+    /// Whether every word of a booking name is printed on the card, in any order: a walk-in booked as
+    /// "Alvis" matches a card reading "Kal Alvis", and surname and given name may be swapped.
+    public func carries(bookingName: String) -> Bool {
+        func words(_ name: String) -> [String] {
+            name.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+                .split(whereSeparator: { !$0.isLetter }).map(String.init)
+        }
+        let booked = words(bookingName), printed = Set(words(guestName))
+        return !booked.isEmpty && booked.allSatisfy(printed.contains)
+    }
 
     public var documentEnding: String? { documentID.count > 4 ? String(documentID.suffix(4)) : nil }
 

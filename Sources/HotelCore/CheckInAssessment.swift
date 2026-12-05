@@ -37,9 +37,8 @@ public struct CheckInAssessment: Equatable, Sendable {
 
     public static func prompt(passport: DemoPassport, booking: DemoCheckInBooking) -> String {
         let ending = passport.documentEnding.map { "****" + $0 } ?? "not printed (equal)"
-        // A card that swaps surname and given name reads in the booking's order.
-        let swapped = booking.guestName.compare(passport.reversedName, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
-        let name = swapped ? passport.reversedName : passport.guestName
+        // Every booked name word is on the card (swapped order, or a one-name walk-in): the names agree.
+        let name = passport.carries(bookingName: booking.guestName) ? booking.guestName : passport.guestName
         return """
         Passport guest name: \(name)
         Passport document ending: \(ending)

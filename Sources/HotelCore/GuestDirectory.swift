@@ -15,10 +15,9 @@ public struct GuestReservation: Codable, Equatable, Sendable {
 
     public func matches(_ passport: DemoPassport) -> Bool {
         // Bookings are often typed without accents: "Muller" matches a card reading "Müller".
-        // Cards print surname and given name in either order; a card without a number matches by name.
-        [passport.guestName, passport.reversedName].contains { name in
-            guestName.compare(name, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
-        } && (passport.documentEnding == nil || passport.documentEnding == documentEnding)
+        // A card without a number matches by name.
+        passport.carries(bookingName: guestName)
+            && (passport.documentEnding == nil || passport.documentEnding == documentEnding)
     }
 
     static let sample = Self(reference: "ML-2048", guestName: "Alex Morgan", documentEnding: "2048",
