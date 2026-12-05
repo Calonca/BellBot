@@ -12,6 +12,17 @@ The hotel speech service keeps its own path: `.record` then a whole-file upload,
 
 Still true: no partials on the iPad (the browser dev backend streams them), no semantic end-of-turn model, and nothing measured on the iPad yet.
 
+## Speech recognition: Parakeet
+
+Decided 2026-12-05 after a side-by-side test: Parakeet is the transcriber, and whisper is removed (no fallback).
+
+- **Model.** Parakeet TDT 0.6B **Ultra** int8: Moondream's post-training of NVIDIA Parakeet TDT 0.6B v3 (both CC-BY-4.0), sherpa-onnx export (Apache-2.0). 25 European languages, writes what was said in the language it was said in, never translates. About 670 MB on disk, about 1.1–1.2 GB RSS loaded (measured 1.16 GB on Linux).
+- **Why Ultra.** In the sherpa-onnx project's FLEURS run it beats v3 in German (5.2 vs 6.8 % WER) and French (7.5 vs 8.7). On our 20 hotel clips (en/it), int8 on the CPU: 11 % noisy for Ultra vs 21 % for v3. `ggml-tiny.en` fails Italian, French and German entirely.
+- **Language.** Parakeet reports none. The reply language is read from the words (`guess_lang` in `src/web-twin/server.py`: function words and accented letters of en/de/fr/it; no clear winner keeps the guest's language).
+- **Dev server.** Zero config: a venv with pinned `sherpa-onnx` wheels and the pinned model in `.build-voice/`, then a warm worker. About 0.2–0.4 s per 2–4 s clip on 4 CPU threads. The only engine: no whisper fallback (if Parakeet cannot be set up, speech input reports unavailable and the guest types). Opt-in GPU path: `"provider": "webgpu"`, v3 fp16 encoder on ONNX Runtime WebGPU with the int8 decoder on the CPU (onnx-asr). Details: `src/web-twin/README.md#speech-recognition`.
+- **Long audio.** Decode at most 15–20 s per clip, split at silences: whole-clip decoding of long audio degrades badly and grows memory. Guest turns are far shorter.
+- **iPad.** The only speech-to-text is Parakeet Ultra as FluidInference's Core ML build (`FluidInference/parakeet-ultra-coreml`, pinned), run by FluidAudio 0.18.5 (Apache-2.0) on the Neural Engine; whisper.cpp and tiny.en are gone from the app. The 632 MB model downloads after launch through `ModelDownloader` (SHA-256 checked), shows in `models.downloads` as "Speech recognition", then loads and stays loaded. Until it is ready, voice input is off (`voice.status.speechRecognition`, the mic button shows the download percent) and guests type. `GuestLanguage.guess` (a port of `guess_lang`) sets the guest's language from each transcript and Kokoro answers in it. Not compiled or measured yet: Parakeet stays resident beside the 8B on an 8 GB iPad, and its first load compiles for the Neural Engine. Mac checklist: `src/voice-bench/INTEGRATION.md`.
+
 ## What GPT-Live actually did (and what transfers)
 
 Source: [How we built a realtime system for responsive voice AI in six months](https://openai.com/index/continuous-voice-interaction-with-gpt-live/).
@@ -68,7 +79,7 @@ Fully local, from the guest's last syllable:
 | Step | Target | How |
 |---|---|---|
 | End-of-turn decision | 150–400 | VAD pause 250–400 ms, then a completeness check; not 1.2 s of silence |
-| ASR finalize (tiny.en, warm) | 100–300 | whisper.cpp tiny on a 4–8 s window; RTF about 0.025–0.07 on M-series (WhisperKit tiny on an iPad Air M2 measured 40x real time) |
+| ASR finalize (Parakeet, warm) | 100–400 | Parakeet TDT 0.6B on a 2–8 s turn (0.2–0.4 s for 2–4 s on 4 Linux CPU threads, 0.12–0.15 s with the WebGPU path; unmeasured on the iPad). tiny.en was 100–300 |
 | Route plus Tier 1 first clause | 150–400 | Mini, grammar-constrained, streamed |
 | TTS first audio | 100–250 | per-clause Kokoro (open weights only; no `AVSpeechSynthesizer`) |
 | Playout | about 30 | |
@@ -91,8 +102,8 @@ Published guidance converges on two seconds: silence becomes noticeable well bef
 
 ## Blockers, ranked
 
-1. **Memory and jetsam.** 8B weights are 5.0 GB; Mini, Kokoro and Whisper add roughly 1–1.5 GB. With `increased-memory-limit` an 8 GB iPad gives about 7.9 GB of app memory and a 5.7 GB Metal working set, so this fits only if nothing else is warm. Do not keep a second large model resident and do not load the 8B mid-turn: a swap is 3–6 s and unmeasured on iPad. Preload before the guest arrives.
-2. **Language.** `ggml-tiny.en` is English-only, Kokoro has no German voice (German is read with English phonemes; the dev server uses Piper `de_DE-thorsten-medium` instead, see `src/voice-bench/INTEGRATION.md` for the iPad), and this is Basel. Either demo in English, route other languages to the hotel speech service, or add multilingual ASR.
+1. **Memory and jetsam.** 8B weights are 5.0 GB; Mini, Kokoro and Parakeet add roughly 2–2.5 GB (Parakeet Ultra alone is about 1.1 GB resident on Linux, against tiny.en's tens of MB). With `increased-memory-limit` an 8 GB iPad gives about 7.9 GB of app memory and a 5.7 GB Metal working set, so this fits only if nothing else is warm. Do not keep a second large model resident and do not load the 8B mid-turn: a swap is 3–6 s and unmeasured on iPad. Preload before the guest arrives.
+2. **Language.** Parakeet hears en/de/fr/it (and 21 more) where `ggml-tiny.en` heard English only; Kokoro still has no German voice (German is read with English phonemes; the dev server uses Piper `de_DE-thorsten-medium` instead, see `src/voice-bench/INTEGRATION.md` for the iPad), and this is Basel. Until Parakeet has downloaded on the iPad, voice input is unavailable (text still works).
 3. **No echo cancellation today.** `.record` then `.playback` cannot support barge-in. VPIO works on the built-in speaker only.
 4. **TTS is whole-reply.** Kokoro is called once per reply, and field real-time factors for Kokoro-82M range from about 0.1 (CoreML, ANE) to above 1.3 (sherpa-onnx on older iPads). Until synthesis runs per clause, Tier 1's latency advantage is thrown away.
 5. **Turn detection is amplitude only.** 1.2 s of silence after speech is the wrong instrument for "did they finish the sentence". Semantic end-of-turn models exist and are small (Smart Turn v3, BSD-2, about 8 M parameters, a Whisper-Tiny encoder plus an MLP head, with CoreML builds in the wild), but we have not wired one.

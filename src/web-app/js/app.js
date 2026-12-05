@@ -619,7 +619,23 @@
 
   // Progress arrives several times a second: patch these two slots instead of re-rendering the tablet,
   // so a booking reference being typed and a running scan keep their place.
+  // The "Speech recognition" row of models.downloads (the iPad's Parakeet), as a percent while it downloads.
+  function speechPercent() {
+    const row = (S.downloads.models || []).find((m) => m.id === 'parakeet-ultra-coreml');
+    return row && row.state === 'downloading' ? Math.round((row.done || 0) / Math.max(row.total || 1, 1) * 100) : null;
+  }
+
+  function speechWaitText(sr) {
+    const pct = speechPercent();
+    if (sr.state === 'downloading') return 'Voice input after download' + (pct === null ? '' : ` · ${pct}%`) + ' · type meanwhile';
+    if (sr.state === 'loading') return 'Voice input loading · type meanwhile';
+    return 'Voice input unavailable · type instead';
+  }
+
+  let shownSpeechPercent = null;
   function syncDownloads() {
+    const pct = speechPercent();
+    if (S.chat && S.chat.voice.speechRecognition && pct !== shownSpeechPercent) { shownSpeechPercent = pct; render(); }
     const line = downloadLine();
     for (const slot of document.querySelectorAll('[data-download-line]')) slot.innerHTML = line;
     // The default set's first row is the one Operator setup shows; the page names no model id.
@@ -1150,13 +1166,17 @@
     const suggestions = showSuggestions ? `<div class="suggestions">${suggestion('Directions to Basel SBB', 'tram-front', 'guestStation', 'navigate', 'Basel SBB')}${suggestion('About the hotel', 'circle-play', 'guestHotel', 'hotelTour', '')}<span class="spacer"></span>${suggestion('Find a nearby café', 'coffee', 'guestCafe', 'nearby', 'café')}</div>` : '';
 
     const st = c.voice.state;
+    // iPad: Parakeet is the only speech-to-text, so voice input waits for its download (typing works).
+    // The browser dev backend sends no speechRecognition, so its mic is never held back here.
+    const sr = c.voice.speechRecognition;
+    const micOff = !c.voice.useHotelSpeech && !!sr && sr.state !== 'ready' && st === 'idle' && !c.working;
     const symbol = st === 'idle' && !c.working ? 'mic' : st === 'recorded' ? 'audio-waveform' : 'square';
     const vtitle = { idle: c.working ? 'Cancel response' : 'Talk to BellBot', preparingSpeech: 'Stop playback', speaking: 'Stop playback', recording: 'Finish recording', recorded: 'Transcribe recording', transcribing: 'Cancel transcription' }[st];
     const round = portrait && !compact;
     const voiceBtn = round
-      ? `<button class="voice-btn round" data-act="voice" id="guestVoice" ${c.audio && st === 'idle' ? 'disabled' : ''}><span class="disc">${icon(symbol, symbol === 'square' ? 'fill' : '')}</span><span class="headline">${vtitle}</span></button>`
-      : `<button class="voice-btn" data-act="voice" id="guestVoice" ${c.audio && st === 'idle' ? 'disabled' : ''}>${icon(symbol, symbol === 'square' ? 'fill' : '')}${vtitle}</button>`;
-    const stateLine = `<div class="voice-state" id="guestState" aria-label="${esc(voiceStatus())}"><i class="${st === 'recording' ? 'rec' : ''}"></i>${esc(st === 'idle' && !c.working ? (c.voice.useHotelSpeech ? 'Hotel speech service' : 'On-device voice') : voiceStatus())}</div>`;
+      ? `<button class="voice-btn round" data-act="voice" id="guestVoice" ${(c.audio && st === 'idle') || micOff ? 'disabled' : ''}><span class="disc">${icon(symbol, symbol === 'square' ? 'fill' : '')}</span><span class="headline">${vtitle}</span></button>`
+      : `<button class="voice-btn" data-act="voice" id="guestVoice" ${(c.audio && st === 'idle') || micOff ? 'disabled' : ''}>${icon(symbol, symbol === 'square' ? 'fill' : '')}${vtitle}</button>`;
+    const stateLine = `<div class="voice-state" id="guestState" aria-label="${esc(voiceStatus())}"><i class="${st === 'recording' ? 'rec' : ''}"></i>${esc(micOff ? speechWaitText(sr) : st === 'idle' && !c.working ? (c.voice.useHotelSpeech ? 'Hotel speech service' : 'On-device voice') : voiceStatus())}</div>`;
     const guestTurn = last?.guest ? last : c.lines[c.lines.length - 2];
     const capturing = st === 'recording' || st === 'recorded' || st === 'transcribing';
     const caption = capturing ? c.partial : (guestTurn?.spoken ? guestTurn.text : '');

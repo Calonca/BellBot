@@ -17,7 +17,6 @@ For live Google walking directions and an interactive street map, enable **Route
 ```sh
 scripts/prepare-model.sh
 scripts/prepare-runtime.sh
-scripts/prepare-speech.sh
 if [ -f scripts/prepare-voice-bench.sh ]; then bash scripts/prepare-voice-bench.sh; fi
 scripts/start-ipad-build-server.sh
 ```

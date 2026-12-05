@@ -8,7 +8,7 @@ Open http://localhost:8791/ (add ?tablet=1 to open the guest tablet at start).
 Serves the web UI, the 3D lobby (src/robot-sim) and the lobby image, plus a small JSON API that
 js/dev-backend.js uses where the iPad would run something on the device or in the cloud:
 
-  GET  /api/dev/status    which services are available (Apertus on Keera, Kokoro, whisper)
+  GET  /api/dev/status    which services are available (Apertus on Keera, Kokoro, Parakeet)
   GET  /api/maps/config   public Google Maps browser key for this site
   GET  /api/dev/version   newest change time of the web files (the page reloads itself when it changes)
   POST /api/dev/route     the concierge tool choice (WayfinderRouter's Keera request)
@@ -17,7 +17,7 @@ js/dev-backend.js uses where the iPad would run something on the device or in th
   POST /api/dev/test      the operator's "Test selected model" prompt
   GET  /api/dev/models    the Keera model catalog, filtered to chat models
   POST /api/tts           speech as WAV (from the web twin): Kokoro, Piper for German
-  POST /api/stt           whisper.cpp transcription (from the web twin)
+  POST /api/stt           Parakeet Ultra speech recognition (from the web twin)
 
 Everything else (ID reading and assessment, TrueDepth, Keychain, reservations) is faked in the browser.
 
@@ -26,11 +26,12 @@ git-ignored .env named by LLM_ENV_FILE (default: the repo-root .env). It never r
 and is never logged. Kokoro paths come from the twin's settings (src/web-twin/twin.local.json,
 environment variables, or the JSON file given with --config).
 
-whisper needs no configuration: on first run this server downloads whisper.cpp v1.8.2, builds
-whisper-server and fetches the app's pinned ggml-tiny.en-q5_1.bin into Models/ (src/web-twin/voice_setup.py),
-in the background, cached in .build-voice/. /api/dev/status says "stt": "preparing" until it is done,
-and POST /api/stt answers 503 with a human sentence meanwhile. WHISPER_SERVER and WHISPER_MODEL still
-override that, exactly as before.
+Speech recognition needs no configuration: on first run the twin's SpeechSetup creates a venv with
+pinned sherpa-onnx wheels and downloads Parakeet TDT 0.6B Ultra int8 (pinned, sha256-checked) into the
+git-ignored .build-voice/ (src/web-twin/voice_setup.py), in the background, then keeps it loaded.
+/api/dev/status says "stt": "preparing" until it is done, then true (or false with the reason), and
+POST /api/stt answers 503 with a human sentence meanwhile. "stt": {"python", "model_dir"} in
+twin.local.json overrides the provisioned copies.
 """
 import argparse
 import importlib.util
@@ -48,7 +49,6 @@ REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 TWIN_FILE = os.path.join(REPO, "src", "web-twin", "server.py")
 if os.path.dirname(TWIN_FILE) not in sys.path:
     sys.path.insert(0, os.path.dirname(TWIN_FILE))
-import voice_setup  # noqa: E402  (needs src/web-twin on sys.path first)
 # Only these folders are served; nothing else under src/ (local settings live there).
 STATIC_ROOTS = {
     "web-app": HERE,
@@ -61,7 +61,7 @@ NO_STATIC = {"dev_server.py"}
 DURABLE_URL = os.environ.get("BELLBOT_DURABLE_URL", "http://127.0.0.1:8792").rstrip("/")
 
 TWIN_SETTINGS = ("LLM_ENV_FILE", "LLM_BASE_URL", "KOKORO_PYTHON", "KOKORO_MODEL", "KOKORO_VOICES",
-                 "PIPER_PYTHON", "PIPER_MODEL", "WHISPER_SERVER", "WHISPER_MODEL")
+                 "PIPER_PYTHON", "PIPER_MODEL")
 
 
 def load_twin():
@@ -166,66 +166,6 @@ def catalog_models(data):
 
 # ------------------------------------------------------------------------------------- HTTP
 
-class VoiceSetup:
-    """whisper.cpp for the dev server, provisioned by src/web-twin/voice_setup.py with no configuration.
-
-    Runs in the background so the server is usable at once: /api/dev/status reports "stt": "preparing"
-    until the first run resolves, then true (or false with the reason), and POST /api/stt says so in
-    a sentence instead of failing. When it is ready the twin's own WhisperSTT starts and transcribes
-    from cfg exactly as it always has; nothing about the STT path is forked here.
-    """
-
-    def __init__(self, twin):
-        self.twin = twin
-        self.progress = voice_setup.Progress()
-        self.progress.update(phase="start", percent=3, message="preparing speech recognition")
-        self.state, self.detail = "preparing", "preparing speech recognition"
-
-    def start(self):
-        threading.Thread(target=self._run, name="whisper-setup", daemon=True).start()
-
-    def _run(self):
-        stt = self.twin.stt
-        if isinstance(stt, twin.ParakeetSTT):  # "stt": {"engine": "parakeet"}: nothing to build, load it warm
-            self.progress.update(phase="load", percent=50, message="loading Parakeet")
-            try:
-                if not stt.available:
-                    raise RuntimeError("stt.model_dir is not a Parakeet model folder")
-                stt.warm()
-            except Exception as e:
-                self.state, self.detail = "failed", str(e)
-                print("  parakeet: not available — %s" % e, flush=True)
-                return
-            self.state, self.detail = "ready", ""
-            print("  parakeet: ready (%s, %s)" % (stt.model_dir, stt.provider), flush=True)
-            return
-        server_bin, model, error = voice_setup.ensure_whisper(self.progress, cfg=self.twin.cfg)
-        if error:
-            self.state, self.detail = "failed", error
-            print("  whisper: not available — %s" % error, flush=True)
-            return
-        # The resolved paths go into the twin's own config: WhisperSTT starts whisper-server from
-        # there, so nothing about how it launches or transcribes changes.
-        self.twin.cfg["WHISPER_SERVER"], self.twin.cfg["WHISPER_MODEL"] = server_bin, model
-        stt = self.twin.stt
-        stt.bin, stt.model = server_bin, model
-        stt.available = bool(stt.ffmpeg and os.path.exists(server_bin) and os.path.exists(model))
-        if not stt.available:
-            self.state, self.detail = "failed", "the transcriber could not be started"
-            print("  whisper: not available — %s" % self.detail, flush=True)
-            return
-        self.state, self.detail = "ready", ""
-        print("  whisper: ready (%s)" % os.path.relpath(model, REPO), flush=True)
-
-    def status(self):
-        """The /api/dev/status fields: "preparing" until the first run finishes, then true or false."""
-        if self.state == "preparing":
-            return {"stt": "preparing", "sttDetail": self.progress.snapshot()["message"]}
-        if self.state == "ready" and self.twin.stt.available:
-            return {"stt": True, "sttDetail": ""}
-        return {"stt": False, "sttDetail": self.detail or "speech recognition is not available"}
-
-
 class Budget:
     """Optional cap on Keera calls for a test run (--max-llm-calls)."""
 
@@ -241,7 +181,6 @@ class Budget:
 
 class DevHandler(twin.Handler):
     budget = None
-    voice = None
     maps_browser_key = ""
 
     def translate_path(self, path):
@@ -268,9 +207,10 @@ class DevHandler(twin.Handler):
                 return self._json({"browserKey": self.maps_browser_key})
             if self.path == "/api/dev/status":
                 t = self.twin
-                voice = self.voice.status()
+                voice = t.speech.status()
                 return self._json({"llm": t.secrets.available, "tts": t.tts.available,
                                    "ttsLangs": t.tts.langs, "stt": voice["stt"], "sttDetail": voice["sttDetail"],
+                                   "sttEngine": voice["sttEngine"],
                                    "models": MODELS, "defaultModel": "apertus-v1-5-70b"})
             if self.path == "/api/dev/version":
                 # Live reload: the newest change time of the served web files; the page reloads when it moves.
@@ -313,16 +253,7 @@ class DevHandler(twin.Handler):
         return super().do_POST()
 
     def stt(self):
-        """The twin transcribes, but only once whisper is really there: the page must never wait blind."""
-        status = self.voice.status()
-        if status["stt"] == "preparing":
-            percent = self.voice.progress.snapshot()["percent"]
-            return self._json({"ok": False, "error":
-                               "Speech recognition is still being set up in the dev server (%d%%). "
-                               "Try again in a moment, or type what you said." % percent}, 503)
-        if status["stt"] is not True:
-            # Same answer as the twin's own "no transcriber", with the setup's real reason.
-            return self._json({"ok": False, "error": status["sttDetail"]}, 404)
+        """The twin transcribes, and says so in a sentence while Parakeet is still being set up."""
         lang = re.sub(r"[^a-z]", "", self.path.partition("lang=")[2])[:3]
         return twin.Handler.stt(self, self._body(), lang)
 
@@ -406,7 +337,7 @@ class DevHandler(twin.Handler):
         lang = re.sub(r"[^a-z]", "", str(req.get("lang") or ""))[:3]
         names = {"en": "English", "de": "German", "fr": "French", "it": "Italian", "es": "Spanish", "pt": "Portuguese"}
         if lang in names:
-            # Whisper heard the guest in this language: answer in it, even if the words came out mixed.
+            # Parakeet heard the guest in this language: answer in it, even if the words came out mixed.
             system += "\nThe guest speaks " + names[lang] + ": answer in " + names[lang] + "."
         msgs = [{"role": "system", "content": system}]
         for h in (req.get("history") or [])[-6:]:
@@ -580,7 +511,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", type=int, default=int(os.environ.get("DEV_PORT", 8791)))
     ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--config", help="JSON file with the twin's local settings (Kokoro, whisper, LLM_ENV_FILE)")
+    ap.add_argument("--config", help="JSON file with the twin's local settings (Kokoro, Parakeet, LLM_ENV_FILE)")
     ap.add_argument("--max-llm-calls", type=int, default=0, help="stop calling Keera after N calls (0: no limit)")
     ap.add_argument("--quiet", action="store_true", help="do not log each request")
     args = ap.parse_args()
@@ -598,16 +529,14 @@ def main():
     DevHandler.maps_browser_key = (os.environ.get("GOOGLE_MAPS_BROWSER_KEY") or
                                    local_env.get("GOOGLE_MAPS_BROWSER_KEY", "")).strip()
     DevHandler.twin, DevHandler.quiet, DevHandler.budget = t, args.quiet, Budget(args.max_llm_calls)
-    voice = VoiceSetup(t)
-    DevHandler.voice = voice
     srv = twin.ThreadingHTTPServer((args.host, args.port), DevHandler)
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     print("BellBot web app (dev backend) on http://%s:%d/web-app/" % (
         "localhost" if args.host in ("127.0.0.1", "0.0.0.0") else args.host, args.port))
     print("  Apertus: %s · voices (Kokoro, Piper): %s · %s: %s" % (
         "ready" if t.secrets.available else "no key (set LLM_API_KEY, or put it in the repo-root .env)",
-        ", ".join(t.tts.langs) or "off", t.cfg["stt"].get("engine") or "whisper", "preparing"), flush=True)
-    voice.start()  # whisper: first run downloads and builds whisper-server; parakeet: loads the model; never blocks the page
+        ", ".join(t.tts.langs) or "off", twin.stt_engine(t.cfg), "preparing"), flush=True)
+    t.speech.start()  # first run provisions Parakeet (venv + model) in .build-voice/; never blocks the page
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

@@ -14,7 +14,7 @@ The iPad app's screens as a web page: develop in any browser, run on the iPad in
    mock sensors (ID, face, depth)              Sources/Concierge/Hybrid/ (HybridRootView, HybridBridge)
    → dev server (src/web-twin)                 → existing services: DepthScanner / ARKit, PassportAssessmentSession,
      Keera key stays server-side                  SignedHotelID, ReservationStore, WayfinderRouter, KeeraClient,
-     open voices (Kokoro, Piper), Whisper         ApertusEngine (llama.cpp), WayfinderVoice, VoiceBench, Keychain
+     open voices (Kokoro, Piper), Parakeet        ApertusEngine (llama.cpp), WayfinderVoice, VoiceBench, Keychain
 ```
 
 - The lobby is `src/robot-sim` in a frame, under the screens, as in `LobbyGuestExperience`.
@@ -26,9 +26,10 @@ The iPad app's screens as a web page: develop in any browser, run on the iPad in
 - From the repository root, run `python3 src/web-app/dev_server.py`, then open the printed URL.
 - `?tablet=1` opens the guest tablet at start.
 - **Talk** asks for the real microphone, as on the iPad: the browser's permission prompt appears and the level meter follows the live input. A refused permission is reported, never replaced by a silent mock.
-- **Speech-to-text needs no configuration.** On first use the dev server provisions whisper itself, in the background: it downloads whisper.cpp v1.8.2, builds only `whisper-server` with cmake, and fetches the app's own pinned `ggml-tiny.en-q5_1.bin` into `Models/` (the same file `scripts/prepare-speech.sh` uses for the iPad). The cache is `.build-voice/`; both locations are git-ignored. `/api/dev/status` reports `"stt": "preparing"` until that finishes, and `POST /api/stt` answers 503 with a human sentence meanwhile, so the page says it is still setting itself up instead of pretending.
-  - Prerequisites: a C/C++ toolchain, `cmake` and `ffmpeg` (the twin already needs ffmpeg to convert the recording). Without them the dev server says why in `"sttDetail"` (`cmake is not installed`, or `the compiler failed, see .build-voice/build.log`), and the recording stays on the computer while the app takes the words by typing.
-  - `WHISPER_SERVER` and `WHISPER_MODEL` (environment or `src/web-twin/twin.local.json`) are still honoured when both are set, and skip the provisioning entirely; neither is required. To warm the cache without starting the server: `python3 src/web-twin/voice_setup.py`.
+- **Speech-to-text needs no configuration.** On first use the dev server provisions Parakeet TDT 0.6B Ultra int8 (Moondream's post-training of NVIDIA Parakeet v3, both CC-BY-4.0; sherpa-onnx export) in the background: a venv with pinned `sherpa-onnx` wheels and the pinned, sha256-checked model (about 670 MB), both in the git-ignored `.build-voice/`. `/api/dev/status` reports `"stt": "preparing"` with the step in `"sttDetail"` until that finishes, and `POST /api/stt` answers 503 with a human sentence meanwhile, so the page says it is still setting itself up instead of pretending. Then `"sttEngine"` says what runs (`parakeet-cpu` or `parakeet-webgpu`).
+  - Prerequisites: `python3` with `venv` and `pip`, and `ffmpeg` for recordings that are not 16 kHz mono WAV.
+  - Parakeet is the only engine. If it cannot be set up, `"stt"` is `false` with the reason in `"sttDetail"`, and the page takes the guest's words by typing.
+  - Optional GPU path: `"stt": {"provider": "webgpu"}` (Parakeet v3 fp16 on ONNX Runtime WebGPU). Settings and licences: [web twin README](../web-twin/README.md#speech-recognition). To warm the cache without starting the server: `python3 src/web-twin/voice_setup.py`.
 - **Voices are open weights only.** The dev server speaks with Kokoro (en/fr/it/es/pt) and Piper's `de_DE-thorsten-medium` for German (run `sh scripts/get-face-models.sh` once to fetch it into `Models/piper/`). The browser's own voice (`speechSynthesis`) is never used: without a server voice for the language the reply is text only, with one quiet note. Details: [web twin README](../web-twin/README.md#german-voice).
 - For Google Maps, set `GOOGLE_MAPS_BROWSER_KEY` in the server environment or repository-root `.env` and restart the dev server. Use a browser key restricted to the Maps JavaScript API and Routes API, with website referrers for the origins you serve, such as `http://localhost:8791/*` and `http://127.0.0.1:8791/*`. The browser receives this key from `/api/maps/config`.
 

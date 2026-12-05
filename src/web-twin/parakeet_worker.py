@@ -1,4 +1,7 @@
-"""Parakeet TDT 0.6B v3 (NVIDIA, int8, sherpa-onnx) speech-to-text worker for the web twin.
+"""Parakeet TDT 0.6B (int8, sherpa-onnx) speech-to-text worker for the web twin.
+
+The default model is Parakeet Ultra int8 (moondream's post-training of NVIDIA Parakeet TDT 0.6B v3,
+both CC-BY-4.0); any sherpa-onnx NeMo transducer folder works, e.g. v3 int8.
 
 Run by server.py inside a Python environment that has sherpa-onnx installed:
     <python> -I parakeet_worker.py <model_dir> <threads> <provider>
@@ -29,7 +32,16 @@ def read_wav(path):
         if w.getnchannels() != 1 or w.getsampwidth() != 2 or w.getframerate() != 16000:
             raise ValueError("expected 16 kHz mono PCM16")
         pcm = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2")
-    return pcm.astype(np.float32) / 32768.0
+    return level(pcm.astype(np.float32) / 32768.0)
+
+
+def level(x):
+    """Very quiet input decodes badly (sherpa-onnx frontend, k2-fsa/sherpa-onnx#4024): bring a quiet
+    clip's peak up to 0.5, at most 20x, so near-silence is not turned into loud noise."""
+    peak = float(np.max(np.abs(x))) if x.size else 0.0
+    if 0.0 < peak < 0.25:
+        x = x * min(0.5 / peak, 20.0)
+    return x
 
 
 def main():

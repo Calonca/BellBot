@@ -28,7 +28,6 @@ if ! xcrun --sdk iphoneos --show-sdk-path >/dev/null; then
 fi
 scripts/prepare-model.sh
 scripts/prepare-runtime.sh
-scripts/prepare-speech.sh
 bash scripts/prepare-voice-bench.sh
 
 build_dir=.build-ipad

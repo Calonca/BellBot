@@ -49,7 +49,7 @@ scripts/install-ipad.sh --native   # BellBot
 scripts/install-ipad.sh --web      # BellBot Web
 ```
 
-The Mac downloads checksum-pinned llama.cpp, Apertus Mini, whisper.cpp and English Whisper weights when needed. The iPad needs no model downloads or API keys for the demo. Set `IPAD_UDID` or `DEVELOPMENT_TEAM` to select a different device or team. Running `scripts/install-ipad.sh` without an interface flag starts the native offline hardware check and waits for the guest walkthrough.
+The Mac downloads checksum-pinned llama.cpp and Apertus Mini when needed. After launch the iPad downloads its speech-recognition model (Parakeet Ultra, 632 MB) and voice (Kokoro) once; voice input is available after that, and typing works from the start. The demo needs no API keys. Set `IPAD_UDID` or `DEVELOPMENT_TEAM` to select a different device or team. Running `scripts/install-ipad.sh` without an interface flag starts the native offline hardware check and waits for the guest walkthrough.
 
 For the selfie demo, tap **Take a selfie** at guest arrival. Review your picture and tap **Use selfie**. BellBot generates a **NO REAL ID · SPECIMEN** card for Mira Rhein on the iPad. Tap **Use this demo ID** to have local Apertus assess its generated fields, then **Continue to face check** and follow the TrueDepth head turn. A match opens a disposable Basel stay. Ending the session discards the demo reservation. The selfie and card stay in memory. The card follows the [event generator’s specimen format](https://github.com/Calonca/BellBot/blob/feat/guest-arrival/Tests/HelblingScanner/alex-morgan.png).
 
@@ -103,8 +103,6 @@ scripts/prepare-runtime.sh
 scripts/test-local-model.sh
 scripts/test-keera.sh
 scripts/test-wayfinder.sh --local
-scripts/prepare-speech.sh
-scripts/test-offline-speech.sh
 swiftc Sources/HotelCore/PassportMRZ.swift Sources/Concierge/DepthTemplate.swift Sources/Concierge/GuestEnrollmentStore.swift Sources/HotelCore/DemoPassportCheckIn.swift Tests/DepthChecks/GuestEnrollmentChecks.swift -o .build/guest-enrollment-checks
 .build/guest-enrollment-checks
 ```

@@ -175,6 +175,7 @@ final class ModelDownloader: ObservableObject {
             if spec.id == VoiceModelCatalog.guestDefault.id {
                 Task { await VoiceBenchWorker.guestVoice.warmGuestVoice() }
             }
+            if spec.id == ParakeetSpeech.spec.id { ParakeetSpeech.start() }
         } catch is CancellationError {
             let left = VoiceBenchStorage.missingFiles(for: spec).reduce(0) { $0 + $1.size }
             states[spec.id] = .failed("Paused with about \(Self.format(left)) left. Tap Download to continue where it stopped.")

@@ -1,31 +1,26 @@
 #!/usr/bin/env python3
-"""Provision whisper.cpp for the dev server, so a fresh clone transcribes with no configuration.
+"""Provision Parakeet for the dev server, so a fresh clone transcribes with no configuration.
 
     import voice_setup
-    server, model, error = voice_setup.ensure_whisper(voice_setup.Progress())
+    python, model_dir, error = voice_setup.ensure_parakeet(voice_setup.Progress())
 
-What it does, in order:
-  1. WHISPER_SERVER and WHISPER_MODEL, when both are set (environment, or twin.local.json, which
-     src/web-twin/server.py's load_config merges into cfg): used as they are, nothing is downloaded.
-  2. An already provisioned cache: <repo>/.build-voice/ for the server binary, <repo>/Models/ for the
-     model. Both are git-ignored.
-  3. Otherwise it downloads whisper.cpp v1.8.2, builds only the whisper-server example, and fetches
-     the app's own pinned ggml-tiny.en-q5_1.bin into Models/ (the same file and the same place as
-     scripts/prepare-speech.sh, which the iPad app builds from).
+  1. "stt": {"python", "model_dir"} in twin.local.json (or STT_PYTHON / STT_MODEL_DIR): used as they are.
+  2. Otherwise a venv in <repo>/.build-voice/parakeet-venv with pinned sherpa-onnx and numpy wheels, and
+     Parakeet TDT 0.6B Ultra int8 (sherpa-onnx export, pinned Hugging Face revision) in
+     <repo>/.build-voice/models/. "provider": "webgpu" provisions the onnx-asr + WebGPU flavour instead.
 
 Every download is checked against a pinned sha256 before it is used, and written to .part then
-renamed. The whole provisioning is bounded (TIMEOUT) and its progress is observable through the
+renamed. The first run is bounded (PARAKEET_TIMEOUT) and its progress is observable through the
 Progress object passed in. Standard library only.
 
-The one prerequisite set is a C/C++ toolchain and cmake (and ffmpeg, which the twin already needs
-to turn the browser's recording into a WAV): without them ensure_whisper() returns a short reason
-instead of a traceback.
+Prerequisite: python3 with venv and pip (ffmpeg only for recordings that are not already 16 kHz mono
+WAV). Without them this returns a short reason instead of a traceback.
 """
 import hashlib
 import os
 import shutil
 import subprocess
-import tarfile
+import sys
 import threading
 import time
 import urllib.error
@@ -34,28 +29,12 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 CACHE = os.path.join(REPO, ".build-voice")
-SOURCE = os.path.join(CACHE, "src")
-MODELS = os.path.join(REPO, "Models")
-BUILD_LOG = os.path.join(CACHE, "build.log")
-
-# Pinned exactly like scripts/prepare-speech.sh pins the iPad's copy (same tag, same model, same hashes).
-WHISPER_VERSION = "v1.8.2"
-WHISPER_URL = "https://codeload.github.com/ggml-org/whisper.cpp/tar.gz/refs/tags/v1.8.2"
-WHISPER_SHA256 = "bcee25589bb8052d9e155369f6759a05729a2022d2a8085c1aa4345108523077"
-MODEL_NAME = "ggml-tiny.en-q5_1.bin"
-MODEL_URL = ("https://huggingface.co/ggerganov/whisper.cpp/resolve/"
-             "5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny.en-q5_1.bin")
-MODEL_SHA256 = "c77c5766f1cef09b6b7d47f21b546cbddd4157886b3b5d6d4f709e91e66c7c2b"
-# The whole first run: download, build, model. Generous because the app's model comes from Hugging
-# Face, and a slow link can spend most of this on that one file (measured: about 15 minutes here);
-# the download itself is streamed, so a stopped network still fails fast.
-TIMEOUT = 1800
 
 _LOCK = threading.Lock()
 
 
 class Progress:
-    """What ensure_whisper() is doing right now: phase, percent (where known), message."""
+    """What ensure_parakeet() is doing right now: phase, percent (where known), message."""
 
     def __init__(self):
         self.lock = threading.Lock()
@@ -107,7 +86,7 @@ def _matches(path, expected):
 def _remaining(deadline):
     left = deadline - time.monotonic()
     if left <= 0:
-        raise _SetupError("speech recognition setup took longer than %d s" % TIMEOUT)
+        raise _SetupError("speech recognition setup ran out of time")
     return left
 
 
@@ -159,160 +138,190 @@ def _unlink(path):
         pass
 
 
-def _safe_members(archive):
-    for member in archive.getmembers():
-        name = member.name
-        if name.startswith("/") or ".." in name.split("/") or not (member.isfile() or member.isdir()):
-            raise _SetupError("the whisper.cpp archive contains an unexpected path")
-        yield member
+# ------------------------------------------------------------------------------------------ Parakeet
+#
+# The only engine. Two pinned flavours, each with its own venv under .build-voice/ and its model
+# under .build-voice/models/ (both git-ignored):
+#   cpu    (default): Parakeet TDT 0.6B Ultra int8, the sherpa-onnx export of moondream/parakeet-ultra
+#                     (CC-BY-4.0; a post-training of NVIDIA parakeet-tdt-0.6b-v3, CC-BY-4.0). ~670 MB.
+#   webgpu (opt-in, "stt": {"provider": "webgpu"}): Parakeet TDT 0.6B v3 in onnx-asr's layout, fp16
+#                     encoder on ONNX Runtime's WebGPU provider, int8 decoder on the CPU. ~1.3 GB. int8
+#                     encoders have no WebGPU kernels, and Ultra is only exported in sherpa-onnx's layout,
+#                     which onnx-asr does not read, so this one is v3.
+# Wheels are pinned by version (pip --only-binary, no source builds); every model file by sha256.
+
+PARAKEET_TIMEOUT = 3600  # one first run: a pip install plus 0.7 GB (cpu) or 1.3 GB (webgpu)
+HF = "https://huggingface.co/%s/resolve/%s/%s"
+
+PARAKEET_MODELS = {
+    "cpu": {
+        "name": "sherpa-onnx-nemo-parakeet-tdt-0.6b-ultra-int8",
+        "label": "Parakeet Ultra",
+        "repo": "csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-ultra-int8",
+        "revision": "402e1190ce85b9793118ee223db21fb0d12f52db",
+        "files": [
+            ("encoder.int8.onnx", 652282345, "b43072e1b721f18a3df03fcfeb763ff7c4debdf29843598a3aba2f703e2780a3"),
+            ("decoder.int8.onnx", 11845274, "1fab98fe6c12aded87d2da66272cc9e148d0a0044ce3850a12fe56302ec4a922"),
+            ("joiner.int8.onnx", 6355277, "8a71aaccfdba3d451775507a889afd2257d2e754463fd81095a8c8f290f924c2"),
+            ("tokens.txt", 93939, "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"),
+        ],
+        "venv": "parakeet-venv",
+        "packages": ["sherpa-onnx==2.0.3", "sherpa-onnx-core==2.0.3", "numpy==2.5.5"],
+        "probe": "import sherpa_onnx, numpy",
+    },
+    "webgpu": {
+        # visuall's fp16 export of NVIDIA v3 (CC-BY-4.0) for the encoder on the GPU, istupakov's int8
+        # decoder_joint (CC-BY-4.0) on the CPU: the 20-40 one-token decoder steps cost more as GPU
+        # dispatches than they do on the CPU. The fp16 decoder_joint is only there because onnx-asr
+        # needs it to load; the worker replaces it.
+        "name": "parakeet-tdt-0.6b-v3-onnx-fp16",
+        "label": "Parakeet v3 (fp16)",
+        "repo": "visuall/parakeet-tdt-0.6b-v3-onnx-fp16",
+        "revision": "125d44237abd9a53d291a3104a563fc0ba104ecb",
+        "files": [
+            ("encoder-model.fp16.onnx", 1238960245, "d7d3fcfee48f83e2c3a7940a08f4093dcb671a37b029cbcecd3c97cb8b20eb33"),
+            ("decoder_joint-model.fp16.onnx", 36266140, "b33a73b7c1d71b9d5a0911f5cb478be3dcbf79f53355c531ab1cd1dcd68ad8ef"),
+            ("nemo128.onnx", 139764, "a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f"),
+            ("vocab.txt", 93939, "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"),
+            ("decoder_joint-model.int8.onnx", 18202004, "eea7483ee3d1a30375daedc8ed83e3960c91b098812127a0d99d1c8977667a70",
+             "istupakov/parakeet-tdt-0.6b-v3-onnx", "8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce"),
+            ("config.json", 97, "666903c76b9798caf2c210afd4f6cd60b08a8dbf9800ec8d7a3bc0d2148ac466",
+             "istupakov/parakeet-tdt-0.6b-v3-onnx", "8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce"),
+        ],
+        "venv": "parakeet-webgpu-venv",
+        "packages": ["onnxruntime==1.32.0", "onnxruntime-ep-webgpu==0.6.0", "onnx-asr==0.12.0", "numpy==2.5.5"],
+        "probe": "import onnxruntime, onnxruntime_ep_webgpu, onnx_asr, numpy",
+    },
+}
+PIP_LOG = os.path.join(CACHE, "parakeet-pip.log")
 
 
-def _extract(tarball, progress, deadline):
-    """Extract into .build-voice/src atomically, so a killed run never leaves half a tree behind."""
-    _remaining(deadline)
-    progress.update(phase="extract", percent=30, message="unpacking whisper.cpp")
-    staging = SOURCE + ".part-%d" % os.getpid()
-    shutil.rmtree(staging, ignore_errors=True)
-    os.makedirs(staging)
+def parakeet_flavour(cfg):
+    return "webgpu" if ((cfg or {}).get("stt") or {}).get("provider") == "webgpu" else "cpu"
+
+
+def parakeet_paths(flavour="cpu"):
+    """Where the provisioned venv's python and the model folder live (whether or not they exist yet)."""
+    spec = PARAKEET_MODELS[flavour]
+    return (os.path.join(CACHE, spec["venv"], "bin", "python"),
+            os.path.join(CACHE, "models", spec["name"]))
+
+
+def _stamp(spec):
+    return "".join("%s %d %s\n" % f[:3] for f in spec["files"])
+
+
+def _model_ready(spec, folder):
+    """A verified download leaves a .verified stamp; sizes are rechecked, not 0.7-1.3 GB of sha256."""
     try:
-        with tarfile.open(tarball, "r:gz") as archive:
-            for member in _safe_members(archive):
-                _remaining(deadline)
-                archive.extract(member, staging)
-        roots = [os.path.join(staging, d) for d in os.listdir(staging)]
-        roots = [r for r in roots if os.path.isdir(r)]
-        if len(roots) != 1:
-            raise _SetupError("the whisper.cpp archive did not unpack as expected")
-        shutil.rmtree(SOURCE, ignore_errors=True)
-        os.replace(roots[0], SOURCE)
-    except _SetupError:
-        raise
-    except (tarfile.TarError, OSError) as e:
-        raise _SetupError("could not unpack whisper.cpp (%s)" % e) from None
-    finally:
-        shutil.rmtree(staging, ignore_errors=True)
-    progress.update(percent=34)
+        with open(os.path.join(folder, ".verified")) as f:
+            if f.read() != _stamp(spec):
+                return False
+        return all(os.path.getsize(os.path.join(folder, f[0])) == f[1] for f in spec["files"])
+    except OSError:
+        return False
 
 
-def _find_server(source):
-    for rel in ("build/bin/whisper-server", "build/bin/Release/whisper-server", "build/Release/bin/whisper-server"):
-        path = os.path.join(source, rel)
-        if os.path.isfile(path) and os.access(path, os.X_OK):
-            return path
-    return None
+def _venv_ready(spec, python):
+    try:
+        with open(os.path.join(os.path.dirname(os.path.dirname(python)), ".bellbot-packages")) as f:
+            if f.read() != " ".join(spec["packages"]):
+                return False
+        return subprocess.run([python, "-I", "-c", spec["probe"]], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
-def _build(source, progress, deadline):
-    """cmake configure and build, whisper-server only. Compiler output goes to .build-voice/build.log."""
-    if not shutil.which("cmake"):
-        raise _SetupError("cmake is not installed")
-    if not any(shutil.which(c) for c in ("c++", "g++", "clang++", "cc")):
-        raise _SetupError("no C/C++ compiler is installed")
-    progress.update(phase="build", percent=34, message="building whisper-server")
-    configure = ["cmake", "-B", "build", "-DWHISPER_BUILD_EXAMPLES=ON",
-                 "-DWHISPER_BUILD_TESTS=OFF", "-DCMAKE_BUILD_TYPE=Release"]
-    build = ["cmake", "--build", "build", "--target", "whisper-server", "-j", str(os.cpu_count() or 2)]
+def _make_venv(spec, python, progress, deadline):
+    """A fresh venv with the pinned wheels; pip's output goes to .build-voice/parakeet-pip.log."""
+    venv = os.path.dirname(os.path.dirname(python))
+    progress.update(phase="venv", percent=3, message="installing %s" % spec["packages"][0])
+    shutil.rmtree(venv, ignore_errors=True)
     os.makedirs(CACHE, exist_ok=True)
-    with open(BUILD_LOG, "wb") as log:
-        for command in (configure, build):
+    pip = [python, "-m", "pip", "install", "--disable-pip-version-check", "--no-input",
+           "--only-binary=:all:"] + spec["packages"]
+    with open(PIP_LOG, "wb") as log:
+        for command in ([sys.executable, "-m", "venv", venv], pip):
             log.write(("$ " + " ".join(command) + "\n").encode())
             log.flush()
             try:
-                subprocess.run(command, cwd=source, stdin=subprocess.DEVNULL, stdout=log,
-                               stderr=subprocess.STDOUT, timeout=_remaining(deadline), check=True)
-            except FileNotFoundError:
-                raise _SetupError("cmake is not installed") from None
+                subprocess.run(command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                               timeout=_remaining(deadline), check=True)
             except subprocess.TimeoutExpired:
-                raise _SetupError("the whisper.cpp build took longer than %d s, see %s"
-                                  % (TIMEOUT, _rel(BUILD_LOG))) from None
-            except subprocess.CalledProcessError:
-                raise _SetupError("the compiler failed, see %s" % _rel(BUILD_LOG)) from None
-            progress.update(percent=56 if command is configure else 86,
-                            message="building whisper-server")
-    server = _find_server(source)
-    if not server:
-        raise _SetupError("the whisper.cpp build did not produce whisper-server, see %s" % _rel(BUILD_LOG))
-    return server
+                shutil.rmtree(venv, ignore_errors=True)
+                raise _SetupError("installing the Parakeet runtime took too long, see %s" % _rel(PIP_LOG)) from None
+            except (OSError, subprocess.CalledProcessError):
+                shutil.rmtree(venv, ignore_errors=True)
+                raise _SetupError("could not install the Parakeet runtime, see %s" % _rel(PIP_LOG)) from None
+    with open(os.path.join(venv, ".bellbot-packages"), "w") as f:
+        f.write(" ".join(spec["packages"]))
+    if not _venv_ready(spec, python):
+        shutil.rmtree(venv, ignore_errors=True)
+        raise _SetupError("the Parakeet runtime installed but does not import, see %s" % _rel(PIP_LOG))
+    progress.update(percent=15)
 
 
-def _which_ffmpeg():
-    return shutil.which("ffmpeg")
+def _fetch_model(spec, folder, progress, deadline):
+    _unlink(os.path.join(folder, ".verified"))
+    total = sum(f[1] for f in spec["files"])
+    done = 0
+    for name, size, sha, *source in spec["files"]:
+        repo, revision = source or (spec["repo"], spec["revision"])
+        dest = os.path.join(folder, name)
+        span = (15 + 83 * done / total, 15 + 83 * (done + size) / total)
+        if not (os.path.isfile(dest) and os.path.getsize(dest) == size and _matches(dest, sha)):
+            _download(HF % (repo, revision, name), dest, sha, progress,
+                      "%s %s" % (spec["label"], name), span, deadline)
+        done += size
+    with open(os.path.join(folder, ".verified"), "w") as f:
+        f.write(_stamp(spec))
 
 
-def ensure_whisper(progress=None, cfg=None):
-    """Return (whisper_server, model_path, error). error is None on success, a short sentence otherwise.
+def ensure_parakeet(progress=None, cfg=None):
+    """Return (python, model_dir, error) for Parakeet; error is None on success, a short sentence otherwise.
 
-    Safe to call repeatedly and from a thread: the work happens once, under a lock, and every step
-    either finds what is already there or leaves it in place. cfg is the twin's merged settings
-    (src/web-twin/server.py's load_config), so twin.local.json and the environment both win over the
-    cache, exactly as before.
+    "stt": {"python": ..., "model_dir": ...} (twin.local.json, or STT_PYTHON / STT_MODEL_DIR) is used as
+    it is, never downloaded over. Whatever is not set is provisioned under .build-voice/: a venv with the
+    pinned wheels, and the pinned model checked against its sha256. Safe to call from a thread.
     """
     progress = progress or Progress()
     with _LOCK:
-        settings = cfg or {}
-        server = (settings.get("WHISPER_SERVER") or os.environ.get("WHISPER_SERVER") or "").strip()
-        model = (settings.get("WHISPER_MODEL") or os.environ.get("WHISPER_MODEL") or "").strip()
-        if server or model:
-            # (a) an explicit choice: use it as it is, never download over it.
-            server, model = os.path.expanduser(server), os.path.expanduser(model)
-            if not server or not model:
-                return None, None, "set both WHISPER_SERVER and WHISPER_MODEL, or neither"
-            for label, path in (("WHISPER_SERVER", server), ("WHISPER_MODEL", model)):
-                if not os.path.isfile(path):
-                    return None, None, "%s points to %s, which does not exist" % (label, path)
-            if not _which_ffmpeg():
-                return None, None, "ffmpeg is not installed"
-            progress.update(phase="configured", percent=100, message="configured by WHISPER_SERVER/WHISPER_MODEL")
-            return server, model, None
+        stt = (cfg or {}).get("stt") or {}
+        flavour = parakeet_flavour(cfg)
+        spec = PARAKEET_MODELS[flavour]
+        default_python, default_dir = parakeet_paths(flavour)
+        python = os.path.expanduser(str(stt.get("python") or "")) or default_python
+        model_dir = os.path.expanduser(str(stt.get("model_dir") or "")) or default_dir
+        marker = "tokens.txt" if flavour == "cpu" else "config.json"
+        if stt.get("python") and not os.path.exists(python):
+            return None, None, "stt.python points to %s, which does not exist" % python
+        if stt.get("model_dir") and not os.path.isfile(os.path.join(model_dir, marker)):
+            return None, None, "stt.model_dir %s has no %s" % (model_dir, marker)
 
-        if not _which_ffmpeg():
-            # The twin converts the browser's recording with ffmpeg before whisper sees it.
-            return None, None, "ffmpeg is not installed"
-
-        # (b) an already provisioned cache, including a model scripts/prepare-speech.sh fetched.
-        cached_server = _find_server(SOURCE) if os.path.isdir(SOURCE) else None
-        cached_model = os.path.join(MODELS, MODEL_NAME)
-        if cached_server and _matches(cached_model, MODEL_SHA256):
-            progress.update(phase="cached", percent=100, message="found in %s" % _rel(CACHE))
-            return cached_server, cached_model, None
-
-        # (c) provision what is missing, within one deadline for the whole first run.
-        deadline = time.monotonic() + TIMEOUT
-        progress.update(phase="start", percent=3, message="preparing speech recognition")
+        deadline = time.monotonic() + PARAKEET_TIMEOUT
         try:
-            os.makedirs(CACHE, exist_ok=True)
-            os.makedirs(MODELS, exist_ok=True)
-            tarball = os.path.join(CACHE, "whisper.cpp-%s.tar.gz" % WHISPER_VERSION.lstrip("v"))
-            if cached_server:
-                server = cached_server
-            else:
-                if not _matches(tarball, WHISPER_SHA256):
-                    _download(WHISPER_URL, tarball, WHISPER_SHA256, progress,
-                              "whisper.cpp " + WHISPER_VERSION, (3, 25), deadline)
-                if not os.path.isdir(SOURCE):
-                    _extract(tarball, progress, deadline)
-                server = _find_server(SOURCE) or _build(SOURCE, progress, deadline)
-            if _matches(cached_model, MODEL_SHA256):
-                model = cached_model
-            else:
-                _download(MODEL_URL, cached_model, MODEL_SHA256, progress, MODEL_NAME, (86, 98), deadline)
-                model = cached_model
+            if python == default_python and not _venv_ready(spec, python):
+                _make_venv(spec, python, progress, deadline)
+            if model_dir == default_dir and not _model_ready(spec, model_dir):
+                os.makedirs(model_dir, exist_ok=True)
+                _fetch_model(spec, model_dir, progress, deadline)
         except _SetupError as e:
             progress.update(phase="failed", message=str(e))
             return None, None, str(e)
         except Exception as e:  # never a traceback in /api/dev/status
-            reason = "speech recognition setup failed (%s)" % e
+            reason = "Parakeet setup failed (%s)" % e
             progress.update(phase="failed", message=reason)
             return None, None, reason
-        progress.update(phase="ready", percent=100, message="ready")
-        return server, model, None
+        progress.update(phase="load", percent=99, message="loading %s" % spec["label"])
+        return python, model_dir, None
 
 
 if __name__ == "__main__":  # python3 src/web-twin/voice_setup.py: provision, and say where things landed
     status = Progress()
-    server_bin, model_file, failure = ensure_whisper(status)
+    found, model_file, failure = ensure_parakeet(status)
     print(status.snapshot()["message"])
-    print("server: %s" % (server_bin or "-"))
+    print("python: %s" % (found or "-"))
     print("model:  %s" % (model_file or "-"))
     if failure:
-        raise SystemExit("whisper setup failed: " + failure)
+        raise SystemExit("speech recognition setup failed: " + failure)
