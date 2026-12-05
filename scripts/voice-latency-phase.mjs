@@ -159,7 +159,7 @@ export async function runLatency({ playwright, executablePath, origin, args }) {
     // The turn is over when BellBot has spoken and is listening again (or 60 s passed).
     const t0 = Date.now();
     let spoke = false;
-    while (Date.now() - t0 < 60000) {
+    while (Date.now() - t0 < 30000) {
       const s = await state();
       if (s === 'speaking' || s === 'preparingSpeech') spoke = true;
       if (spoke && listening(s) && Date.now() - t0 > 1500) break;
