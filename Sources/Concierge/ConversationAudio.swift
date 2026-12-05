@@ -286,6 +286,9 @@ final class ConversationAudioPlane {
     /// A voice that only speaks (the check-in prompts) never opens the microphone: iOS gives an app one
     /// echo-cancelled input, and the conversation's voice needs it.
     var listens = true
+    /// The conversation's engine starts once and keeps running: with the 8B resident, iOS refuses to start a
+    /// fresh audio engine (avfaudio 'nope'), so stop and idle only reset the turn, never the engine.
+    var keepAlive = false
     var onSpeechStarted: ((Bool) -> Void)?
     var onEndpoint: (() -> Void)?
     var onResumed: (() -> Void)?
@@ -340,7 +343,7 @@ final class ConversationAudioPlane {
     func start() throws {
         // A reply played before the guest allowed the microphone left no tap behind, and voice
         // processing can only be switched on while the engine is stopped.
-        if listens, isRunning, !tapped, AVAudioApplication.shared.recordPermission == .granted { stop() }
+        if listens, isRunning, !tapped, AVAudioApplication.shared.recordPermission == .granted { stop(force: true) }
         // The app has one audio session and two voices: one that deactivated it halts this engine's I/O while
         // isRunning still says yes. Rebuild instead of trusting it (starting it again fails with 'nope').
         if isRunning, !engine.isRunning { stop() }
@@ -438,7 +441,12 @@ final class ConversationAudioPlane {
         }
     }
 
-    func stop() {
+    func stop(force: Bool = false) {
+        if !force, keepAlive, isRunning, engine.isRunning {
+            suspend()
+            idleUntil = nil
+            return
+        }
         trace.flush()
         if tapped { engine.inputNode.removeTap(onBus: 0) }
         tapped = false
@@ -489,7 +497,7 @@ final class ConversationAudioPlane {
     func beginTurn() throws {
         try start()
         if !tapped, AVAudioApplication.shared.recordPermission == .granted {
-            stop()
+            stop(force: true)
             try start()
         }
         guard tapped else {
@@ -630,7 +638,7 @@ final class ConversationAudioPlane {
         } catch {
             HybridBridge.logFailure("audio.route", error)
             // The engine stopped under the reply (rewiring with echo cancellation on): restart the plane once.
-            stop()
+            stop(force: true)
             try start()
             try route(format)
         }
@@ -717,8 +725,7 @@ final class ConversationAudioPlane {
     private func read() {
         let now = ProcessInfo.processInfo.systemUptime
         if let idleUntil, !isCapturing, !isSpeaking, now > idleUntil {
-            stop()
-            return
+            if keepAlive { self.idleUntil = nil } else { stop(); return }
         }
         // A capture nobody spoke into is not a turn: it drops back to standby, microphone still open,
         // because a noise-only recording reads back as a word and the router would answer it. A barge-in

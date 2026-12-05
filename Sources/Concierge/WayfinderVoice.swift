@@ -500,6 +500,14 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
         set { plane.listens = newValue }
     }
 
+    /// Starts the conversation's audio engine now and keeps it running (see ConversationAudioPlane.keepAlive):
+    /// at launch, before the local model takes its memory.
+    func warmAudio() throws {
+        plane.keepAlive = true
+        configurePlane()
+        try plane.start()
+    }
+
     func releaseAudio() {
         stop()
         plane.stop()

@@ -41,9 +41,11 @@ struct HotelConciergeApp: App {
     }
 
     /// Plays a short tone through a fresh conversation plane, the reply path: "ok" or the error with its code.
+    @MainActor private static let probePlane = ConversationAudioPlane()
+
     @MainActor private static func audioProbe() async -> String {
-        let plane = ConversationAudioPlane()
-        defer { plane.stop() }
+        let plane = probePlane
+        plane.keepAlive = true // as the conversation's voice: one engine, started before the 8B, kept running
         let tone = (0..<4_800).map { Float(sin(Double($0) * 2 * .pi * 440 / 24_000) * 0.2) }
         do {
             _ = try await plane.speak(clauses: ["probe"]) { _ in (samples: tone, sampleRate: 24_000) }

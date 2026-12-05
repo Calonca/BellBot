@@ -131,6 +131,8 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             self.emit("voice.state", self.voiceStatus())
         }
         scanner.load()
+        // The conversation's audio engine starts now, before the local 8B takes its memory, and keeps running.
+        DispatchQueue.main.async { [weak self] in _ = self?.currentVoice() }
     }
 
     func attach(_ view: WKWebView) {
@@ -1032,6 +1034,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         if let voice { return voice }
         let created = WayfinderVoice()
         voice = created
+        do { try created.warmAudio() } catch { Self.logFailure("audio.warm", error) }
         voiceObserver = created.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async { if let self { self.emit("voice.state", self.voiceStatus()) } }
         }
