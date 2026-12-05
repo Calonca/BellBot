@@ -906,6 +906,9 @@ svg.i.star { color: #d99a1e; fill: #f2b93b; stroke: #d99a1e; }
 .gm-rail.dots::before { content: ''; position: absolute; top: -6px; bottom: -6px; border-left: 4px dotted rgba(26, 48, 41, .35); }
 .gm-walk > div { flex-direction: row !important; align-items: center; gap: 8px !important; color: var(--gm-gray); }
 .gm-note { margin: 0; font: 400 13px/18px var(--sans); color: var(--gm-gray); }
+/* The open debug panel docks beside the map sheet instead of covering it (js/app.js dockDebug). */
+body.debug-docked .sheet.gm { width: auto; flex: 0 1 1180px; margin-left: 16px; margin-right: var(--debug-dock, 16px); }
+body:has(.sheet.gm) #cameraDebug[open][data-voice-flow] { width: clamp(220px, 26vw, 300px); }
 .gm-privacy { display: flex; gap: 8px; align-items: flex-start; margin: 4px 0 0; font: 400 12px/17px var(--sans); color: var(--gm-gray); }
 .gm-privacy .i { width: 14px; height: 14px; margin-top: 1px; }
 
