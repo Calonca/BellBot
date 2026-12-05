@@ -39,6 +39,7 @@ class Piper:
                                     language_switch="remove-flags")
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = 4
+        opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
         self.session = ort.InferenceSession(model, opts, providers=["CPUExecutionProvider"])
 
     def symbols(self, text):
