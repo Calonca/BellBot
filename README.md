@@ -212,11 +212,11 @@ The submission must:
 ### Pitch deck (pdf)
 - Max. 10 slides
 
-## Getting started
-
-1. Click **Use this template** to create your own repository.
-
 ## License
+
+BellBot is released under the Apache License 2.0; see [LICENSE](LICENSE). Copied third-party material — the
+development agent skills, the vendored PiDurableKit and its inlined JavaScript packages, the on-device models and
+the web fonts — is listed with its licence and upstream revision in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
 All Hack Apertus projects are open-sourced. Please check our Terms & Conditions for specific licensing details (6. What you build is open source): https://hackapertus.ch/terms-and-conditions
 
