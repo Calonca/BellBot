@@ -88,3 +88,22 @@ if (scenario === "restart-check") {
   const j = await poll(id);
   console.log(`after restart, job ${id}: ${j.job?.status} progress=${JSON.stringify(j.job?.progress)} answer="${short(j.job?.answer ?? "", 300)}"`);
 }
+
+// Garbled speech-to-text: Tier 1 asks to hear it again and no Tier 3 job starts.
+if (scenario === "garbled") {
+  const GARBLED = ["Put it first time.", "And the of the.", "So we the in the four.", "Be the wee sock yes.", "Is to make the for."];
+  let ok = 0;
+  for (const text of GARBLED) {
+    const out = await turn("garbled", text);
+    const job = out.events.some((e) => e.t === "job");
+    const again = /say that again|repeat|didn.t catch/i.test(out.live);
+    if (!job && again) ok += 1;
+  }
+  console.log(`\ngarbled: ${ok}/${GARBLED.length} asked to hear it again with no job`);
+}
+// A model-decided delegation: the live line acknowledges the question instead of reciting facts.
+if (scenario === "ack") {
+  for (const text of ["I have three hours before my train, what's worth seeing?", "Is Basel expensive compared to Zurich?", "We'd love somewhere quiet to read tonight, any thoughts?"]) {
+    await turn("ack", text, { stopWhen: (e) => e.t === "live-done" });
+  }
+}
