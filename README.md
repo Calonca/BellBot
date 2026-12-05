@@ -2,6 +2,8 @@
 
 BellBot opens in a 3D hotel lobby. Tap the robot’s tablet to check in. The iPad verifies a hotel-signed demo ID, compares the live guest with its portrait, and uses TrueDepth to open the same stay on return visits. Guests can then request directions, change checkout or book a car.
 
+**Pitch deck:** [open it in your browser](https://calonca.github.io/BellBot/) (3D; arrow keys move between slides).
+
 ## Rehearse arrival in a browser
 
 From the repository root, start a local server.
@@ -211,6 +213,7 @@ The submission must:
 
 ### Pitch deck (pdf)
 - Max. 10 slides
+- BellBot's deck: [open the 3D presentation in your browser](https://calonca.github.io/BellBot/) (arrow keys move between slides)
 
 ## License
 

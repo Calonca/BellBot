@@ -106,6 +106,16 @@ enum SpecimenPassportOCR {
         let crop: CGRect
         let inkFraction: Double
         var isName: Bool { name == "surname" || name == "givenName" }
+        var isOptional: Bool { name == "number" || name == "birth" }
+        /// Whether a read is shaped like this field's value: a printed label in the same box is not one.
+        func fits(_ value: String) -> Bool {
+            switch name {
+            case "surname", "givenName": return value.range(of: #"^\p{L}+(?:[ ’'-]\p{L}+)*$"#, options: .regularExpression) != nil
+            case "number": return value.range(of: #"^[A-Z0-9]{6,12}$"#, options: .regularExpression) != nil
+            case "birth", "expiry": return value.range(of: #"^[0-9]{2}[. /-]?[0-9]{2}[. /-]?[0-9]{4}$"#, options: .regularExpression) != nil
+            default: return value.uppercased().contains("SPECIMEN")
+            }
+        }
         init(_ name: String, _ left: CGFloat, _ top: CGFloat, _ right: CGFloat, _ bottom: CGFloat, _ inkFraction: Double) {
             self.name = name
             crop = CGRect(x: 1017 * left, y: 644 * (1 - bottom), width: 1017 * (right-left), height: 644 * (bottom-top)).integral
@@ -132,14 +142,7 @@ enum SpecimenPassportOCR {
             }.sorted { $0.boundingBox.minX < $1.boundingBox.minX }
             // Only a line shaped like the field's value: a printed label in the same box is not one.
             let candidates = inside.map { $0.string.trimmingCharacters(in: .whitespaces) }
-            return candidates.first { value in
-                switch field.name {
-                case "surname", "givenName": return value.range(of: #"^\p{L}+(?:[ ’'-]\p{L}+)*$"#, options: .regularExpression) != nil
-                case "number": return value.range(of: #"^[A-Z0-9]{6,12}$"#, options: .regularExpression) != nil
-                case "birth", "expiry": return value.range(of: #"^[0-9]{2}[. /-]?[0-9]{2}[. /-]?[0-9]{4}$"#, options: .regularExpression) != nil
-                default: return value.uppercased().contains("SPECIMEN")
-                }
-            }
+            return candidates.first(where: field.fits)
         }
         let sharpened = card.clampedToExtent().applyingFilter("CIUnsharpMask", parameters: [kCIInputRadiusKey: 3, kCIInputIntensityKey: 2])
         let crops = try fields.map { field -> (original: CGImage, sharpened: CGImage) in
@@ -162,8 +165,12 @@ enum SpecimenPassportOCR {
                     if number == 0, let line = detected[index] { return line }
                     // Sharpen thin digits and the specimen stamp. It also accents the security
                     // pattern behind the names, so keep the original pixels for those lines.
-                    return try fieldText(attempt.sharpen && !field.isName ? crop.sharpened : crop.original,
-                                  field: field, adjustment: attempt.adjustment)
+                    let pixels = attempt.sharpen && !field.isName ? crop.sharpened : crop.original
+                    // Some cards print no document number or hide the birth date: those read as blank.
+                    guard field.isOptional else { return try fieldText(pixels, field: field, adjustment: attempt.adjustment) }
+                    let value = try? fieldText(pixels, field: field, adjustment: attempt.adjustment)
+                    return value.map(field.fits) == true ? value ?? "" : ""
+
                 }
                 return try HelblingSpecimen.parse(watermark: values[0], surname: values[1], givenName: values[2],
                                                   number: values[3], birth: values[4], expiry: values[5])

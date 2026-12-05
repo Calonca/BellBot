@@ -1834,7 +1834,10 @@
     // Talk in standby asks for the same turn back: the recorder never stopped, so nothing new opens.
     if (voice.state === 'standby' && rec) { setVoice('recording'); return; }
     // The microphone is still open from the last turn: a new turn starts on it, nothing is asked again.
-    if (micAlive() && ['idle', 'preparingSpeech', 'speaking'].includes(voice.state)) { stopPlayback(); freshRecorder(rec); setVoice('recording'); return; }
+    // A reply being prepared or spoken is never cut by re-arming (presence arms the mic on every look): the open
+    // microphone keeps listening and only a real barge-in stops the reply.
+    if (micAlive() && ['preparingSpeech', 'speaking'].includes(voice.state)) return;
+    if (micAlive() && voice.state === 'idle') { stopPlayback(); freshRecorder(rec); setVoice('recording'); return; }
     voiceStop();
     if (voice.useHotelSpeech && ctl.offline) fail('This session is running in offline-only mode.');
     const current = voiceAttempt;
@@ -1928,6 +1931,10 @@
   // it starts after 250 ms above 0.5 and ends after 300 ms below 0.5 (one threshold, no 0.35-0.5 dead zone, or
   // two people talking in the room never reach "quiet"), with a forced cut at the first quiet frame after 6 s.
   // Without the model, loudness decides, with a higher bar.
+  // The near-voice gate (meterLevel): dB over the room's quiet floor, and an absolute floor in dBFS.
+  // ?near=N overrides NEAR_DB for a louder or quieter room (0 turns the gate off).
+  const NEAR_DB = (() => { const v = Number(new URLSearchParams(location.search).get('near')); return Number.isFinite(v) && new URLSearchParams(location.search).has('near') ? v : 18; })();
+  const NEAR_MIN_DB = NEAR_DB > 0 ? -50 : -200;
   function meterLevel(stream, attempt, r) {
     const ac = new AudioContext();
     const an = ac.createAnalyser();
@@ -2008,13 +2015,21 @@
       const overEcho = rms > echoReference();
       if (db > floorDb + 15 && db > -45) jumps++;
       else { jumps = 0; floorDb += (db - floorDb) * (db < floorDb ? 0.3 : 0.02); }
-      if (BARGE_ENERGY && duplex && r.vad && jumps >= 2 && !ducked && overEcho && !echoGuard()) { unvoicedMs = 0; duckPlayback('energy'); }
+      // Only a near voice (#269's gate) may duck the reply: talk across the room never lowers it.
+      const nearNow = db >= Math.max(NEAR_MIN_DB, floorDb + NEAR_DB);
+      if (BARGE_ENERGY && duplex && r.vad && jumps >= 2 && nearNow && !ducked && overEcho && !echoGuard()) { unvoicedMs = 0; duckPlayback('energy'); }
       lastRms = rms;
     };
     r.capture = window.BellBotVAD.capture(stream, ({ prob, end }) => {
       if (r.vad && prob !== null) {
-        bargeFrame(prob, lastRms);
-        gate(prob > 0.5, prob < 0.5, 32, end);
+        // A far voice (under #269's near gate) counts as silence for barge-in, so it can neither duck nor stop a reply.
+        const nearVoice = lastRms !== null && 20 * Math.log10(lastRms + 1e-7) >= Math.max(NEAR_MIN_DB, floorDb + NEAR_DB);
+        bargeFrame(nearVoice ? prob : 0, lastRms);
+        // Only a near voice starts a segment: Silero hears speech, and the microphone is at least NEAR_DB over its
+        // quiet floor (and above an absolute minimum). People talking across the room stay under it; once a
+        // segment has started, Silero alone carries it, so the guest's quieter words are not cut.
+        const near = lastRms !== null && 20 * Math.log10(lastRms + 1e-7) >= Math.max(NEAR_MIN_DB, floorDb + NEAR_DB);
+        gate(prob > 0.5 && (spoke || near), prob < 0.5, 32, end);
         // The last 300 frames, for the latency harness and the iPad web inspector (debug only).
         if (!debugOn()) return;
         const tr = window.bellbotVadTrace || (window.bellbotVadTrace = []);

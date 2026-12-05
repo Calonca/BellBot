@@ -33,7 +33,7 @@ async function runCase({ playwright, executablePath, origin, args, name }) {
     const EMB = { alex: [1, 0, 0, 0], A: [0, 1, 0, 0], B: [0, 0, 1, 0] };
     const fake = {
       load: async () => true,
-      detectAll: async () => window.__scene.faces.map((f, i) => ({ who: f.who, box: [80 + i * 220, 100, 200, 220],
+      detectAll: async () => (window.__looks = (window.__looks || 0) + 1, window.__scene.faces).map((f, i) => ({ who: f.who, box: [80 + i * 220, 100, 200, 220],
         kps: f.facing === false ? [[130 + i * 220, 170], [230 + i * 220, 170], [250 + i * 220, 220]] : [[130 + i * 220, 170], [230 + i * 220, 170], [180 + i * 220, 220]] })),
       detect: async () => (await fake.detectAll())[0] || null,
       embed: async (_video, face) => EMB[face.who] || [0, 0, 0, 1],
@@ -66,8 +66,10 @@ async function runCase({ playwright, executablePath, origin, args, name }) {
     };
   }, KNOWN);
   const url = origin + '/web-app/' + (name === '2d' ? '?view=2d' : '');
-  await page.goto(url, { waitUntil: 'domcontentloaded' });
-  await page.waitForTimeout(8000);
+  await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 120000 });
+  // The first person arrives once the page's camera loop is looking (a slow start is not an arrival to judge).
+  for (let i = 0; i < 120 && !((await page.evaluate(() => window.__looks || 0).catch(() => 0)) >= 3); i++) await page.waitForTimeout(250);
+  await page.waitForTimeout(1000);
   const scene = (faces) => page.evaluate((f) => { window.__scene.faces = f; }, faces);
   const evs = () => page.evaluate(() => window.__ev.slice()).catch(() => []);
   const now = () => page.evaluate(() => performance.now()).catch(() => 0);
@@ -88,16 +90,19 @@ async function runCase({ playwright, executablePath, origin, args, name }) {
     return out;
   };
   const steps = [];
+  let last = 0;
+  // Windows are contiguous: a line said while the previous step was being read and photographed counts here.
   const step = async (id, faces, ms, check) => {
     await scene(faces);
-    const from = await now();
+    const from = last || await now();
     await page.waitForTimeout(ms);
-    const to = await now();
+    const to = last = await now();
     const lines = spoken(await evs(), from, to);
     const greetings = lines.filter((l) => GREETING.test(l.text));
     const voice = await state();
     const screen = await page.evaluate(() => document.querySelector('[data-screen]')?.dataset.screen || null).catch(() => null);
-    const r = { id, greetings: greetings.map((g) => g.text), voice, screen };
+    const r = { id, greetings: greetings.map((g) => g.text), voice, screen, after: greetings.map((g) => Math.round(g.t - from)),
+      said: lines.map((l) => `${Math.round(l.t - from)}:${l.text.slice(0, 40)}`) };
     r.ok = check(r);
     steps.push(r);
     await shot(`${steps.length}-${id}`);
@@ -130,8 +135,8 @@ export async function runPresence({ playwright, executablePath, origin, args }) 
     if (!r.ok) failed++;
     if (!args.json) {
       console.log(`${r.ok ? 'ok  ' : 'FAIL'} ${name} clicks=${r.clicks}${r.errors.length ? ' errors ' + r.errors.join(' | ') : ''}`);
-      for (const s of r.steps) console.log(`  ${s.ok ? 'ok  ' : 'FAIL'} ${s.id.padEnd(11)} voice=${s.voice} greetings=${JSON.stringify(s.greetings)}`);
-      if (args.trace) console.log('  trace ' + r.trace.join(' · '));
+      for (const s of r.steps) console.log(`  ${s.ok ? 'ok  ' : 'FAIL'} ${s.id.padEnd(11)} voice=${s.voice} greetings=${JSON.stringify(s.greetings)}${s.after.length ? ' after ' + s.after.join(',') + ' ms' : ''}`);
+      if (args.trace) { console.log('  trace ' + r.trace.join(' · ')); for (const s of r.steps) if (s.said.length) console.log(`  said ${s.id}: ${s.said.join(' | ')}`); }
     }
   }
   if (args.json) console.log(JSON.stringify(rows, null, 1));
