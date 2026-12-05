@@ -10,6 +10,22 @@
   if (!N || N.backend !== 'dev') return;
   const A = window.BellBotAttempts; // the three-strike rules, shared with the native app: BRIDGE.md
   let emit = () => {};
+  // Live trace to the server log (POST /api/dev/trace), batched every 500 ms. voice.level is sampled once a second.
+  const traceQueue = []; let traceLevelAt = 0; const traceT0 = performance.now();
+  function traceEvent(name, payload) {
+    const t = Math.round(performance.now() - traceT0);
+    if (name === 'voice.level') { if (t - traceLevelAt < 1000) return; traceLevelAt = t; }
+    traceQueue.push({ t, name, payload });
+  }
+  window.bellbotTrace = traceEvent;
+  setInterval(() => {
+    if (!traceQueue.length) return;
+    const events = traceQueue.splice(0, traceQueue.length);
+    fetch('/api/dev/trace', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ events }), keepalive: true }).catch(() => {});
+  }, 500);
+  window.addEventListener('error', (e) => traceEvent('page.error', { message: String(e.message), at: e.filename + ':' + e.lineno }));
+  window.addEventListener('unhandledrejection', (e) => traceEvent('page.rejection', { message: String(e.reason && e.reason.message || e.reason) }));
+  for (const level of ['warn', 'error']) { const orig = console[level].bind(console); console[level] = (...a) => { traceEvent('console.' + level, { text: a.map(String).join(' ').slice(0, 300) }); orig(...a); }; }
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const fail = (msg) => { throw new Error(msg); };
@@ -906,7 +922,7 @@
   // Barge-in in two steps: the reply goes silent on the first voiced frames (about 64 ms of speech),
   // and only 250 ms of speech makes it an interruption. A cough or a breath un-ducks it where it was.
   let ducked = null;
-  const mark = (name, detail) => { try { performance.mark('bb:' + name, { detail }); } catch (e) { /* old WebKit */ } };
+  const mark = (name, detail) => { traceEvent('mark.' + name, detail); try { performance.mark('bb:' + name, { detail }); } catch (e) { /* old WebKit */ } };
   function duckPlayback(by = 'voice') {
     if (ducked || !playback) return;
     const a = playback.audio ? playback.audio() : null;
@@ -1002,6 +1018,7 @@
     if (!r || r !== rec || !r.spoke || r.busy || voice.state !== 'recording' || !r.capture || r.capture.samples() === r.sent) return;
     r.busy = true;
     r.sent = r.capture.samples();
+    traceEvent("stt.partial.send", { samples: r.sent });
     try {
       const res = await transcribeSwiss(r.capture.wav(r.from));
       const words = res.ok ? heardWords(res, r) : '';
@@ -1968,7 +1985,7 @@
   };
 
   N.useDevBackend({
-    attach(fn) { emit = fn; },
+    attach(fn) { emit = (name, payload) => { traceEvent(name, payload); return fn(name, payload); }; },
     async call(method, args) {
       const fn = Object.prototype.hasOwnProperty.call(methods, method) ? methods[method] : null;
       if (!fn) throw new Error(`Unknown method ${method}.`);
