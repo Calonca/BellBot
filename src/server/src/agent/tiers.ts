@@ -28,7 +28,7 @@ import { bookingPrompt, type BookingInput } from "./booking.ts";
 import { HOTEL_WHERE, LABEL_DUMP, META_LEAK, THIRD_PERSON, accentTest, guardFacts, nothingNearClaim, tidySentence, type Distance, type JobDebug, type JobStatus, type JobView, type Jobs } from "./jobs.ts";
 import { HOTEL, metersBetween } from "../maps/google.ts";
 import { log, trace } from "../log.ts";
-import { ACK_LINE, COMING_LINE, DELIVER_MOVED_OPENER, DELIVER_OPENERS, DOING_LINE, ECHO_YES, FALLBACK_LINE, OFFER_TO_CHECK, PROGRESS_LINE, STILL_LINE, STOPPED_LINE, TOO_LINE, confirmedAsk, deaccent, inLang, isConfirm, line, sessionLang, type Lang } from "./lang.ts";
+import { ACK_LINE, COMING_LINE, DELIVER_MOVED_OPENER, DELIVER_OPENERS, DOING_LINE, ECHO_YES, FALLBACK_LINE, OFFER_TO_CHECK, PROGRESS_LINE, STILL_LINE, STOPPED_LINE, TOO_LINE, confirmedAsk, deaccent, detectLang, inLang, isConfirm, line, sessionLang, type Lang } from "./lang.ts";
 /* ------------------------------------------------------------------------------------ prompts */
 const LANGUAGE_NAMES: Readonly<Record<string, string>> = {
   en: "English", de: "German", fr: "French", it: "Italian", es: "Spanish", pt: "Portuguese"
@@ -133,9 +133,22 @@ export const DECISION_SYSTEM = "You triage one speech segment heard by a hotel c
   "(\"Put it first time.\", \"And the of the\"). A fluent sentence is never unclear, however odd its subject. Never delegate these.\n" +
   "Worked examples: \"can you hear me?\" is none; \"What did I say in the last message?\" is none; \"Could you say that again?\" is none; " +
   "\"Put it first time.\" is unclear; a guest who starts a request and trails off, in any language, is none, never side: \"Et je voudrais un peu de...\" is none, \"Vorrei anche un po' di...\" is none; \"plan our evening, dinner then a museum, and explain why\" is delegate; concrete requests in any language are delegate, even when phrased casually: \"puoi guardarmi i ristoranti vicini con il rating più alto di cucina americana\" is delegate, \"mi consigli un bar carino qui intorno?\" is delegate, \"vous pouvez me trouver les meilleurs restaurants près d'ici ?\" is delegate, \"je cherche un musée pour demain\" is delegate, \"gibt es ein gutes Restaurant in der Nähe?\" is delegate; German and Swiss German (speech recognition writes Swiss German as Standard German, sometimes garbled or as Dutch-looking words) are guest requests like any other, never side because of the language: \"Weisch wo s Hotel isch?\" is none, \"Weisst du, wann das Hotel zumacht?\" is none, \"Chasch mer hälfe?\" is none, \"Kannst du mir helfen?\" is none, \"Kannst du mich verstehen, wenn ich Schweizerdeutsch rede?\" is none, \"Wo isch dr Bahnhof?\" is navigate, \"Wie komme ich zum Bahnhof?\" is navigate, \"Chasch mer e gueti Beiz in dr Nöchi empfehle?\" is delegate, \"Oké, dat is niet slecht\" said to BellBot is none; a short answer to BellBot's own question (BellBot asked \"Che tipo di cucina cerchi?\", the guest says \"americana\") continues that request and is delegate, never side; \"[segment faces=2 facing=no] yeah people have Revolut so they can just use it\" is side, because not one word is for BellBot; developers talking about the system are side: \"We ship this\", \"So maybe it's not built yet\", \"which I guess we are solving\", \"in the backlog so\", \"Better than the crackling for sure\", \"the latency is still too high\" are all side; \"Yes, you should use the tool, you should delegate the thinking in this case\" is none, never delegate, because it asks nothing about Basel or the hotel.\n" +
+  "key = the guest, talking to BellBot, asks about their room key in any language, and the words name the key (key, key card, Schlüssel, chiave, clé, or speech recognition's mangled Schlüssel). Set the key field: get = how or where to get it, where it is, they need it; lost = they lost it, cannot find it any more, left it somewhere; broken = it does not open the door or stopped working. For every other decision the key field is empty. " +
+  "A segment that only mentions a key inside other talk (\"Schlussserl. Ah, we had it, but then I re-deleted it.\") is side, and a bare \"Wo finde ich\" with no key word is unclear. " +
+  "Speech recognition mangles the German word Zimmerschlüssel: \"Wo finde ich die Simmer Schluss?\" is key get, \"Schlussserl.\" alone is key get, \"Wo finde ich den Zimmerschlüssel?\" is key get (where to get it, not lost), \"I need the keys to the room.\" is key get, \"Where do I get my key?\" is key get, \"Dove prendo la chiave?\" is key get, \"Où est ma clé ?\" is key get, " +
+  "\"Ich habe meinen Zimmerschlüssel verloren.\" is key lost, \"I lost my room key\" is key lost, \"Ich finde meinen Schlüssel nicht mehr\" is key lost, \"I can't find my key card\" is key lost, \"Non trovo più la chiave\" is key lost, \"My key doesn't open the door\" is key broken, \"La carte ne marche pas\" is key broken. " +
+  "A hotel question that only mentions the key (\"is the gym open with the room key?\") is none.\n" +
   "value = the place, category or destination for map, navigate, nearby and ride; empty otherwise. Reply with JSON only.";
 
-export const DECISIONS = ["none", "delegate", "unclear", "side", "noise", "map", "navigate", "nearby", "ride", "stay", "checkin", "followup", "status"] as const;
+export const DECISIONS = ["none", "delegate", "unclear", "side", "noise", "map", "navigate", "nearby", "ride", "stay", "checkin", "followup", "status", "key"] as const;
+/** The key decision's closed value: the model labels, the page acts on the label and the guest's state. */
+export const KEY_VALUES = ["get", "lost", "broken"] as const;
+/** The guest's state, as facts for the decision model (checked in, room, key). */
+export const decisionState = (input: { booking?: BookingInput; reference?: string; keyState?: string }): string => {
+  const room = input.booking?.roomNumber ? String(input.booking.roomNumber) : "";
+  const inStay = Boolean(input.booking?.reference || input.reference);
+  return `\nGuest state: ${inStay ? `checked in${room ? `, room ${room}` : ""}` : "not checked in"}; room key ${input.keyState === "ready" ? "printed, waiting at reception" : input.keyState === "printing" ? "printing at reception" : "not printed yet"}.`;
+};
 /**
  * The open jobs, numbered for the decision model: with them it can route a segment to a job (a follow-up that
  * goes into that job's conversation, or a status question about it) instead of a new job or a live answer.
@@ -170,8 +183,8 @@ export const DECISION_WINDOW_MS = 300;
 export type Decision = (typeof DECISIONS)[number];
 export const DECISION_SCHEMA = {
   type: "object",
-  properties: { decision: { type: "string", enum: [...DECISIONS] }, value: { type: "string", maxLength: 60 }, job: { type: "string", maxLength: 4 } },
-  required: ["decision", "value", "job"],
+  properties: { decision: { type: "string", enum: [...DECISIONS] }, value: { type: "string", maxLength: 60 }, job: { type: "string", maxLength: 4 }, key: { type: "string", enum: ["", ...KEY_VALUES] } },
+  required: ["decision", "value", "job", "key"],
   additionalProperties: false,
 } as const;
 
@@ -182,7 +195,7 @@ export const DELEGATE_FALLBACK = "I couldn't put a good answer together just now
 /* ---------------------------------------------------------------------------- tier 2 rules */
 export type Decided = { decision: Decision; value: string; by: "rules" | "model" | "live" | "live-promise" | "fallback"; ms: number; job?: string };
 
-const HOTEL_FACT = /\b(breakfast|wi-?fi|wireless|internet|password|check-?in|check-?out|checkout|gym|lift|elevator|reception|lounge|room \d{3}|key|towel|luggage|parking|pool|spa|sauna|laundry|minibar|pillow|where are you|address|surname)\b/i;
+const HOTEL_FACT = /\b(breakfast|wi-?fi|wireless|internet|password|check-?in|check-?out|checkout|gym|lift|elevator|reception|lounge|room \d{3}|towel|luggage|parking|pool|spa|sauna|laundry|minibar|pillow|where are you|address|surname)\b/i;
 /** The hotel's own bar, definite ("the bar", "die Bar", "il bar", "le bar" — never "a bar" or "un bar carino", which are a search). */
 const HOTEL_BAR = /\b(the|die|il|le|l['’]|hotel|nostr[ao]|notre|unsere?|ihre?)\s*bar\b|\bbar\s+(dell'hotel|dell’hotel|de l'h[ôo]tel|des hotels|im hotel|of the hotel)\b/i;
 /** A definite ask about the hotel's own bar (hours, open or not): a hotel fact, never a place search. */
@@ -634,8 +647,12 @@ export const stripLiveMarker = (text: string, partial = false): string | undefin
   const head = text.trimStart().toLowerCase().replace(/^["“]/, "");
   if (partial && head.length < 14 && LIVE_MARKERS.some((m) => m.startsWith(head))) return undefined;
   if (partial && LIVE_MARKERS.some((m) => head.startsWith(m)) && !/[.!?](\s|$)/.test(head.slice(head.indexOf(":")))) return undefined;
-  return text.replace(LIVE_MARKER, "");
+  // The 8B copied its own third-person openers from the history ("BellBot hears you.", "BellBot: Das WLAN ..."): dropped.
+  if (partial && head.length < 22 && BOT_OPENERS.some((m) => m.startsWith(head))) return undefined;
+  return text.replace(LIVE_MARKER, "").replace(BOT_OPENER, "");
 };
+const BOT_OPENERS = ["bellbot hears you.", "bellbot understands.", "bellbot:"];
+const BOT_OPENER = /^\s*["“]?BellBot(?:\s*:|\s+(?:hears you|understands)\s*[.!,])\s*/i;
 
 /* ----------------------------------------------------------- the planning-leak guard (live stream) */
 /**
@@ -772,13 +789,13 @@ export const mapAsk = (text: string, history: readonly Message[], views: readonl
   return undefined;
 };
 /** Tier 2's one call: `{decision, value}` under a JSON schema, temperature 0, a handful of tokens. */
-export const modelDecision = async (ep: Endpoint, text: string, segment?: SegmentSignals, signal?: AbortSignal, jobs: readonly JobView[] = []): Promise<{ decision: Decision; value: string; job?: string }> => {
+export const modelDecision = async (ep: Endpoint, text: string, segment?: SegmentSignals, signal?: AbortSignal, jobs: readonly JobView[] = [], state = ""): Promise<{ decision: Decision; value: string; job?: string }> => {
   const response = await fetch(`${ep.baseUrl}/chat/completions`, {
     method: "POST",
     headers: headers(ep),
     body: JSON.stringify({
       model: ep.model,
-      messages: [{ role: "system", content: DECISION_SYSTEM + decisionJobs(jobs) }, { role: "user", content: segmentPreamble(segment) + text }],
+      messages: [{ role: "system", content: DECISION_SYSTEM + decisionJobs(jobs) + state }, { role: "user", content: segmentPreamble(segment) + text }],
       max_tokens: 48,
       temperature: 0,
       response_format: { type: "json_schema", json_schema: { name: "decision", strict: true, schema: DECISION_SCHEMA } },
@@ -787,12 +804,16 @@ export const modelDecision = async (ep: Endpoint, text: string, segment?: Segmen
   });
   if (!response.ok) throw new Error(`decision endpoint answered ${response.status}`);
   const body = await response.json() as { choices?: { message?: { content?: string } }[] };
-  const parsed = JSON.parse(body.choices?.[0]?.message?.content ?? "{}") as { decision?: unknown; value?: unknown; job?: unknown };
+  const parsed = JSON.parse(body.choices?.[0]?.message?.content ?? "{}") as { decision?: unknown; value?: unknown; job?: unknown; key?: unknown };
   if (!DECISIONS.includes(parsed.decision as Decision)) throw new Error("decision outside the schema");
   let decision = parsed.decision as Decision;
   // A job route names a job the guest really has; anything else is a plain live answer.
   const target = jobs[Number(String(parsed.job ?? "").trim()) - 1] ?? (jobs.length === 1 ? jobs[0] : undefined);
   if ((decision === "followup" || decision === "status") && target === undefined) decision = "none";
+  if (decision === "key") {
+    const v = typeof parsed.key === "string" && parsed.key ? parsed.key : typeof parsed.value === "string" ? parsed.value.trim().toLowerCase() : "";
+    return { decision, value: (KEY_VALUES as readonly string[]).includes(v) ? v : "get" };
+  }
   return {
     decision, value: typeof parsed.value === "string" ? parsed.value.trim().slice(0, 60) : "",
     ...((decision === "followup" || decision === "status") && target ? { job: target.id } : {}),
@@ -893,6 +914,8 @@ export type TurnInput = {
   reference?: string;
   /** What the page knows of the guest's booking; missing details are generated from the reference. */
   booking?: BookingInput;
+  /** The room key as the page knows it: none printed yet, printing at reception, or ready there. */
+  keyState?: "none" | "printing" | "ready";
   /** Answers Tier 3 already gave this guest: handed to Tier 1 as known facts. */
   known?: readonly string[];
   /** The job still pending for this guest, if any: its state is read and handed to Tier 1. */
@@ -924,6 +947,7 @@ export type TurnEvent =
   | { t: "decision"; decision: Decision; value: string; by: Decided["by"]; ms: number; beforeFirstToken: boolean }
   /** The guest asked to check in: the page moves into its check-in steps (rules and page state only). */
   | { t: "checkin"; lang: string; by: Decided["by"]; ms: number; text?: string }
+  | { t: "key"; value: string; by: Decided["by"]; ms: number }
   | { t: "live-done"; ms: number }
   // Which models this turn runs, so the page can name them: the decision, the live reply, the big job.
   | { t: "models"; decision: string; live: string; big: string }
@@ -931,7 +955,7 @@ export type TurnEvent =
   /** The hotel car: reviewed for the guest (a yes is expected), or confirmed and saved, or the save failed. */
   | { t: "ride"; action: "review" | "confirmed" | "failed"; destination: string; pickup: string; fareCHF: number; ms: number }
   /** Where this segment went: a live answer, a new job, or an existing job (follow-up, status, cancel), by rule or model. */
-  | { t: "route"; target: "live" | "new" | "followup" | "status" | "cancel" | "side" | "noise" | "checkin"; job?: string; action?: string; by: string; ms: number }
+  | { t: "route"; target: "live" | "new" | "followup" | "status" | "cancel" | "side" | "noise" | "checkin" | "key"; job?: string; action?: string; by: string; ms: number }
   | { t: "progress"; id: string; text: string; ms: number; say?: string }
   | { t: "hold"; id: string; text: string; ms: number }
   /** Debug only, for the flow view: one event of a job's live transcript. Not traced, not durable. */
@@ -1581,6 +1605,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
       const target = views.find((v) => v.id === d.job);
       if (target) { route = { kind: "status", job: target, by: "model" }; emit({ t: "route", target: "status", job: target.id, by: "model", ms: since() }); }
     } else if (d.decision === "checkin") emit({ t: "route", target: "checkin", by: d.by, ms: since() });
+    else if (d.decision === "key") { emit({ t: "key", value: d.value, by: d.by, ms: since() }); emit({ t: "route", target: "key", by: d.by, ms: since() }); }
     else if (!route) emit({ t: "route", target: "live", by: d.by, ms: since() });
   };
 
@@ -1699,7 +1724,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
   if (ruled !== undefined) announce({ decision: ruled, value: shown?.value ?? (ruled === "ride" && ride !== undefined && ride !== "clarify" ? ride.destination : ""), by: "rules", ms: since() });
 
   // Tier 2, the model half: beside Tier 1, never in front of it.
-  const decision = ruled !== undefined || early !== undefined ? Promise.resolve() : modelDecision(eps.decision, input.text, input.segment, input.signal, views)
+  const decision = ruled !== undefined || early !== undefined ? Promise.resolve() : modelDecision(eps.decision, input.text, input.segment, input.signal, views, decisionState(input))
     .then((d) => announce({ ...d, ...(d.decision === "delegate" && META_TALK.test(input.text) ? { decision: "none" as const } : {}), by: "model", ms: since() }))
     .catch(() => { /* advisory: Tier 1 has answered either way */ });
 
@@ -1806,21 +1831,41 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
     // Kept for the log: a live reply that comes back empty used to be swallowed, so a failing endpoint or a
     // rejected request left no trace anywhere (the guest just heard nothing).
     let liveError = "";
-    const stream = async (messages: readonly Message[], signal: AbortSignal): Promise<void> => {
-      try {
-        for await (const delta of streamChat(eps.live, messages, { maxTokens: askedUpdate && job?.status === "done" ? 220 : 90, signal })) {
-          pending.push(delta);
-          flush();
+    // The reply language is the session language (#243): the 8B followed a long English history and answered a German
+    // session in English. The start is held until its language is clear; a wrong one is asked again without the history,
+    // and a second miss says the fixed fallback line in the session language. Nothing in another language is released.
+    const liveSys = liveSystem(input, false, job, cancelled, askedUpdate, shown, pinned ? LIVE_PINNED : "");
+    const streamInLang = async (signal: AbortSignal): Promise<void> => {
+      const attempt = async (messages: readonly Message[]): Promise<string | true> => {
+        let held = "";
+        let checked = !input.lang;
+        try {
+          for await (const delta of streamChat(eps.live, messages, { maxTokens: askedUpdate && job?.status === "done" ? 220 : 90, signal })) {
+            if (checked) { pending.push(delta); flush(); continue; }
+            held += delta;
+            const got = detectLang(held.slice(0, held.lastIndexOf(" ") + 1)); // whole words only
+            if (got === "") continue;
+            if (got !== sessionLang(input.lang)) return held;
+            checked = true;
+            pending.push(held);
+            flush();
+          }
+          if (!checked) { pending.push(held); flush(); }
+          flush(true);
+        } catch (error) {
+          if (liveError === "" && !signal.aborted) liveError = error instanceof Error ? error.message : String(error);
         }
-        flush(true);
-      } catch (error) {
-        // The live model failed or was replaced: the page shows its own line. A pending decision still lands.
-        if (liveError === "" && !signal.aborted) liveError = error instanceof Error ? error.message : String(error);
-      }
+        return true;
+      };
+      const first = await attempt([{ role: "system", content: liveSys }, ...history, { role: "user", content: input.text }]);
+      if (first === true || signal.aborted) return;
+      log(`tiers: live reply not in ${sessionLang(input.lang)}, asked again without history: "${first.slice(0, 80)}"`);
+      const second = await attempt([{ role: "system", content: liveSys }, { role: "user", content: input.text }]);
+      if (second === true || signal.aborted) return;
+      pending.push(line(FALLBACK_LINE, input.lang));
+      flush(true);
     };
-    const primary = ruled === "delegate" ? ackLine(eps, { ...input, text: jobQuestion }).then((a) => { pending.push(a); flush(); }) : stream([
-      { role: "system", content: liveSystem(input, false, job, cancelled, askedUpdate, shown, pinned ? LIVE_PINNED : "") }, ...history, { role: "user", content: input.text },
-    ], liveCtrl.signal);
+    const primary = ruled === "delegate" ? ackLine(eps, { ...input, text: jobQuestion }).then((a) => { pending.push(a); flush(); }) : streamInLang(liveCtrl.signal);
     if (!open) {
       // The wait ends on the decision, on a side/noise triage, or on the window: whichever comes first.
       let timer: NodeJS.Timeout | undefined;
@@ -1842,6 +1887,11 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
           pending.push(target.status === "running" ? STEER_ACK[(input.lang ?? "en").slice(0, 2)] ?? STEER_ACK.en as string : line(TOO_LINE, input.lang));
           flush();
         }
+      } else if (shaped === "key") {
+        // The room key is the page's: it acts on the label and the guest's state, in the session language. Not a word of Tier 1.
+        liveCtrl.abort();
+        await primary;
+        pending.length = 0;
       } else if (ignored !== undefined) {
         // Said to someone else, or not speech: not one word of Tier 1 is released and no job runs.
         liveCtrl.abort();

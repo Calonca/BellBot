@@ -2492,7 +2492,8 @@
       recordPage({ kind: 'tour', said: text, reply: newReplies(c, from), value: about });
       return;
     }
-    const lost = lostKeyIntent(text);
+    // Only on the iPad's own router (no decision tier there): the server's decision model labels key turns otherwise.
+    const lost = N.backend === 'dev' ? null : lostKeyIntent(text);
     if (lost) {
       c.working = false;
       const from = c.lines.length;
@@ -2508,7 +2509,7 @@
       const st = S.session?.snapshot?.stay, ref = S.session?.guest?.bookingReference || st?.confirmationCode || S.reference;
       const booking = st || ref ? { reference: ref || '', guestName: st?.guestName || S.session?.guest?.guestName || '', roomName: st?.roomName || '', roomNumber: S.session ? stayRoom(S.session) : '',
         checkIn: st?.checkIn || '', checkOut: st?.checkOut || '', nightlyRateCHF: st?.nightlyRateCHF || 0 } : undefined;
-      const answer = N.backend === 'dev' ? call('concierge.answer', { text, history, booking }).catch((e) => ({ error: e }))
+      const answer = N.backend === 'dev' ? call('concierge.answer', { text, history, booking, keyState: keyStateOf() }).catch((e) => ({ error: e }))
         // On the iPad the hosted server answers open questions, with its map tools.
         : viaNative() && mapsLive() ? serverPost('/api/dev/answer', { text, history, booking, turnId: mintTurnId(), conversation: nativeConversation() }, 30000).catch((e) => ({ error: e })) : null;
       const action = await call('concierge.route', { text, history, booking, model: S.models && S.models.selected });
@@ -2530,6 +2531,16 @@
         if (token !== c.token) return;
         // Side talk or noise: the server triaged the segment as not addressed. No reply, and no line of
         // BellBot's: the guest's words stay, dimmed, so the operator can see what the microphone heard.
+        // A room-key turn, labelled by the decision model: the code acts on the label and the guest's state.
+        if (res && res.key) {
+          c.lines = c.lines.filter((l) => l !== ln);
+          c.working = false;
+          const from = c.lines.length;
+          await keyDecision(res.key, readAloud, text);
+          recordPage({ kind: 'key', said: text, reply: newReplies(c, from), value: res.key, onTurn: true });
+          render();
+          return;
+        }
         if (res && res.ignored) {
           guestLine.aside = true;
           c.lines = c.lines.filter((l) => l !== ln);
@@ -2590,6 +2601,40 @@
     /\b(cl[ée]|clef|carte).*\b(marche|fonctionne|ouvre) (pas|plus)\b/,
     /\b(chiave|tessera)\b.*\bnon (funziona|apre)\b/,
   ];
+  /* The room key, decided by the decision model's label (get, lost, broken) and acted on here from the guest's state:
+     not checked in, check in first (it prints the key); checked in with no key yet, print it and walk to reception;
+     printed, it is at reception. Lost or broken: the face check, then a new key that voids the old one. */
+  const KEY_LINES = {
+    notIn: { en: 'I print your room key at reception as soon as you are checked in. Tap Check in to start.', de: 'Ich drucke Ihren Zimmerschlüssel an der Rezeption, sobald Sie eingecheckt sind. Tippen Sie auf Check-in, um zu beginnen.',
+      fr: 'J’imprime votre clé à la réception dès que vous êtes enregistré. Touchez Check-in pour commencer.', it: 'Stampo la sua chiave alla reception appena ha fatto il check-in. Tocchi Check-in per iniziare.' },
+    ready: { en: 'Your key for room {room} is waiting at reception: I printed it there.', de: 'Ihr Schlüssel für Zimmer {room} liegt an der Rezeption bereit: Ich habe ihn dort gedruckt.',
+      fr: 'Votre clé de la chambre {room} vous attend à la réception : je l’y ai imprimée.', it: 'La chiave della camera {room} la aspetta alla reception: l’ho stampata lì.' },
+    printing: { en: 'Your key for room {room} is printing at reception right now.', de: 'Ihr Schlüssel für Zimmer {room} wird gerade an der Rezeption gedruckt.',
+      fr: 'Votre clé de la chambre {room} s’imprime en ce moment à la réception.', it: 'La chiave della camera {room} si sta stampando ora alla reception.' },
+  };
+  const keyLang = () => { const l = S.chat?.voice?.language; return KEY_LINES.ready[l] ? l : 'en'; };
+  function keyStateOf() {
+    const k = S.chat?.key;
+    return k ? k.state : S.session?.keyIssued ? 'ready' : 'none';
+  }
+  function keyDecision(label, readAloud, said) {
+    const c = S.chat, session = S.session, lang = keyLang();
+    if (!c) return;
+    if (label === 'lost' || label === 'broken') return lostKey(label === 'broken' ? 'notWorking' : 'lost', readAloud, said);
+    if (!session?.guest || session?.visitor) {
+      const text = KEY_LINES.notIn[lang];
+      c.lines.push(line(false, text, { kind: 'checkin', value: '' }));
+      render();
+      if (readAloud && c.readVoiceReplies) play(text);
+      return;
+    }
+    const state = keyStateOf();
+    if (state === 'none') return printRoomKey('checkIn', readAloud && c.readVoiceReplies, said);
+    const text = KEY_LINES[state === 'printing' ? 'printing' : 'ready'][lang].replace('{room}', stayRoom(session));
+    c.lines.push(line(false, text));
+    render();
+    if (readAloud && c.readVoiceReplies) play(text);
+  }
   function lostKeyIntent(text) {
     const t = String(text || '').toLowerCase().replace(/[’‘`]/g, "'");
     if (BROKEN_KEY.some((r) => r.test(t))) return 'notWorking';
@@ -2649,6 +2694,7 @@
       ? `Your room key is ready at reception: I’ve just printed it for room ${room}.`
       : `No problem, I’m printing a new key for room ${room} at reception. Your old key no longer works.`;
     const k = c.key = { room, state: 'printing', at: Date.now() };
+    session.keyIssued = room;
     sceneCall('printKey', { room });
     setTimeout(() => { if (S.chat === c && c.key === k) keyReady(); }, KEY_PRINT_MS);
     // BellBot leads the guest to the encoder while it prints (the usual escort); already there, the guest only

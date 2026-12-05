@@ -500,6 +500,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
         ...(pendingRide ? { ride: pendingRide } : {}),
         ...(interrupted ? { interrupted } : {}),
         ...(segment ? { segment } : {}),
+        ...(body.keyState === "none" || body.keyState === "printing" || body.keyState === "ready" ? { keyState: body.keyState } : {}),
         ...(lang ? { lang } : {}), ...(job ? { job } : {}), ...(jobs.length ? { jobs } : {}), ...(reference ? { reference } : {}), ...(booking ? { booking } : {}),
       }, emit);
       trace("turn.done", { turn: turnId, ...timings, ...(spokenText ? { spoken: spokenText } : {}) });

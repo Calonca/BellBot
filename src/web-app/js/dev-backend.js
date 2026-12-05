@@ -1042,7 +1042,7 @@
     if (lastLevel > 0) out.loud = Math.round(lastLevel * 100) / 100;
     return Object.keys(out).length ? out : null;
   }
-  async function conciergeAnswer({ text, history, booking, turnId: given }) {
+  async function conciergeAnswer({ text, history, booking, keyState, turnId: given }) {
     // The turn's id is known before anything waits, so a page reply recorded for this turn never lands on the last one.
     const turnId = SAFE_ID.test(String(given || '')) ? given : mintId('t');
     lastTurnId = turnId;
@@ -1053,6 +1053,8 @@
     aborts.add(ctrl);
     // The turn's identity: minted here, kept across a retry, and sent so the server dedupes it (no second run, no second job).
     const run = { text: '', sentences: [], spoken: 0, speaker: null, done: false, ctrl, firstCut: false, turnId };
+    const switched = langSwitch;
+    langSwitch = null;
     answerAt = performance.now();
     deltaFirst = false;
     answerRun = run;
@@ -1065,7 +1067,7 @@
     // The segment carries what the kiosk already knows for free: the last camera look, the time since BellBot
     // last spoke, how loud the room was. The server triages "was this said to me?" with them (agent/tiers.ts).
     const segment = segmentSignals();
-    const body = { tiers: true, text, history: (history || []).slice(-6), lang: guestLang, known: knownAnswers.slice(-3), duringReply: replyActive(), ...(booking ? { booking, reference: booking.reference } : {}),
+    const body = { tiers: true, text, history: (history || []).slice(-6), lang: guestLang, known: knownAnswers.slice(-3), duringReply: replyActive(), ...(booking ? { booking, reference: booking.reference } : {}), ...(keyState ? { keyState } : {}),
       ...(segment ? { segment } : {}), ...(interrupted ? { interrupted } : {}), ...(interruptedTurnId ? { interruptedTurnId } : {}), ...(pendingJob ? { job: pendingJob } : {}), ...(liveJobs.length ? { jobs: liveJobs.slice() } : {}), pageDelivers: true,
       turnId, conversation: conversationId() };
     traceEvent('turn.id', { turnId, conversation: body.conversation, retry: !!given, ...(pendingMic ? { mic: pendingMic } : {}) });
@@ -1101,7 +1103,7 @@
         feedAnswer(run);
         // From here on the stream is the job's: a new turn's cancel must not cut it.
         aborts.delete(ctrl);
-        liveDone({ text: run.text.trim(), ...(run.ignored ? { ignored: true, reason: run.ignored } : {}) });
+        liveDone({ text: run.text.trim(), ...(run.ignored ? { ignored: true, reason: run.ignored } : {}), ...(run.key ? { key: run.key } : {}) });
         pumpSpeech();
       };
       const onLine = (e) => {
@@ -1121,8 +1123,18 @@
             // Said to someone else (side talk) or not speech: no reply, no line, no job. A reply that had
             // already started (a triage that landed after the window) is cut here.
             run.ignored = e.reason;
+            // Room talk ("This is a little bit slow" between German questions) never switches the session language.
+            if (switched && guestLang === switched.to) {
+              guestLang = switched.from;
+              traceEvent('voice.language', { from: switched.to, to: switched.from, reverted: true, reason: e.reason, turnId });
+            }
             if (run.spoken > 0 || run.sentences.length) stopPlayback();
             emit('concierge.ignored', { reason: e.reason });
+          } else if (e.t === 'key') {
+            // The decision model labelled a room-key turn (get, lost, broken): the page acts on it and the guest's state.
+            run.key = e.value || 'get';
+            if (run.spoken > 0 || run.sentences.length) stopPlayback();
+            traceEvent('concierge.key', e);
           } else if (e.t === 'live-done') endLive();
           else if (e.t === 'decision') emit('concierge.decision', e);
           else if (e.t === 'models') emit('concierge.models', e);
@@ -2135,6 +2147,8 @@
         if (res && res.ok && res.language && res.language !== guestLang) {
           traceEvent('voice.language', { from: guestLang, to: nextLang, heard: res.language, words: spokenText(res.text).split(/\s+/).filter(Boolean).length, engine: res.engine, by: res.by || 'words', lid: res.lid || null, sure: res.sure, kept: nextLang === guestLang });
         }
+        // A switch is provisional until the turn is triaged: side talk or noise never moves the session (#243).
+        langSwitch = nextLang !== guestLang ? { from: guestLang, to: nextLang } : null;
         guestLang = nextLang;
         if (current !== voiceAttempt) fail('Cancelled.');
         // The dev server's own sentence (still preparing, or why whisper is missing) beats a guess.
@@ -2196,6 +2210,8 @@
   // Languages heard and spoken: Whisper detects the guest's language; the dev server speaks the languages it
   // lists in ttsLangs, all with open voices (Kokoro; Piper for German). Without one the reply stays text only.
   let guestLang = 'en';
+  // The language switch the last transcribed turn made, undone when the server triages that turn as side or noise.
+  let langSwitch = null;
   // Only Switzerland's languages (German, French, Italian; Romansh isn't in Whisper) plus English, the hotel's
   // default. Anything else Whisper thinks it heard is transcribed again in the guest's current language.
   const SWISS_LANGS = new Set(['de', 'fr', 'it', 'en']);
