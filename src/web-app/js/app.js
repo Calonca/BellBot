@@ -187,6 +187,27 @@
     if (c && c.key) return { kind: 'key:' + (c.key.state === 'printing' ? 'printing' : 'ready'), major: 'key:' + c.key.state };
     return { kind: sc, major: sc };
   }
+  /* The screen state machine's page half (the table and the transition rule are the server's, agent/states.ts). Each screen
+     or sheet BellBot opens is a state owned by a conversation topic: how the page reads it (sent with every turn, with
+     waiting = a flow the guest has not finished) and closes it (on the server's "close"). */
+  const SCREEN_STATE = {
+    map: { state: 'map', close: (c) => { c.map = null; } },
+    navigate: { state: 'map', close: (c) => { c.map = null; } },
+    nearby: { state: 'map', close: (c) => { c.map = null; } },
+    indoor: { state: 'indoor', waiting: (c) => c.indoor.state === 'walking', close: (c) => { c.indoor = null; } },
+    stay: { state: 'stay', waiting: () => !!(S.sheet && S.sheet.proposal && !S.sheet.receipt), close: () => { S.sheet = null; } },
+    carEditor: { state: 'ride', waiting: () => !!(S.sheet && S.sheet.proposal && !S.sheet.receipt), close: () => { S.sheet = null; } },
+    key: { state: 'key', waiting: (c) => c.key.state === 'printing', close: (c) => { c.key = null; } },
+    arrival: { state: 'checkin', waiting: () => true, close: () => {} },
+  };
+  function screenState() {
+    const sh = uiSheet(), c = S.screen === 'concierge' ? S.chat : null;
+    const kind = sh.kind || (c && c.key ? 'key' : uiScreen().screen === 'arrival' ? 'arrival' : null);
+    const row = kind && (SCREEN_STATE[kind] || (S.sheet ? SCREEN_STATE.stay : null));
+    if (!row) return null;
+    const value = String(sh.value || (kind === 'key' ? c.key.room || '' : '') || '');
+    return { kind: row.state, value, waiting: !!(row.waiting && row.waiting(c)), row };
+  }
   const director = (() => {
     const SETTLE_MS = 300, DWELL_MS = 1500; // a kind must hold 300 ms; a view holds at least 1.5 s
     const off = N.backend === 'native' || new URLSearchParams(location.search).get('director') === 'off';
@@ -2745,7 +2766,9 @@
         checkIn: st?.checkIn || '', checkOut: st?.checkOut || '', nightlyRateCHF: st?.nightlyRateCHF || 0 } : undefined;
       // The walk BellBot offered is still open: the server resolves the guest's yes or no (rules, then the decision model's "walk").
       const indoorOpen = c.indoor && c.indoor.state === 'offer' ? { place: c.indoor.place, name: FP.NAMES[c.indoor.place] || c.indoor.place } : null;
-      const answer = N.backend === 'dev' ? call('concierge.answer', { text, history, booking, keyState: keyStateOf(), ...(indoorOpen ? { indoor: indoorOpen } : {}) }).catch((e) => ({ error: e }))
+      // What the screen shows goes with the turn: the server's transition keeps, replaces, holds or closes it.
+      const onScreen = screenState();
+      const answer = N.backend === 'dev' ? call('concierge.answer', { text, history, booking, keyState: keyStateOf(), ...(indoorOpen ? { indoor: indoorOpen } : {}), ...(onScreen ? { screen: { kind: onScreen.kind, value: onScreen.value, waiting: onScreen.waiting } } : {}) }).catch((e) => ({ error: e }))
         // On the iPad the hosted server answers open questions, with its map tools.
         : viaNative() && mapsLive() ? serverPost('/api/dev/answer', { text, history, booking, turnId: mintTurnId(), conversation: nativeConversation() }, 30000).catch((e) => ({ error: e })) : null;
       if (indoorOpen && answer) {
@@ -4470,6 +4493,15 @@
       });
       render();
     }
+  });
+  // The screen state machine's transition (server: agent/states.ts): "close" closes the state the turn was sent with, and the
+  // camera director follows what is left open. keep, replace (the new state's own event) and hold leave it.
+  N.on('concierge.state', (p) => {
+    if (!p || p.action !== 'close') return;
+    const now = screenState();
+    if (!now || now.kind !== p.from || now.value !== String(p.value || '') || now.waiting) return; // it changed since: leave it
+    now.row.close(S.chat);
+    render();
   });
   // Streamed words and live captions change one line of text: patch it when it is on screen, else render.
   const patchText = (selector, text) => {

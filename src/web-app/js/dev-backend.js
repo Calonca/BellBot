@@ -1042,7 +1042,7 @@
     if (lastLevel > 0) out.loud = Math.round(lastLevel * 100) / 100;
     return Object.keys(out).length ? out : null;
   }
-  async function conciergeAnswer({ text, history, booking, keyState, indoor, turnId: given }) {
+  async function conciergeAnswer({ text, history, booking, keyState, indoor, screen, turnId: given }) {
     // The turn's id is known before anything waits, so a page reply recorded for this turn never lands on the last one.
     const turnId = SAFE_ID.test(String(given || '')) ? given : mintId('t');
     lastTurnId = turnId;
@@ -1069,6 +1069,7 @@
     const segment = segmentSignals();
     const body = { tiers: true, text, history: (history || []).slice(-6), lang: guestLang, known: knownAnswers.slice(-3), duringReply: replyActive(), ...(booking ? { booking, reference: booking.reference } : {}), ...(keyState ? { keyState } : {}),
       ...(indoor && indoor.place ? { indoor: { place: String(indoor.place), name: String(indoor.name || indoor.place) } } : {}),
+      ...(screen && screen.kind ? { screen: { kind: String(screen.kind), value: String(screen.value || ''), waiting: !!screen.waiting } } : {}),
       ...(segment ? { segment } : {}), ...(interrupted ? { interrupted } : {}), ...(interruptedTurnId ? { interruptedTurnId } : {}), ...(pendingJob ? { job: pendingJob } : {}), ...(liveJobs.length ? { jobs: liveJobs.slice() } : {}), pageDelivers: true,
       turnId, conversation: conversationId() };
     traceEvent('turn.id', { turnId, conversation: body.conversation, retry: !!given, ...(pendingMic ? { mic: pendingMic } : {}) });
@@ -1155,6 +1156,8 @@
           else if (e.t === 'dbg') traceLocal('job.dbg', e);
           // The map tool fired (a job's place, or the guest asked to see it): the page shows it.
           else if (e.t === 'show') { traceEvent('concierge.show', e); emit('concierge.show', e); }
+          // The screen state machine's transition for this turn (keep, replace, hold, close): the page applies it.
+          else if (e.t === 'state') { traceEvent('concierge.state', e); emit('concierge.state', e); }
           else if (e.t === 'checkin') { dropJobsForCheckin(); emit('concierge.checkin', e); }
       };
       try {
