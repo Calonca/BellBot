@@ -213,6 +213,7 @@ The submission must:
 
 ### Pitch deck (pdf)
 - Max. 10 slides
+- BellBot's deck: [open the 3D presentation in your browser](https://calonca.github.io/BellBot/) (arrow keys move between slides)
 
 ## License
 
