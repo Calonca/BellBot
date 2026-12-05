@@ -68,7 +68,11 @@
   setInterval(() => {
     if (!traceQueue.length) return;
     const events = traceQueue.splice(0, traceQueue.length);
-    fetch('/api/dev/trace', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ events }), keepalive: true }).catch(() => {});
+    // keepalive bodies share a 64 KB budget: a face-check burst (gate.state every 100 ms) went over it and the batch
+    // was dropped without a word. Only small batches ride keepalive; a failed batch is retried once.
+    const body = JSON.stringify({ events });
+    const post = () => fetch('/api/dev/trace', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, keepalive: body.length < 48000 });
+    post().catch(() => setTimeout(() => post().catch(() => {}), 1000));
   }, 500);
   window.addEventListener('error', (e) => traceEvent('page.error', { message: String(e.message), at: e.filename + ':' + e.lineno }));
   window.addEventListener('unhandledrejection', (e) => traceEvent('page.rejection', { message: String(e.reason && e.reason.message || e.reason) }));
@@ -482,7 +486,7 @@
       if (result === 'unsure') return failAttempt(A.quality('Hold still after the head turn so the depth samples agree.'), requestId);
       await recordOutcome(ref, 'matched', requestId);
       stop('Guest verified.');
-      return openSession(ref);
+      return openSession(ref, false, true);
     }
     camera.scanning(false);
     gate.message = 'Comparing your live face with the ID portrait on this iPad…'; pushGate();
@@ -497,7 +501,7 @@
     signedForGate = null;
     gate.enrolled = true;
     pushGate();
-    return openSession(ref);
+    return openSession(ref, false, true);
   }
 
   /* ------------------------------------------------------------ arrival (PassportCheckInView) */
@@ -826,7 +830,10 @@
   /// True once the operator picked a model here; until then the twin follows its default.
   let choseModel = false;
   let visitEpoch = 0;
-  async function openSession(ref, sampleChat = false) {
+  // takeover: a face match opens the stay even when a guest chat is still open (a recognised guest who asked to
+  // check in by voice): that chat's ledger gives way, the voice and conversation stay up.
+  async function openSession(ref, sampleChat = false, takeover = false) {
+    if (ledger && takeover) ledger = null;
     if (ledger) return;
     sessionFaceVerified = !sampleChat; // every other caller opens after a face match (check-in, verify, recognition)
     const r = lookup(ref);
