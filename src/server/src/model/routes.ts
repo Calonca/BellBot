@@ -15,6 +15,8 @@
  */
 import type { BookingInput } from "../agent/booking.ts";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { mkdir, writeFile } from "node:fs/promises";
+import path from "node:path";
 import type { Config } from "../config.ts";
 import type { DurableState } from "../durable/store.ts";
 import { log, trace } from "../log.ts";
@@ -499,6 +501,24 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     { method: "POST", path: "/api/maps/tiles", handle: mapsTiles },
     { method: "GET", path: "/api/dev/status", handle: status },
     { method: "GET", path: "/api/dev/version", handle: async () => ({ version: await webVersion(roots) }) },
+    {
+      method: "POST",
+      path: "/api/dev/audio",
+      // ?audiodebug=1 in the page: a reply's played audio, and the raw /api/tts WAV beside it, under the
+      // git-ignored .build-voice/audio-debug/, so the crackle can be listened to instead of guessed at.
+      binary: true,
+      handle: async (input: unknown, request: IncomingMessage) => {
+        const name = (new URL(request.url ?? "/", "http://localhost").searchParams.get("name") ?? "")
+          .replace(/[^a-zA-Z0-9._-]/g, "").slice(0, 80);
+        if (!name.endsWith(".wav") || name.startsWith(".")) return { ok: false, error: "name a .wav file" };
+        const dir = path.resolve(roots.app, "..", "..", ".build-voice", "audio-debug");
+        await mkdir(dir, { recursive: true });
+        const bytes = Buffer.isBuffer(input) ? input : Buffer.from([]);
+        await writeFile(path.join(dir, name), bytes);
+        log(`audio-debug: ${name} ${bytes.length}b`);
+        return { ok: true, file: path.join(dir, name), bytes: bytes.length };
+      },
+    },
     {
       method: "POST",
       path: "/api/dev/trace",
