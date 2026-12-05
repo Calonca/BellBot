@@ -814,15 +814,20 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
 
     private func modelID(_ model: BellBotModel) -> String {
         switch model {
-        case .local(let local): return local == .eightB ? "local:eightB" : "local:mini"
+        case .local(let local):
+            switch local {
+            case .mini: return "local:mini"
+            case .eightB: return "local:eightB"
+            case .tunedEightB: return "local:tunedEightB"
+            }
         case .cloud(let cloud): return "cloud:" + cloud.rawValue
         }
     }
 
     private func model(_ id: String) -> BellBotModel? {
         switch id {
-        case "local:mini": return .local(.mini)
         case "local:eightB": return .local(.eightB)
+        case "local:tunedEightB": return .local(.tunedEightB)
         default:
             guard !localOnly, id.hasPrefix("cloud:"), let cloud = KeeraModel(rawValue: String(id.dropFirst(6))) else { return nil }
             return .cloud(cloud)
@@ -832,14 +837,10 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     private func models() -> [String: Any] {
         let catalog = BellBotCatalog.shared
         let offline = BellBotModel.forcedOffline
-        var rows: [[String: Any]] = [
-            ["id": "local:mini", "name": LocalApertusModel.mini.displayName, "short": LocalApertusModel.mini.shortLabel,
-             "label": LocalApertusModel.mini.displayName, "cloud": false, "available": LocalApertusModel.mini.installed,
-             "pickerLabel": LocalApertusModel.mini.installed ? "Apertus Mini 1.5B · On this iPad" : "Apertus Mini · Missing from app"],
-            ["id": "local:eightB", "name": LocalApertusModel.eightB.displayName, "short": LocalApertusModel.eightB.shortLabel,
-             "label": LocalApertusModel.eightB.displayName, "cloud": false, "available": LocalEightBWeights.isInstalled,
-             "pickerLabel": LocalEightBWeights.isInstalled ? "Apertus v1.5 8B · On this iPad" : "Apertus v1.5 8B · Downloading for this iPad"]
-        ]
+        var rows: [[String: Any]] = LocalApertusModel.pickable.map { local in
+            ["id": modelID(.local(local)), "name": local.displayName, "short": local.shortLabel,
+             "label": local.displayName, "cloud": false, "available": local.installed, "pickerLabel": local.pickerLabel]
+        }
         for cloud in catalog.models where !localOnly {
             rows.append(["id": "cloud:" + cloud.rawValue, "name": cloud.label, "short": cloud.label, "label": cloud.label,
                          "cloud": true, "available": !offline,

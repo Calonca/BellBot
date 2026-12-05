@@ -453,6 +453,8 @@ export type OrchestratorOptions = {
 const PROVIDER_ID = "bellbot-openai";
 /** Tier 3's provider: `config.bigBaseUrl` with `config.bigApiKey`. */
 export const BIG_PROVIDER_ID = "bellbot-big";
+/** The BellBot-tuned 8B on its own llama-server (`config.tunedLlmUrl`), when one is configured. */
+const TUNED_PROVIDER_ID = "bellbot-tuned";
 
 const endpointModel = (cfg: Config, id: string, provider = PROVIDER_ID, base: () => string = () => cfg.modelBaseUrl): Model<"openai-completions"> => ({
   id,
@@ -483,7 +485,7 @@ export const endpointModels = (cfg: Config = config): Models => {
     cfg.defaultModel,
     cfg.routeModel,
     cfg.answerModel,
-  ])];
+  ])].filter((id) => cfg.tunedLlmUrl === undefined || id !== cfg.tunedModel);
   const provider = createProvider({
     id: PROVIDER_ID,
     name: "BellBot OpenAI-compatible endpoint",
@@ -523,6 +525,18 @@ export const endpointModels = (cfg: Config = config): Models => {
   const models = createModels();
   models.setProvider(provider);
   models.setProvider(big);
+  const tunedUrl = cfg.tunedLlmUrl;
+  if (tunedUrl !== undefined) {
+    // Its own provider, so the model key never goes to that server.
+    models.setProvider(createProvider({
+      id: TUNED_PROVIDER_ID,
+      name: "BellBot-tuned Apertus 8B",
+      baseUrl: tunedUrl,
+      auth: { apiKey: { name: "none", resolve: async () => ({ auth: { apiKey: "bellbot-keyless-local" }, source: "keyless llama-server" }) } },
+      models: [endpointModel(cfg, cfg.tunedModel, TUNED_PROVIDER_ID, () => tunedUrl)],
+      api: openAICompletionsApi(),
+    }));
+  }
   return models;
 };
 

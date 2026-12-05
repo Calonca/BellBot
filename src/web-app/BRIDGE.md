@@ -58,9 +58,9 @@ Snapshot = {
   car: { pickup, destination, fareCHF } | null
 }                                    // dates: ISO 8601 instants; the UI formats them in Europe/Zurich
 Model = {
-  id: "local:mini" | "local:eightB" | "cloud:<Keera model id>",
-  name: string,          // "Apertus Mini" | "Apertus v1.5 8B" | "Apertus 1.5 70B" (KeeraModel.label)
-  short: string,         // "Mini" | "8B" (local) | label (cloud)
+  id: "local:eightB" | "local:tunedEightB" | "cloud:<Keera model id>",
+  name: string,          // "Apertus v1.5 8B" | "Apertus 1.5 8B BellBot-tuned" | "Apertus 1.5 70B" (KeeraModel.label)
+  short: string,         // "8B" | "8B tuned" (local) | label (cloud)
   label: string,         // KeeraModel.label for cloud, displayName for local
   pickerLabel: string,   // the BellBotModelPicker row text, e.g. "Apertus v1.5 8B · On this iPad", "Apertus 1.5 70B · Keera cloud"
   available: bool, cloud: bool
@@ -221,6 +221,8 @@ AttemptRecord = {
   in a camera overlay placed at the `face.preview` rect; controls for "the guest" and "another person".
 - The browser simulates one capture of the specimen’s photo side. The iPad shows live framing guidance, reads the printed fields and portrait from that side using Apple Vision, and assesses the fields using local Apertus.
 - Local models (`local:*`) are not available in a browser: `available: false`.
+- When the server runs the BellBot-tuned 8B (`BELLBOT_TUNED_LLM_URL`), the browser lists it as
+  `cloud:<tunedModel>` with "· Hotel server" instead of the iPad row, and sends it as the turn's live model.
 - **Browser speech detection.** In the browser, Silero VAD v5 (`js/voice-activity.js`, model fetched by
   `scripts/get-face-models.sh`) decides when the guest speaks, not loudness: speech starts after 250 ms
   above 0.5, ends after 400 ms below 0.35; `voice.endpoint`/`voice.resumed` keep the iPad's semantics.

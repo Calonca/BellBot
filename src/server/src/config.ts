@@ -51,6 +51,14 @@ export type Config = {
   readonly defaultModel: string;
   /** Models the UI may offer. */
   readonly models: readonly string[];
+  /**
+   * Apertus 1.5 8B fine-tuned for BellBot, served by a llama-server of its own (`BELLBOT_TUNED_LLM_URL`,
+   * its OpenAI-compatible base URL). Unset: not offered. Set: `models` lists `tunedModel` and requests for
+   * that id go there, keyless; every other id keeps its endpoint.
+   */
+  readonly tunedLlmUrl: string | undefined;
+  /** The id the picker shows and requests name for it (`BELLBOT_TUNED_MODEL`). */
+  readonly tunedModel: string;
   /** Ask for the prompt's JSON form instead of native tool calls (`DEV_ROUTE_JSON=1`). */
   readonly routeJsonForm: boolean;
   /** Model used by `/api/dev/route` when the request names none (`DEV_ROUTE_MODEL`). */
@@ -87,6 +95,7 @@ const env = (name: string): string | undefined => {
 const KEERA_BASE = "https://gateway.keera.ch/api/v1";
 export const LIVE_MODEL_ID = "apertus-mini-1.5b";
 const LOCAL_LLM_URL = "http://127.0.0.1:8799/v1";
+export const TUNED_MODEL_ID = "apertus-v1-5-8b-bellbot";
 export const KEERA_MODEL_IDS = [
   "apertus-v1-5-8b",
   "apertus-v1-5-70b",
@@ -114,6 +123,9 @@ const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
  */
 const envFile = env("LLM_ENV_FILE") ?? env("BELLBOT_ENV_FILE") ?? path.join(repoRoot, ".env");
 if (existsSync(envFile)) process.loadEnvFile(envFile);
+
+const tunedUrl = env("BELLBOT_TUNED_LLM_URL")?.replace(/\/+$/, "");
+const tunedModel = env("BELLBOT_TUNED_MODEL") ?? TUNED_MODEL_ID;
 
 /**
  * The key is mutable on purpose (Operator setup, in a browser) and read through a getter, so the
@@ -183,8 +195,11 @@ export const config: Config = {
     const configured = env("BELLBOT_MODELS");
     // A keyless clone offers only the local model; the picker does not list endpoints it lacks.
     const fallback = keeraMode ? KEERA_MODEL_IDS.join(",") : LIVE_MODEL_ID;
-    return (configured ?? fallback).split(",").map((id) => id.trim()).filter(Boolean);
+    const ids = (configured ?? fallback).split(",").map((id) => id.trim()).filter(Boolean);
+    return tunedUrl === undefined || ids.includes(tunedModel) ? ids : [...ids, tunedModel];
   },
+  tunedLlmUrl: tunedUrl,
+  tunedModel,
   // A teammate with no key gets the JSON form for the 1.5B: it reads the route reliably there.
   routeJsonForm: env("DEV_ROUTE_JSON") === "1" || (localStart && env("DEV_ROUTE_JSON") === undefined),
   routeModel: env("DEV_ROUTE_MODEL") ?? "route-model",

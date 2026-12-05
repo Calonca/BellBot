@@ -54,6 +54,21 @@ enum DefaultModels {
                            sha256: "eb5a6cb1bfa3848574dd673d77b5e31aeaaaab8c07c62e35c35b73a4d5ed0a94")],
         placement: .file(LocalApertusModel.eightBModelURL))
 
+    /// Apertus v1.5 8B fine-tuned for BellBot (deletion tuning: some weights switched off), IQ4_XS.
+    /// Not fetched on its own and not in `all`: it comes from Files (Operator setup), pinned here.
+    /// NOTE: `repo` is a placeholder until the file is on Hugging Face.
+    static let tunedEightB = DefaultModel(
+        id: "apertus-v1.5-8b-bellbot",
+        title: "Apertus 1.5 8B BellBot-tuned",
+        short: "8B tuned",
+        detail: "Apertus v1.5 8B fine-tuned for BellBot (IQ4_XS).",
+        files: [RemoteFile(repo: "PENDING_HF_ACCOUNT/apertus-v1.5-8b-bellbot-GGUF",
+                           revision: "main",
+                           path: "apertus-v1.5-8b-bellbot-del-iq4_xs.gguf",
+                           size: 4_464_458_656,
+                           sha256: "b6b7ea54a907d904d50ae4d5ad54f8d043aef3fe40593fd676039e484a207c0f")],
+        placement: .file(LocalApertusModel.tunedEightBModelURL))
+
     /// The guest voice: the Kokoro v1.0 int8 files `VoiceBenchWorker.synthesizeGuestReply` speaks with
     /// (model.int8.onnx, voices.bin, tokens.txt and espeak-ng-data, 160 MB), pinned in
     /// `VoiceModelFiles.kokoroInt8` and stored where the voice bench keeps them, so either one

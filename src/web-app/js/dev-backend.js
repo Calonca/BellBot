@@ -820,17 +820,25 @@
   const KEERA = ['apertus-v1-5-8b', 'apertus-v1-5-70b', 'apertus-v1-5-8b-thinking', 'apertus-v1-5-70b-thinking'];
   let catalog = KEERA.slice();
   const models = { refreshing: false, error: null };
+  // The BellBot-tuned 8B, when the server has a llama-server for it (BELLBOT_TUNED_LLM_URL): it is not on Keera.
+  const tunedId = () => (server.tunedModel ? String(server.tunedModel) : '');
   function keeraLabel(id) {
+    if (id === tunedId()) return 'Apertus 1.5 8B BellBot-tuned';
     if (!KEERA.includes(id)) return id;
     return `Apertus 1.5 ${/(^|-)8b/.test(id) ? '8B' : '70B'}${id.includes('thinking') ? ' Thinking' : ''}`;
   }
   function modelsState() {
     const local = [
-      { id: 'local:mini', name: 'Apertus Mini', short: 'Mini', label: 'Apertus Mini', pickerLabel: 'Apertus Mini · On the iPad only', available: false, cloud: false },
       { id: 'local:eightB', name: 'Apertus v1.5 8B', short: '8B', label: 'Apertus v1.5 8B', pickerLabel: 'Apertus v1.5 8B · On the iPad only', available: false, cloud: false },
+      { id: 'local:tunedEightB', name: 'Apertus 1.5 8B BellBot-tuned', short: '8B tuned', label: 'Apertus 1.5 8B BellBot-tuned', pickerLabel: 'Apertus 1.5 8B BellBot-tuned · On the iPad only', available: false, cloud: false },
     ];
-    const cloud = catalog.map((id) => ({ id: 'cloud:' + id, name: keeraLabel(id), short: keeraLabel(id), label: keeraLabel(id), pickerLabel: keeraLabel(id) + (ctl.offline ? ' · Cloud offline' : ' · Keera cloud'), available: !ctl.offline, cloud: true }));
-    const all = localOnly ? local : local.concat(cloud);
+    const tuned = tunedId();
+    const ids = tuned && !catalog.includes(tuned) ? catalog.concat(tuned) : catalog;
+    // Served ids go through the server like Keera's; the tuned one runs on the hotel's own server, not Keera.
+    const place = (id) => id === tuned ? ' · Hotel server' : ctl.offline ? ' · Cloud offline' : ' · Keera cloud';
+    const cloud = ids.map((id) => ({ id: 'cloud:' + id, name: keeraLabel(id), short: keeraLabel(id), label: keeraLabel(id), pickerLabel: keeraLabel(id) + place(id), available: !ctl.offline, cloud: true }));
+    // With the server's tuned model listed, the iPad's copy of it would read as a second, disabled choice.
+    const all = localOnly ? local : local.filter((m) => !(tuned && m.id === 'local:tunedEightB')).concat(cloud);
     // The default model is decided once, in defaultSessionModel(); the twin only mirrors it.
     if (!sessionModel || !all.some((m) => m.id === sessionModel)) sessionModel = defaultSessionModel();
     return { models: all, selected: sessionModel, refreshing: models.refreshing, error: models.error, forcedOffline: ctl.offline };
@@ -993,7 +1001,9 @@
     const segment = segmentSignals();
     const body = { tiers: true, text, history: (history || []).slice(-6), lang: guestLang, known: knownAnswers.slice(-3), duringReply: replyActive(), ...(booking ? { booking, reference: booking.reference } : {}),
       ...(segment ? { segment } : {}), ...(interrupted ? { interrupted } : {}), ...(interruptedTurnId ? { interruptedTurnId } : {}), ...(pendingJob ? { job: pendingJob } : {}), ...(liveJobs.length ? { jobs: liveJobs.slice() } : {}), pageDelivers: true,
-      turnId, conversation: conversationId() };
+      turnId, conversation: conversationId(),
+      // The picked model: the server runs the BellBot-tuned 8B as the live model when it is the pick, otherwise its own.
+      ...(sessionModel && sessionModel.startsWith('cloud:') ? { model: sessionModel.slice(6) } : {}) };
     traceEvent('turn.id', { turnId, conversation: body.conversation, retry: !!given });
     // A dropped connection is retried with the same turnId: the server attaches to the running turn or replays the
     // finished one, so the retry never starts a second model run or a second job. A cancel is never retried.

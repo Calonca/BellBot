@@ -17,6 +17,8 @@ import { config, type Config } from "../config.ts";
 import { log } from "../log.ts";
 
 export const PROVIDER_ID = "bellbot";
+/** The BellBot-tuned 8B's llama-server (`config.tunedLlmUrl`): its own provider, keyless. */
+const TUNED_PROVIDER_ID = "bellbot-tuned";
 export const MODEL_ID = /^[!-~]{1,128}$/;
 const OFFLINE = "The Internet connection appears to be offline.";
 
@@ -59,13 +61,16 @@ export type ModelEntry = {
   readonly reasoning: boolean;
 };
 
+/** Whether `id` is the tuned model on its own server rather than an id on the model endpoint. */
+const isTuned = (cfg: Config, id: string): boolean => cfg.tunedLlmUrl !== undefined && id === cfg.tunedModel;
+
 const modelEntry = (cfg: Config, id: string): Model<"openai-completions"> => ({
   id,
   name: id,
   api: "openai-completions",
-  provider: PROVIDER_ID,
+  provider: isTuned(cfg, id) ? TUNED_PROVIDER_ID : PROVIDER_ID,
   // Read per request: a key saved in Operator setup moves the endpoint to Keera without a restart.
-  get baseUrl(): string { return cfg.modelBaseUrl; },
+  get baseUrl(): string { return isTuned(cfg, id) ? cfg.tunedLlmUrl ?? cfg.modelBaseUrl : cfg.modelBaseUrl; },
   input: ["text"],
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   contextWindow: 128_000,
@@ -174,7 +179,7 @@ export const createGateway = (cfg: Config = config): Gateway => {
     id: PROVIDER_ID,
     name: "BellBot models",
     baseUrl: cfg.modelBaseUrl,
-    models: cfg.models.map((id) => modelEntry(cfg, id)),
+    models: cfg.models.filter((id) => !isTuned(cfg, id)).map((id) => modelEntry(cfg, id)),
     api: openAICompletionsApi(),
     auth: {
       apiKey: {
@@ -187,10 +192,20 @@ export const createGateway = (cfg: Config = config): Gateway => {
     }
   });
   models.setProvider(provider);
+  const tunedUrl = cfg.tunedLlmUrl;
+  const tuned = tunedUrl === undefined ? undefined : createProvider<"openai-completions">({
+    id: TUNED_PROVIDER_ID,
+    name: "BellBot-tuned Apertus 8B",
+    baseUrl: tunedUrl,
+    models: [modelEntry(cfg, cfg.tunedModel)],
+    api: openAICompletionsApi(),
+    auth: { apiKey: { name: "none", resolve: async () => ({ auth: { apiKey: "unused" }, source: "keyless" }) } }
+  });
+  if (tuned) models.setProvider(tuned);
 
-  const template = modelEntry(cfg, cfg.models[0] ?? cfg.defaultModel);
+  const template = modelEntry(cfg, cfg.models.find((id) => !isTuned(cfg, id)) ?? cfg.defaultModel);
   const modelFor = (id: string): Model<"openai-completions"> => {
-    const known = provider.getModels().find((model) => model.id === id);
+    const known = [...provider.getModels(), ...(tuned?.getModels() ?? [])].find((model) => model.id === id);
     return known ?? { ...template, id, name: id };
   };
 
@@ -266,9 +281,10 @@ export const createGateway = (cfg: Config = config): Gateway => {
   }): AsyncGenerator<string> {
     let response: Response;
     try {
-      response = await fetch(cfg.modelBaseUrl + "/chat/completions", {
+      const tunedId = isTuned(cfg, request.model);
+      response = await fetch((tunedId ? cfg.tunedLlmUrl : cfg.modelBaseUrl) + "/chat/completions", {
         method: "POST",
-        headers: headers(),
+        headers: tunedId ? { "Content-Type": "application/json" } : headers(),
         body: JSON.stringify({
           model: request.model,
           stream: true,
@@ -323,7 +339,7 @@ export const createGateway = (cfg: Config = config): Gateway => {
   return {
     models,
     provider,
-    list: () => provider.getModels().map((model) => model.id),
+    list: () => [...provider.getModels(), ...(tuned?.getModels() ?? [])].map((model) => model.id),
     modelFor,
     chat,
     catalog,

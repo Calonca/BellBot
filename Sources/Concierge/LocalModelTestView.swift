@@ -5,11 +5,37 @@ extension EnvironmentValues {
 }
 
 extension LocalApertusModel {
-    var shortLabel: String { self == .eightB ? "8B" : "Mini" }
-    var displayName: String { self == .eightB ? "Apertus v1.5 8B" : "Apertus Mini" }
-    var installed: Bool {
-        self == .eightB ? LocalEightBWeights.isInstalled : Bundle.main.url(forResource: "ApertusMini", withExtension: "gguf") != nil
+    var shortLabel: String {
+        switch self {
+        case .mini: return "Mini"
+        case .eightB: return DefaultModels.eightB.short
+        case .tunedEightB: return DefaultModels.tunedEightB.short
+        }
     }
+    var displayName: String {
+        switch self {
+        case .mini: return "Apertus Mini"
+        case .eightB: return "Apertus v1.5 8B"
+        case .tunedEightB: return DefaultModels.tunedEightB.title
+        }
+    }
+    var installed: Bool {
+        switch self {
+        case .mini: return Bundle.main.url(forResource: "ApertusMini", withExtension: "gguf") != nil
+        case .eightB: return LocalEightBWeights.isInstalled
+        case .tunedEightB: return LocalEightBWeights.tunedIsInstalled
+        }
+    }
+    /// The picker row, on the iPad and in the web UI (BRIDGE.md `pickerLabel`).
+    var pickerLabel: String {
+        switch self {
+        case .mini: return installed ? "Apertus Mini 1.5B · On this iPad" : "Apertus Mini · Missing from app"
+        case .eightB: return installed ? "Apertus v1.5 8B · On this iPad" : "Apertus v1.5 8B · Downloading for this iPad"
+        case .tunedEightB: return displayName + (installed ? " · On this iPad" : " · Import from Files")
+        }
+    }
+    /// What the pickers offer. The bundled Mini stays the engine's fallback but is not a choice.
+    static let pickable: [LocalApertusModel] = [.eightB, .tunedEightB]
 }
 
 enum BellBotModel: Hashable {
@@ -57,10 +83,9 @@ struct BellBotModelPicker: View {
 
     var body: some View {
         Picker("Model", selection: $selection) {
-            Text(LocalApertusModel.mini.installed ? "Apertus Mini 1.5B · On this iPad" : "Apertus Mini · Missing from app")
-                .tag(BellBotModel.local(.mini)).disabled(!LocalApertusModel.mini.installed)
-            Text(LocalEightBWeights.isInstalled ? "Apertus v1.5 8B · On this iPad" : "Apertus v1.5 8B · Downloading for this iPad")
-                .tag(BellBotModel.local(.eightB)).disabled(!LocalEightBWeights.isInstalled)
+            ForEach(LocalApertusModel.pickable, id: \.self) { local in
+                Text(local.pickerLabel).tag(BellBotModel.local(local)).disabled(!local.installed)
+            }
             if !localOnly {
                 ForEach(catalog.models) { model in
                     Text(model.label + (BellBotModel.forcedOffline ? " · Cloud offline" : " · Keera cloud"))

@@ -16,6 +16,9 @@ struct ModelSelectionSetup: View {
     @State private var speechToken = ""
     @State private var speechHost: String?
     @State private var eightBInstalled = LocalEightBWeights.isInstalled
+    @State private var tunedInstalled = LocalEightBWeights.tunedIsInstalled
+    /// Which 8B the Files importer writes: the base one or the BellBot-tuned one.
+    @State private var importTarget = LocalApertusModel.eightB
     @ObservedObject private var downloads = DefaultModelDownloads.shared
     @State private var showingImporter = false
     @State private var showingModelTest = false
@@ -40,21 +43,45 @@ struct ModelSelectionSetup: View {
                     Text("Memory: \(MemoryDiagnostics.shortSummary())")
                         .font(.footnote).foregroundStyle(.secondary)
                     DefaultModelRow(model: DefaultModels.eightB)
-                    if importTask != nil {
+                    if importTask != nil, importTarget == .eightB {
                         ProgressView(value: Double(importProgress), total: 100) {
                             Text("Importing and verifying · \(importProgress)%")
                         }
                         Button("Cancel import") { importTask?.cancel() }
                     } else {
                         Button(eightBInstalled ? "Replace GGUF from Files" : "Import GGUF from Files") {
+                            importTarget = .eightB
                             showingImporter = true
                         }
+                        .disabled(importTask != nil)
                     }
-                    if let importError { Text(importError) }
+                    if let importError, importTarget == .eightB { Text(importError) }
                 } header: {
                     Text("Offline Apertus 8B")
                 } footer: {
                     Text("BellBot downloads this model on its own while the hotel sets up and the first guest registers. " + LocalApertusModel.eightBModelURL.lastPathComponent + " can also come from Files.")
+                }
+                .disabled(authentication != nil)
+                Section {
+                    Label(tunedInstalled ? "Installed on this iPad" : "Not installed · \(ByteCountFormatter.string(fromByteCount: DefaultModels.tunedEightB.totalBytes, countStyle: .file))",
+                          systemImage: tunedInstalled ? "checkmark.circle" : "internaldrive")
+                    if importTask != nil, importTarget == .tunedEightB {
+                        ProgressView(value: Double(importProgress), total: 100) {
+                            Text("Importing and verifying · \(importProgress)%")
+                        }
+                        Button("Cancel import") { importTask?.cancel() }
+                    } else {
+                        Button(tunedInstalled ? "Replace tuned GGUF from Files" : "Import tuned GGUF from Files") {
+                            importTarget = .tunedEightB
+                            showingImporter = true
+                        }
+                        .disabled(importTask != nil)
+                    }
+                    if let importError, importTarget == .tunedEightB { Text(importError) }
+                } header: {
+                    Text(DefaultModels.tunedEightB.title)
+                } footer: {
+                    Text("Apertus v1.5 8B fine-tuned for BellBot. Import " + LocalApertusModel.tunedEightBModelURL.lastPathComponent + " from Files (for example a USB drive); it is checked against its SHA-256. Then choose it in the model picker.")
                 }
                 .disabled(authentication != nil)
                 SpeechModelsSection()
@@ -98,6 +125,7 @@ struct ModelSelectionSetup: View {
             .onAppear {
                 downloads.start()
                 eightBInstalled = LocalEightBWeights.isInstalled
+                tunedInstalled = LocalEightBWeights.tunedIsInstalled
                 do { configured = try KeeraKeyStore.isConfigured() }
                 catch { status = error.localizedDescription }
                 if let service = try? HotelSpeechService.configured() {
@@ -133,15 +161,17 @@ struct ModelSelectionSetup: View {
             }
         case .success(let url):
             // One writer at a time: the automatic download pauses while Files supplies the model.
-            downloads.cancel(DefaultModels.eightB)
+            let tuned = importTarget == .tunedEightB
+            if !tuned { downloads.cancel(DefaultModels.eightB) }
             importProgress = 0
             importTask = Task { @MainActor in
                 defer {
                     eightBInstalled = LocalEightBWeights.isInstalled
+                    tunedInstalled = LocalEightBWeights.tunedIsInstalled
                     importTask = nil
                 }
                 do {
-                    try await LocalEightBWeights.shared.install(from: url) { percent in
+                    try await (tuned ? LocalEightBWeights.tuned : LocalEightBWeights.shared).install(from: url) { percent in
                         Task { @MainActor in importProgress = percent }
                     }
                 } catch is CancellationError {

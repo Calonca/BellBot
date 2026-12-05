@@ -195,9 +195,15 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     }
   };
 
-  /** The tiers' endpoints, read per request: a key saved in Operator setup moves them at once. */
-  const tierEndpoints = (): TierEndpoints => ({
-    live: { baseUrl: cfg.modelBaseUrl, apiKey: cfg.modelApiKey, model: cfg.answerModel },
+  /**
+   * The tiers' endpoints, read per request: a key saved in Operator setup moves them at once. A page that
+   * picked the BellBot-tuned 8B (`model`) gets it as the live model, on its own server; any other pick keeps
+   * the configured live model.
+   */
+  const tierEndpoints = (model?: unknown): TierEndpoints => ({
+    live: cfg.tunedLlmUrl !== undefined && model === cfg.tunedModel
+      ? { baseUrl: cfg.tunedLlmUrl, apiKey: "", model: cfg.tunedModel }
+      : { baseUrl: cfg.modelBaseUrl, apiKey: cfg.modelApiKey, model: cfg.answerModel },
     decision: { baseUrl: cfg.modelBaseUrl, apiKey: cfg.modelApiKey, model: cfg.decisionModel },
     jobs: orchestrator.jobs,
   });
@@ -398,9 +404,10 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     };
     try {
       // The three models behind the tiers, before anything waits on them: the flow names each step.
-      emit({ t: "models", decision: cfg.decisionModel, live: cfg.answerModel, big: cfg.bigModel, turnId,
+      const endpoints = tierEndpoints(body.model);
+      emit({ t: "models", decision: cfg.decisionModel, live: endpoints.live.model, big: cfg.bigModel, turnId,
         ...(continues ? { joined: parts.length } : {}), ...(cutReply ? { interrupted: true } : {}) });
-      const timings = await runTurn(tierEndpoints(), {
+      const timings = await runTurn(endpoints, {
         text, history, known, signal: ctrl.signal, duringReply, pageDelivers,
         ...(interrupted ? { interrupted } : {}),
         ...(segment ? { segment } : {}),
@@ -598,6 +605,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
       keeraConfigured: cfg.modelApiKey !== "",
       ...(await speechStatus()),
       models: [...cfg.models],
+      ...(cfg.tunedLlmUrl === undefined ? {} : { tunedModel: cfg.tunedModel }),
       defaultModel: cfg.defaultModel
     };
   };

@@ -11,13 +11,28 @@ struct WayfinderTurn: Sendable {
 }
 
 enum LocalApertusModel: Hashable, Sendable {
-    case mini, eightB
+    /// `mini` is the bundled fallback the engine runs until an 8B is on disk; the pickers do not offer it.
+    /// `tunedEightB` is Apertus v1.5 8B fine-tuned for BellBot, imported from Files.
+    case mini, eightB, tunedEightB
 
     static let eightBModelURL = URL.applicationSupportDirectory
         .appendingPathComponent("ApertusWeights", isDirectory: true)
         .appendingPathComponent("apertus-v1.5-8b-text-iq3_m.gguf")
 
-    var logName: String { self == .eightB ? "eightB" : "mini" }
+    static let tunedEightBModelURL = URL.applicationSupportDirectory
+        .appendingPathComponent("ApertusWeights", isDirectory: true)
+        .appendingPathComponent("apertus-v1.5-8b-bellbot-del-iq4_xs.gguf")
+
+    /// Both 8B files share the architecture, chat template and load settings.
+    var isEightB: Bool { self != .mini }
+
+    var logName: String {
+        switch self {
+        case .mini: return "mini"
+        case .eightB: return "eightB"
+        case .tunedEightB: return "tunedEightB"
+        }
+    }
 }
 
 extension LocalApertusModel {
@@ -99,12 +114,15 @@ actor ApertusEngine {
 
     private let modelURL: URL?
     private let eightBModelURL: URL
+    private let tunedEightBModelURL: URL
     private var loadedModel: LoadedModel?
 
     init(modelURL: URL? = Bundle.main.url(forResource: "ApertusMini", withExtension: "gguf"),
-         eightBModelURL: URL = LocalApertusModel.eightBModelURL) {
+         eightBModelURL: URL = LocalApertusModel.eightBModelURL,
+         tunedEightBModelURL: URL = LocalApertusModel.tunedEightBModelURL) {
         self.modelURL = modelURL
         self.eightBModelURL = eightBModelURL
+        self.tunedEightBModelURL = tunedEightBModelURL
     }
 
     /// Explicitly drains Metal work and releases the loaded context, pipelines, and weights.
@@ -171,9 +189,14 @@ actor ApertusEngine {
         if loadedModel?.kind != localModel {
             // Release prior context/pipelines/weights before loading the next model.
             loadedModel = nil
-            let url = localModel == .eightB ? eightBModelURL : modelURL
+            let url: URL?
+            switch localModel {
+            case .mini: url = modelURL
+            case .eightB: url = eightBModelURL
+            case .tunedEightB: url = tunedEightBModelURL
+            }
             guard let url, FileManager.default.fileExists(atPath: url.path) else {
-                throw localModel == .eightB ? Failure.missingEightB : Failure.missingModel
+                throw localModel.isEightB ? Failure.missingEightB : Failure.missingModel
             }
             _ = Self.backend
             MemoryDiagnostics.record("before_load", detail: "model=\(localModel.logName)")
@@ -194,7 +217,7 @@ actor ApertusEngine {
 
         let contextSize = loadedModel.contextSize
         let batchSize = loadedModel.batchSize
-        let outputLimit = (localModel == .eightB && grammar != nil) ? 64 : 96
+        let outputLimit = (localModel.isEightB && grammar != nil) ? 64 : 96
         func tokenize(_ text: String, special: Bool) throws -> [llama_token] {
             var tokens = [llama_token](repeating: 0, count: contextSize)
             let count = llama_tokenize(vocab, text, Int32(text.utf8.count), &tokens, Int32(tokens.count), false, special)
@@ -210,7 +233,7 @@ actor ApertusEngine {
         case .mini:
             input = try tokenize("<s><SPECIAL_61>" + system + "<SPECIAL_62><SPECIAL_63>" + capabilities + "<SPECIAL_64>", special: true)
             roles = ("<SPECIAL_65>", "<SPECIAL_66>", "<SPECIAL_67>", "<SPECIAL_68>")
-        case .eightB:
+        case .eightB, .tunedEightB:
             input = [llama_vocab_bos(vocab)]
             input += try tokenize("<|system_start|>" + system + "<|system_end|><|developer_start|>" + capabilities + "<|developer_end|>", special: true)
             roles = ("<|user_start|>", "<|user_end|>", "<|assistant_start|>", "<|assistant_end|>")
@@ -360,7 +383,7 @@ actor ApertusEngine {
             }
             params.progress_callback_user_data = Unmanaged.passUnretained(cancellation).toOpaque()
             var metal = false
-            if kind == .eightB {
+            if kind.isEightB {
                 metal = llama_supports_gpu_offload() && ggml_backend_metal_reg().map { ggml_backend_reg_dev_count($0) > 0 } == true
                 params.n_gpu_layers = metal ? -1 : 0
                 params.load_mode = LLAMA_LOAD_MODE_MMAP
@@ -377,7 +400,7 @@ actor ApertusEngine {
                 try Task.checkCancellation()
                 throw Failure.load
             }
-            if kind == .eightB {
+            if kind.isEightB {
                 let expectedName = "Apertus v1.5 8b Text".utf8CString
                 var name = [CChar](repeating: 0, count: expectedName.count)
                 let ftype = llama_model_ftype(pointer)
@@ -394,7 +417,7 @@ actor ApertusEngine {
 
             let cancellationBox = CancellationBox()
             let contextSize = 2048
-            let batchSize = kind == .eightB ? 512 : 128
+            let batchSize = kind.isEightB ? 512 : 128
             var ctxParams = llama_context_default_params()
             ctxParams.n_ctx = UInt32(contextSize)
             ctxParams.n_batch = UInt32(batchSize)
@@ -406,7 +429,7 @@ actor ApertusEngine {
                 return Unmanaged<CancellationBox>.fromOpaque(data).takeUnretainedValue().isCancelled
             }
             ctxParams.abort_callback_data = Unmanaged.passUnretained(cancellationBox).toOpaque()
-            if kind == .eightB {
+            if kind.isEightB {
                 ctxParams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED
                 ctxParams.type_k = GGML_TYPE_Q8_0
                 ctxParams.type_v = GGML_TYPE_Q8_0

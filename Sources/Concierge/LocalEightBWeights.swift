@@ -2,22 +2,30 @@ import CryptoKit
 import Darwin
 import Foundation
 
+/// A local 8B GGUF imported from Files and checked against its pin: the base 8B (`shared`)
+/// or the BellBot-tuned 8B (`tuned`).
 actor LocalEightBWeights {
-    static let shared = LocalEightBWeights()
-    private static var expectedSize: Int64 { DefaultModels.eightB.file.size }
-    private static var expectedDigest: String { DefaultModels.eightB.file.sha256 ?? "" }
+    static let shared = LocalEightBWeights(DefaultModels.eightB)
+    static let tuned = LocalEightBWeights(DefaultModels.tunedEightB)
 
-    static var installedURL: URL? {
-        let url = LocalApertusModel.eightBModelURL
+    private let pin: DefaultModel
+
+    /// The base 8B, as before; `tunedIsInstalled` answers for the tuned file.
+    static var installedURL: URL? { installedFile(DefaultModels.eightB) }
+    static var isInstalled: Bool { installedURL != nil }
+    static var tunedIsInstalled: Bool { installedFile(DefaultModels.tunedEightB) != nil }
+
+    private static func installedFile(_ pin: DefaultModel) -> URL? {
+        let url = pin.destination(of: pin.file)
         guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
               values.isRegularFile == true, let size = values.fileSize,
-              Int64(size) == expectedSize else { return nil }
+              Int64(size) == pin.file.size else { return nil }
         return url
     }
 
-    static var isInstalled: Bool { installedURL != nil }
+    private init(_ pin: DefaultModel) { self.pin = pin }
 
-    private init() {}
+    private var expectedSize: Int64 { pin.file.size }
 
     func install(from source: URL, progress: @Sendable (Int) -> Void) throws {
         try Task.checkCancellation()
@@ -36,11 +44,11 @@ actor LocalEightBWeights {
     }
 
     private func copyAndVerify(_ source: URL, progress: (Int) -> Void) throws {
-        let model = LocalApertusModel.eightBModelURL
+        let model = pin.destination(of: pin.file)
         let input = try FileHandle(forReadingFrom: source)
         defer { try? input.close() }
-        guard try input.seekToEnd() == UInt64(Self.expectedSize) else {
-            let formatted = ByteCountFormatter.string(fromByteCount: Self.expectedSize, countStyle: .file)
+        guard try input.seekToEnd() == UInt64(expectedSize) else {
+            let formatted = ByteCountFormatter.string(fromByteCount: expectedSize, countStyle: .file)
             throw ImportError("This file has the wrong size. Choose \(model.lastPathComponent) (\(formatted)).")
         }
         try input.seek(toOffset: 0)
@@ -66,20 +74,20 @@ actor LocalEightBWeights {
             let finished = try autoreleasepool {
                 guard let data = try input.read(upToCount: 4 * 1024 * 1024), !data.isEmpty else { return true }
                 copied += Int64(data.count)
-                guard copied <= Self.expectedSize else { throw ImportError("The file changed during import. Try again.") }
+                guard copied <= expectedSize else { throw ImportError("The file changed during import. Try again.") }
                 try output.write(contentsOf: data)
                 hash.update(data: data)
                 return false
             }
             if finished { break }
-            let percent = Int(copied * 100 / Self.expectedSize)
+            let percent = Int(copied * 100 / expectedSize)
             if percent != lastPercent {
                 lastPercent = percent
                 progress(percent)
             }
         }
-        guard copied == Self.expectedSize,
-              hash.finalize().map({ String(format: "%02x", $0) }).joined() == Self.expectedDigest else {
+        let digest = hash.finalize().map({ String(format: "%02x", $0) }).joined()
+        guard copied == expectedSize, pin.file.sha256.map({ $0 == digest }) ?? true else {
             throw ImportError("The file failed SHA-256 verification. Choose a fresh copy of \(model.lastPathComponent).")
         }
         try output.synchronize()

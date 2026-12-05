@@ -77,6 +77,18 @@ With the local model the router asks for its JSON form and constrains the reply 
 `response_format: json_schema`, which llama-server compiles to a grammar: the schema a scratch shim
 used to add from outside is now part of the committed request.
 
+### The BellBot-tuned 8B
+
+Apertus v1.5 8B fine-tuned for BellBot can sit next to the other models:
+
+- run its GGUF with llama.cpp's `llama-server` on a port of its own;
+- set `BELLBOT_TUNED_LLM_URL` to that server's base URL, e.g. `http://127.0.0.1:8800/v1`;
+- optional: `BELLBOT_TUNED_MODEL` names its id (default `apertus-v1-5-8b-bellbot`).
+
+The picker then lists "Apertus 1.5 8B BellBot-tuned · Hotel server". Picked, it is the turn's live
+model; the decision and big models stay as configured. Requests for it go to that URL with no key.
+Unset, nothing changes.
+
 ## The cutover, in one paragraph
 
 The concierge used to be a stub: `src/model/routes.ts` hand-built an OpenAI request body for
