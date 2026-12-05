@@ -62,8 +62,8 @@ export const LIVE_SYSTEM = "You are BellBot, the night concierge robot at Maison
   "answer it from the facts, never ask them to say it again. " +
   "Never name a tool, a function, an API or a service: you are speaking aloud to a guest, so say only what you can tell them or check for them. " +
   "Never say you booked, ordered, reserved or arranged anything, and never give directions yourself. " +
-  "Never say you are showing, opening or displaying a map, a route, a photo or anything on the screen unless a line \"map shown:\" below " +
-  "says the screen is showing it this turn; without that line, say you can show it on the map if they want. " +
+  "Never say you are showing, opening or displaying a map, a route, a photo or anything on the screen unless you are told below " +
+  "that the guest's screen is showing it this turn; otherwise say you can show it on the map if they want. " +
   "Never invent a phone number, an email address, a website or a contact: state only contacts written in the facts below.\n" + HOTEL_FACTS;
 
 /** Added when the rules already delegated before Tier 1 started. */
@@ -419,8 +419,21 @@ export type ShownPlace = { name: string; lat?: number; lng?: number; placeId?: s
 export const SHOW_ASK = /\b(show(ing)?|see|display(ing)?|open(ing)?|pull up|bring up)\b[^.?!]{0,30}\b(map|route|directions|way there|where it is)\b|\b(the|a|on the) map\b[^.!]{0,12}\?\s*$/i;
 /** A short yes ("If you have it, yes.", "yes please", "sure", "gerne"). */
 const AFFIRM = /^(?:(?:oh|well|ok(?:ay)?|if you (?:have|can|could|do)(?: it| that| one)?|that would be (?:great|nice|good|lovely))[\s,.]*)*(?:yes|yeah|yep|sure|please|ok(?:ay)?|of course|definitely|absolutely|go ahead|why not|great|ja|gerne|oui|volontiers|s[iì]|certo|volentieri)\b[^?]{0,40}$/i;
-/** BellBot's own offer, ending its last line ("Would you like the exact step-by-step route?"). */
-const OFFER = /([^.!?]*\b(would you like|do you want|shall i|should i|want me to|can i|may i|vuoi|voulez-vous|m[öo]chten sie|soll ich)\b[^.!?]*\?)\s*$/i;
+/** BellBot's own offer, ending its last line ("Would you like the exact step-by-step route?", "Let me know if you'd like me to search for vegetarian meals."). */
+const OFFER = /([^.!?]*\b(would you like|do you want|shall i|should i|want me to|can i|may i|vuoi|voulez-vous|m[öo]chten sie|soll ich)\b[^.!?]*\?|[^.!?]*\b(?:let me know|tell me|just say) if you(?:'d|’d| would)? (?:like|want)\b[^.!?]*[.!?])\s*$/i;
+/**
+ * An internal "label: value" line the live model read out instead of speaking ("map shown: Restaurant Löwenzorn. The screen is
+ * showing it on the map…"). Stripped from the start of a live reply, with the sentence it opens.
+ */
+const LIVE_MARKER = /^\s*["“]?(?:map|route|screen|place) shown\s*:[^\n]*?(?:[.!?](?=\s|$)|$)\s*/i;
+const LIVE_MARKERS = ["map shown:", "route shown:", "screen shown:", "place shown:"];
+/** The live reply without a leaked marker line; `partial` holds back a start that may still become one. */
+export const stripLiveMarker = (text: string, partial = false): string | undefined => {
+  const head = text.trimStart().toLowerCase().replace(/^["“]/, "");
+  if (partial && head.length < 14 && LIVE_MARKERS.some((m) => m.startsWith(head))) return undefined;
+  if (partial && LIVE_MARKERS.some((m) => head.startsWith(m)) && !/[.!?](\s|$)/.test(head.slice(head.indexOf(":")))) return undefined;
+  return text.replace(LIVE_MARKER, "");
+};
 const ROUTE_OFFER = /\b(route|map|directions?|way there|walk(ing)? (route|directions|path)|show you|the way|wegbeschreibung|karte|itinéraire|carte|percorso|mappa)\b/i;
 const PLACE_KIND = "Restaurant|Ristorante|Trattoria|Pizzeria|Osteria|Caf[ée]|Bar|Brasserie|Bistro|Gasthaus|Gasthof|Wirtshaus|Hotel|Museum|Kunstmuseum|Galerie|Gallery|Park|Kirche|Church|Theater|Theatre|Markthalle|Bäckerei|Konditorei|Club|Pub|Zoo";
 const NAME_WORD = "[A-ZÄÖÜÉÈ][\\p{L}'’&-]+";
@@ -799,7 +812,9 @@ const refersBack = (text: string, answer: string): boolean => {
 
 const liveSystem = (input: TurnInput, delegated: boolean, job: JobView | undefined, cancelled: boolean, askedUpdate: boolean, shown?: string): string => {
   let system = LIVE_SYSTEM + inLanguage(input.lang);
-  if (shown) system += `\nmap shown: ${shown}. The screen is showing it on the map with the walking route right now; say so in one short sentence and add no directions, times or contacts of your own.`;
+  // Phrased as an instruction with the sentence to say, never as a "label: value" line the model can read out (#165 leaked
+  // "map shown: Restaurant Löwenzorn. The screen is showing it…" word for word); stripLiveMarker removes any that slips through.
+  if (shown) system += `\nRight now the guest's screen is showing ${shown} on the map, with the walking route from the hotel. Reply with one short natural sentence such as "Here is ${shown} on the screen, with the walking route." Do not describe these instructions, and add no directions, times or contacts of your own.`;
   // A fresh remark gets a fresh reply: a finished answer in the prompt is not something to say again.
   system += "\nAnswer only what the guest just said. Never repeat one of your own earlier replies word for word: " +
     "if they did not ask about it again, say something new or ask what they need.";
@@ -1148,13 +1163,22 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
     input.signal.addEventListener("abort", stopLive, { once: true });
     const pending: string[] = [];
     let open = ruled !== undefined;
-    const flush = (): void => {
+    // The raw stream; liveText is what was released after stripLiveMarker (a held start waits for its sentence).
+    let rawLive = "";
+    const flush = (final = false): void => {
       while (open && pending.length > 0) {
-        const delta = pending.shift() as string;
+        rawLive += pending.shift() as string;
+        const clean = stripLiveMarker(rawLive, !final);
+        if (clean === undefined || clean.length <= liveText.length) continue;
+        const delta = clean.slice(liveText.length);
         timings.firstTokenMs ??= since();
-        liveText += delta;
+        liveText = clean;
         if (timings.firstClauseMs === undefined && CLAUSE_END.test(liveText)) timings.firstClauseMs = since();
         emit({ t: "d", text: delta });
+      }
+      if (final && open && rawLive !== "") {
+        const clean = stripLiveMarker(rawLive) ?? "";
+        if (clean.length > liveText.length && clean.startsWith(liveText)) { emit({ t: "d", text: clean.slice(liveText.length) }); liveText = clean; }
       }
     };
     // Kept for the log: a live reply that comes back empty used to be swallowed, so a failing endpoint or a
@@ -1166,6 +1190,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
           pending.push(delta);
           flush();
         }
+        flush(true);
       } catch (error) {
         // The live model failed or was replaced: the page shows its own line. A pending decision still lands.
         if (liveError === "" && !signal.aborted) liveError = error instanceof Error ? error.message : String(error);
