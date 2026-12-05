@@ -2298,6 +2298,30 @@
   function recordPage(args) { if (N.backend === 'dev') call('concierge.record', args).catch(() => {}); }
   const newReplies = (c, from) => c.lines.slice(from).filter((l) => !l.guest && l.text).map((l) => l.text).join(' ');
 
+  /* On the iPad no server sees the visitor's words first, so the page applies the server's check-in rule itself
+     (src/server/src/agent/tiers.ts, CHECKIN_INTENT and checkinIntent; keep the two in step): "I'd like to check in"
+     in English, Italian, French or German starts the voice check-in, and the words never reach a model. */
+  const CHECKIN_INTENT = new RegExp([
+  String.raw`\b(i'?d like to|i would like to|i want to|i wanna|i need to|can i|could i|may i|let'?s|let me|help me|i'?m here to|i am here to|want to|like to)\s+(\w+\s+){0,2}check[- ]?in\b`,
+  String.raw`\bcheck (me|us) in\b`, String.raw`^\s*(check[- ]?in|start (the )?check[- ]?in)(,? please)?[.!]?\s*$`,
+  // Short forms heard live: "I check in." (triaged as noise before #177's rule saw it), "checking in", "here for check-in".
+  String.raw`^\s*(so,? |ok(ay)?,? |hi,? |hello,? )?(i|we) check[- ]?in\b`, String.raw`^\s*(i'?m |we'?re )?checking in\b`, String.raw`\b(here|came) (for|to) (the |a )?check[- ]?in\b`,
+  String.raw`\b(vorrei|voglio|devo|posso|vorremmo|vogliamo|dobbiamo|possiamo)\s+(\w+\s+){0,2}(check[- ]?in|registrar(mi|ci))\b`, String.raw`\bfare il check[- ]?in\b`,
+  String.raw`\b(je voudrais|je veux|je dois|je peux|nous voudrions|on voudrait|j'aimerais|puis-je)\s+(\w+\s+){0,2}(m'enregistrer|nous enregistrer|enregistrer|check[- ]?in)\b`, String.raw`\bm'enregistrer\b`, String.raw`\bfaire (le|mon) check[- ]?in\b`, String.raw`\b(faire|commencer) (l'|mon )?enregistrement\b`,
+  String.raw`\beinchecken\b`, String.raw`\b(ich m[öo]chte|ich will|wir m[öo]chten|kann ich)\s+(\w+\s+){0,2}(check[- ]?in|anmelden)\b`,
+].join('|'), 'i');
+  const checkinIntent = (text) => CHECKIN_INTENT.test(text) && !/\b(what time|when|wann|quando|a che ora|quand|à quelle heure|until|bis)\b/i.test(text);
+  const checkinLang = (text) => /\b(vorrei|voglio|devo|posso|vorremmo|vogliamo|dobbiamo|possiamo|fare il|registrar(mi|ci))\b/i.test(text) ? 'it'
+    : /\b(je|nous|on|j'aimerais|puis-je|m'enregistrer|faire (le|mon))\b/i.test(text) ? 'fr'
+    : /\b(einchecken|ich|wir|kann|m[öo]chte|anmelden)\b/i.test(text) ? 'de' : 'en';
+  function nativeCheckIn(text, readAloud, spoken) {
+    const c = S.chat, lang = checkinLang(text), first = (VCI_COPY[lang] || VCI_COPY.en).reference;
+    c.lines.push({ ...line(true, text), spoken });
+    c.lines.push(line(false, first));
+    vtrace('checkin.intent', { lang, by: 'page rule (iPad)' });
+    enterVoiceCheckIn({ lang, by: 'rules' });
+    if (readAloud !== false && c.readVoiceReplies) play(first);
+  }
   async function submit(text, readAloud, restoreDraft, spoken = false) {
     // Full duplex: "mhm", "yeah", "ok" heard while BellBot talks is listening, not a turn. No line, no
     // answer, no decision, no job steer; the reply carries on (the voice layer only ducked it).
@@ -2307,6 +2331,9 @@
     if (!canSubmit()) return;
     // At a check-in step the page's rules take the words: nothing goes to a model.
     if (vci && S.screen === 'gate') return checkInTurn(text, spoken);
+    // A visitor on the iPad asking to check in: the page's rule starts the voice check-in (the browser's server does
+    // this itself and sends concierge.checkin).
+    if (N.backend !== 'dev' && isVisitor() && !vci && checkinIntent(text)) return nativeCheckIn(text, readAloud, spoken);
     // A turn sent out of standby ends it: the microphone must not stay open behind a typed line, and
     // the stop takes the nudge that would follow with it. A guest who speaks instead goes back to
     // recording first, which canSubmit then refuses, so their words still get a spoken turn.

@@ -70,6 +70,10 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
 
     private var store: ReservationStore?
     private var sessionGuest: DemoGuestBinding?
+    /// A visitor (not checked in, no stay) talking with BellBot before check-in: the chat and the microphone run,
+    /// stay.* and keys refuse because there is no store. "I'd like to check in" moves the page into voice check-in.
+    private var visitorSession = false
+    private var hasSession: Bool { store != nil || visitorSession }
     private var disposableDirectory: URL?
     var localOnly: Bool { disposableDirectory != nil }
     private var proposals = [String: ReservationProposal]()
@@ -229,8 +233,8 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         emit("presence.state", ["present": present, "faces": faces])
         guard let voice else { return }
         if present {
-            // The stay owes the page a session before the microphone opens: no stay, no microphone.
-            guard store != nil else { return }
+            // The page owes a session (a stay or a visitor chat) before the microphone opens.
+            guard hasSession else { return }
             try? voice.arm()
         } else if voice.state == .standby {
             // Standby is by definition a guest who has not started a turn, so closing it here cannot cut
@@ -366,6 +370,9 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             return ["backend": "native", "localOnly": false, "forcedOffline": BellBotModel.forcedOffline,
                     "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
                     "openTablet": ProcessInfo.processInfo.environment["CONCIERGE_FLOW_CHECK"] != nil,
+                    // The page opens a visitor chat (session.openVisitor) when a face arrives, so the guest can
+                    // talk before check-in and say "I'd like to check in".
+                    "visitorChat": true,
                     // The hosted server (live Google Maps, area answers); the page calls it through server.post.
                     "server": HotelServer.configured() != nil && !localOnly && !BellBotModel.forcedOffline] as [String: Any]
         case "server.post":
@@ -484,6 +491,9 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             return nil
         case "session.openSample":
             try openDisposableStay(.sample, sampleChat: true)
+            return nil
+        case "session.openVisitor":
+            try openVisitor()
             return nil
         case "session.end": endSession(); return nil
         case "stay.snapshot": return try snapshot()
@@ -674,7 +684,22 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         }
     }
 
+    /// A visitor chat: no reservation file, no guest, no key. Opening a stay later replaces it (beginSession).
+    private func openVisitor() throws {
+        guard store == nil else { throw HybridFailure("End this guest’s session first.") }
+        guard UIApplication.shared.applicationState == .active else { return }
+        visitorSession = true
+        sessionGuest = nil
+        kioskWatcher.setDepartureArmed(true)
+        proposals.removeAll()
+        choseModel = false
+        selection = BellBotModel.localDefault
+        emit("session.opened", ["snapshot": NSNull(), "guest": NSNull(), "visitor": true, "localOnly": false,
+                                "sampleChat": false] as [String: Any])
+    }
+
     private func beginSession(_ opened: ReservationStore, booking: GuestReservation, sampleChat: Bool = false) throws {
+        visitorSession = false
         store = opened
         sessionGuest = booking.binding
         kioskWatcher.setDepartureArmed(true)
@@ -722,6 +747,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         voiceObserver = nil
         store = nil
         sessionGuest = nil
+        visitorSession = false
         if let disposableDirectory {
             try? FileManager.default.removeItem(at: disposableDirectory)
             self.disposableDirectory = nil
@@ -750,7 +776,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             guard !WayfinderVoice.requestingMicrophonePermission else { return }
             voice?.shutdown()
             emit("app.phase", ["phase": "inactive"])
-            if store != nil { endSession() }
+            if hasSession { endSession() }
         case .active:
             if needsPageReload, let webView { loadLobby(in: webView) }
             emit("app.phase", ["phase": "active"])
@@ -985,7 +1011,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     }
 
     private func route(_ args: [String: Any]) async throws -> [String: Any] {
-        guard store != nil else { throw HybridFailure("The guest session has ended.") }
+        guard hasSession else { throw HybridFailure("The guest session has ended.") }
         let chosen = model(string(args["model"])) ?? selection
         let text = string(args["text"])
         let history = (args["history"] as? [[String: Any]] ?? []).suffix(6).map {
@@ -1019,7 +1045,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     }
 
     private func classify(_ args: [String: Any]) async throws -> [String: Any] {
-        guard store != nil else { throw HybridFailure("The guest session has ended.") }
+        guard hasSession else { throw HybridFailure("The guest session has ended.") }
         let chosen = model(string(args["model"])) ?? selection
         let text = string(args["text"])
         let engine = engine
