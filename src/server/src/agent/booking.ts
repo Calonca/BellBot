@@ -13,6 +13,8 @@ export type BookingInput = {
   reference?: string;
   guestName?: string;
   roomName?: string;
+  /** The room number the page shows (the key it printed): the model must not invent another. */
+  roomNumber?: string;
   checkIn?: string;
   checkOut?: string;
   nightlyRateCHF?: number;
@@ -59,7 +61,9 @@ const hash = (text: string): number => {
 const pick = <T>(list: readonly T[], seed: number, salt: number): T => list[(seed >>> salt) % list.length]!;
 
 const DAY = 86_400_000;
-const isoDay = (t: number): string => new Date(t).toISOString().slice(0, 10);
+// The hotel's calendar day, not UTC's: a stay that starts at local midnight in Basel is 23:00Z the day before, and
+// the live test heard "check-in was completed yesterday" for a guest who had just checked in.
+const isoDay = (t: number): string => new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Zurich" }).format(new Date(t));
 const startOfToday = (): number => { const d = new Date(); d.setHours(0, 0, 0, 0); return d.getTime(); };
 
 /** Whether the page knows a booking at all: a visitor sends none. */
@@ -88,7 +92,7 @@ export const bookingFor = (input: BookingInput = {}): Booking => {
     reference,
     guestName: (input.guestName ?? "").trim() || "Guest",
     roomType: roomName || room.type,
-    roomNumber: String(210 + (seed % 6)),
+    roomNumber: (input.roomNumber ?? "").trim() || String(210 + (seed % 6)),
     bed: bedFromName(roomName) ?? (room.type === "Classic Double" ? "queen bed" : pick(BEDS, seed, 3)),
     view: viewFromName(roomName) ?? pick(VIEWS, seed, 5),
     guests: 1 + ((seed >>> 9) & 1),

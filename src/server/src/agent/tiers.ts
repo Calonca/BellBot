@@ -236,6 +236,8 @@ export const promiseQuestion = (text: string, history: readonly Message[]): stri
 const CHECKIN_INTENT = new RegExp([
   String.raw`\b(i'?d like to|i would like to|i want to|i wanna|i need to|can i|could i|may i|let'?s|let me|help me|i'?m here to|i am here to|want to|like to)\s+(\w+\s+){0,2}check[- ]?in\b`,
   String.raw`\bcheck (me|us) in\b`, String.raw`^\s*(check[- ]?in|start (the )?check[- ]?in)(,? please)?[.!]?\s*$`,
+  // Short forms heard live: "I check in." (triaged as noise before #177's rule saw it), "checking in", "here for check-in".
+  String.raw`^\s*(so,? |ok(ay)?,? |hi,? |hello,? )?(i|we) check[- ]?in\b`, String.raw`^\s*(i'?m |we'?re )?checking in\b`, String.raw`\b(here|came) (for|to) (the |a )?check[- ]?in\b`,
   String.raw`\b(vorrei|voglio|devo|posso|vorremmo|vogliamo|dobbiamo|possiamo)\s+(\w+\s+){0,2}(check[- ]?in|registrar(mi|ci))\b`, String.raw`\bfare il check[- ]?in\b`,
   String.raw`\b(je voudrais|je veux|je dois|je peux|nous voudrions|on voudrait|j'aimerais|puis-je)\s+(\w+\s+){0,2}(m'enregistrer|nous enregistrer|enregistrer|check[- ]?in)\b`, String.raw`\bm'enregistrer\b`, String.raw`\bfaire (le|mon) check[- ]?in\b`,
   String.raw`\beinchecken\b`, String.raw`\b(ich m[öo]chte|ich will|wir m[öo]chten|kann ich)\s+(\w+\s+){0,2}(check[- ]?in|anmelden)\b`,
@@ -243,10 +245,11 @@ const CHECKIN_INTENT = new RegExp([
 export const checkinIntent = (text: string): boolean => CHECKIN_INTENT.test(text) && !/\b(what time|when|wann|quando|a che ora|quand|à quelle heure|until|bis)\b/i.test(text);
 /** The check-in's first line: fixed copy (the page drives every step from here, by rules, with no model). */
 export const CHECKIN_LINE: Record<string, string> = {
-  en: "Of course, let's check you in. What's your booking code? For example M L 2 0 4 8. You can also tell me your name.",
-  it: "Certo, facciamo il check-in. Qual è il suo codice di prenotazione? Per esempio M L 2 0 4 8. Può anche dirmi il suo nome.",
-  fr: "Bien sûr, faisons votre enregistrement. Quel est votre code de réservation ? Par exemple M L 2 0 4 8. Vous pouvez aussi me dire votre nom.",
-  de: "Gerne, checken wir Sie ein. Wie lautet Ihr Buchungscode? Zum Beispiel M L 2 0 4 8. Sie können mir auch Ihren Namen sagen.",
+  // One short line (the live test's four sentences took 7.8 s before the guest could answer); the example code is on screen.
+  en: "Of course. What's your booking code, or your name?",
+  it: "Certo. Qual è il suo codice di prenotazione, o il suo nome?",
+  fr: "Bien sûr. Quel est votre code de réservation, ou votre nom ?",
+  de: "Gerne. Wie lautet Ihr Buchungscode oder Ihr Name?",
 };
 
 /** Zero-latency first pass over the chat bucket. `undefined` means: ask the decision model. */
@@ -987,7 +990,8 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
   // other must not start a 70B job on one phrase, so the model decides inside the window instead.
   const ruledByRule: Decision | undefined = shown ? shown.kind : checkinIntent(input.text) ? "checkin" : cancelled || askedUpdate || followUp ? "none" : filled !== undefined ? "delegate" : ruleDecision(input.text);
   // A filler or a half sentence is no message yet ("and um", "that's the"): noise, so nothing is said.
-  const early = shown || cancelled || askedUpdate || followUp ? undefined : triageEarly(input.text, input.segment);
+  // "I check in." is three words that end in "in": never a half sentence when it is the check-in intent.
+  const early = shown || cancelled || askedUpdate || followUp || ruledByRule === "checkin" ? undefined : triageEarly(input.text, input.segment);
   const ruled = early !== undefined ? undefined : ruledByRule === "delegate" && addresseeInDoubt(input.segment) ? undefined : ruledByRule;
   const pinned = !cancelled && !askedUpdate && !followUp && ruledByRule !== "delegate" && staysLocal(input.text);
   let decided: Decided | undefined;

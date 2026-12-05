@@ -866,7 +866,8 @@
     uiTrace(name, { ...payload, turn: uiTurn || undefined });
   };
   function uiScreen() {
-    if (S.screen === 'gate') return { screen: 'arrival', step: tablet?.content.querySelector('[data-guide-key]')?.dataset.guideKey || null };
+    let vk = null; try { vk = vci && vci.key; } catch (e) { /* before the check-in code has loaded */ }
+    if (S.screen === 'gate') return { screen: 'arrival', step: vk || (S.gate?.busy ? 'scanning' : tablet?.content.querySelector('[data-guide-key]')?.dataset.guideKey) || null };
     if (S.screen === 'concierge') return { screen: S.chat?.showingChat ? 'concierge' : 'dash' };
     return { screen: S.screen === 'home' ? 'lobby' : S.screen };
   }
@@ -902,6 +903,8 @@
     const url = location.pathname + location.search + location.hash;
     uiEmit('route', 'ui.route', { url, view: S.view, ...uiScreen() });
     const sheet = uiSheet();
+    // An open sheet (map, stay, car) owns the bottom corners: the 3D/2D switch steps aside until it closes.
+    document.body.classList.toggle('sheet-open', !!sheet.kind);
     uiEmit('sheet', 'ui.sheet', sheet.kind ? { open: true, ...sheet } : { open: false });
     const map = uiMap();
     if (map) uiEmit('map', 'ui.map', map); else uiLast.map = '';
@@ -1222,7 +1225,7 @@
     const scan = guideAction(scanLabel, savedDemoID ? 'id-card' : 'scan', 'passportScan', 'scanID');
     if (!room) {
       return guidedScreen({ key: 'reference', step: 1, title: 'What’s your booking code?', speech: 'Welcome to Basel. What’s your booking code? You can find it in your confirmation.',
-        caption: 'Welcome to Basel. You can find the code in your confirmation.',
+        caption: vci ? 'Say it letter by letter, for example “M L 2 0 4 8”, or say your name.' : 'Welcome to Basel. You can find the code in your confirmation.',
         body: `<label class="guide-field" for="bookingReference">Booking code</label><input class="text-input mono" id="bookingReference" placeholder="e.g. ML-2048" autocomplete="off" autocapitalize="characters" spellcheck="false" enterkeyhint="go" value="${esc(S.reference)}">`,
         actions: guideAction('Find my booking', 'key-round', 'bookingLookup', 'lookup', !S.reference.trim())
           + (START_SCREEN === 'home' ? guideLink('Back to BellBot', 'goHome', 'backToBellBot') : '') });
@@ -1511,62 +1514,69 @@
     const c = S.chat;
     if (!c) return '';
     const talking = c.playback || c.voice.state === 'speaking';
-    return `<p class="guide-listen" role="status">${icon('mic')}<span>${c.partial ? esc(c.partial)
+    // What BellBot heard last and what it did with it, so the guest sees a misheard code at once.
+    const h = vci && vci.heard;
+    const heard = h && !c.partial ? `<p class="guide-heard ${h.ok ? 'ok' : h.aside ? 'aside' : 'miss'}" id="checkInHeard" role="status">${icon(h.ok ? 'circle-check' : h.aside ? 'messages-square' : 'circle-alert')}<span>Heard “${esc(h.text)}”${h.result ? ' <b>·</b> ' + esc(h.result) : ''}</span></p>` : '';
+    return heard + `<p class="guide-listen" role="status">${icon('mic')}<span>${c.partial ? esc(c.partial)
       : talking ? 'BellBot is talking. Answer whenever you like.' : 'I’m listening. Just say it, or use the buttons.'}</span></p>`;
   }
   const vtrace = (name, payload) => { if (window.bellbotTrace) window.bellbotTrace(name, payload); };
   const VCI_STEP = { reference: 1, stay: 2, identify: 3, reading: 3, unavailable: 3, mismatch: 3, portrait: 3, idChecked: 3, enroll: 4, verify: 4, scanning: 4, reception: 4 };
   const VCI_STEP_NAMES = ['booking code', 'confirm your stay', 'scan your ID', 'scan your face'];
   const VCI_COPY = {
-    en: { reference: 'Of course, let’s check you in. What’s your booking code? For example M L 2 0 4 8. You can also tell me your name.',
-      again: 'Let’s start again. What’s your booking code? You can also tell me your name.',
-      notFound: 'I couldn’t find that booking. Please say the code again, for example M L 2 0 4 8.',
+    en: { reference: 'Of course. What’s your booking code, or your name?',
+      again: 'Let’s start again. What’s your booking code, or your name?',
+      notFound: 'I couldn’t find that booking. Please say the code again, letter by letter.',
+      notFound2: 'I still can’t find it. You can also type the code on the screen, or tell me your name.',
       stay: (r) => 'I found the booking for ' + r.guestName + ': ' + r.room + ', ' + r.nights + (r.nights === 1 ? ' night' : ' nights') + '. Is that you?',
       notSure: 'Please say yes if this is your stay, or no to look for another booking.',
-      identify: 'Thank you. Now hold the photo side of your ID up to the camera. I’ll take the picture as soon as it’s steady.',
+      identify: 'Thank you. Now hold the photo side of your ID up to the camera.',
       unavailable: 'I couldn’t finish the check. Say try again, or ask reception for help.',
       mismatch: 'That ID doesn’t match this booking. Say try again to scan another ID, or start over.',
       portrait: 'I also need your hotel-signed ID. Say use the ID on this iPad, or choose it on the screen.',
-      enroll: 'Your ID matches your booking. Now a quick face check: look at the camera and slowly turn your head a little to either side.',
+      enroll: 'Your ID matches. Now look at the camera and slowly turn your head.',
       verify: 'Look at the camera for a quick face check.',
       reception: 'I can’t finish this here. Say try again, or ask reception for help.',
       cancelled: 'Okay, I stopped the check-in. What else can I do for you?' },
-    it: { reference: 'Certo, facciamo il check-in. Qual è il suo codice di prenotazione? Per esempio M L 2 0 4 8. Può anche dirmi il suo nome.',
-      again: 'Ricominciamo. Qual è il suo codice di prenotazione? Può anche dirmi il suo nome.',
-      notFound: 'Non trovo questa prenotazione. Ripeta il codice, per esempio M L 2 0 4 8.',
+    it: { reference: 'Certo. Qual è il suo codice di prenotazione, o il suo nome?',
+      again: 'Ricominciamo. Qual è il suo codice di prenotazione, o il suo nome?',
+      notFound: 'Non trovo questa prenotazione. Ripeta il codice, lettera per lettera.',
+      notFound2: 'Non la trovo ancora. Può anche scrivere il codice sullo schermo, o dirmi il suo nome.',
       stay: (r) => 'Ho trovato la prenotazione di ' + r.guestName + ': ' + r.room + ', ' + r.nights + (r.nights === 1 ? ' notte' : ' notti') + '. È lei?',
       notSure: 'Dica sì se è la sua prenotazione, oppure no per cercarne un’altra.',
-      identify: 'Grazie. Ora mostri alla fotocamera il lato con la foto del documento. Scatto la foto appena è fermo.',
+      identify: 'Grazie. Ora mostri alla fotocamera il lato con la foto del documento.',
       unavailable: 'Non sono riuscito a completare il controllo. Dica riprova, oppure chieda alla reception.',
       mismatch: 'Questo documento non corrisponde alla prenotazione. Dica riprova per scansionarne un altro, oppure ricominciamo.',
       portrait: 'Mi serve anche il documento firmato dall’hotel. Dica usa il documento sull’iPad, oppure lo scelga sullo schermo.',
-      enroll: 'Il documento corrisponde alla prenotazione. Ora un rapido controllo del volto: guardi la fotocamera e giri lentamente la testa da un lato e dall’altro.',
+      enroll: 'Il documento corrisponde. Ora guardi la fotocamera e giri lentamente la testa.',
       verify: 'Guardi la fotocamera per un rapido controllo del volto.',
       reception: 'Non posso completare qui. Dica riprova, oppure chieda alla reception.',
       cancelled: 'Va bene, ho interrotto il check-in. Cos’altro posso fare per lei?' },
-    fr: { reference: 'Bien sûr, faisons votre enregistrement. Quel est votre code de réservation ? Par exemple M L 2 0 4 8. Vous pouvez aussi me dire votre nom.',
-      again: 'Recommençons. Quel est votre code de réservation ? Vous pouvez aussi me dire votre nom.',
-      notFound: 'Je ne trouve pas cette réservation. Redites le code, par exemple M L 2 0 4 8.',
+    fr: { reference: 'Bien sûr. Quel est votre code de réservation, ou votre nom ?',
+      again: 'Recommençons. Quel est votre code de réservation, ou votre nom ?',
+      notFound: 'Je ne trouve pas cette réservation. Redites le code, lettre par lettre.',
+      notFound2: 'Je ne la trouve toujours pas. Vous pouvez aussi taper le code à l’écran, ou me dire votre nom.',
       stay: (r) => 'J’ai trouvé la réservation de ' + r.guestName + ' : ' + r.room + ', ' + r.nights + (r.nights === 1 ? ' nuit' : ' nuits') + '. Est-ce bien vous ?',
       notSure: 'Dites oui si c’est votre séjour, ou non pour chercher une autre réservation.',
-      identify: 'Merci. Montrez maintenant la face avec photo de votre pièce d’identité à la caméra. Je prends la photo dès qu’elle est stable.',
+      identify: 'Merci. Montrez maintenant la face avec photo de votre pièce d’identité à la caméra.',
       unavailable: 'Je n’ai pas pu terminer la vérification. Dites réessayer, ou demandez à la réception.',
       mismatch: 'Cette pièce d’identité ne correspond pas à la réservation. Dites réessayer pour en scanner une autre, ou recommencer.',
       portrait: 'J’ai aussi besoin de votre pièce d’identité signée par l’hôtel. Dites utiliser celle de l’iPad, ou choisissez-la à l’écran.',
-      enroll: 'Votre pièce d’identité correspond à la réservation. Maintenant un rapide contrôle du visage : regardez la caméra et tournez lentement la tête d’un côté puis de l’autre.',
+      enroll: 'Votre pièce d’identité correspond. Regardez maintenant la caméra et tournez lentement la tête.',
       verify: 'Regardez la caméra pour un rapide contrôle du visage.',
       reception: 'Je ne peux pas terminer ici. Dites réessayer, ou demandez à la réception.',
       cancelled: 'D’accord, j’ai arrêté l’enregistrement. Que puis-je faire d’autre pour vous ?' },
-    de: { reference: 'Gerne, checken wir Sie ein. Wie lautet Ihr Buchungscode? Zum Beispiel M L 2 0 4 8. Sie können mir auch Ihren Namen sagen.',
-      again: 'Fangen wir noch einmal an. Wie lautet Ihr Buchungscode? Sie können mir auch Ihren Namen sagen.',
-      notFound: 'Ich finde diese Buchung nicht. Bitte sagen Sie den Code noch einmal, zum Beispiel M L 2 0 4 8.',
+    de: { reference: 'Gerne. Wie lautet Ihr Buchungscode oder Ihr Name?',
+      again: 'Fangen wir noch einmal an. Wie lautet Ihr Buchungscode oder Ihr Name?',
+      notFound: 'Ich finde diese Buchung nicht. Bitte sagen Sie den Code noch einmal, Buchstabe für Buchstabe.',
+      notFound2: 'Ich finde sie immer noch nicht. Sie können den Code auch auf dem Bildschirm eingeben, oder mir Ihren Namen sagen.',
       stay: (r) => 'Ich habe die Buchung von ' + r.guestName + ' gefunden: ' + r.room + ', ' + r.nights + (r.nights === 1 ? ' Nacht' : ' Nächte') + '. Sind Sie das?',
       notSure: 'Sagen Sie ja, wenn das Ihre Buchung ist, oder nein für eine andere.',
-      identify: 'Danke. Halten Sie jetzt die Fotoseite Ihres Ausweises vor die Kamera. Ich mache das Foto, sobald er ruhig ist.',
+      identify: 'Danke. Halten Sie jetzt die Fotoseite Ihres Ausweises vor die Kamera.',
       unavailable: 'Ich konnte die Prüfung nicht abschließen. Sagen Sie nochmal, oder fragen Sie an der Rezeption.',
       mismatch: 'Dieser Ausweis passt nicht zur Buchung. Sagen Sie nochmal, um einen anderen zu scannen, oder von vorne.',
       portrait: 'Ich brauche auch Ihren vom Hotel signierten Ausweis. Sagen Sie Ausweis vom iPad, oder wählen Sie ihn auf dem Bildschirm.',
-      enroll: 'Ihr Ausweis passt zur Buchung. Jetzt eine kurze Gesichtsprüfung: Schauen Sie in die Kamera und drehen Sie den Kopf langsam etwas zur Seite.',
+      enroll: 'Ihr Ausweis passt. Schauen Sie jetzt in die Kamera und drehen Sie den Kopf langsam zur Seite.',
       verify: 'Schauen Sie für eine kurze Gesichtsprüfung in die Kamera.',
       reception: 'Ich kann das hier nicht abschließen. Sagen Sie nochmal, oder fragen Sie an der Rezeption.',
       cancelled: 'In Ordnung, ich habe den Check-in abgebrochen. Was kann ich sonst für Sie tun?' },
@@ -1704,6 +1714,7 @@
     if (!text) return;
     vci.said = sayKey;
     const c = S.chat, mine = vci;
+    if (key === 'notFound' || key === 'notFound2') vci.heardPrompt = text;
     c.lines.push({ ...line(false, text), local: true });
     // Recorded with its step: fixed copy, or the booking's name, room and nights (never anything read from the ID).
     if (vci.flushTurn) vci.flushTurn();
@@ -1712,7 +1723,9 @@
     mine.chain = mine.chain.then(async () => {
       for (let i = 0; i < 40 && c.audio && !c.playback; i++) await sleep(150);
       if (vci !== mine || S.chat !== c || (mine.key !== key && !force)) return;
+      mine.playing = key;
       await play(text);
+      if (mine.playing === key) mine.playing = '';
     });
   }
   function vciRender() {
@@ -1724,6 +1737,15 @@
     if (key !== vci.key) {
       vci.key = key;
       if (key === 'reference' && vci.said !== 'reference') vci.started = true;
+      // The ID was read before "hold your ID up to the camera" finished: that line is stale, cut it so the
+      // face prompt is not queued behind it (the live test heard it after the ID had passed).
+      if (vci.playing === 'identify' && (key === 'idChecked' || key === 'enroll' || key === 'verify') && S.chat?.playback) {
+        vci.playing = '';
+        S.chat.playback = null; S.chat.audio = false;
+        call('voice.start').catch(() => {}); // stops the reply, keeps the open microphone
+      }
+      if (VCI_STEP[key] !== VCI_STEP[vci.key0]) vci.heard = null; // a new step starts with a clean "heard" line
+      vci.key0 = key;
       const step = VCI_STEP[key] || 0;
       vtrace('checkin.step', { step, key, name: VCI_STEP_NAMES[step - 1] || '' });
     }
@@ -1731,11 +1753,14 @@
     const ref = S.arrival.reservation?.reference || g.checkedInGuest?.bookingReference || '';
     const free = !S.arrivalPending && !S.devSheet;
     // The face prompt is said once, as the check starts; the welcome screen between a match and the stay is silent.
-    const faceDone = (key === 'enroll' || key === 'verify') && vci.auto.face === ref;
+    // A finished enrolment can land on 'verify' (the face is now on file, the stay opens on a match): that is one more
+    // automatic scan, so the guest never has to tap Begin.
+    const faceKey = key + ':' + ref;
+    const faceDone = (key === 'enroll' || key === 'verify') && vci.auto.face === faceKey;
     // The steps that need no words: the camera opens, a checked ID goes on to the face, the face check starts.
     if (key === 'identify' && free && vci.auto.id !== ref) { vci.auto.id = ref; setTimeout(() => vci && act('scanID'), 0); }
     if (key === 'idChecked' && free && vci.auto.confirm !== ref) { vci.auto.confirm = ref; setTimeout(() => vci && act('confirm'), 0); }
-    if ((key === 'enroll' || key === 'verify') && free && vci.auto.face !== ref) { vci.auto.face = ref; setTimeout(() => vci && act('faceBegin'), 0); }
+    if ((key === 'enroll' || key === 'verify') && free && vci.auto.face !== faceKey) { vci.auto.face = faceKey; setTimeout(() => vci && act('faceBegin'), 0); }
     if (!S.arrivalPending && key !== 'scanning' && key !== 'reading' && key !== 'idChecked' && !faceDone) vciSay(key);
   }
   function vciCloseCamera() {
@@ -1787,16 +1812,19 @@
       else vciStartOver();
     } else if (step === 1) {
       const reference = spokenBooking(text);
+      const miss = () => { vci.misses = (vci.misses || 0) + 1; vciSay(vci.misses >= 2 ? 'notFound2' : 'notFound', true); };
       if (reference) {
         action = 'lookup';
         S.reference = reference;
         record();
+        vci.heard = { text, result: 'Looking up ' + reference, ok: true };
         await runArrival('arrival.lookup', { reference });
-        if (vci && S.note) { vciSay('notFound', true); S.note = ''; }
-      } else if (spokenDigits(text).length) { action = 'notFound'; vciSay('notFound', true); }
+        if (vci && S.note) { S.note = ''; action = 'notFound'; vci.heard = { text, result: reference + ' not found' }; miss(); }
+        else if (vci) vci.heard = { text, result: 'Found ' + reference, ok: true };
+      } else if (spokenDigits(text).length) { action = 'notFound'; vci.heard = { text, result: 'no booking with ' + spokenDigits(text) }; miss(); }
     } else if (step === 2) {
       if (VCI.no.test(t)) { action = 'notMyStay'; vciStartOver(); }
-      else if (VCI.yes.test(t)) { action = 'confirmStay'; act('confirmStay'); }
+      else if (VCI.yes.test(t)) { action = 'confirmStay'; vci.heard = { text, result: 'Stay confirmed', ok: true }; act('confirmStay'); }
       else if (t.split(/\s+/).length <= 4) { action = 'notSure'; vciSay('notSure', true); }
     } else if (key === 'identify') {
       if (VCI.take.test(t) || VCI.retry.test(t)) {
@@ -1816,7 +1844,7 @@
       if (VCI.start.test(t) || VCI.retry.test(t)) { action = 'faceBegin'; act('faceBegin'); }
     }
     // Anything else at a step is not for the check-in (side talk, a remark): kept on record, not answered.
-    if (!action) guestLine.aside = true;
+    if (!action) { guestLine.aside = true; if (vci) vci.heard = { text, result: 'not for the check-in, ignored', aside: true }; }
     record();
     vtrace('checkin.turn', { step, key, action: action || 'side', by: 'rules' });
     render();
@@ -2080,7 +2108,7 @@
       // The iPad's router supplies its final reply. The browser backend also streams a separate answer.
       // The booking the page knows; the server fills in room type, breakfast and extras when they're missing.
       const st = S.session?.snapshot?.stay, ref = S.session?.guest?.bookingReference || st?.confirmationCode || S.reference;
-      const booking = st || ref ? { reference: ref || '', guestName: st?.guestName || S.session?.guest?.guestName || '', roomName: st?.roomName || '',
+      const booking = st || ref ? { reference: ref || '', guestName: st?.guestName || S.session?.guest?.guestName || '', roomName: st?.roomName || '', roomNumber: S.session ? stayRoom(S.session) : '',
         checkIn: st?.checkIn || '', checkOut: st?.checkOut || '', nightlyRateCHF: st?.nightlyRateCHF || 0 } : undefined;
       const answer = N.backend === 'dev' ? call('concierge.answer', { text, history, booking }).catch((e) => ({ error: e }))
         // On the iPad the hosted server answers open questions, with its map tools.

@@ -83,6 +83,13 @@
 .guide-working, .guide-notice, .guide-status { display: flex; gap: 9px; align-items: center; margin-top: 18px; font: 500 14px/1.5 var(--sans); }
 .guide-listen { display: flex; gap: 9px; align-items: center; margin-top: 14px; color: #3d5a45; font: 500 14px/1.45 var(--sans); }
 .guide-listen svg { width: 16px; height: 16px; flex: none; }
+/* Voice check-in: what BellBot heard last and what it did with it. */
+.guide-heard { display: flex; gap: 9px; align-items: center; margin-top: 14px; padding: 10px 14px; border-radius: 12px; font: 500 17px/1.4 var(--sans); background: #eef3ee; color: #173c30; }
+.guide-heard svg { width: 18px; height: 18px; flex: none; }
+.guide-heard.ok { background: #e3f4ea; } .guide-heard.ok svg { color: #1f7a4a; }
+.guide-heard.miss { background: #fbeee4; } .guide-heard.miss svg { color: #b4572a; }
+.guide-heard.aside { opacity: .65; }
+.guide-heard b { font-weight: 400; color: #8a958c; }
 .guide-notice { padding: 10px 13px; background: #f6e8d8; border-radius: 10px; color: #774622; align-items: flex-start; }
 .guide-field { display: block; margin: 22px 0 7px; font: 600 14px/1.4 var(--sans); }
 .guide .text-input { min-height: 56px; border-color: #a5b3a4; }
