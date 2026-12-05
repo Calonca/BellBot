@@ -253,7 +253,7 @@ export const HOTEL_FACTS = `${HOTEL.name} (demo hotel), at ${HOTEL.site}, ${HOTE
 - The hotel bar in the lobby is open every day from 17:00 until 23:00.
 - Lifts on the right of the lobby; rooms 210-215 and the gym are along the corridor past the lifts.
 - Gym: open 24 hours with the room key. Lounge with seating by the night window.
-- Room keys: a guest gets the key by checking in here at the kiosk with you (booking reference or name, ID card, face check); you then print the key card for their room at the reception desk and they pick it up there. A lost key: check in again with you and a new key prints at reception (the old one stops working). You never hand a key over yourself, and the key is never kept anywhere else.
+- Room keys: you issue them yourself. Once the guest has checked in with you here at the kiosk (booking, ID, face check), you have the hotel lock system write the key card on the encoder at the reception desk and walk the guest there to take it. A guest who is not checked in gets the key by checking in with you first. A lost key or one that does not open the door: after a quick face check you write a new key at reception, and the old one stops working. There is no key safe, no key box and no other place a key is kept.
 - Check-in from 15:00, check-out until 11:00. Wi-Fi: the network is "MaisonDuRhin-Guest" and it has no password (the network name is not a password); guests sign in on its sign-in page.
 - The nearest tram stop is Dreispitz, a short walk from the door: tram lines 10 and 11 run from there into the centre of Basel and stop at Basel SBB, a ride of about 10 minutes.`;
 

@@ -41,6 +41,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import wave
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -1205,7 +1206,10 @@ class Handler(SimpleHTTPRequestHandler):
             if self.path == "/api/tts":
                 return self.tts(json.loads(self._body()))
             if self.path.startswith("/api/stt"):
-                lang = re.sub(r"[^a-z]", "", self.path.partition("lang=")[2])[:3]
+                # The query is parsed, never sliced: "?lang=de&turn=v1" used to read as the hint "det" (#224 added
+                # the turn id after lang), so no final since then went to the session's model on the session's hint.
+                q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                lang = re.sub(r"[^a-z]", "", (q.get("lang") or [""])[0])[:3]
                 return self.stt(self._body(), lang)
             self.send_error(404)
         except Exception as e:  # never echo the key
