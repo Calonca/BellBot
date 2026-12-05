@@ -138,7 +138,7 @@ final class HybridArrival {
     }
 
     /// Shows FrontDocumentCamera natively over the page and waits for it.
-    func scanID(scanner: DepthScanner, presenter: UIViewController, onPrompt: @escaping (String) -> Void) async throws -> [String: Any] {
+    func scanID(scanner: DepthScanner, presenter: UIViewController, autoCapture: Bool = false, onPrompt: @escaping (String) -> Void) async throws -> [String: Any] {
         rescan()
         let attempt = UUID()
         if let stay = reservation {
@@ -147,7 +147,7 @@ final class HybridArrival {
                 try SignedStayStore.beginAttempt(for: stay.binding, attempt: attempt)
             } catch { throw HybridFailure("The iPad could not open this stay. Please visit reception.") }
         }
-        let outcome = await HybridDocumentCamera.capture(over: presenter, onPrompt: onPrompt)
+        let outcome = await HybridDocumentCamera.capture(over: presenter, autoCapture: autoCapture, onPrompt: onPrompt)
         guard UIApplication.shared.applicationState == .active else { return ["status": "cancelled"] }
         switch outcome {
         case .cancelled:
@@ -251,7 +251,7 @@ enum HybridDocumentCamera {
         case failed(String, Bool)
     }
 
-    static func capture(over presenter: UIViewController, onPrompt: @escaping (String) -> Void) async -> Outcome {
+    static func capture(over presenter: UIViewController, autoCapture: Bool = false, onPrompt: @escaping (String) -> Void) async -> Outcome {
         await withCheckedContinuation { (continuation: CheckedContinuation<Outcome, Never>) in
             var done = false
             weak var host: UIViewController?
@@ -264,7 +264,8 @@ enum HybridDocumentCamera {
             let camera = FrontDocumentCamera(onRead: { record, portrait in finish(.read(record, portrait)) },
                                              onCancel: { finish(.cancelled) },
                                              onFailure: { message, quality in finish(.failed(message, quality)) },
-                                             onPrompt: onPrompt)
+                                             onPrompt: onPrompt,
+                                             autoCapture: autoCapture)
             let controller = UIHostingController(rootView: camera)
             controller.isModalInPresentation = true
             host = controller

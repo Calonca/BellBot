@@ -80,6 +80,8 @@
 .guide-foot { display: flex; gap: 7px; align-items: center; margin-top: clamp(16px, 3cqh, 32px); color: #617061; font: 450 12px/1.5 var(--sans); }
 .guide-foot svg { width: 14px; height: 14px; }
 .guide-working, .guide-notice, .guide-status { display: flex; gap: 9px; align-items: center; margin-top: 18px; font: 500 14px/1.5 var(--sans); }
+.guide-listen { display: flex; gap: 9px; align-items: center; margin-top: 14px; color: #3d5a45; font: 500 14px/1.45 var(--sans); }
+.guide-listen svg { width: 16px; height: 16px; flex: none; }
 .guide-notice { padding: 10px 13px; background: #f6e8d8; border-radius: 10px; color: #774622; align-items: flex-start; }
 .guide-field { display: block; margin: 22px 0 7px; font: 600 14px/1.4 var(--sans); }
 .guide .text-input { min-height: 56px; border-color: #a5b3a4; }
