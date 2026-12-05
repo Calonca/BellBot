@@ -22,7 +22,10 @@ durable visit state and runs the concierge as a pi-durable Harness:
 cd src/server && pnpm install && node src/index.ts     # http://127.0.0.1:8791
 ```
 
-Open <http://127.0.0.1:8791/>, add `?tablet=1` to start on the guest tablet. Camera, TrueDepth,
+Open <http://127.0.0.1:8791/web-app/> for the full demo: the 3D lobby with BellBot's live screen and voice.
+The switch at the bottom left flies between the 3D lobby and the robot screen (2D); `?view=2d` or
+`?view=3d` only picks the first view, `?tablet=1` hides the yellow dev buttons, `?audiodebug=1` traces
+every clip and keeps what was played. Camera, TrueDepth,
 passport scanning and local Apertus stay on the iPad; the browser fakes the sensors and uses the
 model endpoint named by `LLM_BASE_URL`.
 

@@ -30,7 +30,11 @@ The iPad app's screens as a web page: develop in any browser, run on the iPad in
   the first start (pinned llama.cpp b12977 + Apertus Mini 1.5B, about 1 GB and 5–6 minutes), serves
   it on `127.0.0.1:8799`, and `/api/dev/status` says `"llm": "preparing"` until it is ready. An
   `LLM_API_KEY` keeps Keera (70B), and an explicit `LLM_BASE_URL` wins.
-- `?tablet=1` opens the guest tablet at start.
+- <http://127.0.0.1:8791/web-app/> is the full demo: the 3D lobby, BellBot's live screen and voice.
+  The 3D/2D switch (bottom left: "Third person view" / "Robot screen") is always there. URL flags are
+  optional overrides: `?view=2d` or `?view=3d` picks the first view (default 3D; the iPad and reduced
+  motion start in 2D), `?tablet=1` hides the yellow dev buttons (the menu's "Toggle browser preview
+  tools" brings them back), `?audiodebug=1` traces every clip and keeps what was played.
 - **Talk** asks for the real microphone, as on the iPad: the browser's permission prompt appears and the level meter follows the live input. A refused permission is reported, never replaced by a silent mock.
 - **Speech goes through the speech server.** `src/web-twin/server.py` hosts the open voices and
   speech recognition; this server proxies `/api/tts` and `/api/stt` to it and reads its
