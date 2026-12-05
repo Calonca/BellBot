@@ -44,7 +44,7 @@ xcuserdata/
 issuer.private
 
 # Browser face models (scripts/get-face-models.sh)
-src/web-app/face-models/
+src/web-app/face-models
 # Piper German voice for the speech server (scripts/get-face-models.sh)
 Models/piper/
 
