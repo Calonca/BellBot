@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' file:; script-src 'self' file: 'unsafe-inline'; style-src 'self' file: 'unsafe-inline'; img-src 'self' file: data: blob:; connect-src 'self' file:; object-src 'none'">
+<link rel="icon" href="data:,">
+<title>BellBot · Guest enrollment</title>
+<style>
+  :root { color-scheme: light; --ink: #0b1220; --muted: #5b6475; --line: #e3e6ec; --accent: #ffd166; --ok: #1b7f4b; --bad: #b42318; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--ink); background: #f6f7f9; }
+  main { max-width: 760px; margin: 0 auto; padding: max(16px, env(safe-area-inset-top)) 16px 40px; }
+  h1 { font-size: 22px; margin: 4px 0 2px; }
+  .sub { color: var(--muted); margin: 0 0 16px; font-size: 14px; }
+  .card { background: #fff; border: 1px solid var(--line); border-radius: 14px; padding: 16px; margin-bottom: 16px; }
+  form { display: grid; grid-template-columns: 2fr 1.4fr 90px auto; gap: 10px; align-items: end; }
+  label { display: grid; gap: 4px; font-size: 13px; color: var(--muted); font-weight: 600; }
+  input { font: inherit; padding: 11px 12px; border: 1px solid #c9ced8; border-radius: 10px; width: 100%; min-width: 0; color: var(--ink); background: #fff; }
+  button { font: inherit; font-weight: 600; border: 0; border-radius: 10px; padding: 11px 16px; cursor: pointer; background: var(--accent); color: var(--ink); }
+  button.ghost { background: #eef0f4; }
+  button.danger { background: #fde8e7; color: var(--bad); }
+  button:disabled { opacity: .55; cursor: default; }
+  .msg { margin: 8px 0 0; font-size: 14px; color: var(--bad); }
+  .issued { text-align: center; border: 2px solid var(--accent); background: #fffaf0; }
+  .issued .who { font-size: 20px; font-weight: 600; margin: 0; }
+  .issued .code { font: 700 clamp(44px, 14vw, 84px)/1.05 ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: .04em; margin: 8px 0; }
+  .issued .say { color: var(--muted); margin: 0 0 12px; }
+  .issued .qr svg { width: 168px; height: 168px; }
+  table { width: 100%; border-collapse: collapse; font-size: 15px; }
+  th { text-align: left; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); padding: 6px 8px; border-bottom: 1px solid var(--line); }
+  td { padding: 10px 8px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  td.code { font: 600 16px ui-monospace, Menlo, monospace; white-space: nowrap; }
+  td.act { text-align: right; white-space: nowrap; }
+  td.act button { padding: 7px 10px; font-size: 14px; }
+  .pill { display: inline-block; font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 99px; background: #eef0f4; color: var(--muted); }
+  .pill.yes { background: #e3f4ea; color: var(--ok); }
+  .head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }
+  .head h2 { font-size: 16px; margin: 0; }
+  .empty { color: var(--muted); font-size: 14px; padding: 8px; }
+  #devControls { display: none !important; }
+  @media (max-width: 560px) {
+    form { grid-template-columns: 1fr 1fr; }
+    form label.name { grid-column: 1 / -1; }
+    form button { grid-column: 1 / -1; }
+    th.nights, td.nights, th.face, td.face { display: none; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1>Guest enrollment</h1>
+  <p class="sub">Operator page: add people before they try the demo. Nothing listens or watches here. <a href="./">Open BellBot</a></p>
+
+  <section class="card">
+    <form id="addForm" autocomplete="off">
+      <label class="name">Name<input name="name" id="enrollName" required maxlength="81" placeholder="First and last name" autocapitalize="words"></label>
+      <label>Booking code<input name="reference" id="enrollRef" maxlength="16" placeholder="auto (ML-xxxx)" autocapitalize="characters"></label>
+      <label>Nights<input name="nights" id="enrollNights" type="number" min="1" max="28" value="2" inputmode="numeric"></label>
+      <button type="submit" id="enrollAdd">Add guest</button>
+    </form>
+    <p class="msg" id="enrollMsg" role="status"></p>
+  </section>
+
+  <section class="card issued" id="issued" hidden></section>
+
+  <section class="card">
+    <div class="head"><h2>Guests</h2><button class="ghost" id="enrollRefresh" type="button">Refresh</button></div>
+    <div id="guestList"><p class="empty">Loading…</p></div>
+  </section>
+</main>
+<script src="js/bridge.js"></script>
+<script src="js/attempts.js"></script>
+<script src="js/qr.js"></script>
+<script src="js/demo-guests.js"></script>
+<script src="js/dev-backend.js"></script>
+<script src="js/enroll.js"></script>
+</body>
+</html>

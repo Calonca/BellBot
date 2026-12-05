@@ -1,6 +1,7 @@
 /* The guest tablet. Artwork and the current BellBot prompt share one stage. */
 /* ?tablet=1: no yellow dev buttons. The 3D/2D switch always stays. */
-.guest-tablet-preview:not(.show-preview-tools) :is(.dev-badge, #devControls) { display: none; }
+/* Add guest stays: an operator can add someone while BellBot runs (its quick form is .dev-bar's own). */
+.guest-tablet-preview:not(.show-preview-tools) :is(.dev-badge:not(#addGuestButton, .guest-form-add), #devControls) { display: none; }
 .session { container: guest-checkin / size; background: #fbf9f4; }
 @media (prefers-reduced-motion: no-preference) {
   .tablet.guest-arrival .tablet-content { background: #020611; }
