@@ -11,7 +11,12 @@ public struct PassportMRZ: Equatable, Sendable {
 
     public static func parse(lines: [String], now: Date = Date()) throws -> Self {
         let rows = lines.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() }
-        guard rows.contains("SPECIMEN") else { throw ReadError.specimenRequired }
+        // OCR joins words on one line into a row and confuses 1/I, 0/O, 5/S: find the marking anywhere in a row.
+        let marking = rows.map { String($0.filter { !$0.isWhitespace }.map { c -> Character in
+            switch c { case "1", "|", "L": return "I"; case "0": return "O"; case "5": return "S"; default: return c }
+        }) }
+        guard marking.contains(where: { $0.contains("SPECIMEN") || $0.contains("SPECIMFN") || $0.contains("SPECLMEN") })
+        else { throw ReadError.specimenRequired }
         let compact = rows.map { $0.filter { !$0.isWhitespace } }
         let headers = compact.indices.filter { compact[$0].hasPrefix("P<") }
         let dataRows = compact.indices.filter { compact[$0].utf8.count == 44 && !compact[$0].hasPrefix("P<") }
