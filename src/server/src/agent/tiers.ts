@@ -28,7 +28,7 @@ import { bookingPrompt, type BookingInput } from "./booking.ts";
 import { HOTEL_WHERE, THIRD_PERSON, guardFacts, tidySentence, type JobDebug, type JobStatus, type JobView, type Jobs } from "./jobs.ts";
 import { HOTEL, metersBetween } from "../maps/google.ts";
 import { log } from "../log.ts";
-import { ACK_LINE, COMING_LINE, DELIVER_MOVED_OPENER, DELIVER_OPENERS, DOING_LINE, ECHO_YES, FALLBACK_LINE, OFFER_TO_CHECK, PROGRESS_LINE, STILL_LINE, STOPPED_LINE, TOO_LINE, confirmedAsk, inLang, line, sessionLang } from "./lang.ts";
+import { ACK_LINE, COMING_LINE, DELIVER_MOVED_OPENER, DELIVER_OPENERS, DOING_LINE, ECHO_YES, FALLBACK_LINE, OFFER_TO_CHECK, PROGRESS_LINE, STILL_LINE, STOPPED_LINE, TOO_LINE, confirmedAsk, inLang, isConfirm, line, sessionLang, type Lang } from "./lang.ts";
 /* ------------------------------------------------------------------------------------ prompts */
 const LANGUAGE_NAMES: Readonly<Record<string, string>> = {
   en: "English", de: "German", fr: "French", it: "Italian", es: "Spanish", pt: "Portuguese"
@@ -173,7 +173,7 @@ export const DELEGATE_FALLBACK = "I couldn't put a good answer together just now
 export type Decided = { decision: Decision; value: string; by: "rules" | "model" | "live" | "live-promise" | "fallback"; ms: number; job?: string };
 
 const HOTEL_FACT = /\b(breakfast|wi-?fi|wireless|internet|password|check-?in|check-?out|checkout|gym|lift|elevator|reception|lounge|room \d{3}|key|towel|luggage|parking|pool|spa|sauna|laundry|minibar|pillow|where are you|address|surname)\b/i;
-const SMALL_TALK = /^(hi|hello|hey|hallo|gr[üu]ezi|bonjour|ciao|good (morning|afternoon|evening|night)|thanks?|thank you|merci|danke|ok(ay)?|cool|great|nice|bye|goodbye|see you|how are you|how('s| is) it going|how are things|who are you|what('s| is) your (name|surname|job)|where are you( from| located| based)?|where (is|are) (the hotel|this|it)|what can you do|are you (a robot|real|human|there|listening|awake)|yes|no|sure|((can|do) you (still )?(hear|heard|see|understand) me|you (there|ok\b))|hello[?.!]*$)/i;
+const SMALL_TALK = /^(hi|hello|hey|hallo|gr[üu]ezi|bonjour|ciao|good (morning|afternoon|evening|night)|thanks?|thank you|merci|danke|ok(ay)?|cool|great|nice|bye|goodbye|see you|how are you|how('s| is) it going|how are things|who are you|what('s| is) your (name|surname|job)|where are you( from| located| based)?|where (is|are) (the hotel|this|it)|what can you do|are you (a robot|real|human|there|listening|awake)|yes|no|sure|ja|nein|si|sì|oui|non|((can|do) you (still )?(hear|heard|see|understand) me|you (there|ok\b))|hello[?.!]*$)/i;
 const NEEDS_THINKING = /\b(plan|itinerary|schedule|recommend|suggest|ideas?|compare|difference between|explain|why|history|tell me (about|more)|what should (i|we) do|where should (i|we)|things to do|spend (a|the|my|our)|day trip|with (kids|children|a baby|my family)|romantic|budget|rainy day|best (way|place|time|restaurant|museum))\b/i;
 /** A question about the conversation itself: recalled, repeated, or confirmed. Always a live reply. */
 const RECALL = /\b(what did (i|you) (just )?(say|ask|mean|tell)|what was (my|your) (last|last question|previous)|did you (hear|catch|get|understand|remember)|do you remember|(if|what) i (said|asked)|say (that|it) again|repeat (that|it|yourself)|come again|sorry,? what|pardon)\b/i;
@@ -246,6 +246,140 @@ export const promiseQuestion = (text: string, history: readonly Message[]): stri
 };
 
 /**
+ * Two to three capitalized words and nothing else ("Maria Lopez"): a bare name. Not a place the kiosk knows
+ * ("Basel SBB" is a place ask), never side talk — a guest who says their name is talking to BellBot.
+ */
+export const bareName = (text: string): string | undefined => {
+  const t = text.trim().replace(/[.!?…]+$/, "").trim();
+  if (!/^[A-ZÀ-Þ][\p{L}'’-]+(?:\s+[A-ZÀ-Þ][\p{L}'’-]+){1,2}$/u.test(t)) return undefined;
+  if (/\d/.test(t) || CITY_PLACE.test(t) || HOTEL_FACT.test(t) || concreteRequest(t)) return undefined;
+  const first = t.split(/\s+/)[0] as string;
+  return NOT_A_PLACE.test(first) ? undefined : first;
+};
+/** A bare name with no question pending: a short greeting in the session language, by fixed copy, never silence. */
+export const NAME_GREETING: Record<Lang, (name: string) => string> = {
+  en: (n) => `Nice to meet you, ${n}! How can I help you?`,
+  it: (n) => `Piacere, ${n}! Come posso aiutarla?`,
+  de: (n) => `Freut mich, ${n}! Wie kann ich Ihnen helfen?`,
+  fr: (n) => `Enchanté, ${n}! Comment puis-je vous aider ?`,
+};
+
+/* ----------------------------------------------------------------------- the hotel car */
+/** A ride the guest asked for, parsed by rules: the destination key (or raw words), the day and the time. */
+export type RideAsk = { destination: string; hour: number; minute: number; dayOffset: number };
+/** A ride waiting for the guest's yes: what the review line said, as the store's proposal wants it. */
+export type RideOffer = { destination: string; pickup: string; fareCHF: number };
+const RIDE_WORD = /\b(cars?|taxis?|cabs?|ride|transfer|chauffeur|autos?|macchina|voitures?|wagen)\b/i;
+const RIDE_DEST_KEYS: readonly [RegExp, string][] = [
+  [/airport|flughafen|a[ée]roport/i, "airport"],
+  [/\bsbb\b|\bstation\b|bahnhof|\bgare\b|stazione/i, "station"],
+];
+const RIDE_DAY = /\b(tomorrow|domani|morgen|demain)\b/i;
+/** "at 7", "alle 7", "um 7", "à 7h", "7:30", "7h30": the pickup time in the guest's words. */
+const rideTime = (t: string): { hour: number; minute: number } | undefined => {
+  const m = t.match(/\b(?:at|alle|um|à|a|gegen)\s+(\d{1,2})(?:[:.h](\d{2}))?/i)
+    ?? t.match(/\b(\d{1,2})\s*(?:h\b|uhr|o'?clock)/i)
+    ?? t.match(/\b(\d{1,2})[:.](\d{2})\b/);
+  if (!m) return undefined;
+  const hour = Number(m[1]);
+  if (!Number.isFinite(hour) || hour > 24) return undefined;
+  return { hour: hour % 24, minute: m[2] ? Math.min(59, Number(m[2])) : 0 };
+};
+/**
+ * The guest asks for a car ("I need a car to the airport tomorrow at 7", "mi serve un'auto per l'aeroporto"):
+ * rules only, never a model. With no destination the answer is the clarify question; with one, the review.
+ */
+export const rideAsk = (text: string): RideAsk | "clarify" | undefined => {
+  const t = text.trim();
+  if (!RIDE_WORD.test(t) || isConfirm(t)) return undefined;
+  let destination = "";
+  for (const [re, key] of RIDE_DEST_KEYS) if (re.test(t)) { destination = key; break; }
+  if (!destination) {
+    const m = t.match(/\b(?:to|zum|zur|nach|ins?|per|pour|vers|for|für)\s+(?:the|den|die|das|dem|der|le|la|les|l'|il|lo|gli|un[ao]?|une|d')?\s*([\p{L}][\p{L}'’ -]{1,38}?)(?=\s+(?:tomorrow|domani|morgen|demain|today|heute|oggi|tonight|stasera|ce soir|at|alle|um|à|in\b)|[,.!?]|$)/iu);
+    destination = (m?.[1] ?? "").trim().replace(/\s+/g, " ");
+  }
+  if (!destination) return "clarify";
+  const time = rideTime(t);
+  const now = new Date();
+  const dayOffset = RIDE_DAY.test(t) ? 1 : 0;
+  const hour = time?.hour ?? (now.getHours() + 1) % 24;
+  return { destination, hour, minute: time?.minute ?? 0, dayOffset: time === undefined && dayOffset === 0 ? 0 : dayOffset };
+};
+/** Europe/Zurich's offset from UTC at one instant, so a wall-clock pickup becomes a correct ISO instant. */
+const zurichOffsetMs = (utc: number): number => {
+  const dtf = new Intl.DateTimeFormat("en-US", { timeZone: "Europe/Zurich", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+  const parts = Object.fromEntries(dtf.formatToParts(new Date(utc)).map((p) => [p.type, p.value]));
+  return Date.parse(`${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}:${parts.second}Z`) - utc;
+};
+/** The pickup instant for a Zurich wall time, today or tomorrow; a time already past today is tomorrow's. */
+export const zurichPickup = (dayOffset: number, hour: number, minute: number): { iso: string; dayOffset: number } => {
+  const fmt = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Zurich", year: "numeric", month: "2-digit", day: "2-digit" });
+  const today = fmt.format(new Date());
+  const mk = (off: number): string => {
+    const date = fmt.format(new Date(Date.parse(`${today}T12:00:00Z`) + off * 86_400_000));
+    const hm = `T${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}:00Z`;
+    const guess = Date.parse(date + hm);
+    return new Date(guess - zurichOffsetMs(guess)).toISOString();
+  };
+  let iso = mk(dayOffset);
+  if (Date.parse(iso) < Date.now() + 5 * 60_000 && dayOffset === 0) { iso = mk(1); return { iso, dayOffset: 1 }; }
+  return { iso, dayOffset };
+};
+const RIDE_DEST_NAME: Record<Lang, Record<string, string>> = {
+  en: { airport: "the airport", station: "Basel SBB station" },
+  it: { airport: "l'aeroporto", station: "la stazione Basel SBB" },
+  de: { airport: "zum Flughafen", station: "zum Bahnhof Basel SBB" },
+  fr: { airport: "l'aéroport", station: "la gare de Bâle SBB" },
+};
+/** The pickup time as the guest hears it: "tomorrow at 7:00", "domani alle 7:00", "morgen um 7:00 Uhr", "demain à 7h00". */
+const rideWhen = (lang: Lang, dayOffset: number, hour: number, minute: number): string => {
+  const day = ({ en: ["today", "tomorrow"], it: ["oggi", "domani"], de: ["heute", "morgen"], fr: ["aujourd'hui", "demain"] } as const)[lang][dayOffset > 0 ? 1 : 0];
+  const mm = String(minute).padStart(2, "0");
+  const at = ({ en: "at", it: "alle", de: "um", fr: "à" } as const)[lang];
+  const hm = lang === "fr" ? `${hour}h${mm}` : lang === "de" ? `${hour}:${mm} Uhr` : `${hour}:${mm}`;
+  return `${day} ${at} ${hm}`;
+};
+/** The spoken pickup time read back from the stored ISO instant (the confirmation re-states what the review said). */
+export const rideWhenIso = (lang: Lang, iso: string): string => {
+  const dayFmt = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Zurich", year: "numeric", month: "2-digit", day: "2-digit" });
+  const hmFmt = new Intl.DateTimeFormat("en-US", { timeZone: "Europe/Zurich", hour: "2-digit", minute: "2-digit", hour12: false });
+  const dayOffset = Math.round((Date.parse(dayFmt.format(new Date(iso)) + "T12:00:00Z") - Date.parse(dayFmt.format(new Date()) + "T12:00:00Z")) / 86_400_000);
+  const parts = Object.fromEntries(hmFmt.formatToParts(new Date(iso)).map((p) => [p.type, p.value]));
+  return rideWhen(lang, Math.max(0, Math.min(1, dayOffset)), Number(parts.hour) % 24, Number(parts.minute));
+};
+/** The drive-time estimate by destination, the same demo numbers the page's sheet shows. */
+const rideDrive = (lang: Lang, destination: string): string => {
+  const airport = destination === "airport";
+  const station = destination === "station";
+  const minutes = airport ? 20 : station ? 8 : 15;
+  return ({ en: `about ${minutes} minutes`, it: `circa ${minutes} minuti`, de: `etwa ${minutes} Minuten`, fr: `environ ${minutes} minutes` } as const)[lang];
+};
+/** The destination as a spoken phrase; canonical keys are localized, a raw extraction stays the guest's word. */
+export const rideDestText = (lang: Lang, destination: string): string =>
+  RIDE_DEST_NAME[lang][destination] ?? (lang === "de" ? `nach ${destination}` : destination);
+/** The review the guest confirms with a yes: destination, pickup time, fare and drive time, then the question. */
+export const rideReviewLine = (lang: Lang, destination: string, when: string, drive: string): string => ({
+  en: `A hotel car to ${destination}, pickup ${when} at the hotel entrance. Fixed fare CHF 85, ${drive}. Shall I book it?`,
+  it: `Un'auto dell'hotel per ${destination}, partenza ${when} dall'ingresso. Prezzo fisso 85 franchi, ${drive}. La prenoto?`,
+  de: `Ein Hotelwagen ${destination}, Abholung ${when} am Hoteleingang. Festpreis 85 Franken, ${drive}. Soll ich ihn buchen?`,
+  fr: `Une voiture de l'hôtel pour ${destination}, départ ${when} à l'entrée. Tarif fixe 85 francs, ${drive}. Je la réserve ?`,
+} as const)[lang];
+/** The read-back once the car is saved: the booking is real, the facts are the review's own. */
+export const rideConfirmedLine = (lang: Lang, destination: string, when: string): string => ({
+  en: `Done, the car is booked: pickup ${when} at the hotel entrance, to ${destination}. The fixed fare is CHF 85.`,
+  it: `Fatto, l'auto è prenotata: partenza ${when} dall'ingresso, per ${destination}. Il prezzo fisso è 85 franchi.`,
+  de: `Erledigt, der Wagen ist gebucht: Abholung ${when} am Hoteleingang, ${destination}. Der Festpreis ist 85 Franken.`,
+  fr: `C'est fait, la voiture est réservée : départ ${when} à l'entrée, pour ${destination}. Le tarif fixe est de 85 francs.`,
+} as const)[lang];
+/** No destination in the guest's words: the one question the review needs. */
+export const RIDE_CLARIFY: Record<Lang, string> = {
+  en: "Of course. Where should the car take you?",
+  it: "Certo. Dove la deve portare l'auto?",
+  de: "Gerne. Wohin soll Sie der Wagen bringen?",
+  fr: "Bien sûr. Où doit-on vous emmener ?",
+};
+
+/**
  * "I'd like to check in", "vorrei fare il check-in", "je voudrais m'enregistrer", "ich möchte einchecken": the guest
  * wants to start the check-in. A question about check-in ("what time is check-in?") is not this.
  */
@@ -256,6 +390,8 @@ const CHECKIN_INTENT = new RegExp([
   String.raw`^\s*(so,? |ok(ay)?,? |hi,? |hello,? )?(i|we) check[- ]?in\b`, String.raw`^\s*(i'?m |we'?re )?checking in\b`, String.raw`\b(here|came) (for|to) (the |a )?check[- ]?in\b`,
   String.raw`\b(vorrei|voglio|devo|posso|vorremmo|vogliamo|dobbiamo|possiamo)\s+(\w+\s+){0,2}(check[- ]?in|registrar(mi|ci))\b`, String.raw`\bfare il check[- ]?in\b`,
   String.raw`\b(je voudrais|je veux|je dois|je peux|nous voudrions|on voudrait|j'aimerais|puis-je)\s+(\w+\s+){0,2}(m'enregistrer|nous enregistrer|enregistrer|check[- ]?in)\b`, String.raw`\bm'enregistrer\b`, String.raw`\bfaire (le|mon) check[- ]?in\b`,
+  // "Je viens pour le check-in", "j'arrive pour m'enregistrer": the guest is at the desk to check in.
+  String.raw`\b(je viens|j'arrive|je suis (ici|là|la)) (pour|au) (le |la |mon )?(check[- ]?in|enregistrement|m'enregistrer)\b`,
   String.raw`\beinchecken\b`, String.raw`\b(ich m[öo]chte|ich will|wir m[öo]chten|kann ich)\s+(\w+\s+){0,2}(check[- ]?in|anmelden)\b`,
 ].join("|"), "i");
 export const checkinIntent = (text: string): boolean => CHECKIN_INTENT.test(text) && !/\b(what time|when|wann|quando|a che ora|quand|à quelle heure|until|bis)\b/i.test(text);
@@ -270,7 +406,7 @@ const GIVES_NAME = /\b(my name is|i'?m|mi chiamo|sono|il mio nome [eè]|ich hei(
 const ASKED_BOOKING = /booking code|codice di prenotazione|Buchungscode|code de r[eé]servation/i;
 export const bookingAnswer = (text: string, history: readonly Message[]): boolean => {
   const last = [...history].reverse().find((m) => m.role === "assistant")?.content ?? "";
-  return BOOKING_CODE.test(text) || (ASKED_BOOKING.test(last) && (GIVES_NAME.test(text) || /\d{3,}/.test(text)));
+  return BOOKING_CODE.test(text) || (ASKED_BOOKING.test(last) && (GIVES_NAME.test(text) || /\d{3,}/.test(text) || bareName(text) !== undefined));
 };
 export const CHECKIN_LINE: Record<string, string> = {
   // One short line (the live test's four sentences took 7.8 s before the guest could answer); the example code is on screen.
@@ -649,6 +785,8 @@ export type TierEndpoints = {
   decision: Endpoint;
   /** Tier 3, durable (agent/jobs.ts). Without it a delegation is spoken as the fixed fallback. */
   jobs?: Jobs;
+  /** Saves a confirmed hotel car (the durable store's propose+confirm); the guest's reference rides along when known. */
+  bookRide?: (offer: RideOffer, reference: string | undefined) => Promise<{ ok: boolean; detail?: string }>;
   /** After this long without an answer the guest hears where the job is (default 8 s). */
   partialAfterMs?: number;
   /** How long Tier 1's words wait for the decision model when no rule decided (default DECISION_WINDOW_MS). */
@@ -667,6 +805,8 @@ export type TurnInput = {
   known?: readonly string[];
   /** The job still pending for this guest, if any: its state is read and handed to Tier 1. */
   job?: string;
+  /** The hotel car BellBot just reviewed for this guest and is waiting for a yes on (server-kept, per conversation). */
+  ride?: RideOffer;
   /** Every job the page still holds for this guest (running or recently answered), newest last: routing targets. */
   jobs?: readonly string[];
   /** The guest spoke while BellBot's reply was still playing (ducked, not stopped). */
@@ -696,6 +836,8 @@ export type TurnEvent =
   // Which models this turn runs, so the page can name them: the decision, the live reply, the big job.
   | { t: "models"; decision: string; live: string; big: string }
   | { t: "job"; id: string; action: "started" | "steered" | "resumed" | "cancelled" | "read"; status: JobStatus; ms: number; readMs?: number }
+  /** The hotel car: reviewed for the guest (a yes is expected), or confirmed and saved, or the save failed. */
+  | { t: "ride"; action: "review" | "confirmed" | "failed"; destination: string; pickup: string; fareCHF: number; ms: number }
   /** Where this segment went: a live answer, a new job, or an existing job (follow-up, status, cancel), by rule or model. */
   | { t: "route"; target: "live" | "new" | "followup" | "status" | "cancel" | "side" | "noise" | "checkin"; job?: string; action?: string; by: string; ms: number }
   | { t: "progress"; id: string; text: string; ms: number; say?: string }
@@ -1003,14 +1145,47 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
   const t0 = performance.now();
   const since = (): number => Math.round(performance.now() - t0);
   const timings: TurnTimings = {};
-  // A backchannel during the reply is not a turn: the reply goes on and nothing else runs.
-  if (isBackchannel(input.text, input.duringReply === true)) {
-    emit({ t: "backchannel" });
-    return timings;
-  }
   // The guest heard only part of the last reply: the history says what was actually said.
   const history = (input.history ?? []).slice(-4).map((m, i, all) =>
     input.interrupted && i === all.length - 1 && m.role === "assistant" ? { ...m, content: `${input.interrupted.spoken.trim()} —` } : m);
+  /**
+   * BellBot just asked the guest something (an offer, a confirmation, the check-in prompt, the ride review):
+   * a short answer answers that question — it is never side talk and never noise, however the decision model reads it.
+   */
+  const lastBotLine = [...history].reverse().find((m) => m.role === "assistant")?.content.trim() ?? "";
+  const answering = /\?\s*$/.test(lastBotLine) && input.text.trim().split(/\s+/).length <= 8;
+  /** A bare name ("Maria Lopez") is a guest talking to BellBot: never side talk, never noise. */
+  const nameOnly = bareName(input.text);
+  /**
+   * A bare yes or no in any of the four languages ("Ja", "Sì", "Oui", "Yes", "va bene", "genau", the STT's "C")
+   * is an answer to BellBot, whatever the decision model reads it as: a guest confirming the thing BellBot just
+   * said gets a line, never dead air.
+   */
+  const yesNo = isConfirm(input.text, input.lang) || /^\s*(no|nope|nein|non|niente|nichts|rien)[\s.!]*$/i.test(input.text);
+  // A backchannel during the reply is not a turn: the reply goes on and nothing else runs. A yes to a question
+  // BellBot just asked — or to the ride review — is a real answer, never a backchannel.
+  if (isBackchannel(input.text, input.duringReply === true) && !answering && input.ride === undefined) {
+    emit({ t: "backchannel" });
+    return timings;
+  }
+  // The yes to the hotel car BellBot just reviewed: booked by code, read back by fixed copy, never a job, never the
+  // live model. The review's own facts (destination, pickup, fare) are what the confirmation states.
+  if (input.ride !== undefined && isConfirm(input.text, input.lang)) {
+    const offer = input.ride;
+    const lang = sessionLang(input.lang);
+    const result = eps.bookRide === undefined ? { ok: false } : await eps.bookRide(offer, input.reference).catch(() => ({ ok: false }));
+    const when = rideWhenIso(lang, offer.pickup);
+    const spoken = result.ok ? rideConfirmedLine(lang, rideDestText(lang, offer.destination), when) : line(FALLBACK_LINE, lang);
+    timings.decision = { decision: "ride", value: offer.destination, by: "rules", ms: since() };
+    timings.decisionBeforeFirstToken = true;
+    emit({ t: "decision", decision: "ride", value: offer.destination, by: "rules", ms: since(), beforeFirstToken: true });
+    emit({ t: "ride", action: result.ok ? "confirmed" : "failed", destination: offer.destination, pickup: offer.pickup, fareCHF: offer.fareCHF, ms: since() });
+    emit({ t: "route", target: "live", by: "rules", ms: since() });
+    timings.firstTokenMs = timings.firstClauseMs = timings.liveDoneMs = since();
+    emit({ t: "d", text: spoken });
+    emit({ t: "live-done", ms: timings.liveDoneMs });
+    return timings;
+  }
   // A short answer to BellBot's own question continues the earlier request: the job gets the combined words.
   // A yes to BellBot's offer to check, or "a nearer one?" after places were talked about: the resolved request, delegated now.
   const filled = slotFill(input.text, history) ?? confirmedAsk(input.text, history) ?? nearerAsk(input.text, history);
@@ -1048,10 +1223,13 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
   // delegates while the addressee is in doubt (two faces, none turned to the kiosk): two people talking to each
   // other must not start a 70B job on one phrase, so the model decides inside the window instead.
   const answersBooking = !shown && !checkinIntent(input.text) && bookingAnswer(input.text, history);
-  const ruledByRule: Decision | undefined = shown ? shown.kind : checkinIntent(input.text) || answersBooking ? "checkin" : cancelled || askedUpdate || followUp ? "none" : filled !== undefined ? "delegate" : ruleDecision(input.text);
+  // The hotel car is asked for and confirmed by rules, in every language: never a job, never a model's refusal.
+  const ride = rideAsk(input.text);
+  const ruledByRule: Decision | undefined = shown ? shown.kind : checkinIntent(input.text) || answersBooking ? "checkin" : cancelled || askedUpdate || followUp ? "none" : ride !== undefined ? "ride" : filled !== undefined ? "delegate" : nameOnly !== undefined ? "none" : ruleDecision(input.text);
   // A filler or a half sentence is no message yet ("and um", "that's the"): noise, so nothing is said.
   // "I check in." is three words that end in "in": never a half sentence when it is the check-in intent.
-  const early = shown || cancelled || askedUpdate || followUp || ruledByRule === "checkin" ? undefined : triageEarly(input.text, input.segment);
+  // A short answer to BellBot's own question is never noise or side, and neither is a bare name.
+  const early = shown || cancelled || askedUpdate || followUp || ruledByRule === "checkin" || ruledByRule === "ride" || answering || yesNo || nameOnly !== undefined ? undefined : triageEarly(input.text, input.segment);
   const ruled = early !== undefined ? undefined : ruledByRule === "delegate" && addresseeInDoubt(input.segment) ? undefined : ruledByRule;
   const pinned = !cancelled && !askedUpdate && !followUp && ruledByRule !== "delegate" && staysLocal(input.text);
   let decided: Decided | undefined;
@@ -1062,6 +1240,9 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
   const ignoredAt = new Promise<void>((resolve) => { releaseIgnored = resolve; });
   const announce = (d: Decided): void => {
     if (decided !== undefined) return;
+    // A short answer to a question BellBot just asked (an offer, a confirmation, the check-in prompt) — or a bare
+    // name — answers BellBot: the model's side/noise read of it never stands, so the turn is never dead air.
+    if ((d.decision === "side" || d.decision === "noise") && (answering || yesNo || nameOnly !== undefined)) d = { ...d, decision: "none" };
     decided = d;
     timings.decision = d;
     timings.decisionBeforeFirstToken = timings.firstTokenMs === undefined;
@@ -1197,7 +1378,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
   };
 
   if (early !== undefined) announce({ decision: early, value: "", by: "rules", ms: since() });
-  if (ruled !== undefined) announce({ decision: ruled, value: shown?.value ?? "", by: "rules", ms: since() });
+  if (ruled !== undefined) announce({ decision: ruled, value: shown?.value ?? (ruled === "ride" && ride !== undefined && ride !== "clarify" ? ride.destination : ""), by: "rules", ms: since() });
 
   // Tier 2, the model half: beside Tier 1, never in front of it.
   const decision = ruled !== undefined || early !== undefined ? Promise.resolve() : modelDecision(eps.decision, input.text, input.segment, input.signal, views)
@@ -1219,6 +1400,27 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
   } else if (ruled === "checkin") {
     // The check-in starts with fixed copy, never the live model: the steps after it run on the page.
     liveText = CHECKIN_LINE[(input.lang ?? "en").slice(0, 2)] ?? (CHECKIN_LINE.en as string);
+    timings.firstTokenMs = since();
+    timings.firstClauseMs = timings.firstTokenMs;
+    emit({ t: "d", text: liveText });
+  } else if (ruled === "ride" && ride !== undefined) {
+    // The hotel car, by fixed copy in the session language: the review the guest confirms with a yes (destination,
+    // pickup, fare, drive time), or the one question a ride without a destination needs. Never the live model,
+    // which used to refuse ("I don't provide transportation") while the decision said ride.
+    const lang = sessionLang(input.lang);
+    if (ride === "clarify") {
+      liveText = RIDE_CLARIFY[lang];
+    } else {
+      const pickup = zurichPickup(ride.dayOffset, ride.hour, ride.minute);
+      liveText = rideReviewLine(lang, rideDestText(lang, ride.destination), rideWhen(lang, pickup.dayOffset, ride.hour, ride.minute), rideDrive(lang, ride.destination));
+      emit({ t: "ride", action: "review", destination: ride.destination, pickup: pickup.iso, fareCHF: 85, ms: since() });
+    }
+    timings.firstTokenMs = since();
+    timings.firstClauseMs = timings.firstTokenMs;
+    emit({ t: "d", text: liveText });
+  } else if (ruled === "none" && nameOnly !== undefined && !answering) {
+    // A bare name with no question pending: a short greeting by name in the session language, never silence.
+    liveText = NAME_GREETING[sessionLang(input.lang)](nameOnly);
     timings.firstTokenMs = since();
     timings.firstClauseMs = timings.firstTokenMs;
     emit({ t: "d", text: liveText });
@@ -1254,7 +1456,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
   } else {
     // The kiosk can triage a side segment with no model at all: two faces, none turned this way, and not one word
     // addressed to BellBot. Nothing is said and nothing is admitted.
-    if (!cancelled && !askedUpdate && sidePrior(input.text, input.segment)) {
+    if (!cancelled && !askedUpdate && !answering && !yesNo && nameOnly === undefined && sidePrior(input.text, input.segment)) {
       announce({ decision: "side", value: "", by: "rules", ms: since() });
     }
     // Tier 1 starts now. When no rule decided, its words wait a short window for Tier 2 (the request is
