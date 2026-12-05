@@ -196,8 +196,8 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
 
   /** The tiers' endpoints, read per request: a key saved in Operator setup moves them at once. */
   const tierEndpoints = (): TierEndpoints => ({
-    live: { baseUrl: cfg.modelBaseUrl, apiKey: cfg.modelApiKey, model: cfg.answerModel },
-    decision: { baseUrl: cfg.modelBaseUrl, apiKey: cfg.modelApiKey, model: cfg.decisionModel },
+    live: { ...cfg.endpointFor(cfg.answerModel), model: cfg.answerModel },
+    decision: { ...cfg.endpointFor(cfg.decisionModel), model: cfg.decisionModel },
     jobs: orchestrator.jobs,
   });
 
@@ -390,7 +390,8 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
       // "preparing" is a string on purpose, exactly like tts/stt: only true means ready.
       llm: state === "preparing" ? "preparing" : state !== "failed",
       llmDetail: state === "failed" ? localLlm.detail() : state === "preparing" ? localLlm.detail() : "",
-      llmUrl: cfg.modelBaseUrl,
+      llmUrl: cfg.endpointFor(cfg.defaultModel).baseUrl,
+      gpuModels: [...cfg.gpuModels],
       // The one bit the page may know about the key: whether the dev server holds one.
       keeraConfigured: cfg.modelApiKey !== "",
       ...(await speechStatus()),
