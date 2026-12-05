@@ -54,3 +54,7 @@ maps-usage.json
 # Every pattern above is written without a trailing slash on purpose: a trailing
 # slash only matches a real directory, so a worktree that symlinks node_modules
 # or Models/ from the primary checkout would still be committed by `git add -A`.
+
+# The deletion-tuning mask and its importance matrix are small (about 30 MB) and committed on purpose.
+!weights/bellbot-deletion-tuning/model.safetensors
+!weights/bellbot-deletion-tuning/apertus-v1.5-8b-bellbot-del2-imatrix.gguf
