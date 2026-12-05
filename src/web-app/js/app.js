@@ -2556,7 +2556,7 @@
     [/pharmac|apothe|drug/i, 'briefcase-medical'], [/station|tram|bus|train/i, 'tram-front'],
     [/museum|gallery|church|cathedral|landmark|monument/i, 'landmark'], [/park|garden/i, 'tree-deciduous']];
   const mapIcon = (category) => (MAP_ICONS.find(([re]) => re.test(category)) || [null, 'map-pin'])[1];
-  const toStop = (p) => ({ id: p.id, placeId: p.id, live: true, name: p.name, category: p.category, icon: mapIcon(p.category),
+  const toStop = (p) => ({ id: p.id, placeId: p.id, live: true, name: p.name, category: p.category, cuisine: p.cuisine, icon: mapIcon(p.category),
     location: p.location, meters: p.meters, minutes: Math.max(1, Math.round(p.meters / 75)), address: p.address,
     openNow: p.openNow, mapsUri: p.mapsUri, directions: [] });
   // The iPad loads this page from its bundle (file:), so it reaches the hosted server through the native
@@ -2744,10 +2744,26 @@
   const sheetHead = (back, title) => `<div class="sheet-head">${back ? `<button class="btn btn-plain left" data-act="gmBack">${icon('chevron-left')}Results</button>` : '<span></span>'}
       <span class="sheet-title">${esc(title)}</span><button class="btn btn-plain right" data-act="closeMap" style="font-weight:600">Done</button></div>`;
 
+  /** The job's answer the sheet was opened for (concierge.show), once it has arrived: read live from its chat line. */
+  const mapAnswer = (m) => {
+    const l = m.answerId != null && S.chat?.lines.find((x) => x.id === m.answerId);
+    return l && l.answered && l.text ? l.text : '';
+  };
+  /** BellBot's answer beside the map, large enough to read while it is spoken. */
+  const answerBubble = (text) => `<div class="gm-said gm-answer" aria-live="polite"><span class="gm-bell">${icon('bell')}</span><div><span class="gm-who">BellBot found</span><p>${esc(text)}</p>
+      <button class="gm-read" data-act="gmRead">${icon('volume-2')}Read aloud</button></div></div>`;
+  /** What the place is, from the fields we have: category, OSM cuisine, then whether it is open now. */
+  const placeKind = (stop) => {
+    const open = stop.openNow === undefined ? '' : stop.openNow ? '<span class="gm-open">Open now</span>' : '<span class="gm-closed">Closed now</span>';
+    const what = [stop.category, stop.cuisine].filter(Boolean).map(esc).join(' · ');
+    return `<p class="gm-kind">${icon(stop.icon || 'map-pin')}<span>${what}${what && open ? ' · ' : ''}${open}</span></p>`;
+  };
+
   function gmRoutePanel(m, stop) {
     const mode = mapMode(m);
     const st = routeState(m, stop);
     const r = st.status === 'ready' ? st.data : null;
+    const answer = mapAnswer(m);
     const known = (k) => m.routes?.[`${stop.id}|${k}`]?.data;
     const tabs = GM_MODES.map(([k, ic, word]) => {
       const d = known(k);
@@ -2760,11 +2776,11 @@
       const qr = phoneQR(r);
       const opens = r.mapsName || linkName(r.mapsUri);
       // BellBot's own answer when the guest asked for this very route; otherwise its spoken summary.
-      m.speech = m.said && m.saidRoute === `${stop.id}|${mode}` ? m.said : spokenRoute(r, stop);
+      m.speech = answer || (m.said && m.saidRoute === `${stop.id}|${mode}` ? m.said : spokenRoute(r, stop));
       body = `<div class="gm-summary"><p><b class="gm-big">${esc(routeTime(r))}</b><span class="gm-dist">${esc(r.distance)}</span></p>
-          ${when.arrive ? `<span class="gm-sub">${r.mode === 'transit' && when.leave ? `Leave ${esc(when.leave)} · ` : ''}Arrive around ${esc(when.arrive)}</span>` : ''}
+          <span class="gm-sub">${esc(MODE_WORD[r.mode] || 'Walk')} from ${esc(G.originName)}${when.arrive ? ` · ${r.mode === 'transit' && when.leave ? `leave ${esc(when.leave)}, ` : ''}arrive around ${esc(when.arrive)}` : ''}</span>
           ${rides ? `<div class="gm-rides">${rides}</div>` : ''}</div>
-        ${saidBubble(m.speech)}
+        ${answer ? '' : saidBubble(m.speech)}
         <div class="gm-actions"><a class="gm-btn primary" href="${esc(r.mapsUri)}" target="_blank" rel="noopener noreferrer">${icon(r.mode === 'transit' && opens !== 'Google Maps' ? 'clock' : 'navigation')}${r.mode === 'transit' && opens !== 'Google Maps' ? 'Open the timetable' : `Open in ${esc(opens)}`}</a></div>
         ${qr ? `<div class="gm-phone">${qr}<div><b>Take these directions with you</b><span class="gm-sub">Point your phone camera here. The ${r.mode === 'transit' ? 'connection' : 'route'} opens in ${esc(opens)} on your phone.</span></div></div>` : ''}
         <p class="gm-section">Step by step</p>
@@ -2772,16 +2788,17 @@
         ${mode === 'walk' && opens === 'Google Maps' ? '<p class="gm-note">Google’s walking directions are in beta and may miss sidewalks or footpaths.</p>' : ''}
         ${(r.warnings || []).map((w) => `<p class="gm-note">${esc(w)}</p>`).join('')}`;
     } else if (st.status === 'failed') {
-      m.speech = '';
+      m.speech = answer;
       body = `${saidBubble(`I couldn’t find a ${MODE_WORD[mode]?.toLowerCase() || ''} route to ${stop.name} just now. ${st.error || ''} Reception can help too.`.replace(/\s+/g, ' '))}`;
     } else {
-      m.speech = '';
+      m.speech = answer;
       body = `<div class="gm-skel" aria-label="BellBot is finding a route"><i></i><i></i><i></i></div>`;
     }
     return `${sheetHead(true, 'Directions')}
-      <div class="gm-scroll" data-keep-scroll="gm-route" aria-live="polite">
+      <div class="gm-scroll" data-keep-scroll="gm-route">
         <h1 class="large-title gm-title">${esc(stop.name)}</h1>
-        <p class="gm-from">${icon('bed-double')}From ${esc(G.hotelName)}${stop.address ? ` · ${esc(stop.address.split(',')[0])}` : ''}</p>
+        ${placeKind(stop)}${stop.address ? `<p class="gm-from">${icon('map-pin')}${esc(stop.address)}</p>` : ''}
+        ${answer ? answerBubble(answer) : ''}
         <div class="gm-modes" role="group" aria-label="Travel mode">${tabs}</div>
         ${body}${privacy(m)}</div>`;
   }
@@ -2800,12 +2817,12 @@
             ${s.mapsUri ? `<a class="gm-btn" href="${esc(s.mapsUri)}" target="_blank" rel="noopener noreferrer">${icon('arrow-up-right')}${esc(linkName(s.mapsUri))}</a>` : ''}</div>` : ''}</div>
         ${on ? '' : `<button class="gm-go" data-act="gmDirections" data-id="${esc(s.id)}" aria-label="Directions to ${esc(s.name)}">${icon('signpost')}</button>`}</div>`;
     }).join('') || saidBubble(m.places?.error || `I couldn’t find ${query || 'anything'} near the hotel on the map. Reception may know more.`);
-    m.speech = m.said || '';
+    m.speech = mapAnswer(m) || m.said || '';
     return `${sheetHead(false, 'Around the hotel')}
       <div class="gm-scroll" data-keep-scroll="gm-list">
         <h1 class="large-title gm-title">${esc(query ? query[0].toUpperCase() + query.slice(1) : 'Nearby')}</h1>
         <p class="gm-from">${icon('bed-double')}${loading ? 'Searching near the hotel…' : `${matches.length} place${matches.length === 1 ? '' : 's'} near ${esc(G.hotelName)}, closest first`}</p>
-        ${m.said && !loading ? saidBubble(m.said) : ''}
+        ${mapAnswer(m) ? answerBubble(mapAnswer(m)) : m.said && !loading ? saidBubble(m.said) : ''}
         <div class="gm-list">${rows}</div>${privacy(m)}</div>`;
   }
 
@@ -2818,7 +2835,7 @@
     const r = st?.status === 'ready' ? st.data : null;
     // What the map shows; the post-render hook draws it over the map tiles.
     m.view = routing
-      ? { places: [selected.location], selected: 0, path: r?.path || [] }
+      ? { places: [selected.location], selected: 0, path: r?.path || [], label: selected.name }
       : { places: matches.map((s) => s.location), selected: Math.max(0, matches.indexOf(selected)), path: [] };
     return `<div class="overlay"><div class="sheet tall gm" role="dialog" aria-label="Places and directions"><div class="gm-body">
       <section class="gm-panel">${routing ? gmRoutePanel(m, selected) : gmListPanel(m, matches, selected)}</section>
@@ -2912,6 +2929,14 @@
       ctx.beginPath(); ctx.arc(x, y - 16 * big, 11 * big, Math.PI * 0.85, Math.PI * 2.15); ctx.lineTo(x, y); ctx.closePath(); ctx.fill();
       ctx.fillStyle = '#fff'; ctx.font = `600 ${Math.round(11 * big)}px Inter, sans-serif`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
       ctx.fillText(String(i + 1), x, y - 16 * big);
+      // One place with its route: its name beside the pin, so the map says where it goes.
+      if (v.label && i === v.selected) {
+        ctx.font = '600 14px Inter, sans-serif';
+        const tw = ctx.measureText(v.label).width, bx = Math.min(x + 18, w - tw - 28), by = y - 44;
+        ctx.fillStyle = 'rgba(26,74,59,.18)'; ctx.beginPath(); ctx.roundRect(bx + 1, by + 2, tw + 20, 28, 14); ctx.fill();
+        ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.roundRect(bx, by, tw + 20, 28, 14); ctx.fill();
+        ctx.fillStyle = '#1A4A3B'; ctx.textAlign = 'left'; ctx.fillText(v.label, bx + 10, by + 14.5);
+      }
     });
     return { z, tiles };
   }
@@ -3407,14 +3432,19 @@
     if (p?.turn) uiTurn = p.turn;
     if (!c || !p || !p.value) return;
     const kind = ['map', 'navigate', 'nearby'].includes(p.kind) ? p.kind : 'map';
+    // The job's answer goes on the sheet beside the map: the job line that names the place, else the latest job line.
+    // Its text is read when the sheet renders, so the answer arriving (or still streaming) after the map shows up too.
+    const jobLines = c.lines.filter((l) => l.jobId);
+    const answerLine = [...jobLines].reverse().find((l) => (l.text || '').includes(p.value)) || jobLines[jobLines.length - 1];
+    const answerId = answerLine ? answerLine.id : null;
     const located = (p.places || []).filter((x) => typeof x.lat === 'number' && typeof x.lng === 'number');
     if (located.length) {
       const stops = located.map((x, i) => ({ ...toStop({ id: x.placeId || 'job-' + i, name: x.name, category: 'Place',
         location: { lat: x.lat, lng: x.lng }, meters: metersFromHotel({ lat: x.lat, lng: x.lng }) }), placeId: x.placeId || undefined }));
-      c.map = { action: { kind, value: p.value, mode: 'walk' }, places: { status: 'ready', stops }, selection: stops[0].id, walking: kind === 'navigate' };
+      c.map = { action: { kind, value: p.value, mode: 'walk' }, places: { status: 'ready', stops }, selection: stops[0].id, walking: kind === 'navigate', answerId };
       render();
     } else {
-      c.map = { action: { kind, value: p.value, mode: 'walk' }, selection: null, walking: kind === 'navigate' };
+      c.map = { action: { kind, value: p.value, mode: 'walk' }, selection: null, walking: kind === 'navigate', answerId };
       loadLivePlaces(c.map).then(() => {
         const m = c.map;
         if (m && m.action.value === p.value && !m.selection && m.places?.stops?.length) { m.selection = m.places.stops[0].id; render(); }
