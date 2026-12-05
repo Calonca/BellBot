@@ -213,12 +213,17 @@ export type TurnInput = {
   known?: readonly string[];
   /** The job still pending for this guest, if any: its state is read and handed to Tier 1. */
   job?: string;
+  /** The guest spoke while BellBot's reply was still playing (ducked, not stopped). */
+  duringReply?: boolean;
+  /** BellBot's previous reply was cut off by this turn: what was actually heard, and what was not. */
+  interrupted?: { spoken: string; unsaid: string };
   signal: AbortSignal;
 };
 
 /** What the page receives, one NDJSON line each. */
 export type TurnEvent =
   | { t: "d"; text: string }
+  | { t: "backchannel" }
   | { t: "decision"; decision: Decision; value: string; by: Decided["by"]; ms: number; beforeFirstToken: boolean }
   | { t: "live-done"; ms: number }
   | { t: "job"; id: string; action: "started" | "steered" | "cancelled" | "read"; status: JobStatus; ms: number; readMs?: number }
@@ -242,6 +247,13 @@ export type TurnTimings = {
 };
 
 const CLAUSE_END = /[,.!?;:](\s|$)/;
+/**
+ * "mhm", "yeah", "ok" while BellBot is talking: the guest is listening, not taking the turn. Such a
+ * line heard during a reply makes no new turn: no answer, no decision call, no job steer.
+ */
+export const BACKCHANNEL = /^\s*(m+h?m+|hm+|uh[- ]?huh|mhm|yeah|yes|yep|yup|ja|oui|si|ok(ay)?|right|sure|i see|cool|great|nice|alright|all right|got it|aha|ah|oh|wow|really|good)[\s.!?,]*$/i;
+export const isBackchannel = (text: string, duringReply: boolean): boolean => duringReply && BACKCHANNEL.test(text);
+
 /** "never mind": the pending job is cancelled. */
 export const CANCEL_JOB = /\b(never ?mind|forget (it|that|about it)|cancel (that|it|the search)|don'?t bother|stop (looking|searching)|no need)\b/i;
 /** "any update?": the live model reads the job and says where it is. */
@@ -265,6 +277,11 @@ const liveSystem = (input: TurnInput, delegated: boolean, job: JobView | undefin
   let system = LIVE_SYSTEM + inLanguage(input.lang);
   const known = (input.known ?? []).slice(-3).map((k) => k.trim().slice(0, 600)).filter(Boolean);
   if (known.length > 0) system += "\nAnswers you already gave this guest (known facts, state them as such):\n- " + known.join("\n- ");
+  if (input.interrupted && input.interrupted.spoken.trim()) {
+    system += `\nThe guest just interrupted you. Of your last reply they heard only: "${input.interrupted.spoken.trim().slice(-400)}". ` +
+      (input.interrupted.unsaid.trim() ? `The rest ("${input.interrupted.unsaid.trim().slice(0, 300)}") was never said. ` : "") +
+      "Answer what they just said first. Do not repeat the part they did not hear unless they ask for it.";
+  }
   if (cancelled) system += "\nThe guest asked you to stop looking into their earlier question; you have stopped. Acknowledge it in a few words.";
   else if (job !== undefined && askedUpdate) {
     system += job.status === "done"
@@ -315,8 +332,15 @@ export const deliver = async (
 export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event: TurnEvent) => void): Promise<TurnTimings> => {
   const t0 = performance.now();
   const since = (): number => Math.round(performance.now() - t0);
-  const history = (input.history ?? []).slice(-4);
   const timings: TurnTimings = {};
+  // A backchannel during the reply is not a turn: the reply goes on and nothing else runs.
+  if (isBackchannel(input.text, input.duringReply === true)) {
+    emit({ t: "backchannel" });
+    return timings;
+  }
+  // The guest heard only part of the last reply: the history says what was actually said.
+  const history = (input.history ?? []).slice(-4).map((m, i, all) =>
+    input.interrupted && i === all.length - 1 && m.role === "assistant" ? { ...m, content: `${input.interrupted.spoken.trim()} —` } : m);
 
   // The pending job first: "never mind" cancels it, anything else reads it for the live prompt.
   let job: JobView | undefined;

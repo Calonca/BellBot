@@ -37,7 +37,7 @@ import {
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { KEERA_MODEL_IDS, LIVE_MODEL_ID, config, type Config } from "../config.ts";
-import { delegateExtension, openJobs, type JobDeps, type Jobs } from "./jobs.ts";
+import { delegateExtension, delegateFactsExtension, openJobs, type JobDeps, type Jobs } from "./jobs.ts";
 import { log } from "../log.ts";
 
 /* -------------------------------------------------------------------------------------- router */
@@ -557,7 +557,9 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
   // Tier 3: one conversation per delegation, on this Harness (agent/jobs.ts).
   const jobDeps: JobDeps = { facts: HOTEL_FACTS, webRoot: cfg.webRoot, changed: () => {} };
   const delegate = delegateExtension(jobDeps);
+  const delegateFacts = delegateFactsExtension();
   registry.install(delegate);
+  registry.install(delegateFacts);
 
   const listeners = new Map<string, Set<(delta: string) => void>>();
   /** Set for the duration of one `answer()` turn; read by the answer extension's section. */
@@ -584,6 +586,7 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
     big: { provider: BIG_PROVIDER_ID, modelId: cfg.bigModel },
     fallback: { provider: BIG_PROVIDER_ID, modelId: cfg.bigFallbackModel },
     extension: delegate,
+    factsExtension: delegateFacts,
     deps: jobDeps,
     ...(options.resumeJobs === false ? { resume: false } : {}),
   });
