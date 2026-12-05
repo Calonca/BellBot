@@ -22,13 +22,16 @@ otherwise the one src/web-app/dev_server.py provisions (voice_setup.ensure_kokor
 speaks with no configuration. The dev server reports "tts": "preparing" while it does that.
 """
 import argparse
+import collections
 import datetime as dt
+import http.client
 import json
 import os
 import re
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -331,6 +334,7 @@ class KokoroTTS:
             self.py, self.model, self.voices = voice_setup.default_kokoro()
         self.proc = None
         self.lock = threading.Lock()
+        self.cache = collections.OrderedDict()  # (text, voice) -> (wav,), LRU, 256 phrases
         self.available = self._usable()
 
     def _usable(self):
@@ -361,6 +365,19 @@ class KokoroTTS:
 
     def synth(self, text, lang):
         espeak, voice = KOKORO_VOICES.get(lang, KOKORO_VOICES["en"])
+        # Phrase cache: a hold line, a greeting or a repeated answer is spoken again at no cost.
+        key = (text, voice)
+        hit = self.cache.get(key)
+        if hit is not None:
+            self.cache.move_to_end(key)
+            return hit[0], 0, voice
+        wav, seconds, voice = self._synth(text, espeak, voice)
+        self.cache[key] = (wav,)
+        while len(self.cache) > 256:
+            self.cache.popitem(last=False)
+        return wav, seconds, voice
+
+    def _synth(self, text, espeak, voice):
         with self.lock:
             self._start()
             fd, out = tempfile.mkstemp(suffix=".wav", prefix="twin-tts-")
@@ -441,14 +458,21 @@ class WhisperSTT:
         raise RuntimeError("whisper-server did not start")
 
     def transcribe(self, audio, lang):
-        with tempfile.TemporaryDirectory(prefix="twin-stt-") as tmp:
-            src, wav = os.path.join(tmp, "in.bin"), os.path.join(tmp, "in.wav")
-            with open(src, "wb") as f:
-                f.write(audio)
-            subprocess.run([self.ffmpeg, "-loglevel", "error", "-y", "-i", src, "-ac", "1", "-ar", "16000", wav],
-                           check=True, timeout=30)
-            with open(wav, "rb") as f:
-                wav_bytes = f.read()
+        # The page already sends 16 kHz mono 16-bit WAV: no ffmpeg process for it (a fork and exec per
+        # request, 50-300 ms on a loaded host). Anything else is converted as before.
+        if (len(audio) > 44 and audio[:4] == b"RIFF" and audio[8:12] == b"WAVE" and audio[12:16] == b"fmt "
+                and struct.unpack("<HHI", audio[20:28]) == (1, 1, 16000) and struct.unpack("<H", audio[34:36])[0] == 16
+                and audio[36:40] == b"data"):
+            wav_bytes = audio
+        else:
+            with tempfile.TemporaryDirectory(prefix="twin-stt-") as tmp:
+                src, wav = os.path.join(tmp, "in.bin"), os.path.join(tmp, "in.wav")
+                with open(src, "wb") as f:
+                    f.write(audio)
+                subprocess.run([self.ffmpeg, "-loglevel", "error", "-y", "-i", src, "-ac", "1", "-ar", "16000", wav],
+                               check=True, timeout=30)
+                with open(wav, "rb") as f:
+                    wav_bytes = f.read()
         bd = "----webtwin"
         dur = max(0.0, (len(wav_bytes) - 44) / 32000)
         fields = [("response_format", "verbose_json"), ("temperature", "0.0"), ("temperature_inc", "0.2"),
@@ -460,11 +484,20 @@ class WhisperSTT:
         parts += [f"\r\n--{bd}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}".encode() for k, v in fields]
         parts.append(f"\r\n--{bd}--\r\n".encode())
         with self.lock:
-            self._start()
-            req = urllib.request.Request("http://127.0.0.1:%d/inference" % self.port, data=b"".join(parts),
-                                         headers={"Content-Type": "multipart/form-data; boundary=" + bd})
-            with urllib.request.urlopen(req, timeout=60) as r:
-                data = json.loads(r.read().decode("utf-8", "replace"))
+            # One retry on a dropped connection ("Remote end closed connection without response"): the
+            # whisper-server process died or closed its keep-alive; _start() brings a dead one back.
+            for attempt in (0, 1):
+                self._start()
+                req = urllib.request.Request("http://127.0.0.1:%d/inference" % self.port, data=b"".join(parts),
+                                             headers={"Content-Type": "multipart/form-data; boundary=" + bd})
+                try:
+                    with urllib.request.urlopen(req, timeout=60) as r:
+                        data = json.loads(r.read().decode("utf-8", "replace"))
+                    break
+                except (urllib.error.URLError, ConnectionError, http.client.HTTPException) as e:
+                    print("  whisper: %s (exit=%s), retrying" % (e, self.proc and self.proc.poll()), flush=True)
+                    if attempt:
+                        raise
         text = " ".join(data.get("text", "").split())
         # Last guard against a decode loop: a sentence or word repeated back to back is said once.
         text = re.sub(r"(\b[^.!?]+[.!?])(?:\s+\1)+", r"\1", text, flags=re.I)
