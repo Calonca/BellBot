@@ -1923,6 +1923,10 @@
   // it starts after 250 ms above 0.5 and ends after 300 ms below 0.5 (one threshold, no 0.35-0.5 dead zone, or
   // two people talking in the room never reach "quiet"), with a forced cut at the first quiet frame after 6 s.
   // Without the model, loudness decides, with a higher bar.
+  // The near-voice gate (meterLevel): dB over the room's quiet floor, and an absolute floor in dBFS.
+  // ?near=N overrides NEAR_DB for a louder or quieter room (0 turns the gate off).
+  const NEAR_DB = (() => { const v = Number(new URLSearchParams(location.search).get('near')); return Number.isFinite(v) && new URLSearchParams(location.search).has('near') ? v : 18; })();
+  const NEAR_MIN_DB = NEAR_DB > 0 ? -50 : -200;
   function meterLevel(stream, attempt, r) {
     const ac = new AudioContext();
     const an = ac.createAnalyser();
@@ -2009,7 +2013,11 @@
     r.capture = window.BellBotVAD.capture(stream, ({ prob, end }) => {
       if (r.vad && prob !== null) {
         bargeFrame(prob, lastRms);
-        gate(prob > 0.5, prob < 0.5, 32, end);
+        // Only a near voice starts a segment: Silero hears speech, and the microphone is at least NEAR_DB over its
+        // quiet floor (and above an absolute minimum). People talking across the room stay under it; once a
+        // segment has started, Silero alone carries it, so the guest's quieter words are not cut.
+        const near = lastRms !== null && 20 * Math.log10(lastRms + 1e-7) >= Math.max(NEAR_MIN_DB, floorDb + NEAR_DB);
+        gate(prob > 0.5 && (spoke || near), prob < 0.5, 32, end);
         // The last 300 frames, for the latency harness and the iPad web inspector (debug only).
         if (!debugOn()) return;
         const tr = window.bellbotVadTrace || (window.bellbotVadTrace = []);
