@@ -1033,7 +1033,8 @@
         }
       } else if (!spoke) run = 0;
       else if (!off) { quiet = 0; r.speechMs += ms; }
-      else if ((quiet += ms) > 400 && attempt === voiceAttempt && voice.state === 'recording') {
+      else if ((quiet += ms) > 400 && r === rec && voice.state === 'recording') {
+        // (the live microphone is this recorder; the attempt id changes whenever BellBot speaks, so it is not compared)
         // End of speech: 400 ms of quiet ends the turn; speech that returns inside the grace window
         // keeps the same turn, as it does on the iPad.
         spoke = false;
