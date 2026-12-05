@@ -878,6 +878,24 @@
   let liveJobs = [];
   const touchJob = (id) => { liveJobs = liveJobs.filter((x) => x !== id).concat(id).slice(-4); };
   const knownAnswers = [];        // what Tier 3 already told the guest: Tier 1 states it as fact
+  // The conversation, durably on the server (src/server/src/durable/turns.ts): its id is minted here and kept in
+  // localStorage, so a reloaded page asks GET /api/dev/transcript for it and rebuilds the chat, the jobs and the
+  // flow view. A new visit (session.end) starts a new conversation, so the next guest never sees this one.
+  let convo = store.get('conversation', null); // { id, at, visitor, reference }
+  const RESTORE_MS = 30 * 60 * 1000;
+  // A page that goes hidden ends the visit (app.phase background, as on the iPad). A reload goes hidden too, so the
+  // conversation is parked, not forgotten: the page that loads within PARK_MS restores it; later, it is gone.
+  const PARK_MS = 15000;
+  const SAFE_ID = /^[A-Za-z0-9._:-]{1,80}$/;
+  const mintId = (p) => p + '-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+  function conversationId() {
+    if (!convo || convo.parkedAt || !SAFE_ID.test(String(convo.id))) { convo = { id: mintId('c'), at: Date.now(), visitor: !ledger, reference: ledger ? ledger.stay.confirmationCode : '' }; }
+    convo.at = Date.now();
+    store.set('conversation', convo);
+    return convo.id;
+  }
+  // The flow view's own events, not the server log: a restored turn was traced when it happened.
+  const traceLocal = (name, payload) => { for (const fn of traceListeners) { try { fn(name, payload, Math.round(performance.now() - traceT0)); } catch (e) { /* a view */ } } };
   const claimedJobs = new Set();  // a job's answer is spoken once, by whichever stream gets it first
   let lastReadAloud = false;
   // First clause as soon as it ends (a comma will do once there are a few words), then sentences.
@@ -921,13 +939,15 @@
     if (lastLevel > 0) out.loud = Math.round(lastLevel * 100) / 100;
     return Object.keys(out).length ? out : null;
   }
-  async function conciergeAnswer({ text, history, booking }) {
+  async function conciergeAnswer({ text, history, booking, turnId: given }) {
     if (ctl.offline || localOnly) fail(OFFLINE);
     await ready;
     if (!server.llm) fail('Enter a valid Keera API key.');
     const ctrl = new AbortController();
     aborts.add(ctrl);
-    const run = { text: '', sentences: [], spoken: 0, speaker: null, done: false, ctrl, firstCut: false };
+    // The turn's identity: minted here, kept across a retry, and sent so the server dedupes it (no second run, no second job).
+    const turnId = SAFE_ID.test(String(given || '')) ? given : mintId('t');
+    const run = { text: '', sentences: [], spoken: 0, speaker: null, done: false, ctrl, firstCut: false, turnId };
     answerAt = performance.now();
     deltaFirst = false;
     answerRun = run;
@@ -935,19 +955,38 @@
     let liveDone, liveFailed;
     const live = new Promise((res, rej) => { liveDone = res; liveFailed = rej; });
     const interrupted = lastReply && lastReply.truncated && !lastReply.sent ? { spoken: lastReply.spoken, unsaid: lastReply.unsaid } : null;
+    const interruptedTurnId = interrupted && lastReply.turnId ? lastReply.turnId : null;
     if (interrupted) lastReply.sent = true;
     // The segment carries what the kiosk already knows for free: the last camera look, the time since BellBot
     // last spoke, how loud the room was. The server triages "was this said to me?" with them (agent/tiers.ts).
     const segment = segmentSignals();
     const body = { tiers: true, text, history: (history || []).slice(-6), lang: guestLang, known: knownAnswers.slice(-3), duringReply: replyActive(), ...(booking ? { booking, reference: booking.reference } : {}),
-      ...(segment ? { segment } : {}), ...(interrupted ? { interrupted } : {}), ...(pendingJob ? { job: pendingJob } : {}), ...(liveJobs.length ? { jobs: liveJobs.slice() } : {}), pageDelivers: true };
+      ...(segment ? { segment } : {}), ...(interrupted ? { interrupted } : {}), ...(interruptedTurnId ? { interruptedTurnId } : {}), ...(pendingJob ? { job: pendingJob } : {}), ...(liveJobs.length ? { jobs: liveJobs.slice() } : {}), pageDelivers: true,
+      turnId, conversation: conversationId() };
+    traceEvent('turn.id', { turnId, conversation: body.conversation, retry: !!given });
+    // A dropped connection is retried with the same turnId: the server attaches to the running turn or replays the
+    // finished one, so the retry never starts a second model run or a second job. A cancel is never retried.
+    const open = async () => {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const res = await fetch('/api/dev/answer', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: ctrl.signal });
+          if (!res.ok || !res.body) { const j = await res.json().catch(() => ({})); throw Object.assign(new Error(j.error || 'Keera couldn’t answer right now.'), { final: true }); }
+          return res;
+        } catch (e) {
+          if (e.name === 'AbortError' || e.final || attempt >= 3) throw e;
+          traceEvent('turn.retry', { turnId, attempt: attempt + 1, error: String(e.message || e) });
+          await sleep(400 * 2 ** attempt);
+        }
+      }
+    };
     (async () => {
       let r;
       try {
-        r = await fetch('/api/dev/answer', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: ctrl.signal });
-        if (!r.ok || !r.body) { const j = await r.json().catch(() => ({})); throw new Error(j.error || 'Keera couldn’t answer right now.'); }
+        r = await open();
       } catch (e) { aborts.delete(ctrl); run.done = true; if (run.speaker) run.speaker.end(); return liveFailed(e.name === 'AbortError' ? new Error('Cancelled.') : e); }
       let pending = '', isLive = true;
+      // A retried stream starts again from the turn's first line: words already shown are skipped, not repeated.
+      let again = '', replaying = false;
       const endLive = () => {
         if (!isLive) return;
         isLive = false;
@@ -959,10 +998,15 @@
         liveDone({ text: run.text.trim(), ...(run.ignored ? { ignored: true, reason: run.ignored } : {}) });
         pumpSpeech();
       };
-      try {
-        await readNdjson(r, (e) => {
+      const onLine = (e) => {
           if (e.t === 'd') {
             if (!isLive) return;
+            if (replaying) {
+              again += e.text;
+              if (again.length <= run.text.length) return;
+              e = { ...e, text: again.slice(run.text.length) };
+              replaying = false;
+            }
             run.text += e.text; pending += e.text;
             if (answerRun === run) emit('concierge.delta', { text: run.text });
             pending = cutClauses(run, pending, false);
@@ -987,8 +1031,21 @@
           else if (e.t === 'job-done') jobDone(e.id, e.status);
           // The map tool fired (a job's place, or the guest asked to see it): the page shows it.
           else if (e.t === 'show') { traceEvent('concierge.show', e); emit('concierge.show', e); }
-        });
-      } catch (e) { /* closed: the guest spoke, or the page cancelled */ }
+      };
+      try {
+        await readNdjson(r, onLine);
+      } catch (e) {
+        // Closed: the guest spoke, or the page cancelled. A connection lost before the live reply finished is
+        // resumed under the same turnId (attached or replayed by the server).
+        if (isLive && !ctrl.signal.aborted) {
+          try {
+            traceEvent('turn.retry', { turnId, attempt: 'stream', error: String(e.message || e) });
+            const again2 = await open();
+            replaying = true; again = '';
+            await readNdjson(again2, (ev) => { if (ev.t !== 'models') onLine(ev); });
+          } catch (err) { /* gone for good: the turn is durable, a reload restores it */ }
+        }
+      }
       endLive();
       if (pendingJob && jobsById.get(pendingJob)?.state === 'running') watchJob(pendingJob);
     })();
@@ -1065,7 +1122,7 @@
     const t0 = performance.now();
     let pending = '';
     try {
-      const r = await fetch('/api/dev/deliver', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: item.jobId, lang: guestLang, moved }) });
+      const r = await fetch('/api/dev/deliver', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: item.jobId, lang: guestLang, moved, ...(convo ? { conversation: convo.id } : {}) }) });
       if (!r.ok || !r.body) throw new Error('deliver ' + r.status);
       await readNdjson(r, (e) => {
         if (e.t !== 'r') return;
@@ -1166,6 +1223,50 @@
       }
     } finally { watching.delete(id); }
   }
+  // A reloaded page: the conversation from the server's turn journal (GET /api/dev/transcript). It rebuilds the chat
+  // lines app.js shows, this page's job list (so status, follow-up and resume reach the restored jobs), the answers
+  // already told, and the flow view's history. A job still running is watched again; one that finished while the page
+  // was away is told now, once; one already delivered is not told again.
+  let restored = null;
+  async function restoreTranscript() {
+    if (!convo || !SAFE_ID.test(String(convo.id))) return null;
+    if (restored && restored.conversation === convo.id) return restored;
+    let t;
+    try { t = await fetch('/api/dev/transcript?conversation=' + encodeURIComponent(convo.id), { cache: 'no-store' }).then((r) => r.json()); }
+    catch (e) { return null; }
+    if (!t || !t.ok) return null;
+    const jobs = new Map((t.jobs || []).map((j) => [j.id, j]));
+    const lines = [];
+    for (const item of t.items || []) {
+      if (item.kind === 'answer') {
+        lines.push({ guest: false, text: item.text, jobId: item.jobId, answered: true });
+        claimedJobs.add(item.jobId);
+        knownAnswers.push(item.text);
+        traceLocal('answer.restored', { id: item.jobId, text: item.text });
+        continue;
+      }
+      const turn = item.turn;
+      lines.push({ guest: true, text: turn.text, aside: !!turn.ignored, spoken: true });
+      if (turn.reply && !turn.ignored) lines.push({ guest: false, text: turn.reply.trim(), truncated: turn.truncated || null, interrupted: turn.interrupted || '' });
+      const lastJob = turn.jobs[turn.jobs.length - 1];
+      traceLocal('turn.restored', { ...turn, jobId: lastJob ? lastJob.id : '', jobStatus: lastJob && jobs.get(lastJob.id) ? jobs.get(lastJob.id).status : '' });
+      for (const j of turn.jobs) {
+        if (j.action === 'cancelled') { liveJobs = liveJobs.filter((x) => x !== j.id); continue; }
+        touchJob(j.id);
+      }
+    }
+    while (knownAnswers.length > 6) knownAnswers.shift();
+    for (const [id, j] of jobs) {
+      if (j.status === 'cancelled') { liveJobs = liveJobs.filter((x) => x !== id); jobsById.set(id, { id, turnAt: guestTurns, state: 'cancelled', startedAt: performance.now() }); continue; }
+      const told = claimedJobs.has(id) && j.delivered >= 1 + (j.followups || []).length;
+      jobsById.set(id, { id, turnAt: guestTurns, state: told ? 'spoken' : 'running', startedAt: performance.now() });
+      if (j.status === 'running') { pendingJob = id; watchJob(id); }
+      else if (!told) { claimedJobs.delete(id); setTimeout(() => jobDone(id, j.status), 1500); }
+    }
+    traceEvent('turn.restored', { conversation: convo.id, turns: (t.items || []).filter((i) => i.kind === 'turn').length, jobs: jobs.size, running: [...jobs.values()].filter((j) => j.status === 'running').map((j) => j.id) });
+    restored = { conversation: convo.id, lines, jobs: [...jobs.values()] };
+    return restored;
+  }
   function feedAnswer(run) {
     if (!run.speaker) return;
     while (run.spoken < run.sentences.length) run.speaker.push(run.sentences[run.spoken++]);
@@ -1177,7 +1278,7 @@
     if (!run) return;
     // The live reply holds the floor until its audio ends: the speech queue waits for it.
     run.speakerPending = true;
-    run.speaker = streamSpeaker({ onClose: () => { run.speakerPending = false; floorBusyAt = performance.now(); pumpSpeech(); } });
+    run.speaker = streamSpeaker({ turnId: run.turnId, onClose: () => { run.speakerPending = false; floorBusyAt = performance.now(); pumpSpeech(); } });
     feedAnswer(run);
     return run.speaker.finished;
   }
@@ -1952,8 +2053,11 @@
       // What the guest heard is what finished playing, not what started: a sentence counted as "started"
       // before its clip decoded, so a reply cut in its first 250 ms was reported as heard in full (#143).
       if (cutByGuest && heard.done < heard.texts.length) {
-        lastReply = { spoken: heard.texts.slice(0, heard.done).join(' '), unsaid: heard.texts.slice(heard.done).join(' '), truncated: true, sent: false };
+        lastReply = { spoken: heard.texts.slice(0, heard.done).join(' '), unsaid: heard.texts.slice(heard.done).join(' '), truncated: true, sent: false, turnId: opts.turnId || null };
         emit('reply.truncated', { spoken: lastReply.spoken, unsaid: lastReply.unsaid });
+        // The cut is the turn's, durably and at once: the full reply stays, this adds what was heard and what was not.
+        if (opts.turnId) fetch('/api/dev/turn/truncated', { method: 'POST', headers: { 'Content-Type': 'application/json' }, keepalive: true,
+          body: JSON.stringify({ turnId: opts.turnId, spoken: lastReply.spoken, unsaid: lastReply.unsaid }) }).catch(() => {});
       }
       cutByGuest = false;
       tapFlush();
@@ -2309,6 +2413,9 @@ function lookSignals(faces, video, matched) {
     recognizer.as = null;
     if (pendingChooser) pendingChooser(null);
     if (gate.busy || gate.resetting) stop('Scan ended.');
+    // A new visit is a new conversation: the next guest's page never restores this one.
+    store.set('conversation', convo && document.hidden ? { ...convo, parkedAt: Date.now() } : null);
+    convo = null; restored = null; claimedJobs.clear(); knownAnswers.length = 0;
     cancelConcierge(); voiceStop(); speech.items.length = 0; jobsById.clear(); pendingJob = null; liveJobs = []; ledger = null; localOnly = false; sessionFaceVerified = false; proposals.clear(); sessionModel = null; choseModel = false;
     voice.useHotelSpeech = false;
     emit('dev.sheet', null);
@@ -2644,6 +2751,22 @@ function lookSignals(faces, video, matched) {
     },
     'concierge.cancel': () => { dropAnswer(); cancelConcierge(); },
     'concierge.answer': (args) => conciergeAnswer(args),
+    'concierge.transcript': () => restoreTranscript(),
+    // A reload in the middle of a conversation: which session it was in, if it is recent enough to restore.
+    'conversation.restorable': () => {
+      const fresh = convo && SAFE_ID.test(String(convo.id)) && Date.now() - (convo.at || 0) < RESTORE_MS &&
+        (!convo.parkedAt || Date.now() - convo.parkedAt < PARK_MS);
+      if (!fresh) { if (convo && !ledger) { convo = null; store.set('conversation', null); } return null; }
+      return { id: convo.id, visitor: !!convo.visitor, reference: convo.reference || '' };
+    },
+    'session.restore': async () => {
+      if (!convo || ledger) return false;
+      if (convo.parkedAt) { delete convo.parkedAt; store.set('conversation', convo); }
+      if (convo.reference && lookup(convo.reference)) { await openSession(convo.reference); return true; }
+      sessionModel = defaultSessionModel();
+      emit('session.opened', { snapshot: null, guest: null, visitor: true, localOnly: false, sampleChat: false, restored: true });
+      return true;
+    },
     // "mhm" while BellBot talks: the guest is listening. app.js makes no turn of it.
     'concierge.isBackchannel': ({ text }) => FILLER.test(String(text || '')) || (replyActive() && BACKCHANNEL.test(String(text || ''))),
     'concierge.speakAnswer': () => speakAnswer(),
