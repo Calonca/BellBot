@@ -46,6 +46,14 @@
 //   checkin     the ML-2048 check-in by voice with zero clicks, in the 3D lobby, in ?view=2d and from a recognised
 //               guest's chat; every step must run on page rules (scripts/voice-checkin-phase.mjs; no --wav needed;
 //               --cases 3d,2d,guest, --shots <dir>, --intent "I check in.").
+//   dialogue    a live spoken dialogue through the agent's own virtual microphone (needs --mic <agent-id>):
+//               "Help me navigate to the lobby" → "Okay, let's go" → the robot walks, and a barge-in while
+//               BellBot speaks (scripts/voice-dialogue-phase.mjs; --cases walk,barge, --lines "a|b", --echo).
+//
+// --mic <agent-id> (docs/live-voice-test.md): no fake device. The browser records the agent's own PipeWire
+// channel (scripts/agent-mic.sh up <agent-id>: PULSE_SOURCE=bb_mic_<id>_src, pinned by deviceId) and plays
+// BellBot into bb_spk_<id>; the --wav is played into that channel once, after the microphone is armed,
+// instead of looping from browser start. Works for capture, silence, e2e and duplex.
 //   presence    people coming and going in front of the camera (a scripted face scene, the page's own loop):
 //               A arrives and is greeted once, stays with no repeat, leaves and the mic closes, B is greeted,
 //               A joins B, a known guest and a stranger arrive together (scripts/presence-phase.mjs; no --wav
@@ -63,12 +71,12 @@ const args = Object.fromEntries(process.argv.slice(2).reduce((acc, a, i, all) =>
 const port = String(args.port || '8791');
 const phase = String(args.phase || 'e2e');
 const wav = args.wav && existsSync(args.wav) ? String(args.wav) : null;
-if (!wav && phase !== 'latency' && phase !== 'handoff' && phase !== 'language' && phase !== 'checkin' && phase !== 'presence') {
+if (!wav && !['latency', 'handoff', 'language', 'checkin', 'presence', 'dialogue'].includes(phase)) {
   console.error('check-browser-voice: pass --wav <mono 16 kHz wav>; see the header for a fixture.');
   process.exit(2);
 }
-if (!['permission', 'refusal', 'capture', 'resume', 'silence', 'e2e', 'duplex', 'latency', 'handoff', 'language', 'checkin', 'presence'].includes(phase)) {
-  console.error('check-browser-voice: --phase must be permission, refusal, capture, resume, silence, e2e, duplex, latency, handoff, language, checkin or presence.');
+if (!['permission', 'refusal', 'capture', 'resume', 'silence', 'e2e', 'duplex', 'latency', 'handoff', 'language', 'checkin', 'presence', 'dialogue'].includes(phase)) {
+  console.error('check-browser-voice: --phase must be permission, refusal, capture, resume, silence, e2e, duplex, latency, handoff, language, checkin, presence or dialogue.');
   process.exit(2);
 }
 
@@ -101,6 +109,11 @@ if (phase === 'checkin') {
   const { runCheckin } = await import('./voice-checkin-phase.mjs');
   process.exit(await runCheckin({ playwright, executablePath, origin, args }));
 }
+if (phase === 'dialogue') {
+  // A real spoken dialogue through the agent's own microphone channel: walk by voice and a barge-in.
+  const { runDialogue } = await import('./voice-dialogue-phase.mjs');
+  process.exit(await runDialogue({ playwright, executablePath, origin, args }));
+}
 if (phase === 'presence') {
   // People coming and going: one greeting per presence, the newcomer greeted, the mic follows the room.
   const { runPresence } = await import('./presence-phase.mjs');
@@ -119,7 +132,14 @@ const report = {
 const failures = [];
 const check = (ok, message) => { if (!ok) failures.push(message); };
 
-const browser = await playwright.chromium.launch({
+// --mic: the agent's own channel instead of the fake device (scripts/agent-mic-page.mjs).
+const micLib = args.mic ? await import('./agent-mic-page.mjs') : null;
+const micEnv = micLib ? micLib.micUp(String(args.mic)) : null;
+const playIntoMic = () => {
+  if (!micLib) return;
+  micLib.sayInto(micEnv.BB_AGENT_MIC, { wav }).catch((e) => report.errors.push(String(e.message)));
+};
+const browser = micLib ? await micLib.launchWithMic({ playwright, executablePath, env: micEnv }) : await playwright.chromium.launch({
   executablePath,
   headless: true,
   args: [
@@ -134,6 +154,7 @@ const context = await browser.newContext({ viewport: { width: 1180, height: 900 
 // A guest answers the prompt by allowing it. The permission and refusal phases deliberately do not.
 if (phase !== 'permission' && phase !== 'refusal') await context.grantPermissions(['microphone'], { origin });
 const page = await context.newPage();
+if (micLib) await micLib.pinMic(page, micEnv, { face: false });
 page.on('pageerror', (e) => report.errors.push('pageerror: ' + e.message));
 page.on('crash', () => report.errors.push('page crashed'));
 
@@ -230,6 +251,7 @@ if (phase === 'permission') {
   check(!/Transcribing|Listening/.test(notice), 'the app pretended to record after the refusal');
 } else if (phase === 'duplex') {
   await pressTalk();
+  playIntoMic();
   // The first turn is answered and read aloud; the fixture speaks again over the reply.
   const barged = await waitFor(async () => (await page.evaluate(() => (window.__bargeins || []).length)) > 0, 90);
   report.bargeins = await page.evaluate(() => window.__bargeins || []);
@@ -250,6 +272,7 @@ if (phase === 'permission') {
 } else {
   check(await pressTalk(), 'the arming gesture did not start a recording');  // the browser asks for the microphone here
   await waitFor(async () => (await page.evaluate(() => window.__states || [])).includes('recording'), 8);
+  playIntoMic();                                         // --mic: the line starts now, once, not at browser start
   await page.waitForTimeout(6000);                       // let the sample play through the meter
   report.getUserMedia = await page.evaluate(() => window.__gum);
   report.states = await page.evaluate(() => window.__states || []);
