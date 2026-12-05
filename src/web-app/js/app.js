@@ -1426,8 +1426,9 @@
     c.notice = '';
     c.showingEditor = false;
     c.working = true;
-    const history = c.lines.slice(-6).map((l) => ({ guest: l.guest, text: l.text }));
-    c.lines.push({ ...line(true, text), spoken });
+    const history = c.lines.slice(-6).filter((l) => !l.aside).map((l) => ({ guest: l.guest, text: l.text }));
+    const guestLine = { ...line(true, text), spoken };
+    c.lines.push(guestLine);
     const token = ++c.token;
     render();
     const lost = lostKeyIntent(text);
@@ -1460,6 +1461,14 @@
         const res = await answer;
         c.streamLine = null;
         if (token !== c.token) return;
+        // Side talk or noise: the server triaged the segment as not addressed. No reply, and no line of
+        // BellBot's: the guest's words stay, dimmed, so the operator can see what the microphone heard.
+        if (res && res.ignored) {
+          guestLine.aside = true;
+          c.lines = c.lines.filter((l) => l !== ln);
+          render();
+          return;
+        }
         const split = res.error ? { text: '', suggestions: null } : splitAnswer(res);
         ln.text = split.text || action.value || ln.text || 'I’m here. Ask me for directions, a ride, or your stay.';
         ln.suggestions = split.suggestions;
@@ -2454,7 +2463,7 @@
 
   function historySheet() {
     const c = S.chat;
-    const rows = c.lines.map((l) => `<div class="msg ${l.guest ? 'guest' : ''}"><span class="who">${l.guest ? 'You' : 'BellBot'}</span><span class="body" style="user-select:text">${esc(l.text)}</span>
+    const rows = c.lines.map((l) => `<div class="msg ${l.guest ? 'guest' : ''} ${l.aside ? 'aside' : ''}"><span class="who">${l.guest ? (l.aside ? 'Background' : 'You') : 'BellBot'}</span><span class="body" style="user-select:text">${esc(l.text)}</span>
       ${l.action ? `<button class="subheadline semibold" data-act="historyAction" data-id="${l.id}" style="${l.guest ? 'color:#fff' : ''}">${esc(buttonTitle(l.action))}${icon('arrow-up-right')}</button>` : ''}
       ${!l.guest ? `<button class="caption" data-act="historyRead" data-id="${l.id}" ${!canSubmit() && !isPlayback() ? 'disabled' : ''}>${icon('volume-2')}${isPlayback() ? 'Stop playback' : 'Read aloud'}</button>` : ''}</div>`).join('');
     return `<div class="overlay"><div class="sheet paper tall" role="dialog" aria-label="Conversation"><div class="history-body">
@@ -2815,6 +2824,18 @@
     render();
   });
   N.on('concierge.delta', (p) => { if (S.chat && S.chat.streamLine) { S.chat.streamLine.text = String(p && p.text || ''); render(); } });
+  // The server triaged the segment as side talk or noise: it was not said to BellBot, so nothing is spoken
+  // and nothing is answered. The guest's line stays in the chat dimmed as background, and an empty reply
+  // (a triage that landed after the window) is dropped.
+  N.on('concierge.ignored', () => {
+    const c = S.chat;
+    if (!c) return;
+    const guest = [...c.lines].reverse().find((l) => l.guest && l.spoken);
+    if (guest) guest.aside = true;
+    if (c.streamLine && !c.streamLine.text) { const gone = c.streamLine; c.lines = c.lines.filter((l) => l !== gone); }
+    c.streamLine = null;
+    render();
+  });
   N.on('voice.partial', (p) => { if (S.chat && S.chat.voice.state === 'recording') { S.chat.partial = String(p && p.text || ''); render(); } });
   N.on('voice.endpoint', (event) => {
     const c = S.chat;

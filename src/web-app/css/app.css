@@ -347,6 +347,8 @@ p { margin: 0; }
 .history-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
 .msg { max-width: 80%; padding: 14px; border-radius: 16px; display: flex; flex-direction: column; gap: 6px; align-self: flex-start; background: rgba(255, 255, 255, .75); color: var(--ink); }
 .msg.guest { align-self: flex-end; background: var(--pine); color: #fff; }
+/* A segment the kiosk triaged as side talk or noise: kept as background, never answered. */
+.msg.guest.aside { opacity: .45; font-style: italic; }
 .msg .who { font: 600 12px/16px var(--sans); color: var(--muted); }
 .msg.guest .who { color: rgba(255, 255, 255, .85); }
 .msg button { color: var(--pine); display: inline-flex; gap: 6px; align-items: center; min-height: 36px; }

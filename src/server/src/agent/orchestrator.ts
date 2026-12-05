@@ -271,9 +271,14 @@ const LANGUAGE_NAMES: Readonly<Record<string, string>> = {
 /** Added when the area tools are offered: the maps answer questions about the neighbourhood. */
 export const AREA_INSTRUCTION = "You do not know routes, tram lines, travel times, distances or opening hours yourself. " +
   "For any question about places, restaurants, shops, pharmacies, sights or how to get somewhere outside the hotel, " +
-  "first call search_places or get_directions (mode transit for trams, buses and trains) and answer only from " +
-  "their results. Give the name, how far it is and one useful detail; never read out addresses in full, links " +
-  "or ratings counts. If a tool fails, say you couldn't check the map and offer to ask reception.";
+  "look places and routes up before you answer, and answer only from what comes back. Give the name, how far " +
+  "it is and one useful detail; never read out addresses in full, links or ratings counts. If a lookup fails, say you " +
+  "couldn't check the map and offer to ask reception. " +
+  // The guest is standing in front of the robot: a tool or a function name must never reach the answer aloud, and
+  // the model must not narrate a lookup (a "[…]" line or "query=..." in the middle of its answer) either.
+  "Never name a tool, a function, an API or a service to the guest, never tell them to call or use one, and never " +
+  "write down a lookup, its arguments or its results: you are the one who looks things up, and you speak only the " +
+  "answer, in plain sentences.";
 
 export const answerSystemFor = (lang: string | undefined, area = false): string => {
   const name = lang === undefined ? undefined : LANGUAGE_NAMES[lang];
