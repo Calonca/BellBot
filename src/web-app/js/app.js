@@ -427,6 +427,7 @@
   N.on('voice.partial', (p) => { audio.partial = String(p?.text || ''); renderAudioDebug(); });
   N.on('voice.endpoint', (p) => audioLog('endpoint', p?.state || ''));
   N.on('voice.resumed', () => audioLog('resumed', 'guest kept talking'));
+  N.on('debug.route', (p) => { const d = String(p?.detail || ''); audioLog('route', d, /failed/.test(d)); console.log('[route]', d); });
   N.on('voice.level', (p) => {
     audio.level = Math.max(0, Math.min(1, Number(p?.level) || 0));
     audio.peak = Math.max(audio.level, audio.peak * 0.97);

@@ -55,8 +55,20 @@ struct WayfinderRouter {
         try Task.checkCancellation()
         if let model {
             let request = try Self.request(input, model: model, apiKey: KeeraKeyStore.read())
-            let data = try await KeeraClient.send(request)
-            return try Self.decode(data, model: model)
+            let data: Data
+            do { data = try await KeeraClient.send(request) } catch {
+                Self.report?("\(model.rawValue) request failed: \(error)")
+                throw error
+            }
+            let raw = String(decoding: data.prefix(2000), as: UTF8.self)
+            do {
+                let action = try Self.decode(data, model: model)
+                Self.report?("\(model.rawValue) → \(action) · raw: \(raw)")
+                return action
+            } catch {
+                Self.report?("\(model.rawValue) decode failed: \(error) · raw: \(raw)")
+                throw error
+            }
         }
         if let explicit = try Self.explicitLocalAction(for: input) { return explicit }
         func conversation() async throws -> WayfinderAction {
@@ -182,6 +194,9 @@ struct WayfinderRouter {
               let fields = (try? JSONSerialization.jsonObject(with: Data(args.utf8))) as? [String: Any] else { throw Failure.selection }
         return try action(name, fields: fields)
     }
+
+    /// Debug sink for the cloud route: Keera's raw reply and any error, shown in the debug panel's events.
+    nonisolated(unsafe) static var report: (@Sendable (String) -> Void)?
 
     /// The reply without `<think>…</think>` reasoning (an unclosed one drops everything after it).
     static func strippingReasoning(_ content: String) -> String {
