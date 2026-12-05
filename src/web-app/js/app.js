@@ -8,6 +8,8 @@
   const G = window.BaselGuide;
   const REDUCED = matchMedia('(prefers-reduced-motion: reduce)').matches;
   const app = document.getElementById('app');
+  // ?tablet=1 (browser only): a clean guest screen, without the yellow dev buttons. It never hides the 3D/2D
+  // switch and never picks the view: ?view=2d or ?view=3d does that, and the default is the 3D lobby.
   const tabletPreview = N.backend === 'dev' && new URLSearchParams(location.search).has('tablet');
   document.body.classList.toggle('guest-tablet-preview', tabletPreview);
 
@@ -49,7 +51,7 @@
   function initialView() {
     const v = new URLSearchParams(location.search).get('view');
     if (v === '2d' || v === '3d') return v;
-    return N.backend === 'native' || REDUCED || tabletPreview ? '2d' : '3d';
+    return N.backend === 'native' || REDUCED ? '2d' : '3d';
   }
   const viewBar = document.createElement('div');
   viewBar.className = 'view-toggle';
@@ -1343,7 +1345,7 @@
     S.gate = { loaded: true };
     S.recognize.quietUntil = 0;
     S.recognize.invite = ''; // one presence, one greeting: the next person is greeted afresh
-    setView('2d', true);
+    if (N.backend === 'native') setView('2d', true); // the browser demo keeps the view the operator chose
     render();
   }
   // From the recognized guest's chat: leave the session and go straight into check-in for their booking.
@@ -3408,7 +3410,7 @@
     if (!kioskEligible() || S.screen === 'gate') return;
     if (!known) return onUnknown();
     clearGuestUI();
-    setView('2d', true);
+    if (N.backend === 'native') setView('2d', true);
     invite('Welcome back! Tap Check in to verify your face and open your stay.');
   });
   N.on('gate.state', (g) => {
