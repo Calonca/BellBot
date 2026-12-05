@@ -38,6 +38,7 @@ import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completio
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { KEERA_MODEL_IDS, LIVE_MODEL_ID, config, type Config } from "../config.ts";
 import { log } from "../log.ts";
+import { HOTEL, MapsError, placesForModel, routeForModel, type Maps, type TravelMode } from "../maps/google.ts";
 
 /* -------------------------------------------------------------------------------------- router */
 /* WayfinderRouter, verbatim from src/web-app/dev_server.py and WayfinderTools.swift. */
@@ -243,13 +244,13 @@ const classifyExtension = (): Extension => defineExtension({
 });
 
 /* ------------------------------------------------------------------------------------- answer */
-export const HOTEL_FACTS = `Maison du Rhin, Marktplatz, Basel (demo hotel).
+export const HOTEL_FACTS = `${HOTEL.name} (demo hotel), at ${HOTEL.site}, ${HOTEL.address}, in the Dreispitz quarter on the southern edge of Basel.
 - Reception is staffed 24 hours; at night BellBot handles arrivals and keys.
 - Breakfast: breakfast room, door on the left of the reception desk, 06:30-10:30 (weekends until 11:00).
 - Lifts on the right of the lobby; rooms 210-215 and the gym are along the corridor past the lifts.
 - Gym: open 24 hours with the room key. Lounge with seating by the night window.
 - Check-in from 15:00, check-out until 11:00. Wi-Fi: network "MaisonDuRhin-Guest", no password, sign-in page.
-- Basel SBB station: about 20 minutes on foot, or tram 8 or 11 from Marktplatz (about 8 minutes).`;
+- Trams 10 and 11 stop nearby (Dreispitz); for exact times and routes use the area tools.`;
 
 export const ANSWER_SYSTEM = "You are BellBot, the night concierge robot at Maison du Rhin in Basel. Answer the guest in their " +
   "language in at most three short spoken sentences, plain text, no lists or markdown. Use only these " +
@@ -265,15 +266,88 @@ const LANGUAGE_NAMES: Readonly<Record<string, string>> = {
   en: "English", de: "German", fr: "French", it: "Italian", es: "Spanish", pt: "Portuguese"
 };
 
-export const answerSystemFor = (lang: string | undefined): string => {
+/** Added when the area tools are offered: Google Maps answers questions about the neighbourhood. */
+export const AREA_INSTRUCTION = "For questions about places, restaurants, shops, pharmacies, opening hours, sights, " +
+  "or how to get somewhere outside the hotel, call search_places or get_directions first and answer only from " +
+  "their results. Give the name, how far it is and one useful detail; never read out addresses in full, links " +
+  "or ratings counts. If a tool fails, say you couldn't check the map and offer to ask reception.";
+
+export const answerSystemFor = (lang: string | undefined, area = false): string => {
   const name = lang === undefined ? undefined : LANGUAGE_NAMES[lang];
-  return name === undefined ? ANSWER_SYSTEM : ANSWER_SYSTEM + "\nThe guest speaks " + name + ": answer in " + name + ".";
+  const base = area ? `${ANSWER_SYSTEM}\n${AREA_INSTRUCTION}` : ANSWER_SYSTEM;
+  return name === undefined ? base : base + "\nThe guest speaks " + name + ": answer in " + name + ".";
 };
 
-const answerExtension = (language: () => string | undefined): Extension => defineExtension({
+/** Tool rounds one answer may take: a search, then directions, then the spoken reply. */
+export const ANSWER_MAX_TURNS = 4;
+
+const toolText = (text: string, isError = false) => ({ output: [{ type: "text" as const, text }], ...(isError ? { isError: true } : {}) });
+
+const mapsFailure = (tool: string, error: unknown) => {
+  const message = error instanceof Error ? error.message : String(error);
+  log(`answer: ${tool} failed: ${message}`);
+  return toolText(error instanceof MapsError ? message : "The map service could not be reached.", true);
+};
+
+/**
+ * Read-only area tools over the hosted Google Maps Platform. They book nothing and write nothing, so
+ * a restart may rerun them (`replay: "safe"`): the worst case is a second identical lookup.
+ */
+export const areaTools = (maps: Maps) => [
+  defineTool({
+    name: "search_places",
+    description: "Search Google Maps for places near the hotel: a category (pharmacy, cafe, vegan restaurant, ATM) or a named place. Returns names, distance from the hotel, opening status and today's hours.",
+    parameters: {
+      type: "object",
+      properties: {
+        query: { type: "string", minLength: 1, maxLength: 120, description: "What to look for, e.g. 'pharmacy' or 'Kunstmuseum Basel'" },
+        open_now: { type: "boolean", description: "Only places open right now" },
+      },
+      required: ["query"],
+      additionalProperties: false,
+    },
+    replay: "safe",
+    execute: async (args: { query: string; open_now?: boolean }) => {
+      try {
+        return toolText(placesForModel(await maps.searchPlaces(args.query, { openNow: args.open_now === true, max: 5, detail: true })));
+      } catch (error) {
+        return mapsFailure("search_places", error);
+      }
+    },
+  }),
+  defineTool({
+    name: "get_directions",
+    description: "Directions from the hotel to a place via Google Maps, with travel time and steps. Use transit for trams and trains.",
+    parameters: {
+      type: "object",
+      properties: {
+        destination: { type: "string", minLength: 1, maxLength: 120, description: "Place name or address, e.g. 'Basel SBB'" },
+        mode: { type: "string", enum: ["walk", "transit", "drive", "bicycle"], description: "Default walk" },
+      },
+      required: ["destination"],
+      additionalProperties: false,
+    },
+    replay: "safe",
+    execute: async (args: { destination: string; mode?: TravelMode }) => {
+      try {
+        return toolText(routeForModel(await maps.directions({ query: args.destination }, { mode: args.mode ?? "walk" })));
+      } catch (error) {
+        return mapsFailure("get_directions", error);
+      }
+    },
+  }),
+];
+
+const answerExtension = (language: () => string | undefined, maps: Maps | undefined): Extension => defineExtension({
   name: "concierge-answer",
-  sections: [{ key: "concierge-answer", tag: false, render: () => answerSystemFor(language()) }],
-  hooks: [payloadHook((_model, payload) => ({ ...payload, temperature: 0.3, max_tokens: 160 }))],
+  sections: [{ key: "concierge-answer", tag: false, render: () => answerSystemFor(language(), maps?.configured === true) }],
+  tools: maps?.configured ? areaTools(maps) : [],
+  // A tool call needs more room than a three-sentence reply; thinking models need room to think.
+  hooks: [payloadHook((model, payload) => ({
+    ...payload,
+    temperature: 0.3,
+    max_tokens: model.id.toLowerCase().includes("thinking") ? 2048 : maps?.configured ? 400 : 160,
+  }))],
 });
 
 /* ---------------------------------------------------------------------------------- harnessing */
@@ -335,6 +409,8 @@ export type OrchestratorOptions = {
   routeSchema?: boolean;
   /** The host's configuration; the process environment's otherwise. */
   cfg?: Config;
+  /** Hosted Google Maps for the answer's area tools; without it (or its key) the tools are not offered. */
+  maps?: Maps;
 };
 
 const PROVIDER_ID = "bellbot-openai";
@@ -522,7 +598,7 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
   const routeSchema = options.routeSchema ?? cfg.routeSchema;
   const router = conciergeExtension({ routeJsonForm, routeSchema });
   const classifier = classifyExtension();
-  const answerer = answerExtension(() => answerLanguage);
+  const answerer = answerExtension(() => answerLanguage, options.maps);
   const registry = createRegistry();
   registry.install(router);
   registry.install(classifier);
@@ -626,10 +702,11 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
    * before each turn, so no guest context from one call reaches the next and storage does not grow one
    * conversation per request.
    */
-  const singleTurn = async <T>(key: string, extension: Extension, model: ModelRef, turn: (conversation: Conversation) => Promise<T>): Promise<T> =>
+  const singleTurn = async <T>(key: string, extension: Extension, model: ModelRef, turn: (conversation: Conversation) => Promise<T>, maxTurns = 1): Promise<T> =>
     serialized(key, async () => {
-      const conversation = await conversationFor(key, { model, extensions: [extension], maxTurns: 1 });
-      await conversation.configure({ model }, ctx);
+      const conversation = await conversationFor(key, { model, extensions: [extension], maxTurns });
+      // maxTurns too: a conversation created before the area tools existed still holds maxTurns 1.
+      await conversation.configure({ model, maxTurns }, ctx);
       await conversation.reset(undefined, ctx);
       return await turn(conversation);
     });
@@ -722,7 +799,7 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
             bucket.delete(answerOptions.onChunk);
             if (bucket.size === 0) listeners.delete(sessionId);
           }
-        });
+        }, options.maps?.configured ? ANSWER_MAX_TURNS : 1);
       } finally {
         // The next answer must not inherit this one's language.
         answerLanguage = undefined;

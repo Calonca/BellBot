@@ -20,6 +20,8 @@ import { operatorRoutes } from "./operator/routes.ts";
 import type { WebRoots } from "./http/static.ts";
 import { openOrchestrator, type Orchestrator } from "./agent/orchestrator.ts";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import path from "node:path";
+import { createMaps } from "./maps/google.ts";
 
 export type App = {
   readonly cfg: Config;
@@ -46,14 +48,16 @@ export const createApp = async (options: AppOptions = {}): Promise<App> => {
   const cfg = options.cfg ?? config;
   const servedRoots = options.roots ?? defaultRoots;
   const storage = await openNodeSqliteStorage(cfg.storePath);
-  const orchestrator = await openOrchestrator(storage, { cfg, ...(options.models === undefined ? {} : { models: options.models }) });
+  // One Maps client, so the answer's tools and the map sheet share one free-tier budget and one cache.
+  const maps = createMaps({ key: cfg.mapsServerKey, usageFile: path.join(path.dirname(cfg.storePath), "maps-usage.json") });
+  const orchestrator = await openOrchestrator(storage, { cfg, maps, ...(options.models === undefined ? {} : { models: options.models }) });
   // The visit state reads and writes through the Harness's Session; it never closes it.
   const store = DurableStore.over(orchestrator.session, cfg.storePath);
   const gateway = createGateway(cfg);
   const localLlm = startLocalLlm(cfg);
   // The operator's own routes (the browser's Keera key) answer beside the model routes: one origin.
   const routes = [
-    ...modelRoutes({ gateway, store, cfg, roots: servedRoots, orchestrator, localLlm }),
+    ...modelRoutes({ gateway, store, cfg, roots: servedRoots, orchestrator, localLlm, maps }),
     ...operatorRoutes(cfg),
   ];
 

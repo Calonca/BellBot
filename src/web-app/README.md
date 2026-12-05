@@ -40,6 +40,7 @@ The iPad app's screens as a web page: develop in any browser, run on the iPad in
   `WHISPER_MODEL` in `src/web-twin/twin.local.json` configure the *twin*, which still has its own
   server.
 - For Google Maps, set `GOOGLE_MAPS_BROWSER_KEY` in the server environment and restart it. Use a browser key restricted to the Maps JavaScript API and Routes API, with website referrers for the origins you serve, such as `http://localhost:8791/*` and `http://127.0.0.1:8791/*`. The browser receives this key from `/api/maps/config`.
+- For live places, directions and BellBot's area answers, set `GOOGLE_MAPS_SERVER_KEY` in the repo-root `.env` (a separate key restricted to **Places API (New)** and **Routes API**, by API, not by referrer; the server calls Google, the page never sees it). The hotel's location is FHNW Campus Dreispitz (`src/server/src/maps/google.ts`, `HOTEL`). The server keeps every SKU under Google's free monthly cap (`src/server/src/maps/budget.ts`; counts in `src/server/maps-usage.json`): Text Search Pro 4,000, Text Search Enterprise 800 (opening hours, only for BellBot's answers, then it falls back to Pro fields), Compute Routes Essentials 8,000; destination lookups use the free IDs-only search. Override with `MAPS_CAP_*`. Without the key the map sheet uses the offline Basel guide and BellBot offers no area tools.
 
 ## Check voice in a browser
 

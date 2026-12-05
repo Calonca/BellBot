@@ -45,9 +45,11 @@
       const dest = placeValue(t, place);
       return dest ? { kind: 'ride', value: dest } : { kind: 'clarify', value: 'Where should the car take you?' };
     }
-    if (/\b(directions?|walk|walking|route|navigate|take me|bring me|lead me|way to|how (do|can) i get|how to get)\b/i.test(t)) {
+    if (/\b(directions?|walk|walking|route|navigate|take me|bring me|lead me|way to|how (do|can) i get|how to get|which (tram|bus))\b/i.test(t)) {
       const dest = placeValue(t, place);
-      return dest ? { kind: 'navigate', value: dest } : { kind: 'clarify', value: 'Where would you like to go?' };
+      const mode = /\b(tram|bus|train|transit|public transport|s-bahn|metro)\b/i.test(t) ? 'transit'
+        : /\b(bike|bicycle|cycle|cycling)\b/i.test(t) ? 'bicycle' : /\b(drive|driving)\b/i.test(t) ? 'drive' : 'walk';
+      return dest ? { kind: 'navigate', value: dest, mode } : { kind: 'clarify', value: 'Where would you like to go?' };
     }
     if (/\b(nearby|near me|near here|near the hotel|around here|nearest|closest)\b/i.test(t)) {
       const cat = (t.match(/\b(caf[ée]|coffee|restaurant|bar|pharmacy|chemist|atm|bank|supermarket|shop|hospital|bakery)\b/i) || [])[1];

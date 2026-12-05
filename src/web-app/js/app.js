@@ -767,10 +767,12 @@
     const slot = layer.querySelector('#googleMapSlot');
     if (slot) {
       const sheet = S.chat.map;
-      const matches = G.results(sheet.action.value || '');
+      const matches = mapMatches(sheet);
       const selected = matches.find((s) => s.id === sheet.selection) || matches[0];
-      window.BellBotMaps.attach(sheet, slot, matches, selected, sheet.walking || sheet.action.kind === 'navigate',
-        render, (id) => { sheet.selection = id; render(); });
+      const walking = sheet.walking || sheet.action.kind === 'navigate';
+      const srv = walking && selected?.live ? routeState(sheet, selected) : null;
+      window.BellBotMaps.attach(sheet, slot, matches, selected, walking,
+        render, (id) => { sheet.selection = id; render(); }, srv?.status === 'ready' ? srv.data.path : null);
     } else window.BellBotMaps.close();
     if (layer.querySelector('#planCanvas')) drawPlan();
     const guide = tablet.content.querySelector('[data-guide-key]');
@@ -1705,7 +1707,7 @@
     }
     if (a.kind === 'ride') openSheet({ kind: 'carEditor', place: a.value || '' });
     else if (a.kind === 'stay') openSheet({ kind: 'stay' });
-    else if (['map', 'nearby', 'navigate'].includes(a.kind)) { c.map = { action: a, selection: null, walking: false }; render(); }
+    else if (['map', 'nearby', 'navigate'].includes(a.kind)) { c.map = { action: a, selection: null, walking: false }; loadLivePlaces(c.map); render(); }
     else { c.showingEditor = true; render(); }
   }
 
@@ -1956,46 +1958,105 @@
   }
 
   /* ------------------------------------------------------------ map: WayfinderMap */
+  /* Live places and routes come from the server's hosted Google Maps (Places API, Routes API); the
+     bundled Basel guide answers when the server has no key or the network is down. */
+  const MAP_ICONS = [[/caf|coffee|bakery/i, 'coffee'], [/restaurant|food|bistro|pizza|kebab/i, 'utensils'],
+    [/pharmac|apothe|drug/i, 'briefcase-medical'], [/station|tram|bus|train/i, 'tram-front'],
+    [/museum|gallery|church|cathedral|landmark|monument/i, 'landmark'], [/park|garden/i, 'tree-deciduous']];
+  const mapIcon = (category) => (MAP_ICONS.find(([re]) => re.test(category)) || [null, 'map-pin'])[1];
+  const toStop = (p) => ({ id: p.id, placeId: p.id, live: true, name: p.name, category: p.category, icon: mapIcon(p.category),
+    location: p.location, meters: p.meters, minutes: Math.max(1, Math.round(p.meters / 75)), address: p.address,
+    openNow: p.openNow, mapsUri: p.mapsUri, directions: [] });
+  const mapsLive = () => /^https?:$/.test(location.protocol) && navigator.onLine && !localOnly()
+    && !(S.models?.forcedOffline ?? S.info.forcedOffline);
+  let mapsConfig;
+  const mapsConfigured = () => (mapsConfig ||= fetch('/api/maps/config', { cache: 'no-store' })
+    .then((r) => r.json()).catch(() => ({ places: false })));
+  async function loadLivePlaces(m) {
+    if (!mapsLive() || !(await mapsConfigured()).places) return;
+    m.places = { status: 'loading', stops: [] };
+    render();
+    try {
+      const r = await fetch('/api/maps/places', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: m.action.value || '' }), signal: AbortSignal.timeout(10000) });
+      const data = await r.json();
+      if (!data.ok) throw new Error(data.error || 'Google Maps is unavailable.');
+      m.places = { status: 'ready', stops: data.places.map(toStop) };
+    } catch (e) {
+      m.places = { status: 'failed', stops: [], error: e.message };
+    }
+    if (S.chat?.map === m) render();
+  }
+  const mapMatches = (m) => (m.places?.status === 'ready' && m.places.stops.length ? m.places.stops : G.results(m.action.value || ''));
+  const mapMode = (m) => m.action.mode || 'walk';
+  /** The server route for `stop`, fetched once per stop and mode. */
+  function routeState(m, stop) {
+    const key = `${stop.id}|${mapMode(m)}`;
+    m.routes ||= {};
+    if (!m.routes[key]) {
+      const entry = m.routes[key] = { status: 'loading' };
+      fetch('/api/maps/route', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ placeId: stop.placeId, name: stop.name, mode: mapMode(m) }), signal: AbortSignal.timeout(12000) })
+        .then((r) => r.json())
+        .then((data) => { if (!data.ok) throw new Error(data.error || 'No route found.'); Object.assign(entry, { status: 'ready', data: data.route }); })
+        .catch((e) => Object.assign(entry, { status: 'failed', error: e.message }))
+        .finally(() => { if (S.chat?.map === m) render(); });
+    }
+    return m.routes[key];
+  }
+  const MODE_WORD = { walk: 'Walk', transit: 'By tram and train', drive: 'Drive', bicycle: 'Cycle' };
+
   function mapSheet() {
     const m = S.chat.map;
     const query = m.action.value || '';
-    const matches = G.results(query);
+    const matches = mapMatches(m);
     const selected = matches.find((s) => s.id === m.selection) || matches[0];
     const showsRoute = m.action.kind === 'navigate' || m.walking;
+    const mode = mapMode(m);
+    const srv = showsRoute && selected?.live ? routeState(m, selected) : null;
+    const srvRoute = srv?.status === 'ready' ? srv.data : null;
     const canRequestRoute = !localOnly() && !(S.models?.forcedOffline ?? S.info.forcedOffline) && navigator.onLine;
     const online = /^https?:$/.test(location.protocol) && canRequestRoute;
     const nativeRoute = location.protocol === 'file:' && N.backend === 'native' && canRequestRoute;
     const live = online && m.live?.status === 'ready';
-    const route = live && m.live.request === selected?.id && m.live.route;
-    const routeFailed = live && m.live.request === selected?.id && m.live.routeError;
+    const jsRoute = !selected?.live && live && m.live.request === selected?.id && m.live.route;
+    const route = srvRoute
+      ? { legs: [{ steps: srvRoute.steps.map((s) => ({ instructions: s.instruction })) }], localizedValues: { duration: srvRoute.duration, distance: srvRoute.distance }, warnings: srvRoute.warnings }
+      : jsRoute;
+    const routeFailed = srv ? srv.status === 'failed' : live && m.live.request === selected?.id && m.live.routeError;
     let directions = '';
     if (showsRoute && selected) {
       const steps = route ? (route.legs || []).flatMap((leg) => (leg.steps || []).map((step) => step.instructions).filter(Boolean)) : selected.directions;
-      const heading = route ? `Walk from ${G.originName}` : live && !routeFailed ? 'Finding a walking route…' : `Offline walking guide from ${G.originName}`;
+      const finding = srv ? srv.status === 'loading' : live && !routeFailed;
+      const heading = route ? `${MODE_WORD[mode] || 'Walk'} from ${G.originName}` : finding ? 'Finding a route…' : selected.live ? 'Directions unavailable' : `Offline walking guide from ${G.originName}`;
       const navigation = new URL('https://www.google.com/maps/dir/');
       navigation.search = new URLSearchParams({ api: '1', origin: `${G.origin.lat},${G.origin.lng}`,
-        destination: `${selected.location.lat},${selected.location.lng}`, travelmode: 'walking', dir_action: 'navigate' });
-      directions = `<p class="headline" aria-live="polite" style="color:#1a4f40;display:flex;gap:8px;align-items:center">${icon('footprints')}${esc(heading)}</p>
-        ${routeFailed ? '<p class="caption secondary">Google walking directions are unavailable. Showing the hotel’s saved directions.</p>' : ''}
-        ${route || !live || routeFailed ? `<div class="steps-list">${steps.map((d, i) => `<div><b>${i + 1}.</b><span>${esc(d)}</span></div>`).join('')}</div>` : ''}
-        ${route ? '<p class="caption secondary">Google’s walking routes are in beta and may omit sidewalks or pedestrian paths.</p>' : ''}
+        destination: `${selected.location.lat},${selected.location.lng}`, travelmode: { walk: 'walking', transit: 'transit', drive: 'driving', bicycle: 'bicycling' }[mode], dir_action: 'navigate' });
+      const handoff = srvRoute?.mapsUri || navigation.href;
+      directions = `<p class="headline" aria-live="polite" style="color:#1a4f40;display:flex;gap:8px;align-items:center">${icon(mode === 'transit' ? 'tram-front' : 'footprints')}${esc(heading)}</p>
+        ${routeFailed ? `<p class="caption secondary">${esc(srv?.error || 'Google directions are unavailable.')}${selected.live ? '' : ' Showing the hotel’s saved directions.'}</p>` : ''}
+        ${route || (!live && !srv) || routeFailed ? `<div class="steps-list">${steps.map((d, i) => `<div><b>${i + 1}.</b><span>${esc(d)}</span></div>`).join('')}</div>` : ''}
+        ${route && mode === 'walk' ? '<p class="caption secondary">Google’s walking routes are in beta and may omit sidewalks or pedestrian paths.</p>' : ''}
         ${route ? (route.warnings || []).map((warning) => `<p class="caption secondary">${esc(warning)}</p>`).join('') : ''}
-        ${online ? `<a class="btn-bordered" style="align-self:flex-start" href="${esc(navigation.href)}" target="_blank" rel="noopener noreferrer">Continue in Google Maps</a>` : ''}`;
+        ${online ? `<a class="btn-bordered" style="align-self:flex-start" href="${esc(handoff)}" target="_blank" rel="noopener noreferrer">Continue in Google Maps</a>` : ''}`;
     }
     let details;
     if (selected) {
       details = `<p class="headline">${query ? `Results for “${esc(query)}”` : 'Explore nearby places'}</p>
         <div class="chips">${matches.map((s) => `<button class="chip ${s.id === selected.id ? 'on' : ''}" data-act="pickStop" data-id="${esc(s.id)}">${icon(s.icon)}${esc(s.name)}</button>`).join('')}</div>
         <hr class="hr"><p class="title2 bold">${esc(selected.name)}</p>
-        <p class="subheadline">${esc(selected.category)} · ${route ? esc([route.localizedValues?.duration, route.localizedValues?.distance].filter(Boolean).join(' · ')) : `About ${selected.minutes} min on foot · ${selected.meters} m from the hotel (guide estimate)`}</p>
-        ${nativeRoute ? `<button class="btn-bordered" data-act="googleRoute" data-id="${esc(selected.id)}" style="align-self:flex-start">Get walking route from Google Maps</button>` : ''}
+        <p class="subheadline">${esc(selected.category)} · ${route ? esc([route.localizedValues?.duration, route.localizedValues?.distance].filter(Boolean).join(' · ')) : selected.live ? `${selected.meters < 1000 ? `${Math.round(selected.meters / 10) * 10} m` : `${(selected.meters / 1000).toFixed(1)} km`} from the hotel${selected.openNow === undefined ? '' : selected.openNow ? ' · Open now' : ' · Closed now'}` : `About ${selected.minutes} min on foot · ${selected.meters} m from the hotel (guide estimate)`}</p>
+        ${selected.live && selected.address ? `<p class="caption secondary">${esc(selected.address)}</p>` : ''}
+        ${nativeRoute && !selected.live ? `<button class="btn-bordered" data-act="googleRoute" data-id="${esc(selected.id)}" style="align-self:flex-start">Get walking route from Google Maps</button>` : ''}
         ${showsRoute ? directions
-        : `<button class="btn-bordered" data-act="walk" style="--tint:#1a4f40;align-self:flex-start">${icon('footprints')}Show walking directions</button>`}`;
+        : `<button class="btn-bordered" data-act="walk" style="--tint:#1a4f40;align-self:flex-start">${icon('footprints')}Show ${mode === 'walk' ? 'walking ' : ''}directions</button>`}`;
+    } else if (m.places?.status === 'loading') {
+      details = `<p class="headline">Searching Google Maps for “${esc(query)}”…</p>`;
     } else {
       details = `<p class="headline">No local matches for “${esc(query)}”</p>
         <p class="subheadline">The bundled guide covers central Basel. Try Basel SBB, Kunstmuseum Basel, cafés or pharmacies.</p>`;
     }
-    const pins = matches.map((s) => {
+    const pins = matches.filter((s) => s.path).map((s) => {
       const end = s.path[s.path.length - 1];
       return `<button class="pin ${selected && s.id === selected.id ? 'on' : ''}" style="left:${end.x}%;top:${end.y}%" data-act="pickStop" data-id="${esc(s.id)}" aria-label="${esc(s.name)}"><span>${icon(s.icon)}</span></button>`;
     }).join('');
@@ -2005,7 +2066,7 @@
     return `<div class="overlay"><div class="sheet tall" role="dialog" aria-label="Places" style="color:var(--label)">
       <div class="sheet-head"><span></span><span class="sheet-title">Places</span><button class="btn btn-plain right" data-act="closeMap" style="font-weight:600">Done</button></div>
       <div class="sheet-body" data-keep-scroll="map"><div style="display:flex;flex-direction:column;gap:14px">
-        <h1 class="large-title">Central Basel</h1>
+        <h1 class="large-title">${matches[0]?.live ? 'Around the hotel' : 'Central Basel'}</h1>
         <div class="caption secondary" style="display:flex;justify-content:space-between"><span style="display:inline-flex;gap:6px;align-items:center">${icon('map')}${mapLabel}</span>${live ? '' : '<span>Schematic · North up</span>'}</div>
         <div ${online ? 'id="googleMapSlot"' : ''}>${live ? '' : plan}</div>
         ${details}</div></div></div></div>`;

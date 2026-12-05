@@ -32,15 +32,17 @@
     return { Map, AdvancedMarkerElement };
   }
 
-  function attach(sheet, slot, matches, selected, walking, refresh, pick) {
+  // `serverPath`: the route the server already fetched (Routes API, server key), drawn as is. Live places
+  // never use the browser Routes library, so the page makes no second, separately billed route request.
+  function attach(sheet, slot, matches, selected, walking, refresh, pick, serverPath) {
     if (!sheet.live) {
       const view = sheet.live = {
-        status: 'loading', node: document.createElement('div'), polylines: [], route: null,
+        status: 'loading', node: document.createElement('div'), polylines: [], markers: [], route: null,
         fail() { view.status = 'offline'; if (active === view) refresh(); },
       };
       active = view;
       view.node.className = 'google-map';
-      view.node.setAttribute('aria-label', 'Google map of central Basel');
+      view.node.setAttribute('aria-label', 'Google map around the hotel');
       if (!sdk) sdk = load().catch((error) => { sdk = null; throw error; });
       sdk.then(({ Map, AdvancedMarkerElement }) => {
         if (active !== view || authFailed) return view.fail();
@@ -48,11 +50,8 @@
         slot.replaceChildren(view.node);
         view.map = new Map(view.node, { center: BaselGuide.origin, zoom: 15, mapId: 'DEMO_MAP_ID',
           renderingType: 'RASTER', mapTypeControl: false, streetViewControl: false, fullscreenControl: false });
+        view.Marker = AdvancedMarkerElement;
         new AdvancedMarkerElement({ map: view.map, position: BaselGuide.origin, title: BaselGuide.originName });
-        for (const stop of matches) {
-          const marker = new AdvancedMarkerElement({ map: view.map, position: stop.location, title: stop.name });
-          marker.addListener('click', () => pick(stop.id));
-        }
         refresh();
       }).catch(() => view.fail());
       return;
@@ -61,9 +60,23 @@
     active = view;
     if (view.status !== 'ready') return;
     slot.replaceChildren(view.node);
+    // Live results arrive after the map: markers follow whatever the sheet lists now.
+    const matchKey = matches.map((s) => s.id).join('|');
+    const markersChanged = view.matchKey !== matchKey;
+    if (markersChanged) {
+      view.matchKey = matchKey;
+      for (const marker of view.markers) marker.map = null;
+      view.markers = matches.map((stop) => {
+        const marker = new view.Marker({ map: view.map, position: stop.location, title: stop.name });
+        marker.addListener('click', () => pick(stop.id));
+        return marker;
+      });
+    }
     const selection = selected?.id || '';
     const request = walking ? selection : '';
-    if (view.selection === selection && view.request === request && view.picked === sheet.selection) return;
+    const drawn = serverPath ? serverPath.length : 0;
+    if (!markersChanged && view.selection === selection && view.request === request && view.picked === sheet.selection && view.drawn === drawn) return;
+    view.drawn = drawn;
     view.picked = sheet.selection;
     view.selection = selection;
     view.request = request;
@@ -76,6 +89,15 @@
     for (const stop of selected && (walking || sheet.selection) ? [selected] : matches) bounds.extend(stop.location);
     if (matches.length) view.map.fitBounds(bounds, 48);
     if (!request) return;
+    if (selected.live) {
+      if (!serverPath?.length) return;
+      const line = new google.maps.Polyline({ path: serverPath, strokeColor: '#125e4f', strokeWeight: 5, strokeOpacity: 0.9, map: view.map });
+      view.polylines = [line];
+      const fit = new google.maps.LatLngBounds();
+      for (const point of serverPath) fit.extend(point);
+      view.map.fitBounds(fit, 40);
+      return;
+    }
     const revision = view.revision = (view.revision || 0) + 1;
     const current = () => active === view && view.request === request && revision === view.revision && view.status === 'ready';
     (async () => {

@@ -23,6 +23,7 @@ import { webVersion, type WebRoots } from "../http/static.ts";
 import { GatewayError, MODEL_ID, type Gateway, type RawReply } from "../model/gateway.ts";
 import type { LocalLlm } from "./local-llm.ts";
 import { SelectionError, type Orchestrator } from "../agent/orchestrator.ts";
+import { HOTEL, MapsError, type Destination, type Maps, type TravelMode } from "../maps/google.ts";
 
 /** The guest-facing rejection, re-exported: it is the router's text wherever it is read. */
 export { SELECTION_ERROR } from "../agent/orchestrator.ts";
@@ -43,6 +44,8 @@ export type RouteDeps = {
   readonly orchestrator: Orchestrator;
   /** The local live model this server provisions and starts (external endpoint: state "external"). */
   readonly localLlm: LocalLlm;
+  /** Hosted Google Maps behind the server key (Places API, Routes API), budgeted to the free caps. */
+  readonly maps: Maps;
 };
 
 /** Proxy one request to an optional service, keeping its status, type and body. */
@@ -119,7 +122,7 @@ export const bridgeRoutes = (store: DurableState, orchestrator?: Orchestrator): 
   ];
 };
 
-export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm }: RouteDeps): Route<unknown>[] => {
+export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm, maps }: RouteDeps): Route<unknown>[] => {
   /** `/api/dev/route`: one durable Harness turn per (reference, requestId). */
   const route = async (body: unknown, _request: IncomingMessage, response: ServerResponse): Promise<unknown> => {
     const request = isRecord(body) ? body : {};
@@ -286,8 +289,47 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     });
   };
 
+  /** The map sheet's live results: Places API (New) through the server key, biased to the hotel. */
+  const mapsPlaces = async (body: unknown, _request: IncomingMessage, response: ServerResponse) => {
+    const query = isRecord(body) && typeof body.query === "string" ? body.query.trim().slice(0, 120) : "";
+    try {
+      const places = await maps.searchPlaces(query || "points of interest", {
+        max: 8, openNow: isRecord(body) && body.openNow === true,
+      });
+      return { ok: true, hotel: HOTEL, places: places.sort((a, b) => a.meters - b.meters) };
+    } catch (error) {
+      json(response, { ok: false, error: error instanceof MapsError ? error.message : "Google Maps is unavailable." }, 502);
+    }
+  };
+
+  /** Directions from the hotel: Routes API through the server key, path already decoded. */
+  const mapsRoute = async (body: unknown, _request: IncomingMessage, response: ServerResponse) => {
+    const b = isRecord(body) ? body : {};
+    const mode: TravelMode = ["walk", "transit", "drive", "bicycle"].includes(b.mode as string) ? b.mode as TravelMode : "walk";
+    const name = typeof b.name === "string" ? b.name.slice(0, 120) : undefined;
+    const destination: Destination | undefined =
+      typeof b.placeId === "string" && b.placeId ? { placeId: b.placeId, ...(name ? { name } : {}) }
+      : typeof b.query === "string" && b.query.trim() ? { query: b.query.trim().slice(0, 120) }
+      : undefined;
+    if (destination === undefined) {
+      json(response, { ok: false, error: "Name a destination." }, 400);
+      return;
+    }
+    try {
+      return { ok: true, route: await maps.directions(destination, { mode }) };
+    } catch (error) {
+      json(response, { ok: false, error: error instanceof MapsError ? error.message : "Google Maps is unavailable." }, 502);
+    }
+  };
+
   return [
-    { method: "GET", path: "/api/maps/config", handle: () => ({ browserKey: cfg.mapsBrowserKey }) },
+    {
+      method: "GET",
+      path: "/api/maps/config",
+      handle: () => ({ browserKey: cfg.mapsBrowserKey, places: maps.configured, hotel: HOTEL, usage: maps.usage() }),
+    },
+    { method: "POST", path: "/api/maps/places", handle: mapsPlaces },
+    { method: "POST", path: "/api/maps/route", handle: mapsRoute },
     { method: "GET", path: "/api/dev/status", handle: status },
     { method: "GET", path: "/api/dev/version", handle: async () => ({ version: await webVersion(roots) }) },
     { method: "GET", path: "/api/dev/models", handle: models },

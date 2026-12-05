@@ -45,3 +45,6 @@ issuer.private
 
 # Browser face models (scripts/get-face-models.sh)
 src/web-app/face-models/
+
+# Google Maps free-tier usage counter (src/server/src/maps/budget.ts)
+maps-usage.json

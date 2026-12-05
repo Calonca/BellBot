@@ -12,6 +12,11 @@ export type Config = {
   readonly lobbyImage: string;
   /** Public browser key for Google Maps; empty when the site has none (`/api/maps/config`). */
   readonly mapsBrowserKey: string;
+  /**
+   * Server key for the hosted Places API (New) and Routes API: the concierge's area tools and
+   * `/api/maps/places`, `/api/maps/route`. Never sent to the page. Empty: the tools are not offered.
+   */
+  readonly mapsServerKey: string;
   readonly host: string;
   readonly port: number;
   /** The SQLite file the durable store owns. */
@@ -119,6 +124,7 @@ export const config: Config = {
   robotSimRoot: env("BELLBOT_ROBOT_SIM_ROOT") ?? path.join(repoRoot, "src/robot-sim"),
   lobbyImage: env("BELLBOT_LOBBY_IMAGE") ?? path.join(repoRoot, "src/robot-model/render_lobby.png"),
   mapsBrowserKey: env("GOOGLE_MAPS_BROWSER_KEY") ?? "",
+  mapsServerKey: env("GOOGLE_MAPS_SERVER_KEY") ?? env("GOOGLE_MAPS_API_KEY") ?? "",
   host: env("BELLBOT_HOST") ?? "127.0.0.1",
   port: number("BELLBOT_PORT", 8791),
   storePath: env("BELLBOT_DURABLE_STORE") ?? path.join(repoRoot, "src/server/bellbot.sqlite"),
