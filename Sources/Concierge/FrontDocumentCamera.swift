@@ -134,7 +134,10 @@ enum DocumentPageReader {
             faces.setComputeDevice(cpu, for: .main)
             try handler.perform([faces, print])
         }
-        guard let boxes = faces.results, boxes.count == 1, let face = boxes.first?.boundingBox,
+        // Swiss-style cards repeat the portrait as a small ghost image: take the main face when every other is much smaller.
+        let boxes = (faces.results ?? []).sorted { $0.boundingBox.width > $1.boundingBox.width }
+        guard let main = boxes.first, boxes.dropFirst().allSatisfy({ $0.boundingBox.width < 0.6 * main.boundingBox.width }),
+              let face = Optional(main.boundingBox),
               face.width > 0.045, face.width < 0.52, face.height < 0.88,
               CGRect(x: 0.015, y: 0.015, width: 0.97, height: 0.97).contains(face),
               (print.results ?? []).filter({ !$0.boundingBox.intersects(face) }).count >= 2 else { return nil }
