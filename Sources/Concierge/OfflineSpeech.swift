@@ -38,6 +38,12 @@ enum OfflineSpeech {
         return utterance
     }
 
+    /// The turn so far, read again while the guest talks: the page shows it as a live caption.
+    static func transcribePartial(_ samples: [Float]) async throws -> String {
+        let text = try await ParakeetSpeech.shared.transcribe(samples)
+        return text.contains(where: { $0.isLetter || $0.isNumber }) ? text : ""
+    }
+
     /// Parakeet Ultra (`ParakeetSpeech`), the iPad's only speech-to-text, in any of the hotel's languages.
     static func transcribe(_ url: URL) async throws -> String {
         // Read the bounded recording before suspension so the guest can discard it immediately.

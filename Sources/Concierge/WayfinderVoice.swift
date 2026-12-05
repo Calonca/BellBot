@@ -95,6 +95,12 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
     var onSpeechLevel: ((Float) -> Void)?
     /// The guest spoke again inside the grace window: their turn is not over.
     var onResume: (() -> Void)?
+    /// Live caption: the turn so far, read again about every 0.7 s while the guest talks (Parakeet on the Neural
+    /// Engine reads a few seconds in well under that).
+    var onPartial: ((String) -> Void)?
+    private var partialTask: Task<Void, Never>?
+    /// The last caption and how many samples it read: a turn that ended with no new audio reuses it as the transcript.
+    private var lastPartial: (count: Int, text: String)?
     private var requestSession: URLSession?
     private var attempt = UUID()
     /// The one line spoken into dead air. Cancelled the moment the guest, the screen or the clock moves.
@@ -152,6 +158,7 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
                 throw error
             }
             state = .recording
+            startPartials()
             #if BELLBOT_TEST_GUEST
             journey?.record(.microphoneStarted)
             #endif
@@ -199,10 +206,15 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
                 guard data.count > 44 else { throw VoiceError.empty }
                 text = try await transcribe(data)
             } else {
+                stopPartials()
+                let heard = plane.turnSamples()?.count ?? -1
                 state = .transcribing
                 guard let url = plane.endTurn() else { throw VoiceError.empty }
                 defer { try? FileManager.default.removeItem(at: url) }
-                text = try await OfflineSpeech.transcribe(url)
+                // Nothing new since the last caption: it already is the transcript.
+                if let last = lastPartial, last.count == heard, !last.text.isEmpty { text = last.text }
+                else { text = try await OfflineSpeech.transcribe(url) }
+                lastPartial = nil
                 // The one-line turn trace needs the words the turn produced.
                 plane.recordTranscript(text)
                 if let language = GuestLanguage.guess(text) { guestLanguage = language }
@@ -513,7 +525,33 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
         plane.stop()
     }
 
+    private func startPartials() {
+        stopPartials()
+        lastPartial = nil
+        partialTask = Task { [weak self] in
+            var readCount = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(700))
+                guard let self, !Task.isCancelled, self.state == .recording else { return }
+                // At least 0.3 s of audio, and 0.4 s more than the last read.
+                guard let samples = self.plane.turnSamples(), samples.count >= 4_800,
+                      samples.count - readCount >= 6_400 else { continue }
+                readCount = samples.count
+                guard let text = try? await OfflineSpeech.transcribePartial(samples), !Task.isCancelled,
+                      self.state == .recording else { continue }
+                self.lastPartial = (samples.count, text)
+                if !text.isEmpty { self.onPartial?(text) }
+            }
+        }
+    }
+
+    private func stopPartials() {
+        partialTask?.cancel()
+        partialTask = nil
+    }
+
     func stop() {
+        stopPartials()
         clearEndpointMonitor()
         cancelNudge()
         attempt = UUID()

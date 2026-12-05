@@ -548,6 +548,9 @@ final class ConversationAudioPlane {
         }
     }
 
+    /// The turn so far (16 kHz mono), for live captions while the guest is still talking.
+    func turnSamples() -> [Float]? { isCapturing && !frames.isEmpty ? frames : nil }
+
     /// The transcript the turn produced, so the trace can carry it on the same line.
     func recordTranscript(_ text: String) {
         trace.transcribed(text, at: ProcessInfo.processInfo.systemUptime)

@@ -1152,6 +1152,8 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         }
         created.onSpeechLevel = { [weak self] level in self?.emit("voice.speechLevel", ["level": Double(level)]) }
         created.onResume = { [weak self] in self?.emit("voice.resumed", [String: Any]()) }
+        // Live caption while the guest talks (the page shows it in the listening line).
+        created.onPartial = { [weak self] text in self?.emit("voice.partial", ["text": text]) }
         // A guest can interrupt a reply before ever pressing Talk, and that turn ends like any other.
         created.turnHandler = { [weak self] in self?.emit("voice.endpoint", ["state": "recorded"]) }
         return created
