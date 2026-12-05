@@ -6,6 +6,9 @@
 
 export type Lang = "en" | "it" | "fr" | "de";
 export const LANGS: readonly Lang[] = ["en", "it", "fr", "de"];
+/** Diacritics stripped, NFD-folded ("café", "caffè", "cafè" all read as plain letters): intent matching never
+ * depends on which accent speech recognition happened to write. */
+export const deaccent = (s: string): string => s.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
 /** The session language from the page's code: Swiss German (gsw) and Dutch (nl, misheard Swiss German) are German. */
 export const sessionLang = (v: string | undefined): Lang => {
   const l = (v ?? "").toLowerCase().replace(/[^a-z]/g, "");
