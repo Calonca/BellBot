@@ -21,7 +21,7 @@
  * conversation serializes turns (a pending delegation would block the next live reply).
  */
 import { HOTEL_FACTS } from "./orchestrator.ts";
-import type { JobStatus, JobView, Jobs } from "./jobs.ts";
+import { guardFacts, type JobStatus, type JobView, type Jobs } from "./jobs.ts";
 /* ------------------------------------------------------------------------------------ prompts */
 const LANGUAGE_NAMES: Readonly<Record<string, string>> = {
   en: "English", de: "German", fr: "French", it: "Italian", es: "Spanish", pt: "Portuguese"
@@ -79,12 +79,22 @@ export type Decided = { decision: Decision; value: string; by: "rules" | "model"
 const HOTEL_FACT = /\b(breakfast|wi-?fi|wireless|internet|password|check-?in|check-?out|checkout|gym|lift|elevator|reception|lounge|room \d{3}|key|towel|luggage|parking|pool|spa|sauna|laundry|minibar|pillow)\b/i;
 const SMALL_TALK = /^(hi|hello|hey|hallo|gr[üu]ezi|bonjour|ciao|good (morning|afternoon|evening|night)|thanks?|thank you|merci|danke|ok(ay)?|cool|great|nice|bye|goodbye|see you|how are you|how('s| is) it going|how are things|who are you|what('s| is) your name|what can you do|are you a robot|yes|no|sure)\b/i;
 const NEEDS_THINKING = /\b(plan|itinerary|schedule|recommend|suggest|ideas?|compare|difference between|explain|why|history|tell me (about|more)|what should (i|we) do|where should (i|we)|things to do|spend (a|the|my|our)|day trip|with (kids|children|a baby|my family)|romantic|budget|rainy day|best (way|place|time|restaurant|museum))\b/i;
+/** Hotel facts, language, room and stay: Tier 1 answers from the facts and never promises to look further. */
+export const LIVE_PINNED = "\nAnswer this yourself from the hotel facts. Never say you will look into it. If the facts do not have it, " +
+  "say reception can help; for their room or booking, say it is on their stay screen.";
 /** Tier 1's own words for "this needs work": a live line that says it makes the turn a delegation. */
 export const LOOKING_INTO = /\b(let me look (into|that up|it up)|look(ing)? into (that|it|this))\b/i;
+
+/** The guest's language, and their own room and stay: Tier 1 and code answer these, never Tier 3. */
+const LANGUAGE = /\b(speak|language|languages|english|german|deutsch|french|fran[cç]ais|italian|italiano|spanish|espa[nñ]ol|translate)\b/i;
+const ROOM_STAY = /\b(my room|which room|what room|room number|my booking|my reservation|my stay|reservation|booking|check-?in|check-?out|checkout|late check|extend|extra night|nights?|my bill|invoice)\b/i;
+/** A hotel fact, a language or a room/stay question: pinned to Tier 1 and code; nothing may delegate it. */
+export const staysLocal = (text: string): boolean => HOTEL_FACT.test(text) || LANGUAGE.test(text) || ROOM_STAY.test(text);
 
 /** Zero-latency first pass over the chat bucket. `undefined` means: ask the decision model. */
 export const ruleDecision = (text: string): "none" | "delegate" | undefined => {
   const t = text.trim();
+  if (staysLocal(t)) return "none";
   if (NEEDS_THINKING.test(t)) return "delegate";
   if (HOTEL_FACT.test(t)) return "none";
   if (SMALL_TALK.test(t) && t.split(/\s+/).length <= 8) return "none";
@@ -106,7 +116,7 @@ export type RouteKind = "map" | "navigate" | "nearby" | "ride" | "stay" | "clari
 export const localRoute = (text: string): { kind: RouteKind; value: string } => {
   const t = String(text || "").trim();
   if (!t) return { kind: "chat", value: "" };
-  if (/\b(reservation|booking|my stay|my room|checkout|check-out|check out|late check)\b/i.test(t)) return { kind: "stay", value: "" };
+  if (/\b(reservation|booking|my stay|my room|which room|what room|room number|checkout|check-out|check out|late check)\b/i.test(t)) return { kind: "stay", value: "" };
   if (/\b(ride|taxi|cab|car|chauffeur|driver|transfer|pick me up)\b/i.test(t)) {
     const dest = placeValue(t);
     return dest ? { kind: "ride", value: dest } : { kind: "clarify", value: "Where should the car take you?" };
@@ -302,10 +312,29 @@ export const deliver = async (
   eps: TierEndpoints, job: JobView, lang: string | undefined, signal: AbortSignal,
   emit: (event: TurnEvent) => void, asLive = false,
 ): Promise<{ text: string; firstTokenMs?: number; doneMs: number }> => {
-  const say = (text: string): void => emit(asLive ? { t: "d", text } : { t: "r", id: job.id, text });
   const t0 = performance.now();
   let text = "";
   let firstTokenMs: number | undefined;
+  // The restatement is guarded sentence by sentence against the job's own answer and verified facts:
+  // a sentence that adds a time, price, place, status or nearest claim is not spoken.
+  let pending = "";
+  const evidence = [job.answer, ...job.verified];
+  const out = (piece: string): void => {
+    firstTokenMs ??= Math.round(performance.now() - t0);
+    text += piece;
+    emit(asLive ? { t: "d", text: piece } : { t: "r", id: job.id, text: piece });
+  };
+  const flush = (all: boolean): void => {
+    for (;;) {
+      const m = pending.match(/^([\s\S]*?[.!?])(\s+)([\s\S]*)$/);
+      const sentence = m ? m[1] as string : all ? pending : "";
+      if (!sentence.trim()) { if (all) pending = ""; return; }
+      pending = m ? m[3] as string : "";
+      if (guardFacts(sentence, evidence, job.question).dropped.length === 0) out((text ? " " : "") + sentence.trim());
+      if (!m) return;
+    }
+  };
+  const say = (delta: string): void => { pending += delta; flush(false); };
   const system = "You are BellBot, the night concierge robot at Maison du Rhin in Basel, speaking aloud. Your colleague " +
     "finished looking into the guest's question. Tell the guest the answer below in your own voice, plain spoken text, " +
     "at most four short sentences. Keep every fact exactly as given and add no fact, time, price or place of your own." +
@@ -314,14 +343,14 @@ export const deliver = async (
     for await (const delta of streamChat(eps.live, [
       { role: "system", content: system }, { role: "user", content: job.question.slice(-600) },
     ], { maxTokens: 200, temperature: 0.2, signal })) {
-      firstTokenMs ??= Math.round(performance.now() - t0);
-      text += delta;
       say(delta);
     }
+    flush(true);
   } catch {
-    // The live model failed: the job's own (guarded) answer is spoken as it is.
-    if (!signal.aborted && text === "") { text = job.answer; say(text); }
+    pending = "";
   }
+  // The live model failed or every sentence was dropped: the job's own (guarded) answer, as it is.
+  if (!signal.aborted && text === "") out(job.answer);
   return { text, ...(firstTokenMs === undefined ? {} : { firstTokenMs }), doneMs: Math.round(performance.now() - t0) };
 };
 
@@ -361,6 +390,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
 
   // Tier 2, the zero-latency half: a rule known before Tier 1 starts shapes its first clause.
   const ruled = cancelled || askedUpdate ? "none" : ruleDecision(input.text);
+  const pinned = !cancelled && !askedUpdate && staysLocal(input.text);
   let decided: Decided | undefined;
   let following: Promise<void> | undefined;
   const announce = (d: Decided): void => {
@@ -445,10 +475,11 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
     // "Any update?": the 8B ignored the job state it was handed ("no further updates"), so the update is
     // not left to it. Done: Tier 1 restates the job's answer under the grounded deliver prompt. Running or
     // failed: a code-written line from the job's own progress.
+    // An update only restates the job state's own words: the guarded answer, or code-written progress.
     if (job.status === "done") {
-      const spoken = await deliver(eps, job, input.lang, input.signal, emit, true);
-      liveText = spoken.text;
-      if (spoken.firstTokenMs !== undefined) timings.firstTokenMs = spoken.firstTokenMs;
+      liveText = job.answer;
+      timings.firstTokenMs = since();
+      emit({ t: "d", text: liveText });
     } else {
       liveText = job.status === "running" ? holdLine(job.progress[job.progress.length - 1]?.text) + " The answer is coming."
         : job.status === "cancelled" ? "I stopped looking into that, as you asked. Shall I start again?" : DELEGATE_FALLBACK;
@@ -458,7 +489,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
     timings.firstClauseMs = timings.firstTokenMs;
   } else try {
     for await (const delta of streamChat(eps.live, [
-      { role: "system", content: liveSystem(input, ruled === "delegate", job, cancelled, askedUpdate) }, ...history, { role: "user", content: input.text },
+      { role: "system", content: liveSystem(input, ruled === "delegate", job, cancelled, askedUpdate) + (pinned ? LIVE_PINNED : "") }, ...history, { role: "user", content: input.text },
     ], { maxTokens: askedUpdate && job?.status === "done" ? 220 : 90, signal: input.signal })) {
       timings.firstTokenMs ??= since();
       liveText += delta;
@@ -473,7 +504,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
 
   await decision;
   // Tier 1 said it would look into it and nothing else delegated: keep its word.
-  if (!input.signal.aborted && !cancelled && !askedUpdate && LOOKING_INTO.test(liveText) && (decided === undefined || decided.decision === "none")) {
+  if (!input.signal.aborted && !cancelled && !askedUpdate && !pinned && LOOKING_INTO.test(liveText) && (decided === undefined || decided.decision === "none")) {
     decided = undefined;
     announce({ decision: "delegate", value: "", by: "live", ms: since() });
   }

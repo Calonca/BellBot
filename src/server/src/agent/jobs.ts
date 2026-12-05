@@ -275,7 +275,7 @@ const NAME = /(?<![\p{L}'’])\p{Lu}[\p{L}'’-]+(?:\s+(?:(?:am|an|im|der|des|de
 /** Names that are not claims about a place the guest could walk to. */
 const COMMON_NAMES = new Set(("basel bale switzerland swiss rhine rhein kleinbasel grossbasel old town marktplatz bellbot maison du rhin " +
   "reception hotel lobby breakfast wi-fi sbb tram christmas december january february march april may june july august september " +
-  "october november monday tuesday wednesday thursday friday saturday sunday english german french italian " +
+  "october november monday tuesday wednesday thursday friday saturday sunday mondays tuesdays wednesdays thursdays fridays saturdays sundays english german french italian " +
   // Countries and regions are not venues a guest walks to: the guard is about places to go.
   "france germany italy austria europe alsace black forest").split(" "));
 /** Sentence-opening words that are capitalised only because they open a sentence. */
@@ -285,6 +285,36 @@ const OPENERS = new Set(("start begin then next after afterwards finally for if 
   "i’ll i'll i’m i'm i’d i'd we’ll we'll you’ll you'll it’s it's let’s let's ill im id well youll its lets").split(" "));
 export const GUARD_LINE = "Opening hours and prices are worth checking before you go.";
 export const PLACE_LINE = "I only suggest places from the hotel's own city guide.";
+export const RECEPTION_LINE = "Whether it is open, and what is nearest, is worth checking at reception.";
+
+/** "is open", "closed on Mondays", "open until …": a status claim about a place. */
+const STATUS_CLAIM = /\b(?:is|are|'s|’s|stays?|remains?)\s+(?:now\s+|currently\s+|still\s+|usually\s+|always\s+)?(?:open|closed)\b|\bopen\s+(?:until|till|from|daily|every|today|tonight|now|late|on)\b|\bclosed\s+(?:on|today|tonight|now|for)\b|\bopen\s+24\b/i;
+/** "the nearest ATM is at …", "the closest pharmacy is …": a nearest-X claim. */
+const NEAREST_CLAIM = /\b(?:nearest|closest)\s+([\p{L}-]+)/iu;
+const HOTEL_NOUNS = ["gym", "breakfast", "reception", "lounge", "lift", "lifts", "wi-fi", "hotel", "check-in", "check-out"];
+
+/**
+ * A status or nearest claim stands only if one verified line names the same place (a guide name or a
+ * hotel noun the sentence uses) together with the claim's own evidence: "open"/"closed"/"24 hours"/a
+ * time for a status, the asked-for category for a nearest.
+ */
+const unsupportedClaim = (sentence: string, lines: readonly string[]): boolean => {
+  const status = STATUS_CLAIM.test(sentence);
+  const nearest = sentence.match(NEAREST_CLAIM);
+  if (!status && !nearest) return false;
+  const lower = sentence.toLowerCase();
+  const names = [...sentence.matchAll(NAME)].map((m) => norm(m[0])).filter((n) => n.length > 2 && !OPENERS.has(n))
+    .concat(HOTEL_NOUNS.filter((h) => new RegExp(`\\b${h}\\b`).test(lower)));
+  if (names.length === 0) return true;
+  const category = nearest?.[1]?.toLowerCase().replace(/s$/, "");
+  return !lines.some((line) => {
+    const l = norm(line);
+    if (!names.some((n) => l.includes(n))) return false;
+    if (status && !/\b(open|closed|24 hours|\d{1,2}[:.]\d{2})\b/i.test(line)) return false;
+    if (category && !l.includes(category)) return false;
+    return true;
+  });
+};
 
 const norm = (s: string): string => s.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, " ").trim();
 
@@ -338,12 +368,16 @@ export const guardFacts = (answer: string, verified: readonly string[], question
   const dropped: string[] = [];
   const places: string[] = [];
   let numbers = false;
+  let claims0 = false;
+  const lines = verified.flatMap((v) => v.split("\n")).filter((l) => l.trim());
   for (const piece of sentences) {
     const sentence = piece.trim();
     if (!sentence) continue;
     const claims = [...sentence.matchAll(TIME), ...sentence.matchAll(PRICE)].map((m) => m[0].toLowerCase().replace(/\s+/g, ""));
     const unverified = claims.filter((c) => !source.replace(/\s+/g, "").includes(c));
     const unknown = unknownPlaces(sentence, names, known);
+    const claim = unverified.length === 0 && unsupportedClaim(sentence, lines);
+    if (claim) { dropped.push(sentence); claims0 = true; continue; }
     if (unverified.length > 0 || unknown.length > 0) {
       dropped.push(sentence);
       places.push(...unknown);
@@ -353,6 +387,7 @@ export const guardFacts = (answer: string, verified: readonly string[], question
   let text = kept.join(" ");
   if (places.length > 0) text = (text ? text + " " : "") + PLACE_LINE;
   if (numbers) text = (text ? text + " " : "") + GUARD_LINE;
+  else if (claims0) text = (text ? text + " " : "") + RECEPTION_LINE;
   return { text: text || GUARD_LINE, dropped, places };
 };
 
