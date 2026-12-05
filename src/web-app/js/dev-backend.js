@@ -1554,7 +1554,11 @@
     return (c.rms || 0) * ECHO_RESIDUAL;
   };
   const mark = (name, detail) => { try { performance.mark('bb:' + name, { detail }); } catch (e) { /* old WebKit */ } };
+  // The reply is never ducked (owner): a duck muted BellBot for 100-300 ms on its own echo or a cough and chopped
+  // words and numbers out of the reply. Only a confirmed barge-in stops it. ?duck=1 brings the duck back for A/B.
+  const DUCK = new URLSearchParams(location.search).get('duck') === '1';
   function duckPlayback(by = 'voice') {
+    if (!DUCK) return;
     if (ducked || !playback) return;
     const c = playback.clip ? playback.clip() : null;
     ducked = { clip: null, hold: null, synth: false };
