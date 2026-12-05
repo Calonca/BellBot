@@ -906,6 +906,10 @@ svg.i.star { color: #d99a1e; fill: #f2b93b; stroke: #d99a1e; }
 .gm-rail.dots::before { content: ''; position: absolute; top: -6px; bottom: -6px; border-left: 4px dotted rgba(26, 48, 41, .35); }
 .gm-walk > div { flex-direction: row !important; align-items: center; gap: 8px !important; color: var(--gm-gray); }
 .gm-note { margin: 0; font: 400 13px/18px var(--sans); color: var(--gm-gray); }
+/* A walk over 20 minutes with no tram: the walk time and the hotel car. */
+.gm-ride { display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; border-radius: 14px; background: var(--gm-wash); }
+.gm-ride p { margin: 0; display: flex; gap: 8px; align-items: flex-start; font: 500 15px/21px var(--sans); color: var(--gm-ink); }
+.gm-ride .gm-btn { border: 0; align-self: flex-start; cursor: pointer; }
 /* The open debug panel docks beside the map sheet instead of covering it (js/app.js dockDebug). */
 body.debug-docked .sheet.gm { width: auto; flex: 0 1 1180px; margin-left: 16px; margin-right: var(--debug-dock, 16px); }
 body:has(.sheet.gm) #cameraDebug[open][data-voice-flow] { width: clamp(220px, 26vw, 300px); }

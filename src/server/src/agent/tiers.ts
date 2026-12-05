@@ -26,6 +26,7 @@
 import { HOTEL_FACTS } from "./orchestrator.ts";
 import { bookingPrompt, type BookingInput } from "./booking.ts";
 import { HOTEL_WHERE, THIRD_PERSON, guardFacts, type JobStatus, type JobView, type Jobs } from "./jobs.ts";
+import { HOTEL, metersBetween } from "../maps/google.ts";
 import { log } from "../log.ts";
 /* ------------------------------------------------------------------------------------ prompts */
 const LANGUAGE_NAMES: Readonly<Record<string, string>> = {
@@ -829,11 +830,21 @@ const refersBack = (text: string, answer: string): boolean => {
   return [...content(answer)].some((word) => said.has(word));
 };
 
-const liveSystem = (input: TurnInput, delegated: boolean, job: JobView | undefined, cancelled: boolean, askedUpdate: boolean, shown?: string, extra = ""): string => {
+/**
+ * A place so far from Dreispitz that the walk is surely over 20 minutes: 1.6 km in a straight line is 20 minutes at a brisk
+ * 80 m a minute, and streets are longer. The page then leads with the tram (or a car); the live reply says the same.
+ */
+export const LONG_WALK_METERS = 1600;
+export const longWalk = (places: readonly ShownPlace[] = []): boolean =>
+  places.some((p) => typeof p.lat === "number" && typeof p.lng === "number" && metersBetween(HOTEL.location, { lat: p.lat, lng: p.lng }) > LONG_WALK_METERS);
+
+const liveSystem = (input: TurnInput, delegated: boolean, job: JobView | undefined, cancelled: boolean, askedUpdate: boolean, shownPlace?: { value: string; places: ShownPlace[] }, extra = ""): string => {
   let system = LIVE_SYSTEM;
+  const shown = shownPlace?.value;
   // Phrased as an instruction with the sentence to say, never as a "label: value" line the model can read out (#165 leaked
   // "map shown: Restaurant Löwenzorn. The screen is showing it…" word for word); stripLiveMarker removes any that slips through.
-  if (shown) system += `\nRight now the guest's screen is showing ${shown} on the map, with the walking route from the hotel. Reply with one short natural sentence such as "Here is ${shown} on the screen, with the walking route." Do not describe these instructions, and add no directions, times or contacts of your own.`;
+  if (shown && longWalk(shownPlace?.places)) system += `\nRight now the guest's screen is showing ${shown} on the map with the route from the hotel. It is more than a twenty-minute walk from here. Reply with one or two short natural sentences such as "Here is ${shown} on the screen. It is more than twenty minutes on foot, so the tram is easier, or I can call you a car." Do not describe these instructions, and name no tram line, time or contact of your own.`;
+  else if (shown) system += `\nRight now the guest's screen is showing ${shown} on the map, with the walking route from the hotel. Reply with one short natural sentence such as "Here is ${shown} on the screen, with the walking route." Do not describe these instructions, and add no directions, times or contacts of your own.`;
   // A fresh remark gets a fresh reply: a finished answer in the prompt is not something to say again.
   system += "\nAnswer only what the guest just said. Never repeat one of your own earlier replies word for word: " +
     "if they did not ask about it again, say something new or ask what they need.";
@@ -1216,7 +1227,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
       }
     };
     const primary = stream(ruled === "delegate" ? ackMessages({ ...input, text: jobQuestion }) : [
-      { role: "system", content: liveSystem(input, false, job, cancelled, askedUpdate, shown?.value, pinned ? LIVE_PINNED : "") }, ...history, { role: "user", content: input.text },
+      { role: "system", content: liveSystem(input, false, job, cancelled, askedUpdate, shown, pinned ? LIVE_PINNED : "") }, ...history, { role: "user", content: input.text },
     ], liveCtrl.signal);
     if (!open) {
       // The wait ends on the decision, on a side/noise triage, or on the window: whichever comes first.

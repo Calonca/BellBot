@@ -41,7 +41,7 @@ type Settled = { status: "done"; answer?: unknown; detail?: unknown } | { status
 import type { Context } from "@earendil-works/chord/context";
 import type { Config } from "../config.ts";
 import { log, trace } from "../log.ts";
-import { HOTEL, placesForModel, type Maps, type Place } from "../maps/google.ts";
+import { HOTEL, placesForModel, type Destination, type Maps, type Place, type Route } from "../maps/google.ts";
 
 /* ------------------------------------------------------------------------------------ prompt */
 /** Where the hotel is, said once: maps/google.ts HOTEL is the only source. */
@@ -49,11 +49,15 @@ export const HOTEL_WHERE = `${HOTEL.name}, at ${HOTEL.site}, ${HOTEL.address}, i
 /** A cuisine or a dish is a fact like a price: the city guide's category first, OSM's cuisine only for a place the guide lacks. */
 export const CUISINE_RULE = "Say what a place serves (a cuisine or a dish such as fondue) only when the facts list it for that place: the " +
   "city guide's category comes first, and a place does not serve a dish just because the guest asked for it. ";
+/** Dreispitz is about 3 km from the Old Town: over 20 minutes on foot the tram leads, else the walk and a car. */
+export const TRANSIT_RULE = "When the walk is over 20 minutes, lead with the tram or bus connection the facts give (its line and minutes, as " +
+  "listed); when the facts give none, state the walking time and suggest a taxi or the hotel car, which the kiosk can arrange. " +
+  "Never name a tram line or a travel time the facts do not give. ";
 /** The guest hears BellBot say it: never "BellBot suggests". */
 const FIRST_PERSON = "Write it exactly as BellBot will say it aloud to the guest: first person (I, we) and \"you\" for the guest. Never write " +
   "\"BellBot\" or speak of BellBot in the third person, and never mention a model, a tool or a system. ";
 const JOB_RULES = "Answer in at most four short spoken sentences, plain text, no lists or markdown. " +
-  "Never say you booked, ordered or reserved anything: rides and bookings are offered separately by the kiosk. " + CUISINE_RULE;
+  "Never say you booked, ordered or reserved anything: rides and bookings are offered separately by the kiosk. " + CUISINE_RULE + TRANSIT_RULE;
 /** The default, for a thinking model that takes no tools: code gathered the facts before it runs. */
 export const JOB_SYSTEM_FACTS =
   `You are the planning mind behind BellBot, the night concierge robot at ${HOTEL_WHERE}. ` +
@@ -79,7 +83,7 @@ export const RESEARCH_PROMPT = (question: string, facts: string, lang: string): 
     `and one alternative. Then answer the guest in ${language}, in at most four short spoken sentences: the pick with one or ` +
     "two reasons, the alternative, and the walk. If none truly fits, say so honestly and offer the closest match.\n" +
     "Speak as BellBot in the first person, to the guest as you; never mention a model, a tool or a system. Name only places " +
-    "listed above and never state a rating, an opening hour, a time, a price or a phone number that is not listed. " + CUISINE_RULE +
+    "listed above and never state a rating, an opening hour, a time, a price or a phone number that is not listed. " + CUISINE_RULE + TRANSIT_RULE +
     "Plain text, no lists or markdown. Never say you booked, ordered or reserved anything.";
 };
 /** The fallback (plain 70B), which looks the facts up itself through the tools. */
@@ -253,6 +257,23 @@ const NEAR_METERS = 8000;
 const within = <T>(work: Promise<T>, ms: number): Promise<T> => Promise.race([
   work, new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timeout")), ms)),
 ]);
+/** Over this many seconds on foot, the tram leads (TRANSIT_RULE). */
+export const LONG_WALK_SECONDS = 20 * 60;
+/**
+ * The line after a walk of over 20 minutes: the computed tram or bus connection, or, when none could be computed,
+ * that none is known and a car is the offer. Undefined for a short walk. Lines and times come only from the route.
+ */
+export const transitFact = async (maps: Maps, destination: Destination, walk: Route): Promise<string | undefined> => {
+  if ((walk.seconds ?? 0) <= LONG_WALK_SECONDS) return undefined;
+  try {
+    const route = await within(maps.directions(destination, { mode: "transit" }), 8000);
+    const rides = route.steps.filter((s) => s.transit);
+    if (rides.length > 0 && (route.seconds ?? Infinity) < (walk.seconds ?? 0)) {
+      return `  Over 20 minutes on foot, so lead with public transport: about ${route.duration} from the hotel by tram or bus (${rides.map((s) => s.instruction).join("; then ")}).`;
+    }
+  } catch { /* no connection: the car line below */ }
+  return "  Over 20 minutes on foot and no tram or bus connection could be computed: state no tram line or time; give the walking time and suggest a taxi or the hotel car, which the kiosk can arrange.";
+};
 /** What a place is, as the facts may state it: the city guide's category for a guide place, else the map's category and cuisine. */
 export const placeKind = (place: { name: string; category: string; cuisine?: string }, guide: readonly Stop[]): string => {
   const own = guide.find((s) => words(s.name) === words(place.name));
@@ -278,7 +299,7 @@ export const gatherResearch = async (
   parts.push("The hotel:\n" + deps.facts);
   const label = `${cuisine ? cuisine[1] + " " : ""}${kind[1]}s`;
   const queries = [...(cuisine?.[2] ?? []), kind[1]];
-  type Candidate = Place & { fits: boolean; walk?: string };
+  type Candidate = Place & { fits: boolean; walk?: string; transit?: string };
   const guide = deps.webRoot ? loadGuide(deps.webRoot) : [];
   const found = new Map<string, Candidate>();
   for (const [i, query] of queries.entries()) {
@@ -320,6 +341,7 @@ export const gatherResearch = async (
     try {
       const route = await within(maps.directions({ placeId: c.id, name: c.name }, { mode: "walk" }), 8000);
       c.walk = `${route.duration} on foot (${route.distance})`;
+      c.transit = (await transitFact(maps, { placeId: c.id, name: c.name }, route))?.trim();
     } catch { /* no route: the straight-line distance stays */ }
   }
   const walks = top.filter((c) => c.walk).map((c) => `${c.name} ${c.walk?.replace(/ on foot.*/, "")}`);
@@ -330,6 +352,7 @@ export const gatherResearch = async (
       `${i + 1}. ${c.name} (${placeKind(c, guide)})${cuisine ? (c.fits ? `, matches the ${cuisine[1]} search` : `, not listed as ${cuisine[1]}`) : ""}`,
       c.address || undefined,
       c.walk ? `walk from the hotel: ${c.walk}` : `${(c.meters / 1000).toFixed(1)} km from the hotel in a straight line`,
+      c.transit,
       c.openNow === undefined ? "opening hours unknown" : c.openNow ? "open now" : "closed now",
       c.hours?.length ? `hours: ${c.hours.join(", ")}` : undefined,
       c.rating === undefined ? undefined : `rated ${c.rating} by ${c.ratingCount ?? 0} reviewers`,
@@ -378,6 +401,8 @@ export const gatherFacts = async (
       try {
         const route = await within(deps.maps.directions({ query: `${s.name}, Basel` }, { mode: "walk" }), 8000);
         routes.push(`- ${s.name}: ${route.duration} on foot (${route.distance}) from the hotel. ${route.steps.slice(0, 4).map((x) => x.instruction).join(". ")}`);
+        const transit = await transitFact(deps.maps, { query: `${s.name}, Basel` }, route);
+        if (transit) routes.push(transit);
         mapped.push({ name: s.name, lat: route.destination.location.lat, lng: route.destination.location.lng, placeId: route.destination.id });
       } catch { /* no route: no walking time is stated */ }
     }
@@ -479,6 +504,8 @@ export const delegateExtension = (deps: JobDeps): Extension => {
               try {
                 const route = await within(deps.maps.directions({ query: `${stop.name}, Basel` }, { mode: "walk" }), 8000);
                 out = `${stop.name}: ${route.duration} on foot (${route.distance}) from the hotel. ${route.steps.slice(0, 4).map((x) => x.instruction).join(". ")}`;
+                const transit = await transitFact(deps.maps, { query: `${stop.name}, Basel` }, route);
+                if (transit) out += "\n" + transit.trim();
               } catch { /* keep the no-route line */ }
             }
           }
