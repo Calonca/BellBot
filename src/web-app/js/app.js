@@ -187,6 +187,27 @@
     if (c && c.key) return { kind: 'key:' + (c.key.state === 'printing' ? 'printing' : 'ready'), major: 'key:' + c.key.state };
     return { kind: sc, major: sc };
   }
+  /* The screen state machine's page half (the table and the transition rule are the server's, agent/states.ts). Each screen
+     or sheet BellBot opens is a state owned by a conversation topic: how the page reads it (sent with every turn, with
+     waiting = a flow the guest has not finished) and closes it (on the server's "close"). */
+  const SCREEN_STATE = {
+    map: { state: 'map', close: (c) => { c.map = null; } },
+    navigate: { state: 'map', close: (c) => { c.map = null; } },
+    nearby: { state: 'map', close: (c) => { c.map = null; } },
+    indoor: { state: 'indoor', waiting: (c) => c.indoor.state === 'walking', close: (c) => { c.indoor = null; } },
+    stay: { state: 'stay', waiting: () => !!(S.sheet && S.sheet.proposal && !S.sheet.receipt), close: () => { S.sheet = null; } },
+    carEditor: { state: 'ride', waiting: () => !!(S.sheet && S.sheet.proposal && !S.sheet.receipt), close: () => { S.sheet = null; } },
+    key: { state: 'key', waiting: (c) => c.key.state === 'printing', close: (c) => { c.key = null; } },
+    arrival: { state: 'checkin', waiting: () => true, close: () => {} },
+  };
+  function screenState() {
+    const sh = uiSheet(), c = S.screen === 'concierge' ? S.chat : null;
+    const kind = sh.kind || (c && c.key ? 'key' : uiScreen().screen === 'arrival' ? 'arrival' : null);
+    const row = kind && (SCREEN_STATE[kind] || (S.sheet ? SCREEN_STATE.stay : null));
+    if (!row) return null;
+    const value = String(sh.value || (kind === 'key' ? c.key.room || '' : '') || '');
+    return { kind: row.state, value, waiting: !!(row.waiting && row.waiting(c)), row };
+  }
   const director = (() => {
     const SETTLE_MS = 300, DWELL_MS = 1500; // a kind must hold 300 ms; a view holds at least 1.5 s
     const off = N.backend === 'native' || new URLSearchParams(location.search).get('director') === 'off';
@@ -1754,9 +1775,14 @@
   // The current guest is never reset while they are talking with BellBot (recording, transcribing, a reply in
   // progress or being spoken) or for 20 s after the last exchange, and seeing them again never reopens their
   // session. Only once they have been out of view for 8 s and the chat is idle can someone else take over.
+  // Talking means a turn or a reply: a microphone that presence opened and that rests in standby (nobody
+  // speaking) is the room listening, not a conversation to protect.
   let chatActiveAt = 0;
-  const chatBusy = () => !!S.chat && (S.chat.voice.state !== 'idle' || S.chat.working || S.chat.audio ||
+  const EXCHANGE = ['recording', 'recorded', 'transcribing', 'preparingSpeech', 'speaking'];
+  const chatBusy = () => !!S.chat && (EXCHANGE.includes(S.chat.voice.state) || S.chat.working || S.chat.audio ||
     Date.now() - chatActiveAt < 20000);
+  // A chat nobody has spoken in yet (presence opened it a moment ago) is no one's conversation yet.
+  const chatUntouched = () => !S.chat || !S.chat.lines.some((l) => l.guest);
   async function recognizeLoop() {
     recognizeRunning = true;
     const looks = [];
@@ -1802,18 +1828,20 @@
           const visitor = isVisitor();
           if (current !== seenRef) { seenRef = current; seenAt = Date.now(); }
           if (current && guests.some((g) => g.reference === current)) seenAt = Date.now();
-          const currentGone = () => visitor ? !chatBusy() : !current || (Date.now() - seenAt > 8000 && !chatBusy());
+          const currentGone = () => visitor ? chatUntouched() || !chatBusy() : !current || (Date.now() - seenAt > 8000 && !chatBusy());
           // Known guests seen steadily (2 of the last 5 looks) who are not the current guest.
           const ready = S.screen === 'gate' || S.recognize.invite ? [] : guests.filter((g) => g.reference !== current &&
             recent.filter((l) => l.refs.has(g.reference)).length >= HITS);
           if ((current || visitor) && !currentGone()) {
-            // Someone joins the guest who is talking: greet them in the same chat, once per session.
-            if (current) for (const g of ready) if (!S.recognize.greeted[g.reference]) onJoined(g);
+            // Someone joins the guest or visitor who is talking: greet them in the same chat, once per session.
+            for (const g of ready) if (!S.recognize.greeted[g.reference]) onJoined(g);
           } else if (ready.length) {
             // Two or more at once: one session (the first guest's), greeted together.
             if (await onRecognized(ready[0], ready.slice(1))) looks.length = 0;
           }
-          if (!visitor && S.screen !== 'gate' && unknown && recent.filter((l) => l.unknown > 0).length >= HITS && !guests.length) {
+          // An unfamiliar face is greeted once per presence: on BellBot's face, or as the first line of the visitor
+          // chat presence opened for them (a visitor already greeted in this presence is not greeted again).
+          if ((!visitor || !S.recognize.spokenInvite) && S.screen !== 'gate' && unknown && recent.filter((l) => l.unknown > 0).length >= HITS && !guests.length) {
             if (!current && Date.now() > S.recognize.quietUntil) {
               if (S.gate.checkedInGuest) call('session.end').catch(() => {});
               onUnknown();
@@ -1883,6 +1911,18 @@
   // An unfamiliar face never opens check-in by itself: BellBot's face stays, with a line and a Check in button.
   function onUnknown() {
     if (S.screen === 'gate') return;
+    // Presence opened the visitor chat before the face was told apart from the guests: the greeting is the chat's
+    // first line, said once per presence, and the chat (and its open microphone) stays.
+    if (isVisitor() && S.chat) {
+      const text = 'Hello! I don’t think we’ve met. Tap Check in to start, or just ask me.';
+      if (S.recognize.spokenInvite === text) return;
+      S.recognize.spokenInvite = text;
+      avatarReact('arrive');
+      S.chat.lines.push(line(false, text, { kind: 'checkin', value: '' }));
+      render();
+      if (!S.chat.working && !S.chat.audio) play(text);
+      return;
+    }
     S.recognize.hello = '';
     const fresh = !S.recognize.invite; // the loop may report the same visitor again: react once
     if (S.screen !== 'home' || S.session) { clearGuestUI(); S.screen = 'home'; }
@@ -2492,9 +2532,9 @@
     return `<button class="capsule model-capsule ${compact ? 'icon-capsule' : ''}" data-act="modelMenu" aria-label="Model, ${esc(m.cloud ? m.label : m.name)}">${icon(m.cloud ? 'cloud' : 'cpu')}${compact ? '' : esc(label)}${modelProgressBadge()}</button>`;
   }
 
-  const ACTION_ICON = { cloudMaps: 'cloud', checkin: 'key-round', keyFaceCheck: 'scan-face', indoor: 'footprints', map: 'map', nearby: 'map-pin', navigate: 'signpost', ride: 'car', stay: 'bed-double' };
+  const ACTION_ICON = { checkin: 'key-round', keyFaceCheck: 'scan-face', indoor: 'footprints', map: 'map', nearby: 'map-pin', navigate: 'signpost', ride: 'car', stay: 'bed-double' };
   function buttonTitle(a) {
-    return { cloudMaps: 'Send to cloud', checkin: 'Check in', keyFaceCheck: 'Quick face check', indoor: 'Show the way', map: 'Open map', nearby: 'See nearby places', navigate: 'View directions', ride: 'Review ride', stay: 'View stay' }[a.kind] || 'Reply';
+    return { checkin: 'Check in', keyFaceCheck: 'Quick face check', indoor: 'Show the way', map: 'Open map', nearby: 'See nearby places', navigate: 'View directions', ride: 'Review ride', stay: 'View stay' }[a.kind] || 'Reply';
   }
 
   function chatUI(w, h) {
@@ -2637,22 +2677,6 @@
   const FILLER = /^\s*(m+|mhm+|mm+[- ]hmm+|h+h*m*|uh[- ]?huh|ah+|aha)[\s.!?,…]*$/i;
   const localBackchannel = (text) => !vci && (FILLER.test(String(text || ''))
     || (!!S.chat && (S.chat.audio || !!S.chat.playback || S.chat.voice.state === 'speaking') && BACKCHANNEL.test(String(text || ''))));
-  /* Navigation and maps questions go to a cloud model (Keera's Apertus 8B); the guest confirms once per session first. */
-  const CLOUD_MAPS_MODEL = 'cloud:apertus-v1-5-8b';
-  const CLOUD_MAPS_ASK = 'Maps and directions questions are sent to a cloud model. Is that okay?';
-  const mapsIntent = (t) => /\b(directions?|walk(ing)?|route|navigat\w*|maps?|where is|where's|how (do|can) (i|we) get|get to|go(ing)? to|travel(l?ing)? to|trip to|drive to|train to|tram to|bus to|fly to|reach|take me|way to|how far|nearby|near (me|here|the hotel)|nearest|closest|around here|wie komme|wo ist|wo isch|in der n[aä]he|o[uù] est|comment (aller|me rendre)|pr[eè]s d'ici|dove|come (arrivo|si arriva)|vicino)\b/i.test(t);
-  const cloudYes = (t) => /^\s*(yes|yeah|yep|ok(ay)?|sure|go ahead|fine|continue|ja|oui|s[iì]|d'accord|va bene)\b/i.test(t);
-  const cloudNo = (t) => /^\s*(no|nope|nein|non|not now)\b/i.test(t);
-  function confirmCloudMaps(ok, readAloud, spoken) {
-    const c = S.chat, ask = c?.cloudAsk;
-    if (!ask) return;
-    c.cloudAsk = null;
-    c.lines = c.lines.filter((l) => l !== ask.line && l !== ask.guestLine);
-    if (!ok) { c.lines.push(line(false, 'Okay. I can still help with the hotel, a ride or your stay.')); render(); return; }
-    S.cloudMapsOk = true;
-    return submit(ask.text, readAloud ?? ask.readAloud, false, spoken ?? ask.spoken);
-  }
-
   async function submit(text, readAloud, restoreDraft, spoken = false) {
     // Full duplex: "mhm", "yeah", "ok" heard while BellBot talks is listening, not a turn. No line, no
     // answer, no decision, no job steer; the reply carries on (the voice layer only ducked it).
@@ -2661,8 +2685,6 @@
     chatActiveAt = Date.now();
     const c = S.chat;
     if (!canSubmit()) return;
-    if (c.cloudAsk && (cloudYes(text) || cloudNo(text))) return confirmCloudMaps(cloudYes(text), readAloud, spoken);
-    if (c.cloudAsk) { c.lines = c.lines.filter((l) => l !== c.cloudAsk.line); c.cloudAsk = null; }
     // At a check-in step the page's rules take the words: nothing goes to a model.
     if (vci && S.screen === 'gate') return checkInTurn(text, spoken);
     // A visitor on the iPad asking to check in: the page's rule starts the voice check-in (the browser's server does
@@ -2703,20 +2725,6 @@
       if (reply) recordPage({ kind: 'lostKey', said: text, reply, value: lost });
       return done;
     }
-    // A place inside the hotel (the lobby, reception, the lifts) is the floor plan's, never a cloud maps question.
-    // Words first (instant); otherwise the on-device model, told to prefer navigation, decides (the iPad only).
-    const maps = !FP.placeFor(text) && (mapsIntent(text) || (N.backend === 'native' && !hotelTourIntent(text) && !checkinIntent(text)
-      && await call('concierge.isMaps', { text, model: S.models && S.models.selected }).catch(() => false) === true));
-    if (token !== c.token) return;
-    if (maps && !S.cloudMapsOk) {
-      c.working = false;
-      const ask = line(false, CLOUD_MAPS_ASK, { kind: 'cloudMaps', value: text });
-      c.lines.push(ask);
-      c.cloudAsk = { text, readAloud, spoken, line: ask, guestLine };
-      if (readAloud) play(CLOUD_MAPS_ASK);
-      render();
-      return;
-    }
     try {
       // Apertus writes a free answer (streamed) while it also picks an action; open questions get the answer.
       // The iPad's router supplies its final reply. The browser backend also streams a separate answer.
@@ -2726,7 +2734,9 @@
         checkIn: st?.checkIn || '', checkOut: st?.checkOut || '', nightlyRateCHF: st?.nightlyRateCHF || 0 } : undefined;
       // The walk BellBot offered is still open: the server resolves the guest's yes or no (rules, then the decision model's "walk").
       const indoorOpen = c.indoor && c.indoor.state === 'offer' ? { place: c.indoor.place, name: FP.NAMES[c.indoor.place] || c.indoor.place } : null;
-      const answer = N.backend === 'dev' ? call('concierge.answer', { text, history, booking, keyState: keyStateOf(), ...(indoorOpen ? { indoor: indoorOpen } : {}) }).catch((e) => ({ error: e }))
+      // What the screen shows goes with the turn: the server's transition keeps, replaces, holds or closes it.
+      const onScreen = screenState();
+      const answer = N.backend === 'dev' ? call('concierge.answer', { text, history, booking, keyState: keyStateOf(), ...(indoorOpen ? { indoor: indoorOpen } : {}), ...(onScreen ? { screen: { kind: onScreen.kind, value: onScreen.value, waiting: onScreen.waiting } } : {}) }).catch((e) => ({ error: e }))
         // On the iPad the hosted server answers open questions, with its map tools.
         : viaNative() && mapsLive() ? serverPost('/api/dev/answer', { text, history, booking, turnId: mintTurnId(), conversation: nativeConversation() }, 30000).catch((e) => ({ error: e })) : null;
       if (indoorOpen && answer) {
@@ -2744,10 +2754,7 @@
         }
       }
       const selectedModel = S.models && S.models.selected;
-      const action = maps
-        ? await call('concierge.route', { text, history, booking, model: CLOUD_MAPS_MODEL })
-          .catch((e) => { console.log('[route] cloud maps model failed, using', selectedModel, e); return call('concierge.route', { text, history, booking, model: selectedModel }); })
-        : await call('concierge.route', { text, history, booking, model: selectedModel });
+      const action = await call('concierge.route', { text, history, booking, model: selectedModel });
       if (token !== c.token) return;
       const indoor = indoorTarget(action, text);
       if (indoor) {
@@ -3147,7 +3154,6 @@
 
   function openAction(a) {
     const c = S.chat;
-    if (a.kind === 'cloudMaps') return confirmCloudMaps(true);
     if (a.kind === 'indoor') return offerIndoor(a.value, false, true);
     if (a.kind === 'checkin') return startCheckIn(a.value);
     if (a.kind === 'keyFaceCheck') {
@@ -4011,7 +4017,9 @@
 
   function historySheet() {
     const c = S.chat;
-    const rows = c.lines.map((l) => `<div class="msg ${l.guest ? 'guest' : ''}${l.aside ? ' aside' : ''}"><span class="who">${l.guest ? (l.aside ? 'Background' : 'You') : 'BellBot'}</span><span class="msg-text" style="user-select:text">${esc(l.text)}</span>
+    // Background lines (side talk or noise the server ignored) show only in debug mode (?debug or ?audiodebug).
+    const showAside = /[?&](debug|audiodebug)\b/.test(location.search);
+    const rows = c.lines.filter((l) => showAside || !l.aside).map((l) => `<div class="msg ${l.guest ? 'guest' : ''}${l.aside ? ' aside' : ''}"><span class="who">${l.guest ? (l.aside ? 'Background' : 'You') : 'BellBot'}</span><span class="msg-text" style="user-select:text">${esc(l.text)}</span>
       ${l.action || !l.guest ? `<div class="msg-actions">${l.action ? `<button class="tbtn primary small" data-act="historyAction" data-id="${l.id}">${icon(ACTION_ICON[l.action.kind] || 'arrow-up-right')}<span>${esc(buttonTitle(l.action))}</span></button>` : ''}
       ${!l.guest ? `<button class="tbtn secondary small" data-act="historyRead" data-id="${l.id}" ${!canSubmit() && !isPlayback() ? 'disabled' : ''}>${icon('volume-2')}<span>${isPlayback() ? 'Stop playback' : 'Read aloud'}</span></button>` : ''}</div>` : ''}</div>`).join('');
     return touchSheet({ label: 'Conversation', eyebrow: 'BellBot', title: 'Conversation', back: backButton('closeHistory', '', 'Back to BellBot'), close: '', cls: 'paper', keep: 'history-sheet',
@@ -4318,7 +4326,7 @@
     lastPose = null;
     if (S.chat) S.chat.token++;
     if (S.dash) S.dash.token++;
-    S.session = null; S.cloudMapsOk = false; S.chat = null; S.dash = null; S.sheet = null; S.menu = null; S.dialog = null; S.devSheet = null;
+    S.session = null; S.chat = null; S.dash = null; S.sheet = null; S.menu = null; S.dialog = null; S.devSheet = null;
     S.models = null; S.setup = null; S.showingHelp = false; S.confirmingReset = false;
     S.screen = START_SCREEN;
     S.recognize.quietUntil = Date.now() + 20000; // the guest who just left is still standing there
@@ -4372,12 +4380,11 @@
     // On the check-in screen only a recognized guest who has not started a booking or a scan is greeted.
     if (S.screen === 'gate' && (!known || S.gate?.busy || S.arrival?.reservation || S.arrivalPending)) return;
     if (!known) return onUnknown();
-    // A recognized guest signs in with a tap: the microphone stops (and the native session that arms it on
-    // presence ends), so nothing they say opens a chat over the Sign back in sign.
-    const hadSession = !!S.session;
+    // A recognized guest signs in with a tap: the microphone stops, so nothing they say opens a chat over the
+    // Sign back in sign. The iPad already ended the old session and loaded their enrollment: no session.end here
+    // (it reloads the gate and forgets them, which sent Sign back in to the check-in page).
     clearGuestUI();
     call('voice.stop').catch(() => {});
-    if (hadSession) call('session.end').catch(() => {});
     clearTimeout(helloGoneTimer); helloGoneTimer = 0;
     if (N.backend === 'native') setView('2d', true);
     avatarReact('arrive');
@@ -4405,7 +4412,9 @@
       const bot = [...S.chat.lines].reverse().find((l) => !l.guest && l.text);
       if (bot) window.BellBotAvatar.say(bot.text);
     }
-    Object.assign(S.chat.voice, v); chatActiveAt = Date.now(); render();
+    Object.assign(S.chat.voice, v);
+    if (v && EXCHANGE.includes(v.state) && v.state !== 'recording') chatActiveAt = Date.now(); // a turn or a reply, not the mic resting
+    render();
   });
   // Tier 3's job: its progress, then its answer, as one bot line of its own (the next turn).
   N.on('concierge.next', (p) => {
@@ -4450,6 +4459,15 @@
       });
       render();
     }
+  });
+  // The screen state machine's transition (server: agent/states.ts): "close" closes the state the turn was sent with, and the
+  // camera director follows what is left open. keep, replace (the new state's own event) and hold leave it.
+  N.on('concierge.state', (p) => {
+    if (!p || p.action !== 'close') return;
+    const now = screenState();
+    if (!now || now.kind !== p.from || now.value !== String(p.value || '') || now.waiting) return; // it changed since: leave it
+    now.row.close(S.chat);
+    render();
   });
   // Streamed words and live captions change one line of text: patch it when it is on screen, else render.
   const patchText = (selector, text) => {
@@ -4646,6 +4664,7 @@
   // so in its own line. A turn in flight is never cut: the guest may be in the middle of it.
   function presenceGone() {
     armedAt = 0;
+    S.recognize.spokenInvite = ''; // the presence ended: whoever stands here next is greeted afresh
     if (!S.chat || S.screen !== 'concierge' || S.chat.working || S.chat.audio) return;
     if (!['idle', 'recording', 'standby'].includes(S.chat.voice.state)) return;
     traceUi('ui.presence', { arm: false, mic: S.chat.voice.state, ms: PRESENCE_MS });

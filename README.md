@@ -2,6 +2,8 @@
 
 BellBot opens in a 3D hotel lobby. Tap the robot’s tablet to check in. The iPad verifies a hotel-signed demo ID, compares the live guest with its portrait, and uses TrueDepth to open the same stay on return visits. Guests can then request directions, change checkout or book a car.
 
+**Pitch deck:** [open it in your browser](https://calonca.github.io/BellBot/) (3D; arrow keys move between slides).
+
 ## Rehearse arrival in a browser
 
 From the repository root, start a local server.
@@ -212,11 +214,11 @@ The submission must:
 ### Pitch deck (pdf)
 - Max. 10 slides
 
-## Getting started
-
-1. Click **Use this template** to create your own repository.
-
 ## License
+
+BellBot is released under the Apache License 2.0; see [LICENSE](LICENSE). Copied third-party material — the
+development agent skills, the vendored PiDurableKit and its inlined JavaScript packages, the on-device models and
+the web fonts — is listed with its licence and upstream revision in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
 All Hack Apertus projects are open-sourced. Please check our Terms & Conditions for specific licensing details (6. What you build is open source): https://hackapertus.ch/terms-and-conditions
 

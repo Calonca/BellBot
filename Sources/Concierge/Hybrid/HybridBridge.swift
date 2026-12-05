@@ -788,9 +788,8 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         routeDestination = nil
         cancelSelfie?()
         cancelInference()
+        // The voice (and its audio engine) outlives the session: a fresh engine after the 8B loads fails ('nope').
         voice?.shutdown()
-        voice = nil
-        voiceObserver = nil
         store = nil
         sessionGuest = nil
         visitorSession = false

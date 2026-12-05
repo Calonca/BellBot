@@ -25,6 +25,7 @@
  */
 import { HOTEL_FACTS } from "./orchestrator.ts";
 import { bookingPrompt, type BookingInput } from "./booking.ts";
+import { statePrompt, transition, type ScreenState, type Stage, type StateKind } from "./states.ts";
 import { HOTEL_WHERE, LABEL_DUMP, META_LEAK, THIRD_PERSON, accentTest, guardFacts, nothingNearClaim, tidySentence, type Distance, type JobDebug, type JobStatus, type JobView, type Jobs } from "./jobs.ts";
 import { HOTEL, metersBetween } from "../maps/google.ts";
 import { log, trace } from "../log.ts";
@@ -144,13 +145,20 @@ export const DECISIONS = ["none", "delegate", "unclear", "side", "noise", "map",
 /** The key decision's closed value: the model labels, the page acts on the label and the guest's state. */
 export const KEY_VALUES = ["get", "lost", "broken"] as const;
 /** The guest's state, as facts for the decision model (checked in, room, key). */
-export const decisionState = (input: { booking?: BookingInput; reference?: string; keyState?: string; indoor?: IndoorOffer }): string => {
+/** The state on the guest's screen: the page's own, else what the server holds open (the car review awaiting a yes, the walk offer). */
+export const screenOf = (input: { screen?: ScreenState; ride?: RideOffer; indoor?: IndoorOffer }): ScreenState | undefined =>
+  input.screen ?? (input.ride ? { kind: "ride", value: input.ride.destination, waiting: true } : input.indoor ? { kind: "indoor", value: input.indoor.name, waiting: false } : undefined);
+/** The guest's stage, for which states are reachable from here. */
+export const stageOf = (input: { booking?: BookingInput; reference?: string; keyState?: string; indoor?: IndoorOffer; ride?: RideOffer }): Stage =>
+  ({ checkedIn: Boolean(input.booking?.reference || input.reference), ...(input.keyState ? { keyState: input.keyState } : {}), indoorOffer: input.indoor !== undefined, rideOffer: input.ride !== undefined });
+export const decisionState = (input: { booking?: BookingInput; reference?: string; keyState?: string; indoor?: IndoorOffer; ride?: RideOffer; screen?: ScreenState }): string => {
   const room = input.booking?.roomNumber ? String(input.booking.roomNumber) : "";
   const inStay = Boolean(input.booking?.reference || input.reference);
   return `\nGuest state: ${inStay ? `checked in${room ? `, room ${room}` : ""}` : "not checked in"}; room key ${input.keyState === "ready" ? "printed, waiting at reception" : input.keyState === "printing" ? "printing at reception" : "not printed yet"}.` +
     (input.indoor ? `\nBellBot has just offered to walk the guest to ${input.indoor.name} inside the hotel (the way is on the screen) and is waiting for their answer: ` +
       "walk = the guest, talking to BellBot, accepts that offer in any language (\"yes\", \"let's go\", \"take me there\", \"lead the way\", \"show me\", \"andiamo\", \"gehen wir\", \"allons-y\"). " +
-      "A no or \"not now\" is none. Never walk without this offer open." : "");
+      "A no or \"not now\" is none. Never walk without this offer open." : "") +
+    statePrompt(screenOf(input), stageOf(input), true);
 };
 /** The walk inside the hotel BellBot just offered on the page (the floor plan's "Take me there"), waiting for the guest's answer. */
 export type IndoorOffer = { place: string; name: string };
@@ -199,8 +207,8 @@ export const DECISION_WINDOW_MS = 300;
 export type Decision = (typeof DECISIONS)[number];
 export const DECISION_SCHEMA = {
   type: "object",
-  properties: { decision: { type: "string", enum: [...DECISIONS] }, value: { type: "string", maxLength: 60 }, job: { type: "string", maxLength: 4 }, key: { type: "string", enum: ["", ...KEY_VALUES] } },
-  required: ["decision", "value", "job", "key"],
+  properties: { decision: { type: "string", enum: [...DECISIONS] }, value: { type: "string", maxLength: 60 }, job: { type: "string", maxLength: 4 }, key: { type: "string", enum: ["", ...KEY_VALUES] }, screen: { type: "string", enum: ["", "same", "other"] } },
+  required: ["decision", "value", "job", "key", "screen"],
   additionalProperties: false,
 } as const;
 
@@ -209,7 +217,7 @@ export const DECISION_SCHEMA = {
 export const DELEGATE_FALLBACK = "I couldn't put a good answer together just now. Reception can help you with that.";
 
 /* ---------------------------------------------------------------------------- tier 2 rules */
-export type Decided = { decision: Decision; value: string; by: "rules" | "model" | "live" | "live-promise" | "fallback"; ms: number; job?: string };
+export type Decided = { decision: Decision; value: string; by: "rules" | "model" | "live" | "live-promise" | "fallback"; ms: number; job?: string; screen?: "same" | "other" };
 
 const HOTEL_FACT = /\b(breakfast|wi-?fi|wireless|internet|password|check-?in|check-?out|checkout|gym|lift|elevator|reception|lounge|room \d{3}|towel|luggage|parking|pool|spa|sauna|laundry|minibar|pillow|where are you|address|surname)\b/i;
 /** The hotel's own bar, definite ("the bar", "die Bar", "il bar", "le bar" — never "a bar" or "un bar carino", which are a search). */
@@ -805,7 +813,7 @@ export const mapAsk = (text: string, history: readonly Message[], views: readonl
   return undefined;
 };
 /** Tier 2's one call: `{decision, value}` under a JSON schema, temperature 0, a handful of tokens. */
-export const modelDecision = async (ep: Endpoint, text: string, segment?: SegmentSignals, signal?: AbortSignal, jobs: readonly JobView[] = [], state = ""): Promise<{ decision: Decision; value: string; job?: string }> => {
+export const modelDecision = async (ep: Endpoint, text: string, segment?: SegmentSignals, signal?: AbortSignal, jobs: readonly JobView[] = [], state = ""): Promise<{ decision: Decision; value: string; job?: string; screen?: "same" | "other" }> => {
   const response = await fetch(`${ep.baseUrl}/chat/completions`, {
     method: "POST",
     headers: headers(ep),
@@ -820,7 +828,8 @@ export const modelDecision = async (ep: Endpoint, text: string, segment?: Segmen
   });
   if (!response.ok) throw new Error(`decision endpoint answered ${response.status}`);
   const body = await response.json() as { choices?: { message?: { content?: string } }[] };
-  const parsed = JSON.parse(body.choices?.[0]?.message?.content ?? "{}") as { decision?: unknown; value?: unknown; job?: unknown; key?: unknown };
+  const parsed = JSON.parse(body.choices?.[0]?.message?.content ?? "{}") as { decision?: unknown; value?: unknown; job?: unknown; key?: unknown; screen?: unknown };
+  const screen: { screen?: "same" | "other" } = parsed.screen === "same" || parsed.screen === "other" ? { screen: parsed.screen } : {};
   if (!DECISIONS.includes(parsed.decision as Decision)) throw new Error("decision outside the schema");
   let decision = parsed.decision as Decision;
   // A job route names a job the guest really has; anything else is a plain live answer.
@@ -828,11 +837,11 @@ export const modelDecision = async (ep: Endpoint, text: string, segment?: Segmen
   if ((decision === "followup" || decision === "status") && target === undefined) decision = "none";
   if (decision === "key") {
     const v = typeof parsed.key === "string" && parsed.key ? parsed.key : typeof parsed.value === "string" ? parsed.value.trim().toLowerCase() : "";
-    return { decision, value: (KEY_VALUES as readonly string[]).includes(v) ? v : "get" };
+    return { decision, value: (KEY_VALUES as readonly string[]).includes(v) ? v : "get", ...screen };
   }
   return {
     decision, value: typeof parsed.value === "string" ? parsed.value.trim().slice(0, 60) : "",
-    ...((decision === "followup" || decision === "status") && target ? { job: target.id } : {}),
+    ...((decision === "followup" || decision === "status") && target ? { job: target.id } : {}), ...screen,
   };
 };
 
@@ -940,6 +949,8 @@ export type TurnInput = {
   ride?: RideOffer;
   /** The walk inside the hotel the page just offered, waiting for the guest's yes or no. */
   indoor?: IndoorOffer;
+  /** What the page's screen shows now (states.ts): kept, replaced, held or closed on this turn's decision. */
+  screen?: ScreenState;
   /** Every job the page still holds for this guest (running or recently answered), newest last: routing targets. */
   jobs?: readonly string[];
   /** The guest spoke while BellBot's reply was still playing (ducked, not stopped). */
@@ -967,6 +978,8 @@ export type TurnEvent =
   | { t: "checkin"; lang: string; by: Decided["by"]; ms: number; text?: string }
   | { t: "key"; value: string; by: Decided["by"]; ms: number }
   | { t: "indoor"; action: "go" | "stay"; place: string; by: Decided["by"]; ms: number }
+  /** The screen state machine's transition for this turn (states.ts): the page closes the state on "close". */
+  | { t: "state"; from: StateKind; value: string; action: "keep" | "replace" | "hold" | "close"; by: Decided["by"]; ms: number }
   | { t: "live-done"; ms: number }
   // Which models this turn runs, so the page can name them: the decision, the live reply, the big job.
   | { t: "models"; decision: string; live: string; big: string }
@@ -1178,6 +1191,8 @@ const liveSystem = (input: TurnInput, delegated: boolean, job: JobView | undefin
   // "map shown: Restaurant Löwenzorn. The screen is showing it…" word for word); stripLiveMarker removes any that slips through.
   if (shown && longWalk(shownPlace?.places)) system += `\nRight now the guest's screen is showing ${shown} on the map with the route from the hotel. It is more than a twenty-minute walk from here. Reply with one or two short natural sentences such as "Here is ${shown} on the screen. It is more than twenty minutes on foot, so the tram is easier, or I can call you a car." Do not describe these instructions, and name no tram line, time or contact of your own.`;
   else if (shown) system += `\nRight now the guest's screen is showing ${shown} on the map, with the walking route from the hotel. Reply with one short natural sentence such as "Here is ${shown} on the screen, with the walking route." Do not describe these instructions, and add no directions, times or contacts of your own.`;
+  // The current screen state and what can be reached from it (states.ts): never denied, never invented.
+  system += statePrompt(screenOf(input), stageOf(input));
   // A fresh remark gets a fresh reply: a finished answer in the prompt is not something to say again.
   system += "\nAnswer only what the guest just said. Never repeat one of your own earlier replies word for word: " +
     "if they did not ask about it again, say something new or ask what they need.";
@@ -1625,6 +1640,9 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
     timings.decision = d;
     timings.decisionBeforeFirstToken = timings.firstTokenMs === undefined;
     emit({ t: "decision", decision: d.decision, value: d.value, by: d.by, ms: d.ms, beforeFirstToken: timings.decisionBeforeFirstToken });
+    // The screen follows the conversation: one transition rule from the state on screen and this decision.
+    const onScreen = screenOf(input), step = transition(onScreen, d);
+    if (onScreen && step) emit({ t: "state", from: onScreen.kind, value: onScreen.value, action: step, by: d.by, ms: since() });
     // The map tool fires: the page shows the place (with its coordinates when a job found them).
     if ((d.decision === "map" || d.decision === "navigate" || d.decision === "nearby") && d.value) {
       emit({ t: "show", kind: d.decision, value: d.value, places: shown && shown.value === d.value ? shown.places : [], by: d.by, ms: since() });

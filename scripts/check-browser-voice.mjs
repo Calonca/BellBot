@@ -54,6 +54,10 @@
 // channel (scripts/agent-mic.sh up <agent-id>: PULSE_SOURCE=bb_mic_<id>_src, pinned by deviceId) and plays
 // BellBot into bb_spk_<id>; the --wav is played into that channel once, after the microphone is armed,
 // instead of looping from browser start. Works for capture, silence, e2e and duplex.
+//   presence    people coming and going in front of the camera (a scripted face scene, the page's own loop):
+//               A arrives and is greeted once, stays with no repeat, leaves and the mic closes, B is greeted,
+//               A joins B, a known guest and a stranger arrive together (scripts/presence-phase.mjs; no --wav
+//               needed; --cases 2d,3d, --shots <dir>, --trace).
 // Every phase fails if a Talk button (#guestVoice / data-act="voice") is ever rendered.
 //
 // Exit code 0 when the chosen phase's expectations hold, 1 otherwise. --json prints the report only.
@@ -67,12 +71,12 @@ const args = Object.fromEntries(process.argv.slice(2).reduce((acc, a, i, all) =>
 const port = String(args.port || '8791');
 const phase = String(args.phase || 'e2e');
 const wav = args.wav && existsSync(args.wav) ? String(args.wav) : null;
-if (!wav && !['latency', 'handoff', 'language', 'checkin', 'dialogue'].includes(phase)) {
+if (!wav && !['latency', 'handoff', 'language', 'checkin', 'presence', 'dialogue'].includes(phase)) {
   console.error('check-browser-voice: pass --wav <mono 16 kHz wav>; see the header for a fixture.');
   process.exit(2);
 }
-if (!['permission', 'refusal', 'capture', 'resume', 'silence', 'e2e', 'duplex', 'latency', 'handoff', 'language', 'checkin', 'dialogue'].includes(phase)) {
-  console.error('check-browser-voice: --phase must be permission, refusal, capture, resume, silence, e2e, duplex, latency, handoff, language, checkin or dialogue.');
+if (!['permission', 'refusal', 'capture', 'resume', 'silence', 'e2e', 'duplex', 'latency', 'handoff', 'language', 'checkin', 'presence', 'dialogue'].includes(phase)) {
+  console.error('check-browser-voice: --phase must be permission, refusal, capture, resume, silence, e2e, duplex, latency, handoff, language, checkin, presence or dialogue.');
   process.exit(2);
 }
 
@@ -109,6 +113,11 @@ if (phase === 'dialogue') {
   // A real spoken dialogue through the agent's own microphone channel: walk by voice and a barge-in.
   const { runDialogue } = await import('./voice-dialogue-phase.mjs');
   process.exit(await runDialogue({ playwright, executablePath, origin, args }));
+}
+if (phase === 'presence') {
+  // People coming and going: one greeting per presence, the newcomer greeted, the mic follows the room.
+  const { runPresence } = await import('./presence-phase.mjs');
+  process.exit(await runPresence({ playwright, executablePath, origin, args }));
 }
 if (phase === 'handoff') {
   // The live model's acknowledgement, the job's waiting lines and its answer through the one speech queue.

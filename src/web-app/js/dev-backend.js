@@ -1042,7 +1042,7 @@
     if (lastLevel > 0) out.loud = Math.round(lastLevel * 100) / 100;
     return Object.keys(out).length ? out : null;
   }
-  async function conciergeAnswer({ text, history, booking, keyState, indoor, turnId: given }) {
+  async function conciergeAnswer({ text, history, booking, keyState, indoor, screen, turnId: given }) {
     // The turn's id is known before anything waits, so a page reply recorded for this turn never lands on the last one.
     const turnId = SAFE_ID.test(String(given || '')) ? given : mintId('t');
     lastTurnId = turnId;
@@ -1069,6 +1069,7 @@
     const segment = segmentSignals();
     const body = { tiers: true, text, history: (history || []).slice(-6), lang: guestLang, known: knownAnswers.slice(-3), duringReply: replyActive(), ...(booking ? { booking, reference: booking.reference } : {}), ...(keyState ? { keyState } : {}),
       ...(indoor && indoor.place ? { indoor: { place: String(indoor.place), name: String(indoor.name || indoor.place) } } : {}),
+      ...(screen && screen.kind ? { screen: { kind: String(screen.kind), value: String(screen.value || ''), waiting: !!screen.waiting } } : {}),
       ...(segment ? { segment } : {}), ...(interrupted ? { interrupted } : {}), ...(interruptedTurnId ? { interruptedTurnId } : {}), ...(pendingJob ? { job: pendingJob } : {}), ...(liveJobs.length ? { jobs: liveJobs.slice() } : {}), pageDelivers: true,
       turnId, conversation: conversationId() };
     traceEvent('turn.id', { turnId, conversation: body.conversation, retry: !!given, ...(pendingMic ? { mic: pendingMic } : {}) });
@@ -1155,6 +1156,8 @@
           else if (e.t === 'dbg') traceLocal('job.dbg', e);
           // The map tool fired (a job's place, or the guest asked to see it): the page shows it.
           else if (e.t === 'show') { traceEvent('concierge.show', e); emit('concierge.show', e); }
+          // The screen state machine's transition for this turn (keep, replace, hold, close): the page applies it.
+          else if (e.t === 'state') { traceEvent('concierge.state', e); emit('concierge.state', e); }
           else if (e.t === 'checkin') { dropJobsForCheckin(); emit('concierge.checkin', e); }
       };
       try {
@@ -1920,6 +1923,10 @@
   // it starts after 250 ms above 0.5 and ends after 300 ms below 0.5 (one threshold, no 0.35-0.5 dead zone, or
   // two people talking in the room never reach "quiet"), with a forced cut at the first quiet frame after 6 s.
   // Without the model, loudness decides, with a higher bar.
+  // The near-voice gate (meterLevel): dB over the room's quiet floor, and an absolute floor in dBFS.
+  // ?near=N overrides NEAR_DB for a louder or quieter room (0 turns the gate off).
+  const NEAR_DB = (() => { const v = Number(new URLSearchParams(location.search).get('near')); return Number.isFinite(v) && new URLSearchParams(location.search).has('near') ? v : 18; })();
+  const NEAR_MIN_DB = NEAR_DB > 0 ? -50 : -200;
   function meterLevel(stream, attempt, r) {
     const ac = new AudioContext();
     const an = ac.createAnalyser();
@@ -2006,7 +2013,11 @@
     r.capture = window.BellBotVAD.capture(stream, ({ prob, end }) => {
       if (r.vad && prob !== null) {
         bargeFrame(prob, lastRms);
-        gate(prob > 0.5, prob < 0.5, 32, end);
+        // Only a near voice starts a segment: Silero hears speech, and the microphone is at least NEAR_DB over its
+        // quiet floor (and above an absolute minimum). People talking across the room stay under it; once a
+        // segment has started, Silero alone carries it, so the guest's quieter words are not cut.
+        const near = lastRms !== null && 20 * Math.log10(lastRms + 1e-7) >= Math.max(NEAR_MIN_DB, floorDb + NEAR_DB);
+        gate(prob > 0.5 && (spoke || near), prob < 0.5, 32, end);
         // The last 300 frames, for the latency harness and the iPad web inspector (debug only).
         if (!debugOn()) return;
         const tr = window.bellbotVadTrace || (window.bellbotVadTrace = []);

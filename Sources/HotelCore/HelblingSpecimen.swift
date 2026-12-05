@@ -15,7 +15,8 @@ enum HelblingSpecimen {
         }
         // Mock cards carry any 6–12 letters and digits (the generator's own are TST and six digits).
         let number = number.uppercased().filter { $0.isLetter || $0.isNumber }
-        guard number.range(of: #"^[A-Z0-9]{6,12}$"#, options: .regularExpression) != nil,
+        // A card without a printed number reads blank: it is then matched by name only.
+        guard number.isEmpty || number.range(of: #"^[A-Z0-9]{6,12}$"#, options: .regularExpression) != nil,
               [surname, givenName].allSatisfy({ value in
                   value.range(of: #"^\p{L}+(?:[ ’'-]\p{L}+)*$"#, options: .regularExpression) != nil
               }) else { throw PassportMRZ.ReadError.unreadable }
@@ -31,8 +32,10 @@ enum HelblingSpecimen {
             return date
         }
         let today = calendar.startOfDay(for: now)
-        guard let born = date(birth), let expires = date(expiry), born <= today, expires >= today,
-              born < expires else { throw PassportMRZ.ReadError.invalidDates }
-        return PassportMRZ(guestName: "\(givenName.capitalized) \(surname.capitalized)", documentEnding: String(number.suffix(4)))
+        // A hidden birth date reads blank; a printed one must still be a valid past date.
+        let born = birth.isEmpty ? nil : date(birth)
+        guard let expires = date(expiry), expires >= today, birth.isEmpty || born != nil,
+              born.map({ $0 <= today && $0 < expires }) ?? true else { throw PassportMRZ.ReadError.invalidDates }
+        return PassportMRZ(guestName: "\(givenName.capitalized) \(surname.capitalized)", documentEnding: number.count >= 4 ? String(number.suffix(4)) : "")
     }
 }
