@@ -1,0 +1,9 @@
+{
+  "format": "packbits_zstd",
+  "total_params": 2818572288,
+  "zero_params": 8034301,
+  "original_size_mb": 2688.0,
+  "compressed_size_mb": 17.5133056640625,
+  "sparsity_ratio": 0.0028504860543069385,
+  "compression_ratio": 153.4833030131945
+}

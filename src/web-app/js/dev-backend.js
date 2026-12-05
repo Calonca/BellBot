@@ -959,7 +959,13 @@
   // flow view. It lives as long as the stay or visitor session: a reload restores it whatever the time. The session's
   // end (session.end, departure, the visitor idle timeout, checkout) ends it, and the server deletes its rows
   // (POST /api/dev/conversation/end); the server's TTL sweep deletes one left abandoned.
-  let convo = store.get('conversation', null); // { id, at, visitor, reference, parkedAt? }
+  // Per tab (sessionStorage), not per browser: two tabs are two guests with two conversations, and a reload of a
+  // tab still restores its own. localStorage made a second tab adopt the first one's conversation.
+  const tabStore = {
+    get(k, d) { try { const v = sessionStorage.getItem('bellbot-dev.' + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
+    set(k, v) { try { sessionStorage.setItem('bellbot-dev.' + k, JSON.stringify(v)); } catch (e) { /* private window */ } }
+  };
+  let convo = tabStore.get('conversation', null); // { id, at, visitor, reference, parkedAt? }
   // A page that goes hidden ends the visit (app.phase background, as on the iPad). A reload goes hidden too, so the
   // conversation is parked, not ended: the page that loads next restores it. A parked one replaced by a new session
   // without a reload (the page came back and a new guest started) is ended then.
@@ -976,7 +982,7 @@
     if (convo && convo.parkedAt) { endConversation(convo.id, 'replaced'); convo = null; }
     if (!convo || !SAFE_ID.test(String(convo.id))) { convo = { id: mintId('c'), at: Date.now(), visitor: !ledger, reference: ledger ? ledger.stay.confirmationCode : '' }; }
     convo.at = Date.now();
-    store.set('conversation', convo);
+    tabStore.set('conversation', convo);
     return convo.id;
   }
   // A reply the page made itself (tour, lost key, a check-in step, a route answer): recorded so the transcript is what
@@ -1325,7 +1331,7 @@
         await new Promise((r) => setTimeout(r, 700));
         const known = jobsById.get(id);
         if (claimedJobs.has(id) || (known && known.state !== 'running')) return;
-        const j = await fetch('/api/dev/job?id=' + encodeURIComponent(id)).then((r) => r.json()).catch(() => null);
+        const j = await fetch('/api/dev/job?id=' + encodeURIComponent(id) + (convo ? '&conversation=' + encodeURIComponent(convo.id) : '')).then((r) => r.json()).catch(() => null);
         if (!j || !j.ok || j.job.status === 'running') continue;
         return jobDone(id, j.job.status);
       }
@@ -2268,7 +2274,7 @@
         emit('reply.truncated', { spoken: lastReply.spoken, unsaid: lastReply.unsaid });
         // The cut is the turn's, durably and at once: the full reply stays, this adds what was heard and what was not.
         if (opts.turnId) fetch('/api/dev/turn/truncated', { method: 'POST', headers: { 'Content-Type': 'application/json' }, keepalive: true,
-          body: JSON.stringify({ turnId: opts.turnId, spoken: lastReply.spoken, unsaid: lastReply.unsaid }) }).catch(() => {});
+          body: JSON.stringify({ turnId: opts.turnId, spoken: lastReply.spoken, unsaid: lastReply.unsaid, ...(convo ? { conversation: convo.id } : {}) }) }).catch(() => {});
       }
       cutByGuest = false;
       tapFlush();
@@ -2629,8 +2635,8 @@ function lookSignals(faces, video, matched) {
     if (gate.busy || gate.resetting) stop('Scan ended.');
     // A new visit is a new conversation: the next guest's page never restores this one, and the server deletes it.
     // A page that only went hidden (a reload) parks it instead: the page that loads next restores it.
-    if (convo && document.hidden) store.set('conversation', { ...convo, parkedAt: Date.now() });
-    else { if (convo) endConversation(convo.id, endReason || 'session.end'); store.set('conversation', null); }
+    if (convo && document.hidden) tabStore.set('conversation', { ...convo, parkedAt: Date.now() });
+    else { if (convo) endConversation(convo.id, endReason || 'session.end'); tabStore.set('conversation', null); }
     endReason = '';
     convo = null; restored = null; claimedJobs.clear(); knownAnswers.length = 0;
     cancelConcierge(); voiceStop(); speech.items.length = 0; jobsById.clear(); pendingJob = null; liveJobs = []; ledger = null; localOnly = false; sessionFaceVerified = false; proposals.clear(); sessionModel = null; choseModel = false;
@@ -2975,7 +2981,7 @@ function lookSignals(faces, video, matched) {
     'conversation.end': ({ reason } = {}) => {
       if (!convo) return false;
       endConversation(convo.id, String(reason || 'departure'));
-      convo = null; restored = null; store.set('conversation', null);
+      convo = null; restored = null; tabStore.set('conversation', null);
       return true;
     },
     // A reload in the middle of a conversation: which session it was in, whatever the time, as long as its session has
@@ -2986,7 +2992,7 @@ function lookSignals(faces, video, matched) {
       try { t = await readTranscript(convo.id); } catch (e) { t = null; }
       if (!t || !t.ok || !t.known) {
         traceEvent('conversation.gone', { conversation: convo.id, known: !!(t && t.known) });
-        if (!ledger) { convo = null; store.set('conversation', null); }
+        if (!ledger) { convo = null; tabStore.set('conversation', null); }
         return null;
       }
       fetched = t;
@@ -2995,7 +3001,7 @@ function lookSignals(faces, video, matched) {
     },
     'session.restore': async () => {
       if (!convo || ledger) return false;
-      if (convo.parkedAt) { delete convo.parkedAt; store.set('conversation', convo); }
+      if (convo.parkedAt) { delete convo.parkedAt; tabStore.set('conversation', convo); }
       if (convo.reference && lookup(convo.reference)) { await openSession(convo.reference); return true; }
       sessionModel = defaultSessionModel();
       emit('session.opened', { snapshot: null, guest: null, visitor: true, localOnly: false, sampleChat: false, restored: true });

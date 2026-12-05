@@ -1,0 +1,38 @@
+{
+  "method": "deletion_tuning_arxiv_2611_10866",
+  "base_model": "andreasmartin/apertus-v1.5-8b-text-mlx-fp16",
+  "base_revision": "1e06aa15e34b8135b75d5296c3bd2c3ecbb9debd",
+  "target_modules": [
+    "up_proj"
+  ],
+  "deleted_weights": 8034301,
+  "target_weights": 2818572288,
+  "mask_files": {
+    "config.json": {
+      "size_bytes": 244,
+      "sha256": "63875fd37de09bac8fa713a7fe93bb190b346c3c7a652f56bf4a01ca0f9912d4"
+    },
+    "model.safetensors": {
+      "size_bytes": 18370592,
+      "sha256": "6c34f2810c10d5f8d22782b92f8f591a6bafe2f0943640f9ab389080c2394ee0"
+    }
+  },
+  "files": {
+    "apertus-v1.5-8b-bellbot-del2-iq3_m.gguf": {
+      "size_bytes": 3815962272,
+      "size_gib": 3.554,
+      "sha256": "10d1eab1629328e5253342fe37d7b816fd9628b6bbd2cc025cf5cfc49695c991"
+    },
+    "apertus-v1.5-8b-bellbot-del2-iq4_xs.gguf": {
+      "size_bytes": 4464458656,
+      "size_gib": 4.158,
+      "sha256": "13e3a18f383a0e62ad7954136f456f4b15104aa5a1c2b9ce1a3fc8b55bcda191"
+    },
+    "apertus-v1.5-8b-bellbot-del2-imatrix.gguf": {
+      "size_bytes": 10812768,
+      "size_gib": 0.01,
+      "sha256": "f2998915b404457167b1a96264435b77f7cd50fc37b335b0604c6dedf872cc4a"
+    }
+  },
+  "llama_cpp": "b12977"
+}
