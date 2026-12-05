@@ -56,7 +56,7 @@
     const t = String(text || '').trim();
     if (!t) return { kind: 'chat', value: '' };
     const place = (window.FloorPlan && window.FloorPlan.placeFor(t)) || null;
-    if (/\b(reservation|booking|my stay|my room|checkout|check-out|check out|late check)\b/i.test(t)) return { kind: 'stay', value: '' };
+    if (/\b(reservation|booking|my stay|my room|which room|what room|room number|checkout|check-out|check out|late check)\b/i.test(t)) return { kind: 'stay', value: '' };
     if (/\b(ride|taxi|cab|car|chauffeur|driver|transfer|pick me up)\b/i.test(t)) {
       const dest = placeValue(t, place);
       return dest ? { kind: 'ride', value: dest } : { kind: 'clarify', value: 'Where should the car take you?' };
