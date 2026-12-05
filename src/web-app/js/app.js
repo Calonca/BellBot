@@ -432,6 +432,12 @@
   N.on('voice.endpoint', (p) => audioLog('endpoint', p?.state || ''));
   N.on('voice.resumed', () => audioLog('resumed', 'guest kept talking'));
   N.on('debug.route', (p) => { const d = String(p?.detail || ''); audioLog('route', d, /failed/.test(d)); console.log('[route]', d); });
+  N.on('debug.memory', (p) => {
+    const d = String(p?.detail || '');
+    audioLog('memory', d);
+    console.log('[memory]', d);
+    if (p?.summary && S.models) { S.models.memory = String(p.summary); }
+  });
   N.on('voice.level', (p) => {
     audio.level = Math.max(0, Math.min(1, Number(p?.level) || 0));
     audio.peak = Math.max(audio.level, audio.peak * 0.97);
@@ -1964,6 +1970,7 @@
         <div class="hotel-card ask">
           <span class="card-kicker">${icon('message-square-text')}Ask the concierge</span>
           <button class="select-btn" data-act="modelPicker">${esc(m ? m.pickerLabel : '')}${icon('chevrons-up-down')}</button>
+          ${S.models.memory ? `<p class="card-sub" style="margin-top:-4px">Memory: ${esc(S.models.memory)}</p>` : ''}
           ${cloud ? `<p class="card-sub" style="display:flex;gap:8px;align-items:center">${icon('cloud')}Sending shares the text you type below with Keera.</p>` : ''}
           <textarea class="rounded-input" id="dashMessage" rows="1" placeholder="For example, “I’d like to extend my stay”" ${d.thinking ? 'disabled' : ''}>${esc(d.message)}</textarea>
           <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">

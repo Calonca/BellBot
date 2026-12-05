@@ -13,9 +13,9 @@ from tidevice._proto import AFCMode, AFCStatus, LockdownService
 from tidevice._sync import Sync
 
 DIRECTORY = PurePosixPath("/Library/Application Support/ApertusWeights")
-MODEL = str(DIRECTORY / "apertus-v1.5-8b-text-q4_k_m.gguf")
-SIZE = 5059027136
-SHA256 = "a037df8d87ff6caacee794ee85f55342f2152e0d359b7389033300c3bee5f299"
+MODEL = str(DIRECTORY / "apertus-v1.5-8b-text-iq3_m.gguf")
+SIZE = 3815962784
+SHA256 = "eb5a6cb1bfa3848574dd673d77b5e31aeaaaab8c07c62e35c35b73a4d5ed0a94"
 
 
 @contextmanager

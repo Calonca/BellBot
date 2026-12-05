@@ -39,18 +39,19 @@ struct DefaultModel: Identifiable, Hashable {
 }
 
 enum DefaultModels {
-    /// The model named by `docs/v1.5-identity-recipe.md`. The revision pins the exact bytes the
-    /// app verifies: the same size and SHA-256 that `scripts/test-ipad-8b.sh` copies by USB.
+    /// Apertus v1.5 8B text quantized to IQ3_M with a multilingual DE/FR/IT/EN hotel imatrix (~3.55 GiB,
+    /// fits an 8 GB iPad Pro alongside Parakeet Ultra, Kokoro int8, and the WKWebView).
+    /// NOTE: Replace `repo` and `revision` once the file is uploaded to the chosen Hugging Face repo.
     static let eightB = DefaultModel(
         id: "apertus-v1.5-8b-text",
         title: "Apertus v1.5 8B",
         short: "8B",
-        detail: "Reads the ID at check-in on this iPad.",
-        files: [RemoteFile(repo: "Colby/apertus-v1.5-8b-text-Q4_K_M-GGUF",
-                           revision: "248ec68a63e219e3f061e4c946fc8a20d63b9975",
-                           path: "apertus-v1.5-8b-text-q4_k_m.gguf",
-                           size: 5_059_027_136,
-                           sha256: "a037df8d87ff6caacee794ee85f55342f2152e0d359b7389033300c3bee5f299")],
+        detail: "On-device chat and check-in assessment (IQ3_M).",
+        files: [RemoteFile(repo: "PENDING_HF_ACCOUNT/apertus-v1.5-8b-text-IQ3_M-GGUF",
+                           revision: "main",
+                           path: "apertus-v1.5-8b-text-iq3_m.gguf",
+                           size: 3_815_962_784,
+                           sha256: "eb5a6cb1bfa3848574dd673d77b5e31aeaaaab8c07c62e35c35b73a4d5ed0a94")],
         placement: .file(LocalApertusModel.eightBModelURL))
 
     /// The guest voice: the Kokoro v1.0 int8 files `VoiceBenchWorker.synthesizeGuestReply` speaks with
