@@ -1831,7 +1831,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
     // Kept for the log: a live reply that comes back empty used to be swallowed, so a failing endpoint or a
     // rejected request left no trace anywhere (the guest just heard nothing).
     let liveError = "";
-    // The reply language is the session language (#235): the 8B followed a long English history and answered a German
+    // The reply language is the session language (#243): the 8B followed a long English history and answered a German
     // session in English. The start is held until its language is clear; a wrong one is asked again without the history,
     // and a second miss says the fixed fallback line in the session language. Nothing in another language is released.
     const liveSys = liveSystem(input, false, job, cancelled, askedUpdate, shown, pinned ? LIVE_PINNED : "");

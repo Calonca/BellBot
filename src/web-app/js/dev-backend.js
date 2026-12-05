@@ -2147,7 +2147,7 @@
         if (res && res.ok && res.language && res.language !== guestLang) {
           traceEvent('voice.language', { from: guestLang, to: nextLang, heard: res.language, words: spokenText(res.text).split(/\s+/).filter(Boolean).length, engine: res.engine, by: res.by || 'words', lid: res.lid || null, sure: res.sure, kept: nextLang === guestLang });
         }
-        // A switch is provisional until the turn is triaged: side talk or noise never moves the session (#235).
+        // A switch is provisional until the turn is triaged: side talk or noise never moves the session (#243).
         langSwitch = nextLang !== guestLang ? { from: guestLang, to: nextLang } : null;
         guestLang = nextLang;
         if (current !== voiceAttempt) fail('Cancelled.');
