@@ -293,12 +293,16 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
             cancel.tintColor = .white
             cancel.setTitle("Cancel", for: .normal)
             cancel.addTarget(self, action: #selector(cancelled), for: .touchUpInside)
-            var flipStyle = UIButton.Configuration.plain()
+            var flipStyle = UIButton.Configuration.filled()
+            flipStyle.baseBackgroundColor = UIColor.white.withAlphaComponent(0.2)
+            flipStyle.baseForegroundColor = .white
+            flipStyle.cornerStyle = .capsule
             flipStyle.image = UIImage(systemName: "arrow.triangle.2.circlepath.camera")
-            flipStyle.imagePadding = 8
-            flipStyle.title = "Flip camera"
+            flipStyle.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 24, weight: .semibold)
+            flipStyle.contentInsets = .zero
             flip.configuration = flipStyle
-            flip.tintColor = .white
+            flip.setContentCompressionResistancePriority(.required, for: .horizontal)
+            flip.setContentCompressionResistancePriority(.required, for: .vertical)
             flip.isEnabled = false
             flip.accessibilityLabel = "Switch between the front and back camera"
             flip.addTarget(self, action: #selector(flipCamera), for: .touchUpInside)
@@ -315,7 +319,8 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
                 shutter.widthAnchor.constraint(greaterThanOrEqualToConstant: 64),
                 cancel.heightAnchor.constraint(greaterThanOrEqualToConstant: 56),
                 cancel.widthAnchor.constraint(greaterThanOrEqualToConstant: 56),
-                flip.heightAnchor.constraint(greaterThanOrEqualToConstant: 56),
+                flip.heightAnchor.constraint(equalToConstant: 64),
+                flip.widthAnchor.constraint(equalToConstant: 64),
                 instructions.topAnchor.constraint(equalTo: safe.topAnchor, constant: 12),
                 instructions.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 20),
                 instructions.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -20),
