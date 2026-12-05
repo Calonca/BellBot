@@ -72,15 +72,6 @@ export type Config = {
   /** A delegation that has not answered within this is stopped and the fixed fallback line is spoken. */
   readonly bigBudgetMs: number;
 
-  /* ---- the GPU endpoint: our own vLLM (DeepSeek on Daytona B300s), OpenAI-compatible ---- */
-  /** `BELLBOT_GPU_LLM_URL`; empty: no GPU models. When set, every tier defaults to the first GPU model. */
-  readonly gpuBaseUrl: string;
-  readonly gpuApiKey: string;
-  /** `BELLBOT_GPU_MODELS`, the served model names on the GPU endpoint (default `deepseek-v4.1-flash`). */
-  readonly gpuModels: readonly string[];
-  /** Where a model id is served: the GPU endpoint for a GPU model, the model endpoint otherwise. */
-  endpointFor(id: string): { readonly baseUrl: string; readonly apiKey: string };
-
   /* ---- optional services, proxied until they are ported ---- */
   readonly ttsUrl: string | undefined;
   readonly sttUrl: string | undefined;
@@ -92,7 +83,6 @@ const env = (name: string): string | undefined => {
 };
 
 const KEERA_BASE = "https://gateway.keera.ch/api/v1";
-export const GPU_MODEL_ID = "deepseek-v4.1-flash";
 export const LIVE_MODEL_ID = "apertus-mini-1.5b";
 const LOCAL_LLM_URL = "http://127.0.0.1:8799/v1";
 export const KEERA_MODEL_IDS = [
@@ -153,11 +143,6 @@ function speechUrl(pathname: string): string | undefined {
   return base === undefined ? undefined : base.replace(/\/+$/, "") + pathname;
 }
 
-/** The GPU endpoint (our vLLM). Set: the server switches every tier onto its first model. */
-const gpuBase = env("BELLBOT_GPU_LLM_URL")?.replace(/\/+$/, "");
-const gpuModels = gpuBase === undefined ? [] : (env("BELLBOT_GPU_MODELS") ?? GPU_MODEL_ID).split(",").map((id) => id.trim()).filter(Boolean);
-const gpuDefault: string | undefined = gpuModels[0];
-
 /** Swap the running key. Called by /api/operator/keera-key after the .env is written. */
 export const setModelApiKey = (value: string): void => {
   modelApiKey = value;
@@ -190,15 +175,13 @@ export const config: Config = {
   liveLlmPort: number("BELLBOT_LLM_PORT", 8799),
   routeSchema: localStart && env("BELLBOT_ROUTE_SCHEMA") !== "0",
   get defaultModel(): string {
-    return env("BELLBOT_DEFAULT_MODEL") ?? gpuDefault ?? (keeraMode ? "apertus-v1-5-70b" : LIVE_MODEL_ID);
+    return env("BELLBOT_DEFAULT_MODEL") ?? (keeraMode ? "apertus-v1-5-70b" : LIVE_MODEL_ID);
   },
   get models(): readonly string[] {
     const configured = env("BELLBOT_MODELS");
     // A keyless clone offers only the local model; the picker does not list endpoints it lacks.
     const fallback = keeraMode ? KEERA_MODEL_IDS.join(",") : LIVE_MODEL_ID;
-    const listed = (configured ?? fallback).split(",").map((id) => id.trim()).filter(Boolean);
-    // GPU models first: with a GPU endpoint they are the default, and the picker leads with them.
-    return [...new Set([...gpuModels, ...listed])];
+    return (configured ?? fallback).split(",").map((id) => id.trim()).filter(Boolean);
   },
   // A teammate with no key gets the JSON form for the 1.5B: it reads the route reliably there.
   routeJsonForm: env("DEV_ROUTE_JSON") === "1" || (localStart && env("DEV_ROUTE_JSON") === undefined),
@@ -207,7 +190,7 @@ export const config: Config = {
     return env("BELLBOT_ANSWER_MODEL") ?? config.liveModel;
   },
   get liveModel(): string {
-    return env("BELLBOT_LIVE_MODEL") ?? gpuDefault ?? (keeraMode ? "apertus-v1-5-8b" : LIVE_MODEL_ID);
+    return env("BELLBOT_LIVE_MODEL") ?? (keeraMode ? "apertus-v1-5-8b" : LIVE_MODEL_ID);
   },
   get decisionModel(): string {
     return env("BELLBOT_DECISION_MODEL") ?? config.liveModel;
@@ -215,26 +198,19 @@ export const config: Config = {
   get bigBaseUrl(): string {
     const named = env("BELLBOT_BIG_LLM_URL");
     if (named !== undefined) return named.replace(/\/+$/, "");
-    return config.endpointFor(config.bigModel).baseUrl;
+    if (explicitBase !== undefined) return explicitBase;
+    return keeraMode ? KEERA_BASE : liveUrl;
   },
   get bigApiKey(): string {
-    return env("BELLBOT_BIG_API_KEY") ?? (env("BELLBOT_BIG_LLM_URL") !== undefined ? modelApiKey : config.endpointFor(config.bigModel).apiKey);
+    return env("BELLBOT_BIG_API_KEY") ?? modelApiKey;
   },
   get bigModel(): string {
-    return env("BELLBOT_BIG_MODEL") ?? gpuDefault ?? (keeraMode || env("BELLBOT_BIG_LLM_URL") !== undefined ? "apertus-v1-5-70b-thinking" : LIVE_MODEL_ID);
+    return env("BELLBOT_BIG_MODEL") ?? (keeraMode || env("BELLBOT_BIG_LLM_URL") !== undefined ? "apertus-v1-5-70b-thinking" : LIVE_MODEL_ID);
   },
   get bigFallbackModel(): string {
-    return env("BELLBOT_BIG_FALLBACK_MODEL") ?? gpuDefault ?? (keeraMode || env("BELLBOT_BIG_LLM_URL") !== undefined ? "apertus-v1-5-70b" : LIVE_MODEL_ID);
+    return env("BELLBOT_BIG_FALLBACK_MODEL") ?? (keeraMode || env("BELLBOT_BIG_LLM_URL") !== undefined ? "apertus-v1-5-70b" : LIVE_MODEL_ID);
   },
   bigBudgetMs: number("BELLBOT_BIG_BUDGET_MS", 45_000),
-
-  gpuBaseUrl: gpuBase ?? "",
-  gpuApiKey: env("BELLBOT_GPU_API_KEY") ?? "",
-  gpuModels,
-  endpointFor(id: string) {
-    if (gpuBase !== undefined && gpuModels.includes(id)) return { baseUrl: gpuBase, apiKey: config.gpuApiKey };
-    return { baseUrl: config.modelBaseUrl, apiKey: modelApiKey };
-  },
 
   // BELLBOT_SPEECH_URL names the speech server (src/web-twin/server.py: Kokoro, Piper, Parakeet) once;
   // BELLBOT_TTS_URL / BELLBOT_STT_URL still point either service somewhere else.

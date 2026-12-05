@@ -106,8 +106,7 @@
     }
     return { kind: 'chat', value: '' };
   }
-  // The server's model list leads the picker: GPU models first when it has a GPU endpoint.
-  const ready = fetch('/api/dev/status').then((r) => r.json()).then((s) => { server = s; if (Array.isArray(s.models) && s.models.length) catalog = [...new Set([...s.models, ...catalog])]; }).catch(() => {});
+  const ready = fetch('/api/dev/status').then((r) => r.json()).then((s) => { server = s; }).catch(() => {});
   // Speech models warm up after the twin starts (whisper and Kokoro each run once; 6-11 s cold): until both
   // are warm the conversation screen says so. Unknown (an older twin) and "off" count as nothing to wait for.
   const speechWarmAt0 = performance.now();
@@ -790,10 +789,7 @@
   const KEERA = ['apertus-v1-5-8b', 'apertus-v1-5-70b', 'apertus-v1-5-8b-thinking', 'apertus-v1-5-70b-thinking'];
   let catalog = KEERA.slice();
   const models = { refreshing: false, error: null };
-  // Our own GPU models (vLLM on Daytona), named by the server's /api/dev/status `gpuModels`.
-  const gpuModel = (id) => (server.gpuModels || []).includes(id);
   function keeraLabel(id) {
-    if (/^deepseek-v4\.1-flash/.test(id)) return 'DeepSeek V4.1 Flash';
     if (!KEERA.includes(id)) return id;
     return `Apertus 1.5 ${/(^|-)8b/.test(id) ? '8B' : '70B'}${id.includes('thinking') ? ' Thinking' : ''}`;
   }
@@ -802,7 +798,7 @@
       { id: 'local:mini', name: 'Apertus Mini', short: 'Mini', label: 'Apertus Mini', pickerLabel: 'Apertus Mini · On the iPad only', available: false, cloud: false },
       { id: 'local:eightB', name: 'Apertus v1.5 8B', short: '8B', label: 'Apertus v1.5 8B', pickerLabel: 'Apertus v1.5 8B · On the iPad only', available: false, cloud: false },
     ];
-    const cloud = catalog.map((id) => ({ id: 'cloud:' + id, name: keeraLabel(id), short: keeraLabel(id), label: keeraLabel(id), pickerLabel: keeraLabel(id) + (ctl.offline ? ' · Cloud offline' : gpuModel(id) ? ' · GPU' : ' · Keera cloud'), available: !ctl.offline, cloud: true, gpu: gpuModel(id) }));
+    const cloud = catalog.map((id) => ({ id: 'cloud:' + id, name: keeraLabel(id), short: keeraLabel(id), label: keeraLabel(id), pickerLabel: keeraLabel(id) + (ctl.offline ? ' · Cloud offline' : ' · Keera cloud'), available: !ctl.offline, cloud: true }));
     const all = localOnly ? local : local.concat(cloud);
     // The default model is decided once, in defaultSessionModel(); the twin only mirrors it.
     if (!sessionModel || !all.some((m) => m.id === sessionModel)) sessionModel = defaultSessionModel();
