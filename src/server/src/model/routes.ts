@@ -30,6 +30,7 @@ import { HOTEL, MapsError, type Destination, type Maps, type TravelMode } from "
 import { TILE_ATTRIBUTION, loadTiles } from "../maps/tiles.ts";
 import { deliver, hollowAnswer, runTurn, type RideOffer, type SegmentSignals, type TierEndpoints, type TurnEvent } from "../agent/tiers.ts";
 import { validId, type TurnRecord } from "../durable/turns.ts";
+import { STATE_KINDS, type StateKind } from "../agent/states.ts";
 import { modelCheckinRef, type DirectoryEntry } from "../agent/checkin-ref.ts";
 import { GuestError, guestCalls } from "../operator/guests.ts";
 
@@ -553,12 +554,17 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
       const offer = isRecord(body.indoor) ? body.indoor : undefined;
       const indoor = offer && typeof offer.place === "string" && /^[a-z0-9_-]{1,40}$/i.test(offer.place)
         ? { place: offer.place, name: typeof offer.name === "string" && offer.name.trim() ? offer.name.trim().slice(0, 60) : offer.place } : undefined;
+      // What the page's screen shows (states.ts): this turn's decision keeps, replaces, holds or closes it.
+      const seen = isRecord(body.screen) ? body.screen : undefined;
+      const screen = seen && typeof seen.kind === "string" && (STATE_KINDS as string[]).includes(seen.kind)
+        ? { kind: seen.kind as StateKind, value: typeof seen.value === "string" ? seen.value.trim().slice(0, 60) : "", waiting: seen.waiting === true } : undefined;
       const rideEntry = pendingRides.get(conversation);
       const pendingRide = rideEntry !== undefined && Date.now() - rideEntry.at < 10 * 60_000 ? rideEntry.offer : undefined;
       const timings = await runTurn(tierEndpoints(), {
         text, history, known, signal: ctrl.signal, duringReply, pageDelivers,
         ...(pendingRide ? { ride: pendingRide } : {}),
         ...(indoor ? { indoor } : {}),
+        ...(screen ? { screen } : {}),
         ...(interrupted ? { interrupted } : {}),
         ...(segment ? { segment } : {}),
         ...(body.keyState === "none" || body.keyState === "printing" || body.keyState === "ready" ? { keyState: body.keyState } : {}),
