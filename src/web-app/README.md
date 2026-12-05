@@ -36,6 +36,27 @@ The iPad app's screens as a web page: develop in any browser, run on the iPad in
   motion start in 2D), `?tablet=1` hides the yellow dev buttons (the menu's "Toggle browser preview
   tools" brings them back), `?audiodebug=1` traces every clip and keeps what was played.
 - **Talk** asks for the real microphone, as on the iPad: the browser's permission prompt appears and the level meter follows the live input. A refused permission is reported, never replaced by a silent mock.
+- **Nobody touches the kiosk to start the microphone.** The camera look that already runs every 400 ms
+  (face.recognize, YuNet keypoints) *is* the gesture: a face turned to the screen opens the visitor chat
+  and the microphone with it, and a chat that is already open goes from idle to listening. Nobody in view
+  for 8 s (the same DEPARTURE_MS the departure uses) and the microphone goes back to idle with its stream
+  closed; the next face arms it again. The tap-to-start path stays only as a fallback for a browser that
+  refuses a microphone before any gesture, and it is never something the guest is asked for.
+- **No gesture, no autoplay flag.** Measured on 2026-12-05 in Helium (Chromium) `--headless=new` with fake
+  media and **without** `--autoplay-policy=no-user-gesture-required`, at `http://127.0.0.1:8903/web-app/`,
+  with `navigator.userActivation.hasBeenActive === false` for the whole run (page reads over CDP with
+  `userGesture: false`; a Playwright `page.evaluate` or `page.screenshot` grants activation and hides this):
+  - `getUserMedia` (granted permission) resolves without a gesture: camera and microphone need no tap.
+  - An `AudioContext` made before any capture is **suspended** and `resume()` does nothing; a click and a
+    reload do not carry activation over (localStorage cannot either).
+  - Once any `getUserMedia` has resolved, Chromium exempts the capturing document: `resume()` works,
+    new contexts start `running`, and `<audio>.play()` with sound resolves, even after the stream stops.
+    The arrival camera opens at load, so the dev backend resumes the reply voice's context right then
+    (`captureUnlocksAudio`), and the VAD's context, made after the microphone opens, starts running.
+  - So the ready bar's Voice row says "starts with the camera" until then, and nobody is asked to tap.
+  - Still recommended for a real kiosk: launch with `--autoplay-policy=no-user-gesture-required` and allow
+    camera and microphone for the origin once (Chromium keeps the decision per origin). It covers a
+    browser whose camera is off or denied, where the capture exemption never applies.
 - **Speech goes through the speech server.** `src/web-twin/server.py` hosts the open voices and
   speech recognition; this server proxies `/api/tts` and `/api/stt` to it and reads its
   `/api/config` for `/api/dev/status` (`ttsLangs`, `stt`, `sttDetail`, `sttEngine`). Start it on its
@@ -65,7 +86,7 @@ BELLBOT_BROWSER=/usr/bin/helium-browser PLAYWRIGHT_MODULE=/path/to/playwright \
   node scripts/check-browser-voice.mjs --port 8791 --wav jfk.wav --phase e2e
 ```
 
-- `permission`: the page reports the microphone as `prompt` and asks for nothing until **Talk** is pressed.
+- `permission`: with a face in front of the fake camera the page opens the microphone on its own; with nobody in view it reports the microphone as `prompt` and asks for nothing.
 - `refusal`: a refused microphone is reported to the guest, and nothing pretends to record.
 - `capture`: the level meter follows the input the browser is given.
 - `e2e` (default): finish the turn and print the guest's line and BellBot's reply. Needs `"stt": true` and `"llm": true` on that server (see `/api/dev/status`); without a transcriber the script prints the app's explanation instead.

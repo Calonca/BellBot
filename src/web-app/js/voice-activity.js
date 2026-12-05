@@ -43,6 +43,14 @@
       speech probability (null without the model), end the frame's last sample index. */
   function capture(stream, onFrame, onLevel) {
     const ac = new AudioContext();
+    // A kiosk arms the microphone from presence, never a gesture. The stream is already open here, and
+    // Chromium lets a capturing page run its audio, so this context starts running; a touch is a fallback.
+    if (ac.state === 'suspended') {
+      const kick = () => { if (ac.state === 'suspended') ac.resume().catch(() => {}); };
+      ac.resume().catch(() => {});
+      document.addEventListener('pointerdown', kick, { capture: true, passive: true, once: true });
+      document.addEventListener('keydown', kick, { capture: true, once: true });
+    }
     const src = ac.createMediaStreamSource(stream);
     const node = ac.createScriptProcessor(1024, 1, 1) /* 21 ms at 48 kHz: barge-in reacts within a few frames */;
     const mute = ac.createGain();
