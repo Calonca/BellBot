@@ -82,7 +82,12 @@ export const line = pick;
 
 /** A short yes to BellBot's offer, in the four languages (and the Spanish STT often writes for Italian). */
 const CONFIRM = /^(?:(?:eh|oh|ah|well|ok(?:ay)?|allora|alors|also|ja|s[iìí]|yes|oui)[\s,.!]*)*(?:yes|yeah|yep|sure|please|ok(?:ay)?|of course|go ahead|ja|jawohl|gerne|genau|bitte|klar|natürlich|oui|volontiers|d'accord|bien s[ûu]r|s[iìí]|certo|certamente|volentieri|va bene|perfetto|grazie|por favor|vale|claro|dai|prego)(?=$|[\s,.!])[^?]{0,30}$/i;
-export const isConfirm = (text: string): boolean => text.trim().split(/\s+/).length <= 7 && CONFIRM.test(text.trim().replace(/^[¡¿"“]/, ""));
+export const isConfirm = (text: string, lang?: string): boolean => {
+  const t = text.trim().replace(/^[¡¿"“]/, "");
+  // The STT writes a spoken Italian "Sì" as the single letter "C": a bare "C" is a yes only in an Italian session.
+  if (/^c[.!,]?$/i.test(t)) return sessionLang(lang) === "it";
+  return t.split(/\s+/).length <= 7 && CONFIRM.test(t);
+};
 /** BellBot offering to check ("Posso controllare per lei?", "Shall I look?", "Soll ich nachsehen?"). */
 export const OFFER_TO_CHECK = /\b(posso|vuole che|desidera che|devo|shall i|should i|can i|may i|do you want me|would you like me|want me to|soll ich|darf ich|kann ich|möchten sie, dass ich|voulez-vous que|puis-je|dois-je|je peux)\b[^.!?]*\?\s*$/i;
 /** The guest's yes to BellBot's offer to check: the job is the earlier request, never "the guest now asks: sì". */

@@ -13,7 +13,7 @@
  * `/api/tts`, `/api/stt` pass through to the services named in config, so the page keeps one origin.
  * `/api/dev/call` and `/durable/*` answer the bridge table this process owns.
  */
-import type { BookingInput } from "../agent/booking.ts";
+import { bookingFor, type BookingInput } from "../agent/booking.ts";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -28,7 +28,7 @@ import type { LocalLlm } from "./local-llm.ts";
 import { SelectionError, type Orchestrator } from "../agent/orchestrator.ts";
 import { HOTEL, MapsError, type Destination, type Maps, type TravelMode } from "../maps/google.ts";
 import { TILE_ATTRIBUTION, loadTiles } from "../maps/tiles.ts";
-import { deliver, hollowAnswer, runTurn, type SegmentSignals, type TierEndpoints, type TurnEvent } from "../agent/tiers.ts";
+import { deliver, hollowAnswer, runTurn, type RideOffer, type SegmentSignals, type TierEndpoints, type TurnEvent } from "../agent/tiers.ts";
 import { validId, type TurnRecord } from "../durable/turns.ts";
 
 /** The guest-facing rejection, re-exported: it is the router's text wherever it is read. */
@@ -200,11 +200,52 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     }
   };
 
+  /**
+   * Saves the hotel car the guest just confirmed: the durable store's propose+confirm, exactly what the
+   * reservation sheet's own buttons do. A voice turn with no booking reference is the demo kiosk's one guest:
+   * the car goes on the demo booking ML-2048, seeded deterministically once, so the confirmation BellBot
+   * reads back is a booking that really exists.
+   */
+  const bookRide = async (offer: RideOffer, reference: string | undefined): Promise<{ ok: boolean; detail?: string }> => {
+    const ref = (reference ?? "").trim() || "ML-2048";
+    try {
+      let seeded = true;
+      try { await store.call("stay.snapshot", { reference: ref }); } catch { seeded = false; }
+      if (!seeded) {
+        const b = bookingFor({ reference: ref });
+        await store.call("stay.snapshot", {
+          reference: ref,
+          stay: {
+            guestName: b.guestName, hotelName: "Maison du Rhin", roomName: b.roomType, confirmationCode: ref,
+            checkIn: b.checkIn, checkOut: b.checkOut, nightlyRateCHF: b.nightlyRateCHF,
+          },
+        });
+      }
+      const destination = offer.destination === "airport" ? "EuroAirport Basel" : offer.destination === "station" ? "Basel SBB" : offer.destination;
+      // The same car with the same pickup is already booked (the store refuses an identical change): that is the
+      // booking the guest is confirming, so the read-back is honest without a second proposal.
+      const snap = await store.call("stay.snapshot", { reference: ref }) as { car?: { pickup?: string; destination?: string } | null };
+      const car = snap?.car;
+      if (car && car.destination === destination && typeof car.pickup === "string" && Date.parse(car.pickup) === Date.parse(offer.pickup)) {
+        return { ok: true, detail: "already booked" };
+      }
+      const proposal = await store.call("stay.propose", { reference: ref, kind: "car", pickup: offer.pickup, destination }) as { id?: unknown };
+      if (!proposal || typeof proposal.id !== "string") return { ok: false };
+      await store.call("stay.confirm", { reference: ref, id: proposal.id });
+      log(`ride: booked for ${ref}: ${destination} pickup ${offer.pickup}`);
+      return { ok: true };
+    } catch (error) {
+      log("ride: booking failed:", error instanceof Error ? error.message : String(error));
+      return { ok: false };
+    }
+  };
+
   /** The tiers' endpoints, read per request: a key saved in Operator setup moves them at once. */
   const tierEndpoints = (): TierEndpoints => ({
     live: { baseUrl: cfg.modelBaseUrl, apiKey: cfg.modelApiKey, model: cfg.answerModel },
     decision: { baseUrl: cfg.modelBaseUrl, apiKey: cfg.modelApiKey, model: cfg.decisionModel },
     jobs: orchestrator.jobs,
+    bookRide,
   });
 
   /**
@@ -280,6 +321,9 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
   type Utterance = { parts: string[]; at: number; liveDone: boolean; ignored: boolean; turnId: string };
   // One per conversation: two guests talking at once must never join each other's words.
   const openUtterances = new Map<string, Utterance>();
+  // The hotel car BellBot reviewed aloud and is waiting for the guest's yes on, one per conversation:
+  // set by the turn's ride review event, consumed by the yes (or forgotten after ten minutes).
+  const pendingRides = new Map<string, { offer: RideOffer; at: number }>();
   const RESUME_WINDOW_MS = 12_000;
   const norm = (s: string): string => s.toLowerCase().replace(/\s+/g, " ").trim();
   const answer = async (body: unknown, request: IncomingMessage, response: ServerResponse): Promise<void> => {
@@ -429,6 +473,10 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
         commitWhenDone();
       }
       if (event.t === "ignored") { const reason = event.reason; write(() => store.turns.note(turnId, { ignored: reason })); }
+      if (event.t === "ride") {
+        if (event.action === "review") pendingRides.set(conversation, { offer: { destination: event.destination, pickup: event.pickup, fareCHF: event.fareCHF }, at: Date.now() });
+        else pendingRides.delete(conversation);
+      }
       if (event.t === "job") jobOwners.set(event.id, conversation);
       if (event.t === "job" && event.action !== "read") { const j = { id: event.id, action: event.action }; write(() => store.turns.note(turnId, { job: j })); }
       // A map or route opened on the page is part of what the guest saw: recorded on this turn.
@@ -445,8 +493,11 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
       // The three models behind the tiers, before anything waits on them: the flow names each step.
       emit({ t: "models", decision: cfg.decisionModel, live: cfg.answerModel, big: cfg.bigModel, turnId,
         ...(continues ? { joined: parts.length } : {}), ...(cutReply ? { interrupted: true } : {}) });
+      const rideEntry = pendingRides.get(conversation);
+      const pendingRide = rideEntry !== undefined && Date.now() - rideEntry.at < 10 * 60_000 ? rideEntry.offer : undefined;
       const timings = await runTurn(tierEndpoints(), {
         text, history, known, signal: ctrl.signal, duringReply, pageDelivers,
+        ...(pendingRide ? { ride: pendingRide } : {}),
         ...(interrupted ? { interrupted } : {}),
         ...(segment ? { segment } : {}),
         ...(lang ? { lang } : {}), ...(job ? { job } : {}), ...(jobs.length ? { jobs } : {}), ...(reference ? { reference } : {}), ...(booking ? { booking } : {}),
