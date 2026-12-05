@@ -33,6 +33,7 @@ not a backend of this page.
 | `src/bridge/contract.ts` | the bridge names and the attempt rules, typed once |
 | `src/durable/store.ts` | the visit's durable state, over the Session the Harness owns |
 | `src/model/gateway.ts` | the OpenAI-compatible endpoint, as a pi-ai provider (`/api/dev/models`, `/api/dev/test`) |
+| `src/model/local-llm.ts` | the keyless live model: spawns the pinned llama-server, owns it, reports `preparing` → ready |
 | `src/model/routes.ts` | the route table; `route`/`classify`/`answer` translate the wire into Harness turns |
 | `src/agent/orchestrator.ts` | the concierge **Harness**: `route`, `classify`, `answer`, and the strict decode |
 
@@ -52,6 +53,29 @@ only if the e2e covers it — which is why those two are in it, and why anything
 tests asserted is simply no longer checked. `tools/no-tests.sh` — run by `pnpm lint` and by the e2e
 itself — fails any `*.test.ts`, `*.test.mjs` or `test_*.py` that creeps back, with one line saying
 why.
+
+## The live model
+
+`model/local-llm.ts` is what lets a teammate clone the repo and talk to BellBot with no key. When
+neither `LLM_BASE_URL` nor `LLM_API_KEY` is set, `config.modelBaseUrl` is
+`http://127.0.0.1:8799/v1` and the server spawns `python3 src/web-twin/voice_setup.py --serve-llm`.
+That provisions pinned llama.cpp b12977 and the pinned Apertus Mini 1.5B Instruct Q4_K_M GGUF
+(980,773,984 bytes — the very file `scripts/prepare-model.sh` fetches for the iPad) into the
+git-ignored `.build-voice/` and `Models/`, then `exec`s `llama-server`: streaming, prompt cache
+on, `--cache-reuse 256`, one slot, 4096-token context, alias `apertus-mini-1.5b`.
+
+`GET /api/dev/status` answers `"llm": "preparing"` (with the download or load in `llmDetail`)
+until `/health` answers, then `true`; a failure is `false` plus a sentence, never a traceback.
+Measured here: 74 s and 337 s for two first runs (1 GB; the second had the slower link), 4.7 s for a
+later start (cache check plus model load), and 0.43 s for a second server process while the first is
+up — `--serve-llm` probes `/health` and exits, so two servers never fight for 8799.
+
+An explicit `LLM_BASE_URL` turns all of this off, and an `LLM_API_KEY` keeps Keera as the endpoint
+(the 70B delegation path). `BELLBOT_LIVE_LLM_URL` and `BELLBOT_LLM_PORT` move the local endpoint;
+`BELLBOT_LLM_SERVER` and `BELLBOT_LLM_MODEL` name an already-built server and model instead.
+With the local model the router asks for its JSON form and constrains the reply with
+`response_format: json_schema`, which llama-server compiles to a grammar: the schema a scratch shim
+used to add from outside is now part of the committed request.
 
 ## The cutover, in one paragraph
 

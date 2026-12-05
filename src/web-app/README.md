@@ -26,7 +26,10 @@ The iPad app's screens as a web page: develop in any browser, run on the iPad in
 - From the repository root, run `cd src/server && pnpm install && node src/index.ts`, then open
   <http://127.0.0.1:8791/>. That server serves this page, answers the bridge table, owns the durable
   visit state and runs the concierge; it is the only way to run the demo
-  ([src/server/README.md](../server/README.md)).
+  ([src/server/README.md](../server/README.md)). With no Keera key it provisions the live model on
+  the first start (pinned llama.cpp b12977 + Apertus Mini 1.5B, about 1 GB and 5–6 minutes), serves
+  it on `127.0.0.1:8799`, and `/api/dev/status` says `"llm": "preparing"` until it is ready. An
+  `LLM_API_KEY` keeps Keera (70B), and an explicit `LLM_BASE_URL` wins.
 - `?tablet=1` opens the guest tablet at start.
 - **Talk** asks for the real microphone, as on the iPad: the browser's permission prompt appears and the level meter follows the live input. A refused permission is reported, never replaced by a silent mock.
 - **Speech-to-text is a URL now.** The server does not build whisper. Set `BELLBOT_STT_URL` to a
