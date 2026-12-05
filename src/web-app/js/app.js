@@ -1364,7 +1364,7 @@
       return guidedScreen({ key: 'reception', title: g.resetting ? 'One moment.' : g.deskRequired ? 'Let’s get you some help.' : g.missingIssuer ? 'This iPad needs the hotel key.' : 'Your stay is unavailable.',
         speech: 'Please follow the instructions on screen.', body: `<p class="guide-caption" id="depthStatus" role="status">${esc(g.message)}</p>`,
         actions: g.resetting ? '' : g.recordUnavailable ? retry
-          : (g.deskRequired && g.checkedInGuest ? guideAction('Try again', 'rotate-cw', 'faceRetry', 'faceRetry') + guideLink('Call the hotel', 'help', 'askDesk') : guideAction('Call the hotel', 'phone', 'askDesk', 'help')) });
+          : (g.deskRequired && g.checkedInGuest ? guideAction('Try again', 'rotate-cw', 'faceRetry', 'faceRetry') + guideLink('Skip face check', 'faceSkip', 'faceSkip') + guideLink('Call the hotel', 'help', 'askDesk') : guideAction('Call the hotel', 'phone', 'askDesk', 'help')) });
     }
     const title = g.enrolled ? 'Welcome back.' : 'Ready for a face check?';
     const caption = g.enrolled ? 'Look at the iPad so I can open your stay.' : 'With your permission, I’ll match your face to the photo on your ID.';
@@ -1444,6 +1444,7 @@
     'That’s not my stay': ['Non è il mio soggiorno', 'Das ist nicht mein Aufenthalt', 'Ce n’est pas mon séjour'],
     'Use a different booking': ['Usa un’altra prenotazione', 'Andere Buchung verwenden', 'Utiliser une autre réservation'],
     'Scan my ID': ['Scansiona il mio documento', 'Meinen Ausweis scannen', 'Scanner ma pièce d’identité'],
+    'Skip face check': ['Salta il controllo del volto', 'Gesichtsprüfung überspringen', 'Passer la vérification du visage'],
     'Skip, use a demo ID': ['Salta, usa un documento demo', 'Überspringen, Demo-Ausweis verwenden', 'Passer, utiliser une pièce de démo'],
     'Scan your demo ID': ['Scansiona il documento demo', 'Demo-Ausweis scannen', 'Scanner la pièce de démo'],
     'Check demo ID': ['Controlla il documento demo', 'Demo-Ausweis prüfen', 'Vérifier la pièce de démo'],
@@ -4775,6 +4776,9 @@
       case 'erase': S.confirmingReset = false; return runArrival('gate.erase');
       // operator setup
       case 'closeSetup': S.screen = S.setupFrom === 'home' ? 'home' : 'gate'; S.setup = null; return render();
+      case 'faceSkip':
+        S.note = '';
+        return call('face.skip').catch((e) => { S.note = errorText(e); render(); });
       case 'faceRetry':
         S.note = '';
         return call('gate.retryFace').then((g) => { if (g) { S.gate = g; render(); } }, (e) => { S.note = errorText(e); render(); });

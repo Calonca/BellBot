@@ -414,6 +414,11 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             if scanner.checkedInGuest == nil { arrival.startOver() }
             emit("gate.state", gateState())
             return gateState()
+        case "face.skip":
+            guard let guest = try scanner.skipFaceCheck() else { throw HybridFailure("There is no stay to open. Start the check-in again.") }
+            openStay(guest)
+            emit("gate.state", gateState())
+            return nil
         case "debug.guests": return debugGuests()
         case "debug.reverify":
             let reference = string(args["reference"])

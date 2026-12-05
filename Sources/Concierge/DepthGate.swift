@@ -138,6 +138,21 @@ final class DepthScanner: NSObject, ObservableObject, @preconcurrency ARSessionD
         }
     }
 
+    /// "Skip face check" after a failed match (demo): clears the stay's attempts and opens it without a face enrollment.
+    func skipFaceCheck() throws -> DemoGuestBinding? {
+        guard loaded, !busy, !resetting, let guest = checkedInGuest else { return nil }
+        if selfiePortrait != nil {
+            selfieAttempts = IdentityAttempts()
+        } else {
+            try SignedStayStore.clearAttempts(for: guest)
+        }
+        deskRequired = false
+        recordUnavailable = false
+        selfiePortrait = nil
+        stop("Face check skipped.")
+        return guest
+    }
+
     /// Debug: start a fresh returning-guest verification for one enrolled guest, clearing their attempts first.
     func reverify(_ guest: DemoGuestBinding) throws -> Bool {
         guard loaded, !busy, !resetting else { return false }
