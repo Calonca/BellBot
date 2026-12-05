@@ -219,7 +219,12 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
         }
     }
 
+    /// Set before a check-in prompt: that one line does not leave the microphone on standby afterwards.
+    var nextSpeakIsPrompt = false
+
     func speak(_ text: String, replyID: UUID? = nil) async throws {
+        let isPrompt = nextSpeakIsPrompt
+        nextSpeakIsPrompt = false
         stop()
         #if BELLBOT_TEST_GUEST
         playingTranscriptReply = replyID != nil && replyID == transcriptReply
@@ -252,7 +257,7 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
                 #if BELLBOT_TEST_GUEST
                 if playingTranscriptReply { journey?.record(.replyPlaybackFinished) }
                 #endif
-                if Self.standbyAfterReply && ParakeetSpeech.isReady && listens {
+                if Self.standbyAfterReply && ParakeetSpeech.isReady && listens && !isPrompt {
                     // The guest may simply answer: the microphone stays open on the same clock.
                     plane.holdStandby()
                     state = .standby

@@ -2124,7 +2124,7 @@
       const answer = N.backend === 'dev' ? call('concierge.answer', { text, history, booking }).catch((e) => ({ error: e }))
         // On the iPad the hosted server answers open questions, with its map tools.
         : viaNative() && mapsLive() ? serverPost('/api/dev/answer', { text, history, booking, turnId: mintTurnId(), conversation: nativeConversation() }, 30000).catch((e) => ({ error: e })) : null;
-      const action = await call('concierge.route', { text, history, model: S.models && S.models.selected });
+      const action = await call('concierge.route', { text, history, booking, model: S.models && S.models.selected });
       if (token !== c.token) return;
       const indoor = indoorTarget(action, text);
       if (indoor) {

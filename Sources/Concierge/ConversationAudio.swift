@@ -379,7 +379,9 @@ final class ConversationAudioPlane {
         do {
             try engine.start()
         } catch {
-            HybridBridge.logFailure("audio.engineStart", error)
+            let session = AVAudioSession.sharedInstance()
+            let route = session.currentRoute.outputs.map(\.portType.rawValue).joined(separator: ",")
+            HybridBridge.logFailure("audio.engineStart category=\(session.category.rawValue) mode=\(session.mode.rawValue) otherAudio=\(session.isOtherAudioPlaying) route=\(route) inputs=\(session.currentRoute.inputs.count) listens=\(listens)", error)
             // A voice-processing engine that will not start (a reply's rewiring, a route change, memory held by
             // the local model): rebuild it plainly and try once more, so the guest is still heard and answered.
             if tapped { engine.inputNode.removeTap(onBus: 0) }

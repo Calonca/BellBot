@@ -16,8 +16,13 @@ struct HotelConciergeApp: App {
 
     /// The 8B receipt for a USB test launch: the web UI covers SwiftUI sheets, so it runs here directly.
     @MainActor private static func runEightBReceipt(_ id: UUID) async {
+        let audioBefore = await audioProbe()
         let start = ProcessInfo.processInfo.systemUptime
         let outcome: String
+        let during = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2))
+            return await audioProbe()
+        }
         do {
             let answer = try await engine8BReply()
             outcome = "Reply: " + answer
@@ -25,11 +30,28 @@ struct HotelConciergeApp: App {
             outcome = "Error: " + error.localizedDescription
         }
         let seconds = ProcessInfo.processInfo.systemUptime - start
+        let audioAfter = await audioProbe()
         let report = [LocalApertusModel.eightB.displayName, "installed: \(LocalEightBWeights.isInstalled)",
                       "memory: " + MemoryDiagnostics.shortSummary(), KeeraClient.testPrompt, outcome,
-                      String(format: "%.2f seconds", seconds)]
+                      String(format: "%.2f seconds", seconds),
+                      "audio before 8B: " + audioBefore, "audio during 8B: " + (await during.value),
+                      "audio after 8B: " + audioAfter]
         let url = URL.documentsDirectory.appendingPathComponent("model-test-" + id.uuidString + ".txt")
         try? report.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    /// Plays a short tone through a fresh conversation plane, the reply path: "ok" or the error with its code.
+    @MainActor private static func audioProbe() async -> String {
+        let plane = ConversationAudioPlane()
+        defer { plane.stop() }
+        let tone = (0..<4_800).map { Float(sin(Double($0) * 2 * .pi * 440 / 24_000) * 0.2) }
+        do {
+            _ = try await plane.speak(clauses: ["probe"]) { _ in (samples: tone, sampleRate: 24_000) }
+            return "ok"
+        } catch {
+            let ns = error as NSError
+            return "\(ns.domain) \(ns.code)"
+        }
     }
 
     @MainActor private static func engine8BReply() async throws -> String {
@@ -43,7 +65,7 @@ struct HotelConciergeApp: App {
                                  opensSampleChat: opensSampleChat, closeTablet: closeTablet)
             }
                 .task {
-                    if let testID = Self.testID { await Self.runEightBReceipt(testID); return }
+                    guard Self.testID == nil else { return }
                     #if BELLBOT_TEST_GUEST
                     if await SpecimenReplay.runIfRequested(engine: engine) { return }
                     #endif
@@ -53,6 +75,8 @@ struct HotelConciergeApp: App {
                     LocalModelTestView(selection: .local(.eightB), engine: engine, receiptID: Self.testID)
                 }
                 .hybridWebUI(engine: engine)
+                // Outside the web UI switch, which replaces the native screen and its tasks.
+                .task { if let testID = Self.testID { await Self.runEightBReceipt(testID) } }
                 .onChange(of: phase, initial: true) { _, phase in
                     guard phase == .active else { return }
                     DefaultModelDownloads.shared.start()

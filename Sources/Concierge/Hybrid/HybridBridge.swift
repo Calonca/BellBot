@@ -77,11 +77,9 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     private var inferenceID: UUID?
     private var voice: WayfinderVoice?
     private var voiceObserver: AnyCancellable?
-    private let arrivalSpeech: WayfinderVoice = {
-        let voice = WayfinderVoice()
-        voice.listens = false // the check-in prompts only speak; the conversation's voice owns the microphone
-        return voice
-    }()
+    /// The check-in prompts speak through the conversation's own voice: one audio engine in the app, so two
+    /// voices never fight over the session (avfaudio 'nope'). Set while a prompt is the voice's current line.
+    private var arrivalPromptActive = false
     private var scanPromptTask: Task<Void, Never>?
 
     init(engine: ApertusEngine) {
@@ -221,7 +219,6 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         if present {
             // The stay owes the page a session before the microphone opens: no stay, no microphone.
             guard store != nil else { return }
-            arrivalSpeech.releaseAudio()
             try? voice.arm()
         } else if voice.state == .standby {
             // Standby is by definition a guest who has not started a turn, so closing it here cannot cut
@@ -280,10 +277,22 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         decisionHandler(allowed ? .allow : .cancel)
     }
 
+    /// A check-in prompt: the conversation's voice says it and does not hold the microphone open after it.
+    private func speakArrivalPrompt(_ text: String) async throws {
+        let voice = currentVoice()
+        voice.nextSpeakIsPrompt = true
+        arrivalPromptActive = true
+        defer { if voice.state != .speaking && voice.state != .preparingSpeech { arrivalPromptActive = false } }
+        try await voice.speak(text)
+    }
+
     private func stopArrivalPrompt() {
         scanPromptTask?.cancel()
         scanPromptTask = nil
-        arrivalSpeech.stop()
+        if arrivalPromptActive {
+            arrivalPromptActive = false
+            voice?.stop()
+        }
     }
 
     // MARK: ID card test (operator setup): one side, Vision OCR, local Apertus 8B. Nothing leaves the iPad.
@@ -390,8 +399,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             guard store == nil, !scanner.busy, UIApplication.shared.applicationState == .active,
                   VoiceBenchWorker.hasInstalledGuestVoice else { return false }
             stopArrivalPrompt()
-            voice?.releaseAudio()
-            try await arrivalSpeech.speak(string(args["text"]))
+            try await speakArrivalPrompt(string(args["text"]))
             return true
         case "arrival.stopPrompt": stopArrivalPrompt(); return nil
         // TODO: recognize the person in front of the robot (Vision face detection + SFace embedding compared
@@ -428,8 +436,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
                 self.stopArrivalPrompt()
                 self.scanPromptTask = Task {
                     guard !Task.isCancelled else { return }
-                    self.voice?.releaseAudio()
-                    try? await self.arrivalSpeech.speak(text)
+                    try? await self.speakArrivalPrompt(text)
                 }
             }
         // Demo guests (js/demo-guests.js keeps them; BRIDGE.md "Demo guests").
@@ -489,7 +496,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         case "concierge.cancel": cancelInference(); return nil
         case "voice.status": return voiceStatus()
         case "voice.start":
-            arrivalSpeech.releaseAudio()
+            arrivalPromptActive = false
             try await currentVoice().startRecording { [weak self] in
                 self?.emit("voice.endpoint", ["state": "recorded"])
             }
@@ -499,7 +506,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             let text = try await voice.finishRecording()
             return ["text": text, "language": voice.guestLanguage.rawValue]
         case "voice.speak":
-            arrivalSpeech.releaseAudio()
+            arrivalPromptActive = false
             let voice = currentVoice()
             try await voice.speak(string(args["text"]))
             // Resolves when the reply stops. A guest who interrupts is already in their own turn, and
@@ -944,6 +951,22 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         inferenceID = nil
     }
 
+    /// The booking the page knows, as one line for the on-device model's instructions. It stays on the iPad.
+    private static func guestFacts(_ booking: [String: Any]?, guest: DemoGuestBinding?) -> String {
+        let b = booking ?? [:]
+        func field(_ key: String) -> String {
+            if let v = b[key] as? String { return v.trimmingCharacters(in: .whitespacesAndNewlines) }
+            if let v = b[key] as? NSNumber, v.doubleValue > 0 { return v.stringValue }
+            return ""
+        }
+        let name = field("guestName").isEmpty ? (guest?.guestName ?? "") : field("guestName")
+        let reference = field("reference").isEmpty ? (guest?.bookingReference ?? "") : field("reference")
+        let parts: [(String, String)] = [("name", name), ("booking reference", reference), ("room", field("roomName")),
+            ("room number", field("roomNumber")), ("check-in", field("checkIn")), ("check-out", field("checkOut")),
+            ("nightly rate CHF", field("nightlyRateCHF"))]
+        return parts.filter { !$0.1.isEmpty }.map { "\($0.0) \($0.1)" }.joined(separator: ", ")
+    }
+
     private func route(_ args: [String: Any]) async throws -> [String: Any] {
         guard store != nil else { throw HybridFailure("The guest session has ended.") }
         let chosen = model(string(args["model"])) ?? selection
@@ -962,9 +985,10 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             return (kind: action.kind, value: action.value)
         }
         let harness = harnessOn ? turn : nil
+        let facts = Self.guestFacts(args["booking"] as? [String: Any], guest: sessionGuest)
         let action = try await runInference {
             try await WayfinderRouter().route(text, model: chosen.cloud, engine: engine, history: Array(history),
-                                              localModel: localModel, harness: harness)
+                                              localModel: localModel, harness: harness, guestFacts: facts)
         }
         switch action {
         case .map(let v): return ["kind": "map", "value": v]
