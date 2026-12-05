@@ -22,6 +22,7 @@ import { openOrchestrator, type Orchestrator } from "./agent/orchestrator.ts";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import path from "node:path";
 import { createMaps } from "./maps/google.ts";
+import { createOsmMaps } from "./maps/osm.ts";
 
 export type App = {
   readonly cfg: Config;
@@ -48,8 +49,10 @@ export const createApp = async (options: AppOptions = {}): Promise<App> => {
   const cfg = options.cfg ?? config;
   const servedRoots = options.roots ?? defaultRoots;
   const storage = await openNodeSqliteStorage(cfg.storePath);
-  // One Maps client, so the answer's tools and the map sheet share one free-tier budget and one cache.
-  const maps = createMaps({ key: cfg.mapsServerKey, usageFile: path.join(path.dirname(cfg.storePath), "maps-usage.json") });
+  // One Maps client, so the answer's tools and the map sheet share one cache (and, for Google, one budget).
+  const maps = cfg.mapsProvider === "google"
+    ? createMaps({ key: cfg.mapsServerKey, usageFile: path.join(path.dirname(cfg.storePath), "maps-usage.json") })
+    : createOsmMaps();
   const orchestrator = await openOrchestrator(storage, { cfg, maps, ...(options.models === undefined ? {} : { models: options.models }) });
   // The visit state reads and writes through the Harness's Session; it never closes it.
   const store = DurableStore.over(orchestrator.session, cfg.storePath);

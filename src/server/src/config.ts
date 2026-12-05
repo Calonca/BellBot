@@ -17,6 +17,11 @@ export type Config = {
    * `/api/maps/places`, `/api/maps/route`. Never sent to the page. Empty: the tools are not offered.
    */
   readonly mapsServerKey: string;
+  /**
+   * Who answers the area tools and the map sheet (`MAPS_PROVIDER`): "osm" (default) for OpenStreetMap
+   * data and open-source services, no key; "google" for the Google Maps Platform with `mapsServerKey`.
+   */
+  readonly mapsProvider: "osm" | "google";
   readonly host: string;
   /**
    * When set (`BELLBOT_ACCESS_TOKEN`), every `/api/*` and `/durable/*` request must carry
@@ -150,6 +155,7 @@ export const config: Config = {
   lobbyImage: env("BELLBOT_LOBBY_IMAGE") ?? path.join(repoRoot, "src/robot-model/render_lobby.png"),
   mapsBrowserKey: env("GOOGLE_MAPS_BROWSER_KEY") ?? "",
   mapsServerKey: env("GOOGLE_MAPS_SERVER_KEY") ?? env("GOOGLE_MAPS_API_KEY") ?? "",
+  mapsProvider: env("MAPS_PROVIDER") === "google" ? "google" : "osm",
   host: env("BELLBOT_HOST") ?? "127.0.0.1",
   accessToken: env("BELLBOT_ACCESS_TOKEN") ?? "",
   port: number("BELLBOT_PORT", 8791),

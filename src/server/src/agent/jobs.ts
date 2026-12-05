@@ -131,7 +131,7 @@ export type JobDeps = {
   readBooking?: (reference: string) => Promise<unknown>;
   /** Told after every committed change of a job, for the page's stream. */
   changed: (conversationId: number) => void;
-  /** Hosted Google Maps (main's area tools): live places near the hotel join the gathered facts. */
+  /** The area tools' maps (OpenStreetMap or Google): live places near the hotel join the gathered facts. */
   maps?: Maps;
 };
 
@@ -181,7 +181,7 @@ export const gatherFacts = async (
         new Promise<never>((_, reject) => setTimeout(() => reject(new Error("maps timeout")), 4000)),
       ]);
       live.push(...results.map((p) => p.name));
-      parts.push("Live places from Google Maps near the hotel (names, distance, opening status as Google reports it):\n" + placesForModel(results));
+      parts.push(`Live places from ${deps.maps.source} near the hotel (names, distance, opening status as ${deps.maps.source} reports it):\n` + placesForModel(results));
     } catch {
       parts.push("The live map could not be checked.");
     }

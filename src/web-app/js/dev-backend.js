@@ -1307,6 +1307,14 @@
       // passing trolley) has nothing to answer yet, so the turn stands by instead of ending: the
       // recorder stays open, the partial is cleared, and nothing is transcribed until the guest
       // speaks. Only a minute of standby resets it; a turn with speech hits the 30 s cap in voiceStart.
+      // Hard cap on any spoken turn, however it started (voiceStart, standby, a barge-in): background
+      // talk or a TV can keep the speech gate open for minutes, and the guest then never gets an answer.
+      if (r.spoke && live && voice.state === 'recording' && voice.since && now - voice.since > 15000 && now - endedAt > 15000) {
+        traceEvent('voice.cap', { ms: Math.round(now - voice.since) });
+        spoke = false;
+        endedAt = now;
+        emit('voice.endpoint', {});
+      }
       if (!r.spoke && live && now - quietSince > 5000) {
         if (voice.state === 'recording') { emit('voice.partial', { text: '' }); setVoice('standby'); }
         else if (voice.state === 'standby' && now - quietSince > 60000) { quietSince = now - 5001; freshRecorder(r); }

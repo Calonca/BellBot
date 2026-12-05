@@ -5,7 +5,7 @@
    concierge would answer "Keera couldn't answer right now." and the failure would look like a
    server bug. This stub answers SSE and nothing else, like the real endpoint does:
 
-   - a request carrying tools gets one streaming tool call (navigate, "Basel SBB");
+   - a request offering the router's navigate tool gets one streaming tool call (navigate, "Basel SBB");
    - anything else gets streaming text, one delta per word;
    - every request is appended to the capture file as one JSON line, so the e2e can count
      turns and read the system prompt the server actually sent.
@@ -95,7 +95,8 @@ const server = createServer((req, res) => {
     }
 
     sseHead(res);
-    if ((body.tools || []).length > 0) {
+    // Only the router offers navigate; the answer's own tools (get_booking, the area tools) get text.
+    if ((body.tools || []).some((t) => t?.function?.name === "navigate")) {
       chunk(res, {
         role: "assistant",
         tool_calls: [

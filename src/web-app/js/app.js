@@ -1491,7 +1491,7 @@
       const booking = st || ref ? { reference: ref || '', guestName: st?.guestName || S.session?.guest?.guestName || '', roomName: st?.roomName || '',
         checkIn: st?.checkIn || '', checkOut: st?.checkOut || '', nightlyRateCHF: st?.nightlyRateCHF || 0 } : undefined;
       const answer = N.backend === 'dev' ? call('concierge.answer', { text, history, booking }).catch((e) => ({ error: e }))
-        // On the iPad the hosted server answers open questions, with its Google Maps tools.
+        // On the iPad the hosted server answers open questions, with its map tools.
         : viaNative() && mapsLive() ? serverPost('/api/dev/answer', { text, history, booking }, 30000).catch((e) => ({ error: e })) : null;
       const action = await call('concierge.route', { text, history, model: S.models && S.models.selected });
       if (token !== c.token) return;
@@ -2141,7 +2141,7 @@
   }
 
   /* ------------------------------------------------------------ map: WayfinderMap */
-  /* Live places and routes come from the server's hosted Google Maps (Places API, Routes API); the
+  /* Live places and routes come from the server's maps (OpenStreetMap services by default, or Google); the
      bundled Basel guide answers when the server has no key or the network is down. */
   const MAP_ICONS = [[/caf|coffee|bakery/i, 'coffee'], [/restaurant|food|bistro|pizza|kebab/i, 'utensils'],
     [/pharmac|apothe|drug/i, 'briefcase-medical'], [/station|tram|bus|train/i, 'tram-front'],
@@ -2194,9 +2194,9 @@
   }
   const MODE_WORD = { walk: 'Walk', transit: 'By tram and train', drive: 'Drive', bicycle: 'Cycle' };
 
-  /* Google Maps suggestions under an answer. The server appends them to the reply after U+001E only when
+  /* Map suggestions under an answer. The server appends them to the reply after U+001E only when
      the guest asked about the area (a Maps tool ran); a tap opens the Places sheet already filled, so it
-     costs no second Google call. */
+     costs no second lookup. */
   function splitAnswer(res) {
     const raw = String(res?.text || '');
     const cut = raw.indexOf('\u001e');
@@ -2221,7 +2221,7 @@
       `${MODE_WORD[r.mode] || 'Walk'} · ${r.duration} · ${r.distance}`, 'Route') : '';
     const places = (s.places || []).map((p) => card(`data-id="${esc(p.id)}"`, mapIcon(p.category), p.name,
       [distanceLabel(p.meters), p.openNow === undefined ? p.category : p.openNow ? 'Open now' : 'Closed now'].join(' · '), 'Map')).join('');
-    return `<div class="place-cards" role="list" aria-label="Places from Google Maps">${route}${places}</div>`;
+    return `<div class="place-cards" role="list" aria-label="Places on the map">${route}${places}</div>`;
   }
   function openPlaceSuggestion(el) {
     const l = S.chat.lines.find((x) => x.id === +el.dataset.line);
@@ -2278,16 +2278,16 @@
     return r.seconds ? { leave: clockAt(0), arrive: clockAt(r.seconds) } : {};
   }
   const lineBadge = (t) => `<span class="gm-line" style="${t.color ? `background:${esc(t.color)};color:${esc(t.textColor || '#fff')}` : ''}">${icon(vehicleIcon(t.vehicle))}${esc(t.line || t.vehicle)}</span>`;
-  // A short link (no origin: the phone starts wherever the guest is) so it fits the QR encoder's 213 bytes.
-  function phoneLink(stop, mode) {
-    const u = new URL('https://www.google.com/maps/dir/');
-    u.search = new URLSearchParams({ api: '1', destination: stop.name.slice(0, 40),
-      ...(stop.placeId ? { destination_place_id: stop.placeId } : {}),
-      travelmode: { walk: 'walking', transit: 'transit', drive: 'driving', bicycle: 'bicycling' }[mode] }).toString();
-    return u.href;
-  }
-  function phoneQR(stop, mode) {
-    try { return window.BellBotQR.svg(phoneLink(stop, mode), 112).replace('aria-label="Demo ID code"', 'aria-label="QR code for this route in Google Maps"'); }
+  /** Where a link opens, by its host: the server's maps are OpenStreetMap services unless it runs Google. */
+  const linkName = (uri) => (/google\./.test(uri || '') ? 'Google Maps' : /search\.ch|sbb\.ch/.test(uri || '') ? 'the timetable' : 'OpenStreetMap');
+  const mapSource = (m) => {
+    const uris = [...(m.places?.stops || []).map((s) => s.mapsUri), ...Object.values(m.routes || {}).map((e) => e.data?.mapsUri)];
+    return uris.some((u) => /google\./.test(u || '')) ? 'Google Maps' : 'OpenStreetMap';
+  };
+  // The route's own link, when it fits the QR encoder's 213 bytes; the guest's phone opens it.
+  function phoneQR(r) {
+    if (!r.mapsUri || new TextEncoder().encode(r.mapsUri).length > 210) return '';
+    try { return window.BellBotQR.svg(r.mapsUri, 112).replace('aria-label="Demo ID code"', `aria-label="QR code for this route in ${esc(r.mapsName || linkName(r.mapsUri))}"`); }
     catch (e) { return ''; }
   }
 
@@ -2328,7 +2328,10 @@
   }
   const saidBubble = (text) => `<div class="gm-said"><span class="gm-bell">${icon('bell')}</span><div><span class="gm-who">BellBot</span><p>${esc(text)}</p>
       <button class="gm-read" data-act="gmRead">${icon('volume-2')}Read aloud</button></div></div>`;
-  const PRIVACY = `<p class="gm-privacy">${icon('map')}Places and routes from Google Maps. Only your search goes to Google, never your name or booking.</p>`;
+  const privacy = (m) => {
+    const source = mapSource(m);
+    return `<p class="gm-privacy">${icon('map')}Places and routes from ${source}${source === 'OpenStreetMap' ? ', open map data' : ''}. Only your search leaves the hotel, never your name or booking.</p>`;
+  };
   const sheetHead = (back, title) => `<div class="sheet-head">${back ? `<button class="btn btn-plain left" data-act="gmBack">${icon('chevron-left')}Results</button>` : '<span></span>'}
       <span class="sheet-title">${esc(title)}</span><button class="btn btn-plain right" data-act="closeMap" style="font-weight:600">Done</button></div>`;
 
@@ -2345,18 +2348,19 @@
     let body;
     if (r) {
       const when = routeClock(r);
-      const qr = phoneQR(stop, mode);
+      const qr = phoneQR(r);
+      const opens = r.mapsName || linkName(r.mapsUri);
       // BellBot's own answer when the guest asked for this very route; otherwise its spoken summary.
       m.speech = m.said && m.saidRoute === `${stop.id}|${mode}` ? m.said : spokenRoute(r, stop);
       body = `<div class="gm-summary"><p><b class="gm-big">${esc(routeTime(r))}</b><span class="gm-dist">${esc(r.distance)}</span></p>
           ${when.arrive ? `<span class="gm-sub">${r.mode === 'transit' && when.leave ? `Leave ${esc(when.leave)} · ` : ''}Arrive around ${esc(when.arrive)}</span>` : ''}
           ${rides ? `<div class="gm-rides">${rides}</div>` : ''}</div>
         ${saidBubble(m.speech)}
-        <div class="gm-actions"><a class="gm-btn primary" href="${esc(r.mapsUri)}" target="_blank" rel="noopener noreferrer">${icon('navigation')}Start in Google Maps</a></div>
-        ${qr ? `<div class="gm-phone">${qr}<div><b>Take these directions with you</b><span class="gm-sub">Point your phone camera here. The route opens in Google Maps on your phone.</span></div></div>` : ''}
+        <div class="gm-actions"><a class="gm-btn primary" href="${esc(r.mapsUri)}" target="_blank" rel="noopener noreferrer">${icon(r.mode === 'transit' && opens !== 'Google Maps' ? 'clock' : 'navigation')}${r.mode === 'transit' && opens !== 'Google Maps' ? 'Open the timetable' : `Open in ${esc(opens)}`}</a></div>
+        ${qr ? `<div class="gm-phone">${qr}<div><b>Take these directions with you</b><span class="gm-sub">Point your phone camera here. The ${r.mode === 'transit' ? 'connection' : 'route'} opens in ${esc(opens)} on your phone.</span></div></div>` : ''}
         <p class="gm-section">Step by step</p>
         ${gmRouteSteps(r, stop)}
-        ${mode === 'walk' ? '<p class="gm-note">Google’s walking directions are in beta and may miss sidewalks or footpaths.</p>' : ''}
+        ${mode === 'walk' && opens === 'Google Maps' ? '<p class="gm-note">Google’s walking directions are in beta and may miss sidewalks or footpaths.</p>' : ''}
         ${(r.warnings || []).map((w) => `<p class="gm-note">${esc(w)}</p>`).join('')}`;
     } else if (st.status === 'failed') {
       m.speech = '';
@@ -2370,7 +2374,7 @@
         <h1 class="large-title gm-title">${esc(stop.name)}</h1>
         <p class="gm-from">${icon('bed-double')}From ${esc(G.hotelName)}${stop.address ? ` · ${esc(stop.address.split(',')[0])}` : ''}</p>
         <div class="gm-modes" role="group" aria-label="Travel mode">${tabs}</div>
-        ${body}${PRIVACY}</div>`;
+        ${body}${privacy(m)}</div>`;
   }
 
   function gmListPanel(m, matches, selected) {
@@ -2384,86 +2388,105 @@
         <div class="gm-row-body"><b>${esc(s.name)}</b><span class="gm-sub">${esc(distanceLabel(s.meters))} from the hotel${open ? ' · ' : ''}${open}</span>
           <span class="gm-sub">${esc([s.category, s.address?.split(',')[0]].filter(Boolean).join(' · '))}</span>
           ${on ? `<div class="gm-actions"><button class="gm-btn primary" data-act="gmDirections" data-id="${esc(s.id)}">${icon('signpost')}Directions</button>
-            ${s.mapsUri ? `<a class="gm-btn" href="${esc(s.mapsUri)}" target="_blank" rel="noopener noreferrer">${icon('arrow-up-right')}Google Maps</a>` : ''}</div>` : ''}</div>
+            ${s.mapsUri ? `<a class="gm-btn" href="${esc(s.mapsUri)}" target="_blank" rel="noopener noreferrer">${icon('arrow-up-right')}${esc(linkName(s.mapsUri))}</a>` : ''}</div>` : ''}</div>
         ${on ? '' : `<button class="gm-go" data-act="gmDirections" data-id="${esc(s.id)}" aria-label="Directions to ${esc(s.name)}">${icon('signpost')}</button>`}</div>`;
-    }).join('') || saidBubble(m.places?.error || `I couldn’t find ${query || 'anything'} near the hotel on Google Maps. Reception may know more.`);
+    }).join('') || saidBubble(m.places?.error || `I couldn’t find ${query || 'anything'} near the hotel on the map. Reception may know more.`);
     m.speech = m.said || '';
     return `${sheetHead(false, 'Around the hotel')}
       <div class="gm-scroll" data-keep-scroll="gm-list">
         <h1 class="large-title gm-title">${esc(query ? query[0].toUpperCase() + query.slice(1) : 'Nearby')}</h1>
         <p class="gm-from">${icon('bed-double')}${loading ? 'Searching near the hotel…' : `${matches.length} place${matches.length === 1 ? '' : 's'} near ${esc(G.hotelName)}, closest first`}</p>
         ${m.said && !loading ? saidBubble(m.said) : ''}
-        <div class="gm-list">${rows}</div>${PRIVACY}</div>`;
+        <div class="gm-list">${rows}</div>${privacy(m)}</div>`;
   }
 
   function gmapsSheet(m, found, picked) {
-    // While Google searches, the bundled guide's matches are not shown: the list waits for the real results.
+    // While the server searches, the bundled guide's matches are not shown: the list waits for the real results.
     const matches = m.places?.status === 'loading' ? [] : found;
     const selected = matches.length ? picked : undefined;
     const routing = !!selected?.live && (m.walking || m.action.kind === 'navigate');
     const st = routing ? routeState(m, selected) : null;
     const r = st?.status === 'ready' ? st.data : null;
-    // What the map shows; the post-render hook turns it into a picture (or the drawn stand-in).
+    // What the map shows; the post-render hook draws it over the map tiles.
     m.view = routing
-      ? { places: [selected.location], selected: 0, path: r?.path || [], encodedPath: r?.encodedPath || '' }
-      : { places: matches.map((s) => s.location), selected: Math.max(0, matches.indexOf(selected)), path: [], encodedPath: '' };
-    const viewKey = JSON.stringify([m.view.places, m.view.selected, m.view.encodedPath]);
-    const cached = m.lastImage?.view === viewKey ? m.lastImage.src : '';
-    return `<div class="overlay"><div class="sheet tall gm" role="dialog" aria-label="Google Maps"><div class="gm-body">
+      ? { places: [selected.location], selected: 0, path: r?.path || [] }
+      : { places: matches.map((s) => s.location), selected: Math.max(0, matches.indexOf(selected)), path: [] };
+    return `<div class="overlay"><div class="sheet tall gm" role="dialog" aria-label="Places and directions"><div class="gm-body">
       <section class="gm-panel">${routing ? gmRoutePanel(m, selected) : gmListPanel(m, matches, selected)}</section>
-      <div class="gm-map" id="gmMap" data-view="${esc(viewKey)}"><canvas aria-hidden="true"></canvas>
-        <img alt="Google map${routing ? ` of the route to ${esc(selected.name)}` : ' of the results'}" ${cached ? `src="${cached}"` : 'hidden'}>
-        <span class="gm-attrib">${cached ? 'Map data ©Google' : ''}</span></div>
+      <div class="gm-map" id="gmMap" role="img" aria-label="Map${routing ? ` of the route to ${esc(selected.name)}` : ' of the results'}"><canvas></canvas>
+        <span class="gm-attrib">© OpenStreetMap contributors</span></div>
     </div></div></div>`;
   }
 
-  /** After render: draw the stand-in, then show the Static Maps picture for this view (fetched once per view and size). */
+  /* The map: OpenStreetMap tiles (fetched by the server, which the iPad's page can reach) in Web Mercator,
+     with the hotel, the numbered places and the route drawn on top. Tiles are kept for the page's life. */
+  const TILE = 256;
+  const tileImages = new Map(); // "z/x/y" → HTMLImageElement, or 'loading' / 'failed'
+  const worldPx = (p, z) => {
+    const s = TILE * 2 ** z, sin = Math.sin(p.lat * Math.PI / 180);
+    return [(p.lng + 180) / 360 * s, (0.5 - Math.log((1 + sin) / (1 - sin)) / (4 * Math.PI)) * s];
+  };
+  /** The zoom and centre that fit every point in a w×h box with room for the pins. */
+  function fitView(points, w, h) {
+    for (let z = 17; z >= 3; z--) {
+      const px = points.map((p) => worldPx(p, z));
+      const xs = px.map((q) => q[0]), ys = px.map((q) => q[1]);
+      if (Math.max(...xs) - Math.min(...xs) <= w - 90 && Math.max(...ys) - Math.min(...ys) <= h - 110) {
+        return { z, cx: (Math.max(...xs) + Math.min(...xs)) / 2, cy: (Math.max(...ys) + Math.min(...ys)) / 2 - 12 };
+      }
+    }
+    const [cx, cy] = worldPx(G.origin, 3);
+    return { z: 3, cx, cy };
+  }
+
   function syncGoogleMap(layer) {
     const el = layer.querySelector('#gmMap');
     const m = S.chat?.map;
     if (!el || !m?.view) return;
-    const v = m.view;
-    drawGmCanvas(el.querySelector('canvas'), v);
-    if (v.places.length === 0 && !v.encodedPath) return;
-    const k = 640 / Math.max(el.clientWidth, el.clientHeight, 1);
-    const width = Math.round(el.clientWidth * k), height = Math.round(el.clientHeight * k);
-    const key = `${el.dataset.view}|${width}x${height}`;
-    m.images ||= {};
-    const show = (src) => {
-      m.lastImage = { view: el.dataset.view, src };
-      const now = document.getElementById('gmMap');
-      if (!now || now.dataset.view !== el.dataset.view) return;
-      const img = now.querySelector('img');
-      if (img.getAttribute('src') !== src) img.src = src;
-      img.hidden = false;
-      now.querySelector('.gm-attrib').textContent = 'Map data ©Google';
-    };
-    const hit = m.images[key];
-    if (hit) { if (hit.src) show(hit.src); return; }
-    const entry = m.images[key] = { status: 'loading' };
-    serverPost('/api/maps/static', { places: v.places, selected: v.selected, encodedPath: v.encodedPath || undefined, width, height }, 15000)
-      .then((d) => { entry.src = d.image; if (S.chat?.map === m) show(d.image); })
-      .catch(() => { entry.status = 'failed'; });
+    const canvas = el.querySelector('canvas');
+    const view = drawAreaMap(canvas, m.view);
+    if (!view) return;
+    // Fetch the tiles this view still lacks, then draw again.
+    const missing = view.tiles.filter((t) => !tileImages.has(t.key));
+    if (!missing.length) return;
+    for (const t of missing) tileImages.set(t.key, 'loading');
+    serverPost('/api/maps/tiles', { z: view.z, tiles: missing.map((t) => [t.x, t.y]) }, 15000)
+      .then((d) => Promise.all(d.tiles.map((t) => new Promise((res) => {
+        const img = new Image();
+        img.onload = () => { tileImages.set(`${view.z}/${t.x}/${t.y}`, img); res(); };
+        img.onerror = () => { tileImages.set(`${view.z}/${t.x}/${t.y}`, 'failed'); res(); };
+        img.src = t.image;
+      }))))
+      .catch(() => {})
+      .finally(() => {
+        for (const t of missing) if (tileImages.get(t.key) === 'loading') tileImages.set(t.key, 'failed');
+        const now = document.getElementById('gmMap')?.querySelector('canvas');
+        if (now && S.chat?.map === m) drawAreaMap(now, m.view);
+      });
   }
 
-  /** The stand-in map: the same pins and route on a plain Google-coloured ground, fitted to the box. */
-  function drawGmCanvas(canvas, v) {
+  /** Draws the view; returns its zoom and the tiles it covers, so the caller can fetch the missing ones. */
+  function drawAreaMap(canvas, v) {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const w = canvas.clientWidth, h = canvas.clientHeight;
-    if (!w || !h) return;
+    if (!w || !h) return null;
     canvas.width = w * dpr; canvas.height = h * dpr;
     const ctx = canvas.getContext('2d');
     ctx.scale(dpr, dpr);
     ctx.fillStyle = '#EFEDE6'; ctx.fillRect(0, 0, w, h);
-    const pts = [G.origin, ...v.places, ...v.path];
-    const kx = Math.cos(G.origin.lat * Math.PI / 180);
-    const xs = pts.map((p) => p.lng * kx), ys = pts.map((p) => p.lat);
-    const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
-    const span = Math.max((x1 - x0) / w, (y1 - y0) / h, 0.004 / Math.min(w, h)) * 1.3;
-    const pr = (p) => [w / 2 + (p.lng * kx - (x0 + x1) / 2) / span, h / 2 - (p.lat - (y0 + y1) / 2) / span];
-    ctx.strokeStyle = '#E4E1D8'; ctx.lineWidth = 1;
-    for (let x = 0; x < w; x += 48) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke(); }
-    for (let y = 0; y < h; y += 48) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }
+    const { z, cx, cy } = fitView([G.origin, ...v.places, ...v.path], w, h);
+    const left = cx - w / 2, top = cy - h / 2;
+    const tiles = [];
+    for (let x = Math.floor(left / TILE); x <= Math.floor((left + w) / TILE); x++) {
+      for (let y = Math.floor(top / TILE); y <= Math.floor((top + h) / TILE); y++) {
+        const key = `${z}/${x}/${y}`, img = tileImages.get(key);
+        tiles.push({ key, x, y });
+        if (img instanceof HTMLImageElement) ctx.drawImage(img, x * TILE - left, y * TILE - top, TILE, TILE);
+      }
+    }
+    // A light paper wash keeps BellBot's palette and lets the route and pins stand out.
+    ctx.fillStyle = 'rgba(250,247,240,.28)'; ctx.fillRect(0, 0, w, h);
+    const pr = (p) => { const [x, y] = worldPx(p, z); return [x - left, y - top]; };
     if (v.path.length > 1) {
       const line = (color, width) => { ctx.beginPath(); v.path.forEach((p, i) => ctx[i ? 'lineTo' : 'moveTo'](...pr(p)));
         ctx.strokeStyle = color; ctx.lineWidth = width; ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.stroke(); };
@@ -2481,6 +2504,7 @@
       ctx.fillStyle = '#fff'; ctx.font = `600 ${Math.round(11 * big)}px Inter, sans-serif`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
       ctx.fillText(String(i + 1), x, y - 16 * big);
     });
+    return { z, tiles };
   }
 
   function mapSheet() {
@@ -2531,12 +2555,12 @@
       const o = openState(s);
       return `${o ? `<span class="${o.open ? 'open' : 'closed'}">${esc(o.text)}</span>` : ''}${s.rating ? `<span>${icon('star', 'star')}${s.rating.toFixed(1)}</span>` : ''}${s.priceText ? `<span>${esc(s.priceText)}</span>` : ''}`;
     };
-    const sampleNote = livePlaces ? '<p class="sample-note">Places from Google Maps.</p>' : '<p class="sample-note">Hours, prices and ratings are sample details for this demo.</p>';
+    const sampleNote = livePlaces ? '<p class="sample-note">Places from the live map.</p>' : '<p class="sample-note">Hours, prices and ratings are sample details for this demo.</p>';
     let side, foot, title;
     if (!selected) {
       const searching = m.places?.status === 'loading';
       title = searching ? 'Searching…' : 'No places found';
-      side = searching ? `<div class="tcard empty-card">${icon('map-pin')}<p class="card-title">Searching Google Maps for “${esc(query)}”…</p></div>`
+      side = searching ? `<div class="tcard empty-card">${icon('map-pin')}<p class="card-title">Searching the map for “${esc(query)}”…</p></div>`
         : `<div class="tcard empty-card">${icon('map-pin')}<p class="card-title">No local matches for “${esc(query)}”</p>
         <p class="card-text">The hotel’s guide covers central Basel. Ask BellBot for Basel SBB, the Kunstmuseum, cafés or pharmacies.</p></div>`;
       foot = `<span class="spacer"></span>${tbtn('primary', 'closeMap', 'Done', 'check')}`;
