@@ -77,6 +77,11 @@ const flow = await page.evaluate(() => ({
   edges: [...document.querySelectorAll('.vf-edge')].map((e) => [e.dataset.edge, e.getAttribute('data-on') || '-', e.querySelector('s').textContent]),
   turns: [...document.querySelectorAll('.vf-turn')].map((r) => r.textContent),
 }));
+// --tap <selector>: leave the explanation box open on that step, as a tap on the iPad would.
+if (args.tap) await page.evaluate((sel) => {
+  const el = document.querySelector(sel);
+  if (el) { el.dispatchEvent(new PointerEvent('pointerover', { bubbles: true })); el.click(); }
+}, String(args.tap));
 const panel = await page.$('#cameraDebug');
 await panel.screenshot({ path: out + '/voice-flow.png' });
 await page.screenshot({ path: out + '/voice-flow-page.png' });

@@ -14,6 +14,8 @@
   const NODES = ['mic', 'stt', 't2', 't1', 't3', 'tts', 'spk'];
   const EDGES = ['mic>stt', 'stt>t2', 'stt>t1', 'stt>t3', 't2>tts', 't1>tts', 't3>tts', 'tts>spk', 't3>t1', 'spk>mic'];
   const LABEL = { mic: 'Mic &middot; VAD', stt: 'STT', t2: 'Decision', t1: 'Live reply', t3: 'Thinking', tts: 'TTS', spk: 'Speaker' };
+  // The tier's short model name: apertus-v1-5-8b is "8B", apertus-v1-5-70b-thinking is "70B-thinking".
+  const shortModel = (id) => String(id || '').replace(/^apertus-v\d+(?:\.\d+)*-/i, '').replace(/(\d+)b/i, '$1B') || String(id || '');
   const ROLE = {
     mic: 'Microphone and voice activity detection: when the guest spoke, how long, and the words as they were heard.',
     stt: 'Speech to text, on this machine (Parakeet). One final transcript per turn, after the endpoint.',
@@ -24,7 +26,7 @@
     spk: 'The speaker: playback of the rendered reply. A barge-in cuts it where the guest spoke.',
   };
   const NODE = (id) => '<div class="vf-node vf-' + id + '" data-node="' + id + '" tabindex="0" role="button">' +
-    '<span class="vf-head"><i class="vf-dot"></i><b>' + LABEL[id] + '</b></span>' +
+    '<span class="vf-head"><i class="vf-dot"></i><b>' + LABEL[id] + '</b><span class="vf-model"></span></span>' +
     '<span class="vf-ms">&#8212;</span><span class="vf-line">&#8212;</span></div>';
   const EDGE = (id) => '<span class="vf-edge" data-edge="' + id + '" tabindex="0" role="button"><i></i><s></s></span>';
   host.innerHTML = '<div class="vf-top"><h3 class="vf-title">Voice flow</h3><span class="vf-decision" data-decision>&#8212;</span></div>' +
@@ -43,7 +45,7 @@
   const nodeEls = {}, edgeEls = {};
   for (const id of NODES) {
     const el = host.querySelector('[data-node="' + id + '"]');
-    nodeEls[id] = { el, ms: el.querySelector('.vf-ms'), line: el.querySelector('.vf-line') };
+    nodeEls[id] = { el, ms: el.querySelector('.vf-ms'), line: el.querySelector('.vf-line'), model: el.querySelector('.vf-model') };
   }
   for (const id of EDGES) {
     const el = host.querySelector('[data-edge="' + id + '"]');
@@ -58,6 +60,8 @@
   const blankNodes = () => NODES.reduce((o, id) => { o[id] = { state: 'idle', ms: null, text: '', full: '', why: '' }; return o; }, {});
   const blankEdges = () => EDGES.reduce((o, id) => { o[id] = { on: false, ms: null, timer: 0, full: '' }; return o; }, {});
   let nodes = blankNodes(), edges = blankEdges(), turns = [], cur = null, seq = 0, lastTurns = '';
+  // The models behind the tiers as this server names them (concierge.models, the turn's first event).
+  let models = { decision: '', live: '', big: '' };
   // A reply outlives the turn that asked for it (the guest may already be talking over it), so the
   // answer's steps are attributed to the turn that owns the answer, not to whoever holds the mic now.
   let answerTurn = null, speakTurn = null;
@@ -153,6 +157,7 @@
         edgeDone('mic>stt', p.ms);
         return;
       }
+      case 'concierge.models': models = { decision: shortModel(p.decision), live: shortModel(p.live), big: shortModel(p.big) }; dirty(); return;
       case 'call.concierge.route': edgeOn('stt>t2'); node('t2', { state: 'active' }); return;
       case 'done.concierge.route': {
         edgeDone('stt>t2', p.ms);
@@ -305,7 +310,8 @@
     let html = '';
     if (kind === 'node') {
       const n = nodes[id];
-      html = '<b>' + LABEL[id].replace(/&middot;/g, '\u00b7') + '</b> \u2014 ' + ROLE[id] +
+      const grade = id === 't2' ? models.decision : id === 't1' ? models.live : id === 't3' ? models.big : '';
+      html = '<b>' + LABEL[id].replace(/&middot;/g, '\u00b7') + (grade ? ' \u00b7 ' + grade : '') + '</b> \u2014 ' + ROLE[id] +
         ' <span class="vf-dt">Now: ' + n.state + (n.ms != null ? ', ' + fmt(n.ms) : '') + (n.why ? ' (' + esc(n.why) + ')' : '') + '.</span>' +
         (n.full ? ' <span class="vf-dt">Text: \u201c' + esc(n.full.slice(0, 400)) + '\u201d</span>' : '');
     } else {
@@ -347,6 +353,8 @@
       if (d.el.dataset.state !== n.state) d.el.dataset.state = n.state;
       setText(d.ms, fmt(n.ms));
       setText(d.line, n.text || '\u2014');
+      const grade = id === 't2' ? models.decision : id === 't1' ? models.live : id === 't3' ? models.big : '';
+      setText(d.model, grade);
       if (d.el.title !== ROLE[id]) d.el.title = ROLE[id];
     }
     for (const id of EDGES) {
@@ -355,7 +363,8 @@
       if ((d.el.getAttribute('data-on') || '') !== on) { if (on) d.el.setAttribute('data-on', on); else d.el.removeAttribute('data-on'); }
       setText(d.ms, e.on ? '\u2026' : fmt(e.ms));
     }
-    const last = turns.filter((t) => t.busy).slice(-1)[0];
+    const busy = turns.filter((t) => t.busy);
+    const last = busy.filter((t) => t.decWhat).slice(-1)[0] || busy.slice(-1)[0];
     const dec = last && last.decWhat ? last.decWhat + (last.decBy ? ' \u00b7 ' + last.decBy : '') : '\u2014';
     setText(decisionEl, 'Decision: ' + dec);
     decisionEl.dataset.what = last && last.decWhat || '';
@@ -395,6 +404,7 @@
     speakTurn = null;
     nodes = blankNodes();
     edges = blankEdges();
+    models = { decision: '', live: '', big: '' };
     turns = [];
     cur = null;
     seq = 0;

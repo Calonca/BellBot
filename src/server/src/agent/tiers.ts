@@ -268,6 +268,8 @@ export type TurnEvent =
   | { t: "backchannel" }
   | { t: "decision"; decision: Decision; value: string; by: Decided["by"]; ms: number; beforeFirstToken: boolean }
   | { t: "live-done"; ms: number }
+  // Which models this turn runs, so the page can name them: the decision, the live reply, the big job.
+  | { t: "models"; decision: string; live: string; big: string }
   | { t: "job"; id: string; action: "started" | "steered" | "cancelled" | "read"; status: JobStatus; ms: number; readMs?: number }
   | { t: "progress"; id: string; text: string; ms: number }
   | { t: "hold"; id: string; text: string; ms: number }
