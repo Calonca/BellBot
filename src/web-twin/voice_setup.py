@@ -16,8 +16,8 @@ What it does, in order:
   2. An already provisioned cache: <repo>/.build-voice/ for the server binary, <repo>/Models/ for the
      model. Both are git-ignored.
   3. Otherwise it downloads whisper.cpp v1.8.2, builds only the whisper-server example, and fetches
-     the app's own pinned ggml-tiny.en-q5_1.bin into Models/ (the same file and the same place as
-     scripts/prepare-speech.sh, which the iPad app builds from).
+     the pinned multilingual ggml-base-q5_1.bin into Models/ (the iPad app pins its own model in
+     scripts/prepare-speech.sh).
 
 Every download is checked against a pinned sha256 before it is used, and written to .part then
 renamed. The whole provisioning is bounded (TIMEOUT) and its progress is observable through the
@@ -50,10 +50,12 @@ BUILD_LOG = os.path.join(CACHE, "build.log")
 WHISPER_VERSION = "v1.8.2"
 WHISPER_URL = "https://codeload.github.com/ggml-org/whisper.cpp/tar.gz/refs/tags/v1.8.2"
 WHISPER_SHA256 = "bcee25589bb8052d9e155369f6759a05729a2022d2a8085c1aa4345108523077"
-MODEL_NAME = "ggml-tiny.en-q5_1.bin"
+# Multilingual (en/de/fr/it, the languages Basel guests speak): tiny.en transcribed Italian as English
+# nonsense. The iPad keeps its own pin in scripts/prepare-speech.sh.
+MODEL_NAME = "ggml-base-q5_1.bin"
 MODEL_URL = ("https://huggingface.co/ggerganov/whisper.cpp/resolve/"
-             "5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny.en-q5_1.bin")
-MODEL_SHA256 = "c77c5766f1cef09b6b7d47f21b546cbddd4157886b3b5d6d4f709e91e66c7c2b"
+             "5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base-q5_1.bin")
+MODEL_SHA256 = "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898"  # 59,707,625 bytes
 # The whole first run: download, build, model. Generous because the app's model comes from Hugging
 # Face, and a slow link can spend most of this on that one file (measured: about 15 minutes here);
 # the download itself is streamed, so a stopped network still fails fast.
@@ -394,7 +396,7 @@ def default_whisper():
     back to default_kokoro(): the Python server that used to hand it these paths is gone (#99).
     """
     return (os.path.join(CACHE, "src", "build", "bin", "whisper-server"),
-            os.path.join(MODELS, "ggml-tiny.en-q5_1.bin"))
+            os.path.join(MODELS, MODEL_NAME))
 
 
 def default_kokoro():

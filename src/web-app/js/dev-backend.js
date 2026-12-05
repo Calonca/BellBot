@@ -12,9 +12,27 @@
   let emit = () => {};
   // Live trace to the server log (POST /api/dev/trace), batched every 500 ms. voice.level is sampled once a second.
   const traceQueue = []; let traceLevelAt = 0; const traceT0 = performance.now();
+  // concierge.delta carries the whole text so far on every token: traced as the first delta (with ms since
+  // the answer was asked for) and the final text once the deltas stop, not once per token.
+  let deltaFirst = false, deltaLast = '', deltaTimer = null, answerAt = 0;
   function traceEvent(name, payload) {
     const t = Math.round(performance.now() - traceT0);
     if (name === 'voice.level') { if (t - traceLevelAt < 1000) return; traceLevelAt = t; }
+    if (name === 'concierge.delta') {
+      const text = String((payload && payload.text) || '');
+      if (!deltaFirst || text.length < deltaLast.length) {
+        deltaFirst = true;
+        traceQueue.push({ t, name: 'concierge.first', payload: { ms: answerAt ? Math.round(performance.now() - answerAt) : null, text: text.slice(0, 80) } });
+      }
+      deltaLast = text;
+      clearTimeout(deltaTimer);
+      deltaTimer = setTimeout(() => {
+        traceQueue.push({ t: Math.round(performance.now() - traceT0), name: 'concierge.text', payload: { ms: answerAt ? Math.round(performance.now() - answerAt - 800) : null, text: deltaLast.slice(0, 600) } });
+        deltaFirst = false;
+        deltaLast = '';
+      }, 800);
+      return;
+    }
     traceQueue.push({ t, name, payload });
   }
   window.bellbotTrace = traceEvent;
@@ -78,6 +96,23 @@
     return { kind: 'chat', value: '' };
   }
   const ready = fetch('/api/dev/status').then((r) => r.json()).then((s) => { server = s; }).catch(() => {});
+  // Speech models warm up after the twin starts (whisper and Kokoro each run once; 6-11 s cold): until both
+  // are warm the conversation screen says so. Unknown (an older twin) and "off" count as nothing to wait for.
+  const speechWarmAt0 = performance.now();
+  (async function watchSpeechWarm() {
+    await ready;
+    for (let i = 0; i < 600; i++) {
+      const s = server || {};
+      const pending = ['sttWarm', 'ttsWarm'].filter((k) => s[k] === 'loading');
+      emit('speech.ready', { warm: !pending.length, stt: s.sttWarm || 'unknown', tts: s.ttsWarm || 'unknown' });
+      if (!pending.length) {
+        traceEvent('models.ready', { ms: Math.round(performance.now() - speechWarmAt0), stt: s.sttWarm, tts: s.ttsWarm, sttWarmMs: s.sttWarmMs, ttsWarmMs: s.ttsWarmMs });
+        return;
+      }
+      await sleep(1000);
+      try { server = await (await fetch('/api/dev/status')).json(); } catch (e) { /* keep the last one */ }
+    }
+  })();
   // A keyless clone prepares the live model while the page loads, and whisper may still be warming:
   // the copy fetched at load can say "preparing". Only true ever means ready.
   async function watchPreparing() {
@@ -859,6 +894,8 @@
     const ctrl = new AbortController();
     aborts.add(ctrl);
     const run = { text: '', sentences: [], spoken: 0, speaker: null, done: false, ctrl, firstCut: false };
+    answerAt = performance.now();
+    deltaFirst = false;
     answerRun = run;
     let liveDone, liveFailed;
     const live = new Promise((res, rej) => { liveDone = res; liveFailed = rej; });

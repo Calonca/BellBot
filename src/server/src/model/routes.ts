@@ -293,9 +293,24 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     }
   };
 
+  // The twin's per-model readiness (GET /api/ready next to /api/stt): "loading" until each speech model has
+  // been warmed once. An older twin without the route reads as unknown, and the page treats unknown as warm.
+  const speechReady = async (): Promise<Record<string, unknown>> => {
+    const base = cfg.sttUrl ?? cfg.ttsUrl;
+    if (base === undefined) return {};
+    try {
+      const r = await fetch(new URL("/api/ready", base), { signal: AbortSignal.timeout(400) });
+      if (!r.ok) return {};
+      const j = (await r.json()) as { stt?: string; tts?: string; sttWarmMs?: number; ttsWarmMs?: number };
+      return { sttWarm: j.stt, ttsWarm: j.tts, sttWarmMs: j.sttWarmMs, ttsWarmMs: j.ttsWarmMs };
+    } catch {
+      return {};
+    }
+  };
   const status = async (): Promise<unknown> => {
     const state = localLlm.state();
     return {
+      ...(await speechReady()),
       // "preparing" is a string on purpose, exactly like tts/stt: only true means ready.
       llm: state === "preparing" ? "preparing" : state !== "failed",
       llmDetail: state === "failed" ? localLlm.detail() : state === "preparing" ? localLlm.detail() : "",
