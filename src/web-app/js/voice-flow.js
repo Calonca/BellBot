@@ -1,9 +1,10 @@
 /* Voice flow: the operator's view of one turn, inside the debug panel's Flow tab.
-   The dev backend traces every step of the voice pipeline (window.bellbotTrace, see dev-backend.js);
-   this draws those events as a flow diagram whose arrows run while an edge is in flight, and a strip
-   of the last turns with the slow steps lit. Nothing is drawn while the panel is shut or hidden: the
-   events land in a 200-event ring, and opening the tab rebuilds the view from it at once.
-   Hover, focus or tap a node or an arrow for what that step is and the whole text it handled. */
+   One turn reads left to right — mic, STT, the decision, the live reply, TTS, speaker — with the
+   thinking model as a branch below the live reply: the decision says which way the turn goes, and a
+   delegated turn hands the question down to the big model and takes its answer back up.
+   Alongside, the conversation as the guest and BellBot actually had it, each line tagged with the step
+   that produced it. Nothing is drawn while the panel is shut: events land in a 200-event ring, and
+   opening the tab rebuilds the view from it. Hover, focus or tap a step for what it is and its text. */
 (() => {
   'use strict';
   const panel = document.getElementById('cameraDebug');
@@ -12,33 +13,42 @@
   const tab = panel.querySelector('[data-debug-tab="flow"]');
 
   const NODES = ['mic', 'stt', 't2', 't1', 't3', 'tts', 'spk'];
-  const EDGES = ['mic>stt', 'stt>t2', 'stt>t1', 'stt>t3', 't2>tts', 't1>tts', 't3>tts', 'tts>spk', 't3>t1', 'spk>mic'];
+  const EDGES = ['mic>stt', 'stt>t2', 't2>t1', 't1>t3', 't3>t1', 't1>tts', 'tts>spk', 'spk>mic'];
+  const DECISIONS = ['none', 'unclear', 'delegate', 'side', 'noise', 'map', 'navigate', 'nearby', 'ride', 'stay'];
   const LABEL = { mic: 'Mic &middot; VAD', stt: 'STT', t2: 'Decision', t1: 'Live reply', t3: 'Thinking', tts: 'TTS', spk: 'Speaker' };
-  // The tier's short model name: apertus-v1-5-8b is "8B", apertus-v1-5-70b-thinking is "70B-thinking".
-  const shortModel = (id) => String(id || '').replace(/^apertus-v\d+(?:\.\d+)*-/i, '').replace(/(\d+)b/i, '$1B') || String(id || '');
   const ROLE = {
     mic: 'Microphone and voice activity detection: when the guest spoke, how long, and the words as they were heard.',
     stt: 'Speech to text, on this machine (Parakeet). One final transcript per turn, after the endpoint.',
-    t2: 'Decision tier: rules first, then one small model call that says none, unclear, delegate or backchannel. It runs on the hotel server.',
-    t1: 'Live reply: the model that answers straight away, streamed token by token while the guest waits.',
-    t3: 'Thinking tier: a background job for the big model. The live reply acknowledges it; its answer comes back as the next line.',
+    t2: 'Decision tier: rules first, then one small model call that classifies the turn — none, unclear, delegate, side talk, noise. It decides which way the turn flows.',
+    t1: 'Live reply: the model that answers straight away, streamed token by token while the guest waits. On a delegated turn it also says the big model\u2019s answer as the next line.',
+    t3: 'Thinking tier: a background job for the big model. The live reply hands it the question; its answer comes back up to the live reply.',
     tts: 'Text to speech with the open voices on this machine: one request per sentence, played as it arrives.',
     spk: 'The speaker: playback of the rendered reply. A barge-in cuts it where the guest spoke.',
+  };
+  const shortModel = (id) => {
+    const m = String(id || '').match(/(\d+(?:\.\d+)?b(?:[-_][a-z]+)?)$/i);
+    return m ? m[1].replace(/(\d+)b/i, '$1B') : String(id || '');
   };
   const NODE = (id) => '<div class="vf-node vf-' + id + '" data-node="' + id + '" tabindex="0" role="button">' +
     '<span class="vf-head"><i class="vf-dot"></i><b>' + LABEL[id] + '</b><span class="vf-model"></span></span>' +
     '<span class="vf-ms">&#8212;</span><span class="vf-line">&#8212;</span></div>';
-  const EDGE = (id) => '<span class="vf-edge" data-edge="' + id + '" tabindex="0" role="button"><i></i><s></s></span>';
+  const EDGE = (id, vertical) => '<span class="vf-edge' + (vertical ? ' vf-v' : '') + '" data-edge="' + id + '" tabindex="0" role="button">' +
+    '<b class="vf-bubble"></b><i></i><s></s></span>';
   host.innerHTML = '<div class="vf-top"><h3 class="vf-title">Voice flow</h3><span class="vf-decision" data-decision>&#8212;</span></div>' +
-    '<div class="vf-grid">' +
-      NODE('mic') + NODE('stt') + NODE('t2') + NODE('t1') + NODE('t3') + NODE('tts') + NODE('spk') +
-      '<span class="vf-col vf-e0 vf-center">' + EDGE('mic>stt') + '</span>' +
-      '<span class="vf-col vf-e1">' + EDGE('stt>t2') + EDGE('stt>t1') + EDGE('stt>t3') + '</span>' +
-      '<span class="vf-col vf-e2">' + EDGE('t2>tts') + EDGE('t1>tts') + EDGE('t3>tts') + '</span>' +
-      '<span class="vf-col vf-e3 vf-center">' + EDGE('tts>spk') + '</span>' +
+    '<div class="vf-body">' +
+      '<div class="vf-grid">' +
+        NODE('mic') + NODE('stt') + NODE('t2') + NODE('t1') + NODE('t3') + NODE('tts') + NODE('spk') +
+        '<span class="vf-col vf-e0 vf-center">' + EDGE('mic>stt') + '</span>' +
+        '<span class="vf-col vf-e1 vf-center">' + EDGE('stt>t2') + '</span>' +
+        '<span class="vf-col vf-e2 vf-center">' + EDGE('t2>t1') + '</span>' +
+        '<span class="vf-col vf-e4 vf-center">' + EDGE('t1>tts') + '</span>' +
+        '<span class="vf-col vf-e5 vf-center">' + EDGE('tts>spk') + '</span>' +
+        '<span class="vf-vert">' + EDGE('t1>t3', true) + EDGE('t3>t1', true) + '</span>' +
+        '<div class="vf-chips" data-chips>' + DECISIONS.map((d) => '<span data-branch="' + d + '">' + d + '</span>').join('') + '</div>' +
+      '</div>' +
+      '<aside class="vf-chat"><h4>Conversation</h4><ol data-chat></ol></aside>' +
     '</div>' +
-    '<p class="vf-return"><span data-edge="t3>t1" tabindex="0" role="button">Thinking answer &rarr; next line</span>' +
-      '<span data-edge="spk>mic" tabindex="0" role="button">Speaker &rarr; mic &middot; barge-in</span></p>' +
+    '<p class="vf-return"><span data-edge="spk>mic" tabindex="0" role="button">Speaker &rarr; mic &middot; barge-in</span></p>' +
     '<p class="vf-detail" data-detail>Hover or tap a step: what it is, what it decided, the whole text.</p>' +
     '<ol class="vf-turns" aria-label="Last turns"></ol>';
 
@@ -49,25 +59,40 @@
   }
   for (const id of EDGES) {
     const el = host.querySelector('[data-edge="' + id + '"]');
-    edgeEls[id] = { el, ms: el.querySelector('s') };
+    edgeEls[id] = { el, ms: el.querySelector('s'), bubble: el.querySelector('.vf-bubble') };
   }
   const turnEl = host.querySelector('.vf-turns');
   const detailEl = host.querySelector('[data-detail]');
   const decisionEl = host.querySelector('[data-decision]');
+  const chipsEl = host.querySelector('[data-chips]');
+  const chatEl = host.querySelector('[data-chat]');
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
   /* ------------------------------------------------------------ state (plain objects; no DOM until draw) */
   const blankNodes = () => NODES.reduce((o, id) => { o[id] = { state: 'idle', ms: null, text: '', full: '', why: '' }; return o; }, {});
-  const blankEdges = () => EDGES.reduce((o, id) => { o[id] = { on: false, ms: null, timer: 0, full: '' }; return o; }, {});
-  let nodes = blankNodes(), edges = blankEdges(), turns = [], cur = null, seq = 0, lastTurns = '';
-  // The models behind the tiers as this server names them (concierge.models, the turn's first event).
+  const blankEdges = () => EDGES.reduce((o, id) => { o[id] = { on: false, ms: null, timer: 0, note: '' }; return o; }, {});
+  let nodes = blankNodes(), edges = blankEdges(), turns = [], cur = null, seq = 0, lastTurns = '', lastChat = '';
   let models = { decision: '', live: '', big: '' };
-  // A reply outlives the turn that asked for it (the guest may already be talking over it), so the
-  // answer's steps are attributed to the turn that owns the answer, not to whoever holds the mic now.
+  let chosen = '';      // this turn's decision, for the branch chips
+  let chat = [];        // the conversation as it happened: { who, text, ignored }
   let answerTurn = null, speakTurn = null;
   const owner = () => answerTurn || cur || begin();
   const voiceOwner = () => speakTurn || answerTurn || cur || begin();
 
+  // What an arrow carries: the words of the step it leaves, so a turn is read as well as watched.
+  function carried(id) {
+    const cut = (s) => String(s || '').replace(/\s+/g, ' ').trim().slice(0, 46);
+    switch (id) {
+      case 'mic>stt': return cut(nodes.mic.full || nodes.mic.text);
+      case 'stt>t2': return cut(nodes.stt.full || nodes.stt.text);
+      case 't2>t1': return cut(chosen || nodes.t2.text);
+      case 't1>t3': return cut(nodes.stt.full || nodes.stt.text);
+      case 't3>t1': return cut(nodes.t3.full || nodes.t3.text);
+      case 't1>tts': return cut(nodes.t1.full || nodes.t1.text);
+      case 'tts>spk': return cut(nodes.t1.full || nodes.t1.text);
+      default: return '';
+    }
+  }
   const fmt = (ms) => (ms == null || !isFinite(ms) ? '\u2014' : ms >= 1000 ? (ms / 1000).toFixed(ms >= 10000 ? 0 : 1) + 's' : Math.round(ms) + 'ms');
   const slow = (ms) => (ms == null || !isFinite(ms) ? '' : ms > 3000 ? 'vslow' : ms > 1000 ? 'slow' : '');
 
@@ -77,14 +102,14 @@
     for (const k in patch) if (patch[k] !== undefined && n[k] !== patch[k]) { n[k] = patch[k]; changed = true; }
     if (changed) dirty();
   }
-  function edgeOn(id) { const e = edges[id]; clearTimeout(e.timer); e.on = true; e.ms = null; dirty(); }
+  function edgeOn(id, note) { const e = edges[id]; clearTimeout(e.timer); e.on = true; e.ms = null; if (note !== undefined) e.note = note; dirty(); }
   function edgeDone(id, ms) { const e = edges[id]; clearTimeout(e.timer); e.on = false; if (ms != null) e.ms = Math.round(ms); dirty(); }
-  // An edge with no request of its own (the job's answer taking the voice): a short burst.
-  function edgeFlash(id) {
+  function edgeFlash(id, note) {
     const e = edges[id];
     clearTimeout(e.timer);
     e.on = true;
-    e.timer = setTimeout(() => { e.on = false; dirty(); }, 1400);
+    if (note !== undefined) e.note = note;
+    e.timer = setTimeout(() => { e.on = false; dirty(); }, 1600);
     dirty();
   }
   function begin() {
@@ -96,6 +121,12 @@
     dirty();
     return cur;
   }
+  function say(who, text) {
+    if (!text) return;
+    chat.push({ who, text: String(text) });
+    while (chat.length > 12) chat.shift();
+    dirty();
+  }
 
   /* ------------------------------------------------------------ events -> state */
   const failNode = { 'fail.voice.finish': 'stt', 'fail.concierge.answer': 't1', 'fail.concierge.route': 't2', 'fail.concierge.speakAnswer': 'tts' };
@@ -103,6 +134,7 @@
     p = p || {};
     if (typeof at !== 'number') at = 0;
     switch (name) {
+      case 'concierge.models': models = { decision: shortModel(p.decision), live: shortModel(p.live), big: shortModel(p.big) }; dirty(); return;
       case 'voice.state': {
         const s = p.state;
         if (s === 'recording') {
@@ -149,15 +181,14 @@
         if (!cur) begin();
         cur.busy = true;
         cur.stt = p.ms == null ? null : Math.round(p.ms);
-        // A superseded turn comes back as "Cancelled.": the guest cut in, that is not a failure to show in red.
         const gone = p.ok === false && /cancel/i.test(String(p.text || ''));
         const words = String(p.text || '');
         node('stt', { state: p.ok === false && !gone ? 'error' : 'done', ms: cur.stt, full: words,
           text: p.ok === false ? (gone ? 'turn cancelled' : words.slice(0, 70) || 'transcription failed') : words.slice(0, 70) });
         edgeDone('mic>stt', p.ms);
+        if (words && !gone) say('guest', words);
         return;
       }
-      case 'concierge.models': models = { decision: shortModel(p.decision), live: shortModel(p.live), big: shortModel(p.big) }; dirty(); return;
       case 'call.concierge.route': edgeOn('stt>t2'); node('t2', { state: 'active' }); return;
       case 'done.concierge.route': {
         edgeDone('stt>t2', p.ms);
@@ -171,12 +202,19 @@
         t.decBy = String(p.by || '');
         t.decWhat = String(p.decision || '');
         const what = [p.decision, p.value].filter(Boolean).join(' ');
+        // The decision is the switch: its edge carries the word, and only the branch it chose lights up.
+        chosen = String(p.decision || '');
         node('t2', { state: 'done', ms: t.dec, text: what + (p.by ? ' \u00b7 ' + p.by : ''),
           full: 'Decision: ' + what + (p.by ? ' (by ' + p.by + ')' : '') + ' in ' + fmt(t.dec) });
-        if (edges['stt>t2'].on) edgeDone('stt>t2', p.ms);
-        // The thinking tier only runs for a delegation; say so instead of leaving it grey and unexplained.
-        if (p.decision !== 'delegate' && !t.jobStatus) {
-          node('t3', { state: 'skipped', why: 'no job: the decision was ' + what, text: 'not needed \u00b7 ' + (p.decision || 'none') });
+        edgeDone('stt>t2', p.ms);
+        edgeOn('t2>t1', what);
+        if (p.decision !== 'delegate') {
+          node('t3', { state: 'skipped', why: 'the decision was ' + what, text: 'not taken \u00b7 ' + (p.decision || 'none') });
+          if (p.decision === 'side' || p.decision === 'noise') {
+            const last = chat[chat.length - 1];
+            if (last && last.who === 'guest') last.ignored = true;
+            say(p.decision, p.decision === 'side' ? 'side talk, not answered' : 'noise, not answered');
+          }
         }
         return;
       }
@@ -186,7 +224,7 @@
         cur.busy = true;
         cur.answerAt = at;
         node('t1', { state: 'active', text: '' });
-        edgeOn('stt>t1');
+        edgeOn('t2>t1', chosen || 'living');
         return;
       }
       case 'concierge.first': {
@@ -195,12 +233,15 @@
         t.live = p.ms == null ? null : Math.round(p.ms);
         const words = String(p.text || '');
         node('t1', { state: 'active', ms: t.live, text: words.slice(0, 90), full: words });
-        edgeDone('stt>t1', p.ms);
+        edgeDone('t2>t1', p.ms);
         return;
       }
-      case 'concierge.text': node('t1', { state: 'done', text: String(p.text || '').slice(0, 90), full: String(p.text || '') }); return;
+      case 'concierge.text': {
+        node('t1', { state: 'done', text: String(p.text || '').slice(0, 90), full: String(p.text || '') });
+        if (String(p.text || '').trim().length > 2) say('live', p.text);
+        return;
+      }
       case 'done.concierge.answer': {
-        // A line the server wrote whole (no deltas) arrives here only.
         let said = '';
         try { said = String(JSON.parse(String(p.out || '{}')).text || ''); } catch (e) { /* no text */ }
         const text = nodes.t1.text && nodes.t1.text !== '\u2014' ? nodes.t1.text : said.slice(0, 90);
@@ -208,7 +249,6 @@
         return;
       }
       case 'fail.concierge.answer': {
-        // A structured route drops the streamed answer on purpose; that is not a failure to show in red.
         const cancelled = /cancel/i.test(String(p.error || ''));
         node('t1', { state: 'done', ms: nodes.t1.ms != null ? nodes.t1.ms : p.ms, full: String(p.error || ''),
           text: cancelled ? 'dropped for the route' : String(p.error || 'failed') });
@@ -221,10 +261,13 @@
         t.jobStatus = st;
         t.jobAt = t.jobAt || at;
         const id = String(p.id || '').slice(0, 8);
-        if (st === 'running') { edgeOn('stt>t3'); node('t3', { state: 'active', text: 'job ' + id, full: 'Thinking job ' + id + ' running' }); }
-        if (st === 'done') { edgeDone('stt>t3', p.ms); t.job = p.ms == null ? t.job : p.ms; node('t3', { state: 'done', ms: t.job, text: 'answer ready' }); }
+        if (st === 'running' || st === 'started') {
+          edgeOn('t1>t3', 'delegate');
+          node('t3', { state: 'active', text: 'job ' + id, full: 'Thinking job ' + id + ' running' });
+        }
+        if (st === 'done') { edgeDone('t1>t3', p.ms); t.job = p.ms == null ? t.job : p.ms; node('t3', { state: 'done', ms: t.job, text: 'answer ready' }); }
         if (st === 'failed' || st === 'cancelled' || st === 'interrupted') {
-          edgeDone('stt>t3', p.ms);
+          edgeDone('t1>t3', p.ms);
           node('t3', { state: 'error', ms: p.ms, text: st, full: 'Thinking job ' + id + ' ' + st });
         }
         return;
@@ -238,7 +281,8 @@
         t.jobStatus = 'done';
         node('t3', { state: 'done', ms: t.job, text: text.slice(0, 90), full: text });
         node('t1', { state: 'done', text: text.slice(0, 90), full: text });
-        edgeFlash('t3>t1');
+        edgeFlash('t3>t1', 'answer');
+        say('thinking', text);
         return;
       }
       case 'call.concierge.speakAnswer': speakTurn = voiceOwner(); node('tts', { state: 'active' }); edgeOn('t1>tts'); return;
@@ -269,7 +313,7 @@
       }
       case 'audio.end':
         node('spk', { state: 'done' });
-        if (nodes.t3.state === 'idle') node('t3', { state: 'skipped', why: 'no job this turn', text: 'not needed' });
+        if (nodes.t3.state === 'idle') node('t3', { state: 'skipped', why: 'no job this turn', text: 'not taken' });
         if (speakTurn) speakTurn.ended = true;
         if (cur) cur.ended = true;
         return;
@@ -277,7 +321,6 @@
       default:
         if (failNode[name]) {
           const why = String(p.error || 'failed');
-          // A turn cancelled because the guest spoke over it is not a failure: show it quietly.
           node(failNode[name], { state: /cancel/i.test(why) ? 'done' : 'error', ms: p.ms, text: why.slice(0, 60), full: why });
         }
     }
@@ -290,22 +333,16 @@
   }
 
   /* ------------------------------------------------------------ explain (hover, focus, tap) */
-  const EDGE_ROLE = (id) => {
-    const [a, b] = id.split('>');
-    const map = {
-      'mic>stt': 'The recording is sent to speech to text when the turn ends.',
-      'stt>t2': 'The transcript goes to the decision tier: what kind of turn is this?',
-      'stt>t1': 'The transcript goes to the live model, which starts answering at once.',
-      'stt>t3': 'The transcript goes to the big model as a background job.',
-      't2>tts': 'A decided turn is spoken.',
-      't1>tts': 'The live reply is cut into sentences and rendered one by one.',
-      't3>tts': 'A finished job is spoken.',
-      'tts>spk': 'Each rendered sentence goes to the speaker as soon as it is ready.',
-      't3>t1': 'The job\u2019s answer comes back and becomes the next spoken line.',
-      'spk>mic': 'The guest spoke over BellBot: the reply was cut where they began.',
-    };
-    return map[id] || (a + ' to ' + b);
-  };
+  const EDGE_ROLE = (id) => ({
+    'mic>stt': 'The recording goes to speech to text when the turn ends.',
+    'stt>t2': 'The transcript goes to the decision: what kind of turn is this?',
+    't2>t1': 'The decision picks the way: none and unclear answer in the live reply, delegate hands the question to the thinking model, side talk and noise are not answered.',
+    't1>t3': 'Delegation: the live reply hands the question to the big model and promises an answer.',
+    't3>t1': 'The big model\u2019s answer comes back up; the live reply says it as the next line.',
+    't1>tts': 'Each sentence of the reply is rendered as it is ready.',
+    'tts>spk': 'A rendered sentence goes to the speaker at once.',
+    'spk>mic': 'The guest spoke over BellBot: the reply was cut where they began.',
+  }[id] || (id.split('>').join(' to ')));
   function explain(kind, id) {
     let html = '';
     if (kind === 'node') {
@@ -316,8 +353,7 @@
         (n.full ? ' <span class="vf-dt">Text: \u201c' + esc(n.full.slice(0, 400)) + '\u201d</span>' : '');
     } else {
       const e = edges[id];
-      const [a, b] = id.split('>');
-      html = '<b>' + a.toUpperCase() + ' \u2192 ' + b.toUpperCase() + '</b> \u2014 ' + EDGE_ROLE(id) +
+      html = '<b>' + id.replace('>', ' \u2192 ').toUpperCase() + '</b> \u2014 ' + EDGE_ROLE(id) +
         ' <span class="vf-dt">' + (e.on ? 'In flight now.' : e.ms != null ? 'Took ' + fmt(e.ms) + '.' : 'Not used this turn.') + '</span>';
     }
     if (detailEl.innerHTML !== html) detailEl.innerHTML = html;
@@ -361,14 +397,26 @@
       const e = edges[id], d = edgeEls[id];
       const on = e.on ? '1' : '';
       if ((d.el.getAttribute('data-on') || '') !== on) { if (on) d.el.setAttribute('data-on', on); else d.el.removeAttribute('data-on'); }
-      setText(d.ms, e.on ? '\u2026' : fmt(e.ms));
+      setText(d.ms, e.on ? (e.note || '\u2026') : (e.ms != null ? fmt(e.ms) + (e.note && id === 't2>t1' ? ' ' + e.note : '') : fmt(e.ms)));
+      setText(d.bubble, carried(id));
     }
     const busy = turns.filter((t) => t.busy);
     const last = busy.filter((t) => t.decWhat).slice(-1)[0] || busy.slice(-1)[0];
     const dec = last && last.decWhat ? last.decWhat + (last.decBy ? ' \u00b7 ' + last.decBy : '') : '\u2014';
     setText(decisionEl, 'Decision: ' + dec);
     decisionEl.dataset.what = last && last.decWhat || '';
+    for (const b of chipsEl.children) b.dataset.on = String(b.dataset.branch === chosen);
+    drawChat();
     drawTurns();
+  }
+  function drawChat() {
+    const sig = chat.map((c) => c.who + ':' + c.text + (c.ignored ? '!' : '')).join('\n');
+    if (sig === lastChat) return;
+    lastChat = sig;
+    chatEl.innerHTML = chat.length ? chat.map((c) => '<li class="vf-msg" data-who="' + c.who + (c.ignored ? ' ignored' : '') + '">' +
+      '<span class="vf-who">' + (c.who === 'guest' ? 'Guest' : c.who === 'live' ? 'Live reply' : c.who === 'thinking' ? 'Thinking' : c.who === 'side' ? 'Side talk' : 'Noise') + '</span>' +
+      '<span class="vf-said">' + esc(c.text.slice(0, 300)) + '</span></li>').join('')
+      : '<li class="vf-msg vf-empty">Nothing yet: the guest\u2019s line and the reply land here.</li>';
   }
   function drawTurns() {
     const rows = turns.filter((t) => t.busy).slice(-5);
@@ -379,7 +427,7 @@
       '<span>job</span><span>TTS</span><span>barge</span></li>' + rows.map((t) => '<li class="vf-turn">' +
       '<span>' + t.n + '</span>' +
       '<span class="' + slow(t.stt) + '">' + fmt(t.stt) + '</span>' +
-      '<span class="' + slow(t.dec) + '" title="' + esc(t.decBy) + '">' + fmt(t.dec) + '</span>' +
+      '<span class="' + slow(t.dec) + '">' + fmt(t.dec) + (t.decWhat ? ' ' + esc(t.decWhat) : '') + '</span>' +
       '<span class="' + slow(t.live) + '">' + fmt(t.live) + '</span>' +
       '<span class="' + slow(t.job) + '">' + (t.job == null && !t.jobStatus ? '\u2014' : fmt(t.job) + (t.jobStatus ? ' ' + esc(t.jobStatus) : '')) + '</span>' +
       '<span class="' + slow(t.tts) + '">' + fmt(t.tts) + '</span>' +
@@ -405,10 +453,13 @@
     nodes = blankNodes();
     edges = blankEdges();
     models = { decision: '', live: '', big: '' };
+    chosen = '';
+    chat = [];
     turns = [];
     cur = null;
     seq = 0;
     lastTurns = '';
+    lastChat = '';
     for (const ev of ring) apply(ev.name, ev.payload, ev.at);
     built = true;
   }
