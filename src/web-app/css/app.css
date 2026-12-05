@@ -515,8 +515,8 @@ button.dev-badge { pointer-events: auto; opacity: 1; cursor: pointer; border: 0;
 .dev-bar .dev-badge { position: static; }
 
 .camera-debug {
-  position: fixed; z-index: 91;
-  right: max(12px, env(safe-area-inset-right)); bottom: max(12px, env(safe-area-inset-bottom));
+  position: fixed; z-index: 91; --debug-bottom: max(12px, env(safe-area-inset-bottom));
+  right: max(12px, env(safe-area-inset-right)); bottom: var(--debug-bottom);
   width: clamp(136px, 18vw, 212px); overflow: hidden;
   border: 1px solid #40514e; border-radius: 12px; background: #101a1a; color: #ecf5f1;
   box-shadow: 0 4px 16px #0004; font: 600 13px/1.3 var(--sans);
@@ -524,7 +524,7 @@ button.dev-badge { pointer-events: auto; opacity: 1; cursor: pointer; border: 0;
 .camera-debug[hidden] { display: none; }
 body:not(.guest-tablet-preview):has(.dev-bar) .camera-debug,
 body.show-preview-tools:has(.dev-bar) .camera-debug,
-body:has(.dev-bar .dev-pill) .camera-debug { bottom: max(52px, calc(env(safe-area-inset-bottom) + 44px)); }
+body:has(.dev-bar .dev-pill) .camera-debug { --debug-bottom: max(52px, calc(env(safe-area-inset-bottom) + 44px)); }
 .camera-debug summary { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 12px; cursor: pointer; list-style: none; }
 .camera-debug summary::-webkit-details-marker { display: none; }
 .camera-debug summary:focus-visible { outline: 2px solid #90edd7; outline-offset: -3px; }
@@ -933,7 +933,8 @@ svg.i.star { color: #d99a1e; fill: #f2b93b; stroke: #d99a1e; }
 .gm-ride .gm-btn { border: 0; align-self: flex-start; cursor: pointer; }
 /* The open debug panel docks beside the map sheet instead of covering it (js/app.js dockDebug). */
 body.debug-docked .sheet.gm { width: auto; flex: 0 1 1180px; margin-left: 16px; margin-right: var(--debug-dock, 16px); }
-body:has(.sheet.gm) #cameraDebug[open][data-voice-flow] { width: clamp(220px, 26vw, 300px); }
+/* Beside the map the Flow panel is a side column; voice-flow.css reflows the diagram and the conversation to fit it. */
+body:has(.sheet.gm) #cameraDebug[open][data-voice-flow] { width: clamp(300px, 30vw, 380px); }
 .gm-privacy { display: flex; gap: 8px; align-items: flex-start; margin: 4px 0 0; font: 400 12px/17px var(--sans); color: var(--gm-gray); }
 .gm-privacy .i { width: 14px; height: 14px; margin-top: 1px; }
 
