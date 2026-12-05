@@ -223,7 +223,6 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
         private let flip = UIButton(type: .system)
         private var position: AVCaptureDevice.Position = .front
         private var cameraInput: AVCaptureDeviceInput?
-        private let focusMarker = CAShapeLayer()
         private var outline: DocumentFrame?
         private var frameSize: CGSize = .zero
         private var reading = false
@@ -252,15 +251,6 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
             guide.shadowRadius = 2
             guide.shadowOffset = .zero
             cameraArea.layer.addSublayer(guide)
-            focusMarker.fillColor = UIColor.clear.cgColor
-            focusMarker.strokeColor = UIColor.systemYellow.cgColor
-            focusMarker.lineWidth = 2
-            focusMarker.opacity = 0
-            cameraArea.layer.addSublayer(focusMarker)
-            cameraArea.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapToFocus(_:))))
-            cameraArea.isAccessibilityElement = true
-            cameraArea.accessibilityLabel = "Camera view"
-            cameraArea.accessibilityHint = "Tap to focus on that spot."
 
             step.font = .preferredFont(forTextStyle: .subheadline)
             step.textColor = .lightGray
@@ -407,48 +397,6 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
                 let angle = coordinator.videoRotationAngleForHorizonLevelPreview
                 DispatchQueue.main.async { self?.updatePreviewRotation(angle) }
             }
-        }
-
-        @objc private func tapToFocus(_ tap: UITapGestureRecognizer) {
-            guard !closed, !reading, let device = cameraInput?.device else { return }
-            let point = tap.location(in: cameraArea)
-            guard preview.frame.contains(point) else { return }
-            let devicePoint = preview.captureDevicePointConverted(fromLayerPoint: point)
-            showFocusMarker(at: point)
-            queue.async {
-                guard (try? device.lockForConfiguration()) != nil else { return }
-                defer { device.unlockForConfiguration() }
-                if device.isFocusPointOfInterestSupported {
-                    device.focusPointOfInterest = devicePoint
-                    device.focusMode = device.isFocusModeSupported(.continuousAutoFocus) ? .continuousAutoFocus : .autoFocus
-                }
-                if device.isExposurePointOfInterestSupported {
-                    device.exposurePointOfInterest = devicePoint
-                    if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
-                }
-                device.isSubjectAreaChangeMonitoringEnabled = false
-            }
-        }
-
-        private func showFocusMarker(at point: CGPoint) {
-            let side: CGFloat = 80
-            focusMarker.removeAllAnimations()
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            focusMarker.frame = CGRect(x: point.x - side / 2, y: point.y - side / 2, width: side, height: side)
-            focusMarker.path = UIBezierPath(roundedRect: focusMarker.bounds, cornerRadius: 6).cgPath
-            focusMarker.opacity = 0
-            CATransaction.commit()
-            let scale = CABasicAnimation(keyPath: "transform.scale")
-            scale.fromValue = 1.4
-            scale.toValue = 1
-            scale.duration = 0.25
-            let fade = CAKeyframeAnimation(keyPath: "opacity")
-            fade.values = [1, 1, 0]
-            fade.keyTimes = [0, 0.7, 1]
-            fade.duration = 1.2
-            focusMarker.add(scale, forKey: "scale")
-            focusMarker.add(fade, forKey: "fade")
         }
 
         @objc private func flipCamera() {
