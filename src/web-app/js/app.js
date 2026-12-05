@@ -1101,10 +1101,15 @@
     render();
     if (readAloud && c.readVoiceReplies) play(text);
   }
-  /** Shows a line and a prominent Check in button on the face; spoken at most once per 20 s. */
+  /**
+   * Shows a line and a prominent Check in button on the face; spoken once per presence. The recognize
+   * loop calls this on every look while a face stands there, so "is this line already up" is the latch:
+   * the same line is never spoken twice, and a departure clears it for the next person (kioskDeparture).
+   */
   function invite(text) {
+    const spoken = S.recognize.invite === text;
     S.recognize.invite = text;
-    if (Date.now() - (S.recognize.invitedAt || 0) >= 20000) {
+    if (!spoken && Date.now() - (S.recognize.invitedAt || 0) >= 20000) {
       S.recognize.invitedAt = Date.now();
       call('voice.speak', { text }).catch(() => {});
     }
@@ -1249,6 +1254,7 @@
     clearGuestUI();
     S.gate = { loaded: true };
     S.recognize.quietUntil = 0;
+    S.recognize.invite = ''; // one presence, one greeting: the next person is greeted afresh
     setView('2d', true);
     render();
   }
