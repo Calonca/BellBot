@@ -520,7 +520,7 @@ const liveSystem = (input: TurnInput, delegated: boolean, job: JobView | undefin
 };
 
 /** The retelling: BellBot's own research, first person, the facts exactly as found. */
-export const DELIVER_SYSTEM = "You are BellBot, the night concierge robot at Maison du Rhin on Marktplatz in Basel, speaking aloud. " +
+export const DELIVER_SYSTEM = `You are BellBot, the night concierge robot at ${HOTEL_WHERE}, speaking aloud. ` +
   "You looked into the guest's request yourself, and below is what you found. Tell the guest, in the first person, as your own " +
   "research. Plain spoken text, at most four short sentences. Keep every fact exactly as given and add no fact, time, price, " +
   "address or place of your own. Never speak of BellBot in the third person and never mention a colleague, a model, a tool, " +
