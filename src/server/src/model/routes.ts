@@ -218,7 +218,23 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
   // same id attaches here (or, once it finished, is replayed from the durable record): no second model run, no
   // second job. The run stops only when its last reader leaves (the guest spoke again).
   type LiveTurn = { lines: string[]; readers: Set<ServerResponse>; done: boolean; abort: () => void };
+  // Keyed by conversation and turn: a turn id sent from another conversation never attaches to this one's stream.
   const liveTurns = new Map<string, LiveTurn>();
+  const liveKey = (conversation: string, turnId: string): string => `${conversation}\u0000${turnId}`;
+  // Which conversation a job belongs to: set when a turn starts it, else read from the durable turn that linked it.
+  // A job is read, steered, delivered and shown only to its own conversation; several guests share one server.
+  const jobOwners = new Map<string, string>();
+  const ownerOf = async (jobId: string): Promise<string | undefined> => {
+    const known = jobOwners.get(jobId);
+    if (known !== undefined) return known;
+    const owner = await store.turns.conversationOfJob(jobId).catch(() => undefined);
+    if (owner) jobOwners.set(jobId, owner);
+    return owner;
+  };
+  const ownedBy = async (jobId: string, conversation: unknown): Promise<boolean> => {
+    const owner = await ownerOf(jobId);
+    return owner === undefined || owner === conversation;
+  };
   const send = (live: LiveTurn, line: string): void => {
     live.lines.push(line);
     for (const r of live.readers) if (!r.writableEnded) r.write(line);
@@ -262,7 +278,8 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
   // it played (barge-in from preparingSpeech) continues the same utterance: it is sent joined to the words before
   // it, and the cancelled reply leaves the history. One sentence split by pauses used to become five turns.
   type Utterance = { parts: string[]; at: number; liveDone: boolean; ignored: boolean; turnId: string };
-  let openUtterance: Utterance | undefined;
+  // One per conversation: two guests talking at once must never join each other's words.
+  const openUtterances = new Map<string, Utterance>();
   const RESUME_WINDOW_MS = 12_000;
   const norm = (s: string): string => s.toLowerCase().replace(/\s+/g, " ").trim();
   const answer = async (body: unknown, request: IncomingMessage, response: ServerResponse): Promise<void> => {
@@ -293,7 +310,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     // turn). The same id is the same turn: attached while it runs, replayed from the store once it finished.
     const turnId = validId(body.turnId) ? body.turnId : `srv-${crypto.randomUUID()}`;
     const conversation = validId(body.conversation) ? body.conversation : "kiosk";
-    const running = liveTurns.get(turnId);
+    const running = liveTurns.get(liveKey(conversation, turnId));
     if (running) {
       trace("turn.retry", { turn: turnId, attached: true, done: running.done });
       ndjsonHead(response, turnId, true);
@@ -301,13 +318,18 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
       return;
     }
     const live: LiveTurn = { lines: [], readers: new Set([response]), done: false, abort: () => {} };
-    liveTurns.set(turnId, live);
+    liveTurns.set(liveKey(conversation, turnId), live);
     let fullHistory = (Array.isArray(body.history) ? body.history : []).filter(isRecord).map((h) => ({
       role: h.guest ? "user" as const : "assistant" as const, content: String(h.text ?? "").slice(0, 600),
     })).filter((h) => h.content);
     const known = (Array.isArray(body.known) ? body.known : []).map((k) => String(k).slice(0, 600)).slice(-3);
-    const job = typeof body.job === "string" && body.job ? body.job.slice(0, 80) : undefined;
-    const jobs = (Array.isArray(body.jobs) ? body.jobs : []).filter((j): j is string => typeof j === "string" && j !== "").map((j) => j.slice(0, 80)).slice(-4);
+    // Only this conversation's jobs: another guest's job is never read, steered or resumed from here.
+    const askedJob = typeof body.job === "string" && body.job ? body.job.slice(0, 80) : undefined;
+    const job = askedJob !== undefined && await ownedBy(askedJob, conversation) ? askedJob : undefined;
+    const jobs: string[] = [];
+    for (const j of (Array.isArray(body.jobs) ? body.jobs : []).filter((j): j is string => typeof j === "string" && j !== "").map((j) => j.slice(0, 80)).slice(-4)) {
+      if (await ownedBy(j, conversation)) jobs.push(j);
+    }
     const reference = typeof body.reference === "string" && body.reference ? body.reference.slice(0, 40) : undefined;
     const duringReply = body.duringReply === true;
     // The kiosk's cheap signals for this segment (face count, facing, proximity, time since BellBot spoke,
@@ -317,13 +339,13 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     const cut = isRecord(body.interrupted) ? body.interrupted : undefined;
     const cutReply = cut ? { spoken: String(cut.spoken ?? "").slice(0, 1200), unsaid: String(cut.unsaid ?? "").slice(0, 1200) } : undefined;
     // The previous reply's cut belongs to that turn, durably (the page also reports it the moment it happens).
-    if (cutReply && validId(body.interruptedTurnId)) {
+    if (cutReply && validId(body.interruptedTurnId) && (await store.turns.get(body.interruptedTurnId).catch(() => undefined))?.conversation === conversation) {
       const cutTurn = body.interruptedTurnId;
       void store.turns.truncate(cutTurn, cutReply).catch((error) => log(`turns: ${cutTurn} truncate:`, error instanceof Error ? error.message : String(error)));
     }
     // Nothing of the last reply was heard (or its stream was closed before the live reply finished and no audio was
     // reported): this segment continues the guest's previous words.
-    const prev = openUtterance;
+    const prev = openUtterances.get(conversation);
     const continues = prev !== undefined && !prev.ignored && Date.now() - prev.at < RESUME_WINDOW_MS &&
       (cutReply ? cutReply.spoken.trim() === "" : !prev.liveDone);
     // Capped at the immediately previous unanswered words: a chain of cut replies must not re-join the same earlier
@@ -338,12 +360,19 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     } catch (error) {
       log(`turns: ${turnId} open:`, error instanceof Error ? error.message : String(error));
     }
+    if (opened && !opened.created && opened.record.conversation !== conversation) {
+      // A turn id another conversation owns: nothing of it is replayed here.
+      trace("turn.refused", { turn: turnId, conversation, owner: opened.record.conversation });
+      liveTurns.delete(liveKey(conversation, turnId));
+      json(response, { ok: false, error: "That turn belongs to another conversation." }, 409);
+      return;
+    }
     if (opened && !opened.created) {
       trace("turn.retry", { turn: turnId, state: opened.record.state, replayed: true });
       ndjsonHead(response, turnId, true);
       for (const line of await replayLines(opened.record)) send(live, line);
       finish(live);
-      liveTurns.delete(turnId);
+      liveTurns.delete(liveKey(conversation, turnId));
       return;
     }
     if (continues) {
@@ -362,7 +391,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     const history = fullHistory.slice(-4);
     const interrupted = continues ? undefined : cutReply;
     const mine: Utterance = { parts, at: Date.now(), liveDone: false, ignored: false, turnId };
-    openUtterance = mine;
+    openUtterances.set(conversation, mine);
     const ctrl = new AbortController();
     live.abort = () => ctrl.abort();
     response.on("close", () => {
@@ -400,6 +429,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
         commitWhenDone();
       }
       if (event.t === "ignored") { const reason = event.reason; write(() => store.turns.note(turnId, { ignored: reason })); }
+      if (event.t === "job") jobOwners.set(event.id, conversation);
       if (event.t === "job" && event.action !== "read") { const j = { id: event.id, action: event.action }; write(() => store.turns.note(turnId, { job: j })); }
       // A map or route opened on the page is part of what the guest saw: recorded on this turn.
       if (event.t === "show") { const s = { kind: event.kind, value: event.value, places: event.places.map((p) => p.name) }; write(() => store.turns.shown(turnId, conversation, s)); }
@@ -433,7 +463,8 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     if (spokenText && spokenJob) { const text = spokenText, id = spokenJob; write(() => store.turns.answer(id, { status: "done", text, conversation })); }
     await writes;
     finish(live);
-    liveTurns.delete(turnId);
+    liveTurns.delete(liveKey(conversation, turnId));
+    for (const [c, u] of openUtterances) if (u.liveDone && Date.now() - u.at > RESUME_WINDOW_MS) openUtterances.delete(c);
   };
 
   /** The one-shot plain-text answer (orchestrator.answer), as main had it, for callers that read plain text. */
@@ -514,8 +545,10 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
 
   /** `/api/dev/job?id=`: a pending job's state, for a page whose turn stream closed before it finished. */
   const jobState = async (_body: unknown, request: IncomingMessage): Promise<unknown> => {
-    const id = new URL(request.url ?? "/", "http://localhost").searchParams.get("id") ?? "";
-    const view = id ? await orchestrator.jobs.get(id.slice(0, 80)) : undefined;
+    const params = new URL(request.url ?? "/", "http://localhost").searchParams;
+    const id = (params.get("id") ?? "").slice(0, 80);
+    if (id && !(await ownedBy(id, params.get("conversation") ?? ""))) return { ok: false, error: "unknown job" };
+    const view = id ? await orchestrator.jobs.get(id) : undefined;
     if (!view) return { ok: false, error: "unknown job" };
     // A job that found nothing concrete reads as cancelled: the page drops it instead of speaking filler.
     if (view.status === "done" && hollowAnswer(view.answer)) return { ok: true, job: { id: view.id, status: "cancelled", progress: view.progress.map((p) => p.text), answer: "" } };
@@ -525,7 +558,8 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
   /** `/api/dev/deliver`: a finished job spoken by Tier 1 as the next turn (NDJSON `r` events). */
   const deliverJob = async (body: unknown, _request: IncomingMessage, response: ServerResponse): Promise<void> => {
     const request = isRecord(body) ? body : {};
-    const view = typeof request.id === "string" ? await orchestrator.jobs.get(request.id.slice(0, 80)) : undefined;
+    const owned = typeof request.id === "string" && await ownedBy(request.id.slice(0, 80), request.conversation ?? "");
+    const view = owned && typeof request.id === "string" ? await orchestrator.jobs.get(request.id.slice(0, 80)) : undefined;
     if (!view || view.status !== "done") {
       json(response, { ok: false, error: "no finished job" }, 404);
       return;
@@ -562,6 +596,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     const request = isRecord(body) ? body : {};
     // A job's spoken answer cut by the guest: the same spoken/unsaid record as a live reply, once per cut.
     if (validId(request.jobId)) {
+      if (!(await ownedBy(request.jobId, request.conversation ?? ""))) return { ok: false, error: "unknown job" };
       const n = typeof request.n === "number" && Number.isFinite(request.n) ? Math.max(0, Math.min(9, Math.round(request.n))) : 0;
       const recorded = await store.turns.answerTruncated(request.jobId, { spoken: String(request.spoken ?? ""), unsaid: String(request.unsaid ?? ""), n,
         ...(validId(request.conversation) ? { conversation: request.conversation } : {}) });
@@ -569,6 +604,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
       return { ok: true, recorded };
     }
     if (!validId(request.turnId)) return { ok: false, error: "A turnId is required." };
+    if (validId(request.conversation) && (await store.turns.get(request.turnId).catch(() => undefined))?.conversation !== request.conversation) return { ok: false, error: "unknown turn" };
     const recorded = await store.turns.truncate(request.turnId, { spoken: String(request.spoken ?? ""), unsaid: String(request.unsaid ?? "") });
     trace("turn.truncated", { turn: request.turnId, recorded, spoken: String(request.spoken ?? "").slice(0, 200), unsaid: String(request.unsaid ?? "").slice(0, 200) });
     return { ok: true, recorded };
