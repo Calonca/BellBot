@@ -1150,7 +1150,7 @@
           else if (e.t === 'dbg') traceLocal('job.dbg', e);
           // The map tool fired (a job's place, or the guest asked to see it): the page shows it.
           else if (e.t === 'show') { traceEvent('concierge.show', e); emit('concierge.show', e); }
-          else if (e.t === 'checkin') emit('concierge.checkin', e);
+          else if (e.t === 'checkin') { dropJobsForCheckin(); emit('concierge.checkin', e); }
       };
       try {
         await readNdjson(r, onLine);
@@ -1209,6 +1209,18 @@
     const j = jobsById.get(id);
     if (j) j.state = 'cancelled';
     if (pendingJob === id) pendingJob = null;
+    pumpSpeech();
+  }
+  // The voice check-in takes the floor: every job admitted before it is dropped, queued, running or ready, so no
+  // answer or waiting line is spoken over its prompts (a job that finishes later stays dropped: jobDone needs running).
+  function dropJobsForCheckin() {
+    const gone = [];
+    for (const j of jobsById.values()) if (j.state === 'running' || j.state === 'ready') { j.state = 'dropped'; gone.push(j.id); }
+    if (pendingJob && !jobsById.has(pendingJob)) gone.push(pendingJob);
+    pendingJob = null;
+    liveJobs = liveJobs.filter((x) => !gone.includes(x));
+    if (speech.cur && speech.cur.jobId && gone.includes(speech.cur.jobId)) stopPlayback();
+    traceEvent('speech.checkin.drop', { jobs: gone });
     pumpSpeech();
   }
   function jobDone(id, status) {
