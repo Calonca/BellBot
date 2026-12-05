@@ -5,12 +5,35 @@ import UIKit
 struct HotelConciergeApp: App {
     @Environment(\.scenePhase) private var phase
     private let bootstrapError = [KeeraKeyStore.bootstrapError, HotelSpeechService.bootstrapError, HotelServer.bootstrapError].compactMap { $0 }.first
-    private let engine = ApertusEngine()
+    private static let sharedEngine = ApertusEngine()
+    private let engine = HotelConciergeApp.sharedEngine
     private static let testID = ProcessInfo.processInfo.environment["BELLBOT_LOCAL_8B_TEST_ID"].flatMap(UUID.init(uuidString:))
-    @State private var showingModelTest = testID != nil
+    @State private var showingModelTest = false
 
     init() {
         MemoryDiagnostics.record("launch")
+    }
+
+    /// The 8B receipt for a USB test launch: the web UI covers SwiftUI sheets, so it runs here directly.
+    @MainActor private static func runEightBReceipt(_ id: UUID) async {
+        let start = ProcessInfo.processInfo.systemUptime
+        let outcome: String
+        do {
+            let answer = try await engine8BReply()
+            outcome = "Reply: " + answer
+        } catch {
+            outcome = "Error: " + error.localizedDescription
+        }
+        let seconds = ProcessInfo.processInfo.systemUptime - start
+        let report = [LocalApertusModel.eightB.displayName, "installed: \(LocalEightBWeights.isInstalled)",
+                      "memory: " + MemoryDiagnostics.shortSummary(), KeeraClient.testPrompt, outcome,
+                      String(format: "%.2f seconds", seconds)]
+        let url = URL.documentsDirectory.appendingPathComponent("model-test-" + id.uuidString + ".txt")
+        try? report.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    @MainActor private static func engine8BReply() async throws -> String {
+        try await sharedEngine.reply(to: KeeraClient.testPrompt, localModel: .eightB)
     }
 
     var body: some Scene {
@@ -20,7 +43,7 @@ struct HotelConciergeApp: App {
                                  opensSampleChat: opensSampleChat, closeTablet: closeTablet)
             }
                 .task {
-                    guard Self.testID == nil else { return }
+                    if let testID = Self.testID { await Self.runEightBReceipt(testID); return }
                     #if BELLBOT_TEST_GUEST
                     if await SpecimenReplay.runIfRequested(engine: engine) { return }
                     #endif
