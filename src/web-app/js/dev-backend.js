@@ -1196,7 +1196,9 @@
     r.sent = r.capture.samples();
     traceEvent("stt.partial.send", { samples: r.sent });
     try {
-      const res = await transcribeSwiss(r.capture.wav(r.from));
+      // Only the last ~6 s: a partial is a live caption, and re-reading the whole growing turn every 1.3 s
+      // holds the transcriber's lock when the final arrives.
+      const res = await transcribeSwiss(r.capture.wav(Math.max(r.from || 0, r.capture.samples() - 6 * 16000)));
       const words = res.ok ? heardWords(res, r) : '';
       if (r === rec && voice.state === 'recording' && words) emit('voice.partial', { text: words });
     } catch (e) { /* the final transcript still runs */ }
