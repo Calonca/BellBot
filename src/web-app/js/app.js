@@ -1525,11 +1525,7 @@
 
   function enterVoiceCheckIn(p) {
     const c = S.chat;
-    // The server already chose check-in by rule and spoke its first line: the page must follow, whatever screen it
-    // is on (3D lobby, concierge) and even when the kiosk greeted a recognised face. Bailing out here sent the
-    // guest's booking words to the cloud chat instead of the page's check-in rules.
-    if (vci) return;
-    if (!c) { vtrace('checkin.skip', { reason: 'no chat', screen: S.screen }); return; }
+    if (!c || vci || S.session?.guest || S.screen !== 'concierge') return; // a visitor's chat: no stay yet
     // The server already said the first step's line (fixed copy): the page takes it from there.
     vci = { lang: VCI_COPY[p.lang] ? p.lang : 'en', key: '', said: 'reference', auto: {}, bookings: [], chain: Promise.resolve() };
     call('operator.demoGuests').then((l) => { if (vci) vci.bookings = l || []; }).catch(() => {});

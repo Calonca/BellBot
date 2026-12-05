@@ -107,7 +107,7 @@
 .vf-chat h4 { position: sticky; top: 0; z-index: 1; margin: 0 0 2px; padding: 0 0 3px; background: var(--vf-panel, #141d1d);
   font: 700 10.5px/1.2 var(--sans); letter-spacing: .06em; text-transform: uppercase; color: #8fa39d; }
 .vf-chat ol { list-style: none; margin: 0; padding: 0 4px 2px 0; flex: 1 1 auto; min-height: 0; display: flex;
-  flex-direction: column; gap: 5px; overflow-y: auto; overflow-x: hidden; scroll-behavior: smooth; overscroll-behavior: contain; }
+  flex-direction: column; gap: 5px; overflow-y: auto; overflow-x: hidden; scroll-behavior: auto; overscroll-behavior: contain; }
 .vf-chat ol::-webkit-scrollbar { width: 8px; }
 .vf-chat ol::-webkit-scrollbar-thumb { background: #2c4a44; border-radius: 999px; }
 .vf-chat ol:focus-visible { outline: 2px solid #4fd8c4; outline-offset: 2px; }
@@ -119,6 +119,41 @@
 .vf-said { display: block; font: 500 11.5px/1.35 var(--sans); color: #dce9e4; overflow-wrap: anywhere;
   display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 .vf-empty { color: #7c8f8a; font: 500 11.5px/1.4 var(--sans); }
+
+/* A job's live transcript, like a coding agent's: tool calls, the streamed thinking, retries, the answer.
+   The thinking scrolls inside its own box, so a long one never pushes the guest and live lines away. */
+.vf-msg.vf-job { flex: none; max-width: 100%; width: 100%; box-sizing: border-box; padding: 5px 6px 6px; background: #111a1a; border-color: #2c4a44; }
+.vf-job[data-st="running"] { border-color: #4fd8c4; }
+.vf-job[data-st="failed"], .vf-job[data-st="cancelled"], .vf-job[data-st="interrupted"] { border-color: #8a3f3a; }
+.vf-job .vf-who { color: #79e4c3; font-variant-numeric: tabular-nums; }
+.vf-steps { display: flex; flex-direction: column; gap: 2px; margin-top: 4px; }
+.vf-step { font: 500 11px/1.35 var(--sans); color: #b9cac4; border-left: 2px solid #2c3b39; padding-left: 5px; }
+.camera-debug .vf-chat .vf-step > summary { display: flex; align-items: baseline; gap: 5px; min-width: 0; min-height: 0; padding: 1px 0; cursor: pointer; list-style: none; outline: none; }
+.vf-step > summary::-webkit-details-marker { display: none; }
+.vf-step > summary:focus-visible { box-shadow: 0 0 0 1px #4fd8c4; }
+.vf-step b { flex: none; font: 700 10.5px/1.35 var(--mono); color: #dce9e4; }
+.vf-step code { flex: 0 1 auto; min-width: 0; max-width: 48%; font: 600 10.5px/1.35 var(--mono); color: #79e4c3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.vf-res { flex: 1 1 auto; min-width: 0; color: #8fa39d; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.vf-sms { flex: none; margin-left: auto; font: 700 10px/1.35 var(--mono); color: #8fa39d; font-variant-numeric: tabular-nums; }
+.vf-more { margin: 2px 0 3px; font: 500 10.5px/1.35 var(--mono); color: #b9cac4; overflow-wrap: anywhere; }
+.vf-spin { display: inline-block; flex: none; align-self: center; width: 7px; height: 7px; border-radius: 50%; background: #79e4c3; }
+.vf-step[data-st="running"] { border-left-color: #4fd8c4; }
+.vf-step[data-st="running"] .vf-spin { background: none; border: 1.5px solid #4fd8c4; border-right-color: transparent; width: 6px; height: 6px; animation: vf-spin .7s linear infinite; }
+.vf-step[data-st="failed"] { border-left-color: #8a3f3a; }
+.vf-step[data-st="failed"] .vf-spin { background: #ff8b7a; }
+.vf-step[data-st="failed"] .vf-res { color: #ff9b8a; }
+.vf-think b { color: #ffc276; }
+.vf-think[data-st="done"] b { color: #b9cac4; }
+.vf-thought { margin: 3px 0 2px; max-height: 132px; overflow-y: auto; overscroll-behavior: contain; padding: 4px 6px; border-radius: 6px;
+  background: #0d1414; border: 1px solid #1d2a29; font: 500 10.5px/1.4 var(--mono); color: #9fb3ad; white-space: pre-wrap; overflow-wrap: anywhere; }
+.vf-thought::-webkit-scrollbar { width: 6px; }
+.vf-thought::-webkit-scrollbar-thumb { background: #2c4a44; border-radius: 999px; }
+.vf-retry { color: #ffc276; font: 600 10.5px/1.4 var(--mono); border-left-color: #8a6a3a; }
+.vf-retry i { font-style: normal; }
+.vf-final { margin-top: 4px; padding-top: 4px; border-top: 1px dashed #2c3b39; font: 500 11.5px/1.35 var(--sans); color: #dce9e4; overflow-wrap: anywhere; }
+.vf-final b { margin-right: 4px; font: 700 9.5px/1.3 var(--sans); letter-spacing: .05em; text-transform: uppercase; color: #79f5bc; }
+.vf-places { display: block; margin-top: 2px; font: 600 10.5px/1.35 var(--mono); color: #79e4c3; }
+@keyframes vf-spin { to { transform: rotate(360deg); } }
 
 /* Each turn as short labelled facts: guest, live reply, decision, the big job. */
 .vf-turns { list-style: none; margin: 12px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
@@ -137,6 +172,6 @@
 @keyframes vf-pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(79, 216, 196, 0); } 50% { box-shadow: 0 0 0 3px rgba(79, 216, 196, .35); } }
 @media (prefers-reduced-motion: reduce) {
   .vf-node[data-state="active"], .vf-return span[data-on] { animation: none; }
-  .vf-edge[data-on] i, .vf-edge[data-on] .vf-bubble { animation: none; }
+  .vf-edge[data-on] i, .vf-edge[data-on] .vf-bubble, .vf-step .vf-spin { animation: none; }
 }
 @media (max-width: 900px) { .vf-body { grid-template-columns: 1fr; } .vf-chat { display: none; } }

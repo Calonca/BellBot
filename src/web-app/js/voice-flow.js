@@ -128,10 +128,162 @@
   }
   function say(who, text) {
     if (!text) return;
-    chat.push({ who, text: String(text) });
-    while (chat.length > 12) chat.shift();
+    const entry = { who, text: String(text) };
+    // The live reply reads before the job it handed off: the job's transcript stays below it.
+    const last = chat[chat.length - 1];
+    if (who === 'live' && last && last.who === 'job' && !last.lived) { last.lived = true; chat.splice(chat.length - 1, 0, entry); }
+    else chat.push(entry);
+    while (chat.length > 14) chat.shift();
     dirty();
   }
+  function jobEntry(id) {
+    if (!id || chat.some((c) => c.who === 'job' && c.id === id)) return;
+    chat.push({ who: 'job', id, text: '' });
+    while (chat.length > 14) chat.shift();
+    dirty();
+  }
+
+  /* ------------------------------------------------------------ a job's live transcript (job.dbg) */
+  // Like a coding agent's: each tool call with its arguments, result and time, the thinking model's reasoning as it
+  // streams, retries, the answer. Kept outside the 200-event ring (thinking deltas would push the turn out of it) and
+  // across rebuilds; drawn in place, so an opened row stays open while the job grows.
+  const jobs = new Map();
+  function jobEvent(p) {
+    const id = String(p && p.id || ''), e = p && p.e || {};
+    if (!id) return;
+    let j = jobs.get(id);
+    if (!j) {
+      j = { id, items: [], status: 'running', at: performance.now(), endAt: 0, answer: '', places: [], ms: null, el: null };
+      jobs.set(id, j);
+      while (jobs.size > 6) jobs.delete(jobs.keys().next().value);
+    }
+    const find = (key) => j.items.find((r) => r.key === key);
+    if (e.t === 'tool') {
+      let row = find(e.call);
+      if (!row) { row = { kind: 'tool', key: e.call, at: performance.now() }; j.items.push(row); }
+      Object.assign(row, { tool: e.tool, args: e.args || '', status: e.status, ms: e.ms, summary: e.summary || '' });
+    } else if (e.t === 'think') {
+      const key = 'think' + e.attempt;
+      let row = find(key);
+      if (!row) { row = { kind: 'think', key, attempt: e.attempt, model: e.model || '', text: '', added: '', chars: 0, ms: 0, at: performance.now(), state: 'streaming' }; j.items.push(row); }
+      if (e.phase === 'delta' && e.text) { row.text += e.text; row.added += e.text; }
+      row.chars = e.chars || row.text.length;
+      row.ms = e.ms || row.ms;
+      if (e.phase === 'answer') row.state = 'answered';
+      else if (e.phase === 'end' && row.state === 'streaming') row.state = 'ended';
+    } else if (e.t === 'retry') {
+      j.items.push({ kind: 'retry', key: 'retry' + j.items.length, ...e });
+    } else if (e.t === 'end') {
+      Object.assign(j, { status: e.status || 'done', answer: e.answer || '', places: e.places || [], ms: e.ms == null ? null : e.ms, endAt: performance.now() });
+      for (const r of j.items) { if (r.kind === 'think' && r.state === 'streaming') r.state = 'ended'; if (r.kind === 'tool' && r.status === 'running') r.status = 'failed'; }
+    }
+    j.changed = true;
+    if (built) { jobEntry(id); jobsDirty(); }
+  }
+  const secs = (ms) => (ms >= 10000 ? Math.round(ms / 1000) : (ms / 1000).toFixed(1)) + 's';
+  const jobStats = (j) => {
+    const tools = j.items.filter((r) => r.kind === 'tool').length;
+    const think = j.items.filter((r) => r.kind === 'think').slice(-1)[0];
+    const elapsed = (j.endAt || performance.now()) - j.at;
+    const thinking = think && think.state === 'streaming' && j.status === 'running';
+    const running = j.items.some((r) => r.kind === 'tool' && r.status === 'running');
+    return { tools, think, elapsed, thinking, running };
+  };
+  function jobLabel(j) {
+    const s = jobStats(j);
+    const n = s.tools + ' tool' + (s.tools === 1 ? '' : 's');
+    if (j.status !== 'running') return j.status + ' ' + secs(j.ms != null ? j.ms : s.elapsed) + ' \u00b7 ' + n;
+    if (s.thinking) return 'thinking ' + secs(performance.now() - s.think.at) + ' \u00b7 ' + n;
+    if (s.think && s.think.state === 'answered') return 'answering ' + secs(s.elapsed) + ' \u00b7 ' + n;
+    return (s.running ? 'looking up ' : 'working ') + secs(s.elapsed) + ' \u00b7 ' + n;
+  }
+  const make = (tag, cls, html) => { const el = document.createElement(tag); if (cls) el.className = cls; if (html) el.innerHTML = html; return el; };
+  function rowEl(r) {
+    if (r.kind === 'tool') {
+      const el = make('details', 'vf-step vf-tool', '<summary><i class="vf-spin"></i><b></b><code></code><span class="vf-res"></span><span class="vf-sms"></span></summary><p class="vf-more"></p>');
+      return el;
+    }
+    if (r.kind === 'think') {
+      const el = make('details', 'vf-step vf-think', '<summary><i class="vf-spin"></i><b></b><span class="vf-res"></span><span class="vf-sms"></span></summary><pre class="vf-thought"></pre>');
+      el.open = true;
+      el.querySelector('pre').addEventListener('scroll', (ev) => { const pre = ev.currentTarget; r.stuck = pre.scrollHeight - pre.scrollTop - pre.clientHeight <= 8; });
+      r.stuck = true;
+      return el;
+    }
+    if (r.kind === 'retry') return make('div', 'vf-step vf-retry', '<i>\u21bb</i> ' + (r.giveUp
+      ? 'attempt ' + esc(r.attempt) + ' gave no answer \u00b7 no retry left \u00b7 reason: ' + esc(String(r.reason || '').replace(/-/g, ' '))
+      : 'attempt ' + esc(r.attempt) + ' \u00b7 ' + esc(shortModel(r.model) || r.model || '') + ' \u00b7 max_tokens ' + esc(r.maxTokens) + ' \u00b7 reason: ' + esc(String(r.reason || '').replace(/-/g, ' '))));
+    return make('div', 'vf-step');
+  }
+  function fillRow(r) {
+    const el = r.el;
+    if (r.kind === 'tool') {
+      if (el.dataset.st !== r.status) el.dataset.st = r.status;
+      setText(el.querySelector('b'), r.tool);
+      setText(el.querySelector('code'), r.args);
+      setText(el.querySelector('.vf-res'), r.status === 'running' ? '\u2026' : r.summary);
+      setText(el.querySelector('.vf-sms'), r.status === 'running' ? secs(performance.now() - r.at) : fmt(r.ms));
+      setText(el.querySelector('.vf-more'), (r.args ? r.tool + '(' + r.args + ')' : r.tool) + ' \u2192 ' + (r.summary || r.status));
+    } else if (r.kind === 'think') {
+      const live = r.state === 'streaming';
+      el.dataset.st = live ? 'running' : 'done';
+      setText(el.querySelector('b'), live ? 'Thinking\u2026' : 'Thought' + (r.attempt > 1 ? ' (attempt ' + r.attempt + ')' : ''));
+      setText(el.querySelector('.vf-res'), r.chars.toLocaleString() + ' chars \u00b7 ~' + Math.round(r.chars / 4).toLocaleString() + ' tok');
+      setText(el.querySelector('.vf-sms'), live ? secs(performance.now() - r.at) : r.ms ? secs(r.ms) : '\u2014');
+      const pre = el.querySelector('pre');
+      if (r.added) { pre.insertAdjacentText('beforeend', r.added); r.added = ''; if (r.stuck) pre.scrollTop = pre.scrollHeight; }
+      // The answer started: the reasoning folds to its one line (still there to open).
+      if (!live && !r.folded) { r.folded = true; el.open = false; }
+    }
+  }
+  function jobEl(j) {
+    if (!j.el) {
+      j.el = make('li', 'vf-msg vf-job', '<span class="vf-who"></span><div class="vf-steps"></div><div class="vf-final" hidden></div>');
+      j.el.dataset.who = 'job';
+      for (const r of j.items) { r.el = null; if (r.kind === 'think') r.added = r.text; }
+    }
+    return j.el;
+  }
+  function fillJob(j) {
+    const el = jobEl(j);
+    el.dataset.st = j.status;
+    setText(el.querySelector('.vf-who'), 'Big model \u00b7 ' + shortModel(models.big || 'job') + ' \u00b7 ' + jobLabel(j));
+    const steps = el.querySelector('.vf-steps');
+    for (const r of j.items) {
+      if (!r.el) { r.el = rowEl(r); steps.appendChild(r.el); }
+      fillRow(r);
+    }
+    const fin = el.querySelector('.vf-final');
+    const show = j.status !== 'running';
+    if (fin.hidden === show) fin.hidden = !show;
+    if (show && !fin.dataset.done) {
+      fin.dataset.done = '1';
+      fin.innerHTML = j.status === 'done'
+        ? '<b>Answer</b> <span>' + esc(j.answer || '(empty)') + '</span>' + (j.places.length ? '<span class="vf-places">Map: ' + j.places.map(esc).join(' \u00b7 ') + '</span>' : '')
+        : '<b>' + esc(j.status) + '</b>';
+    }
+  }
+  let jobsTimer = 0;
+  function jobsDirty() {
+    if (jobsTimer || !visible()) return;
+    jobsTimer = setTimeout(drawJobs, 120);
+  }
+  // The big node says what the job is doing right now; a running job ticks its clocks once a second.
+  function drawJobs() {
+    jobsTimer = 0;
+    if (!visible()) return;
+    let live = null;
+    for (const j of jobs.values()) {
+      if (j.el && j.el.isConnected) fillJob(j);
+      if (j.status === 'running') live = j;
+    }
+    if (live) {
+      const s = jobStats(live);
+      node('t3', { state: 'active', ms: Math.round(s.elapsed), text: jobLabel(live) });
+    }
+    if (chatStuck) chatEl.scrollTop = chatEl.scrollHeight;
+  }
+  setInterval(() => { for (const j of jobs.values()) if (j.status === 'running') { jobsDirty(); return; } }, 1000);
 
   /* ------------------------------------------------------------ events -> state */
   const failNode = { 'fail.voice.finish': 'stt', 'fail.concierge.answer': 't1', 'fail.concierge.route': 't2', 'fail.concierge.speakAnswer': 'tts' };
@@ -325,6 +477,7 @@
         t.jobId = String(p.id || t.jobId);
         t.jobAt = t.jobAt || at;
         const id = String(p.id || '').slice(0, 8);
+        if ((st === 'running' || st === 'started') && (p.action === 'started' || p.action === 'resumed')) jobEntry(String(p.id || ''));
         if ((st === 'running' || st === 'started') && p.action !== 'read') {
           const verb = p.action === 'steered' ? 'steered' : p.action === 'resumed' ? 'resumed' : 'delegate';
           edgeOn('t1>t3', verb);
@@ -405,6 +558,7 @@
         if (last && last.who === 'guest') { last.joined = t.joined; last.interrupted = t.interrupted; }
         if (p.ignored) { if (last) last.ignored = true; say(p.ignored, p.ignored === 'side' ? 'side talk, not answered' : 'noise, not answered'); }
         else if (t.reply) say('live', t.reply);
+        if (t.jobId) jobEntry(t.jobId);
         return;
       }
       case 'answer.restored': say('thinking', String(p.text || '')); return;
@@ -507,14 +661,19 @@
   // coming back to the bottom resumes the stick.
   let chatStuck = true;
   function drawChat() {
-    const sig = chat.map((c) => c.who + ':' + c.text + (c.ignored ? '!' : '') + (c.joined ? '+' + c.joined : '') + (c.interrupted ? '~' : '')).join('\n');
+    const sig = chat.map((c) => c.who + ':' + (c.id || '') + c.text + (c.ignored ? '!' : '') + (c.joined ? '+' + c.joined : '') + (c.interrupted ? '~' : '')).join('\n');
     if (sig === lastChat) return;
     lastChat = sig;
-    chatEl.innerHTML = chat.length ? chat.map((c) => '<li class="vf-msg" data-who="' + c.who + (c.ignored ? ' ignored' : '') + '">' +
+    chatEl.innerHTML = chat.length ? chat.map((c) => c.who === 'job' ? '<li data-jobslot="' + esc(c.id) + '"></li>' : '<li class="vf-msg" data-who="' + c.who + (c.ignored ? ' ignored' : '') + '">' +
       '<span class="vf-who">' + (c.who === 'guest' ? 'Guest' : c.who === 'live' ? 'Live reply' : c.who === 'thinking' ? 'Thinking' : c.who === 'side' ? 'Side talk' : c.who === 'checkin' ? 'Check-in (fixed copy)' : 'Noise') +
       (c.joined ? ' <i class="vf-flag">joined:' + c.joined + '</i>' : '') + (c.interrupted ? ' <i class="vf-flag">interrupted</i>' : '') + '</span>' +
       '<span class="vf-said">' + esc(c.text.slice(0, 300)) + '</span></li>').join('')
       : '<li class="vf-msg vf-empty">Nothing yet: the guest\u2019s line and the reply land here.</li>';
+    // A job's transcript is one element kept across redraws: its open rows and its thinking's scroll stay.
+    for (const slot of chatEl.querySelectorAll('[data-jobslot]')) {
+      const j = jobs.get(slot.dataset.jobslot);
+      if (j) { slot.replaceWith(jobEl(j)); fillJob(j); } else slot.remove();
+    }
     if (chatStuck) chatEl.scrollTop = chatEl.scrollHeight;
   }
   chatEl.addEventListener('scroll', () => {
@@ -569,6 +728,7 @@
     detailEl.textContent = 'No local trace in this build: the flow is drawn by the dev backend (browser).';
   } else {
     window.bellbotTraceSubscribe((name, payload, at) => {
+      if (name === 'job.dbg') { jobEvent(payload); return; }
       ring.push({ name, payload, at: typeof at === 'number' ? at : 0 });
       if (ring.length > RING) ring.shift();
       if (built) apply(name, payload, at);
@@ -590,6 +750,7 @@
     lastTurns = '';
     lastChat = '';
     for (const ev of ring) apply(ev.name, ev.payload, ev.at);
+    for (const id of jobs.keys()) jobEntry(id);
     built = true;
   }
   let shown = false;
@@ -600,6 +761,7 @@
       rebuild();
       if (timer) { clearTimeout(timer); timer = 0; }
       draw();
+      drawJobs();
     } else if (shown) {
       delete panel.dataset.voiceFlow;
       if (timer) { clearTimeout(timer); timer = 0; }

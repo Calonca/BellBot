@@ -200,6 +200,80 @@ const STATUS_FOR: Record<string, string> = {
   maps: "Checking the map near the hotel",
 };
 
+/* ------------------------------------------------------------ the flow view's live transcript (debug only) */
+/**
+ * What the flow view shows of a running job, like a coding agent's transcript: each tool call (running, then done
+ * or failed with its duration and a one-line result), the thinking model's reasoning as it streams, retries, the end.
+ * In memory only: never in the durable record, and the journal gets only the thinking's start, end and size.
+ * Summaries name places and walks, never booking or check-in data.
+ */
+export type JobDebug =
+  | { t: "tool"; call: string; tool: string; args: string; status: "running" | "done" | "failed"; ms?: number; summary?: string }
+  | { t: "think"; phase: "start" | "delta" | "answer" | "end"; text?: string; chars: number; ms: number; attempt: number; model?: string }
+  | { t: "retry"; attempt: number; reason: string; model?: string; maxTokens?: number; giveUp?: boolean }
+  | { t: "end"; status: string; answer?: string; places?: string[]; ms?: number };
+const debugListeners = new Map<string, Set<(e: JobDebug) => void>>();
+/** The model a retry moved the job to: the streamed partial still names the configured one. */
+const plannedModel = new Map<string, string>();
+/** Each job's events so far, replayed to a late listener; dropped a few minutes after the job ends. */
+const debugHistory = new Map<string, JobDebug[]>();
+export const jobDebug = (id: string | undefined, e: JobDebug): void => {
+  if (!id) return;
+  const kept = debugHistory.get(id) ?? [];
+  if (!debugHistory.has(id)) debugHistory.set(id, kept);
+  kept.push(e);
+  if (kept.length > 800) kept.splice(0, kept.length - 800);
+  if (e.t === "retry" && e.model) plannedModel.set(id, e.model);
+  if (e.t === "end") setTimeout(() => { debugHistory.delete(id); plannedModel.delete(id); }, 5 * 60_000).unref?.();
+  for (const fn of debugListeners.get(id) ?? []) { try { fn(e); } catch { /* a closed stream */ } }
+};
+export const watchJobDebug = (id: string, fn: (e: JobDebug) => void): (() => void) => {
+  for (const e of debugHistory.get(id) ?? []) { try { fn(e); } catch { /* a closed stream */ } }
+  const bucket = debugListeners.get(id) ?? new Set();
+  debugListeners.set(id, bucket);
+  bucket.add(fn);
+  return () => { bucket.delete(fn); if (bucket.size === 0) debugListeners.delete(id); };
+};
+/** Runs one step's lookup and shows it as a tool call. */
+export type ToolSink = <T>(tool: string, args: string, work: () => Promise<T>, summary: (result: T) => string) => Promise<T>;
+let callSeq = 0;
+/** Appends a display entry (kind and data only: nothing the model sees) to the job's own conversation. */
+type EntryWriter = (kind: string, data: Record<string, unknown>) => Promise<void>;
+/**
+ * The code-run lookups of a job, stored in its pi-durable conversation the way a pi session stores tool use: a
+ * `bellbot.toolCall` entry holding the assistant message with its toolCall block, then a `bellbot.toolResult` entry
+ * holding the toolResult message (a one-line result, not the payload). They are display entries, out of the model's
+ * context: the thinking model takes no tools (Keera refuses tool history without them) and gets the facts in its prompt.
+ */
+const toolSink = (id: string, write?: EntryWriter): ToolSink => async (tool, args, work, summary) => {
+  const call = `c${Date.now().toString(36)}${++callSeq}`;
+  const name = tool.replace(/\s+/g, "_");
+  const t0 = performance.now();
+  jobDebug(id, { t: "tool", call, tool, args: args.slice(0, 120), status: "running" });
+  await write?.("bellbot.toolCall", { role: "assistant", content: [{ type: "toolCall", id: call, name, arguments: args ? { query: args.slice(0, 120) } : {} }], timestamp: Date.now() });
+  const result = (said: string, isError: boolean, ms: number): Promise<void> | undefined => write?.("bellbot.toolResult",
+    { role: "toolResult", toolCallId: call, toolName: name, content: [{ type: "text", text: said }], isError, details: { ms }, timestamp: Date.now() });
+  try {
+    const value = await work();
+    let said = "";
+    try { said = summary(value).slice(0, 200); } catch { /* no summary */ }
+    const ms = Math.round(performance.now() - t0);
+    jobDebug(id, { t: "tool", call, tool, args: args.slice(0, 120), status: "done", ms, summary: said });
+    await result(said, false, ms);
+    return value;
+  } catch (error) {
+    const said = (error instanceof Error ? error.message : String(error)).slice(0, 80);
+    const ms = Math.round(performance.now() - t0);
+    jobDebug(id, { t: "tool", call, tool, args: args.slice(0, 120), status: "failed", ms, summary: said });
+    await result(said, true, ms);
+    throw error;
+  }
+};
+const noSink: ToolSink = (_tool, _args, work) => work();
+const namesOf = (ps: readonly { name: string }[], n = 3): string => `${ps.length} place${ps.length === 1 ? "" : "s"}` +
+  (ps.length ? `: ${ps.slice(0, n).map((p) => p.name.replace(/\s*\|.*$/, "")).join(", ")}${ps.length > n ? ", \u2026" : ""}` : "");
+const TOOL_LABEL: Record<string, string> = { hotel_facts: "hotel facts", places: "city guide", walking_route: "walking route", booking: "booking", maps: "map search" };
+
 /** The thinking model's agent: the prompt section only. No tools, so no tools or tool_choice are sent. */
 export const delegateFactsExtension = (): Extension => defineExtension({
   name: "concierge-delegate-facts",
@@ -288,7 +362,7 @@ const list = (names: string[]): string => names.length <= 1 ? names.join("") : `
  * the hotel. Undefined when the request names no kind of place or the map is off: the guide path runs.
  */
 export const gatherResearch = async (
-  deps: JobDeps, question: string, reference: string, step: (text: string) => Promise<void>,
+  deps: JobDeps, question: string, reference: string, step: (text: string) => Promise<void>, tool: ToolSink = noSink,
 ): Promise<{ text: string; places: string[]; top: string[]; mapped: MapPlace[] } | undefined> => {
   const cuisine = CUISINES.find(([re]) => re.test(question));
   const kind = KINDS.find(([re]) => re.test(question)) ?? (cuisine ? KINDS[0] : undefined);
@@ -296,6 +370,7 @@ export const gatherResearch = async (
   if (kind === undefined || !maps?.configured) return undefined;
   const parts: string[] = [];
   await step(STATUS_FOR.hotel_facts as string);
+  await tool("hotel facts", "", async () => deps.facts, (f) => `${f.split("\n").filter(Boolean).length} facts`);
   parts.push("The hotel:\n" + deps.facts);
   const label = `${cuisine ? cuisine[1] + " " : ""}${kind[1]}s`;
   const queries = [...(cuisine?.[2] ?? []), kind[1]];
@@ -306,7 +381,7 @@ export const gatherResearch = async (
     const fits = !cuisine || i < queries.length - 1;
     await step(`Searching the map for ${fits ? query : `any ${kind[1]}`} near the hotel`);
     try {
-      const results = (await within(maps.searchPlaces(query, { max: 10, detail: true }), 8000))
+      const results = (await tool("map search", query, () => within(maps.searchPlaces(query, { max: 10, detail: true }), 8000), (r) => namesOf(r)))
         .filter((p) => p.meters <= NEAR_METERS && kind[2].test(p.category) && !found.has(p.id));
       for (const p of results) found.set(p.id, { ...p, name: p.name.replace(/\s*\|.*$/, ""), fits });
       const hits = [...found.values()].filter((c) => c.fits);
@@ -330,7 +405,10 @@ export const gatherResearch = async (
   for (const [i, c] of top.entries()) {
     if (c.rating !== undefined && c.hours !== undefined) continue;
     try {
-      const [same] = (await within(maps.searchPlaces(c.name, { max: 3, detail: true }), 6000)).filter((p) => p.id === c.id || p.name === c.name && Math.abs(p.meters - c.meters) < 150);
+      const [same] = (await tool("place details", c.name, () => within(maps.searchPlaces(c.name, { max: 3, detail: true }), 6000), (r) => {
+        const p = r.find((x) => x.id === c.id || x.name === c.name) ?? r[0];
+        return p ? [p.rating === undefined ? "no rating" : `rated ${p.rating} (${p.ratingCount ?? 0})`, p.openNow === undefined ? "hours unknown" : p.openNow ? "open now" : "closed now", p.cuisine].filter(Boolean).join(" \u00b7 ") : "no match";
+      })).filter((p) => p.id === c.id || p.name === c.name && Math.abs(p.meters - c.meters) < 150);
       if (same) top[i] = { ...c, ...Object.fromEntries(Object.entries(same).filter(([, v]) => v !== undefined)), fits: c.fits };
     } catch { /* the candidate keeps what the search gave */ }
   }
@@ -339,7 +417,7 @@ export const gatherResearch = async (
   await step(`${maps.source} has ${rated ? `ratings for ${rated}` : "no ratings"} and opening hours for ${hours} of the top ${top.length}; working out the walking routes from the hotel`);
   for (const c of top) {
     try {
-      const route = await within(maps.directions({ placeId: c.id, name: c.name }, { mode: "walk" }), 8000);
+      const route = await tool("walking route", `hotel \u2192 ${c.name}`, () => within(maps.directions({ placeId: c.id, name: c.name }, { mode: "walk" }), 8000), (r) => `${r.distance} \u00b7 ${r.duration}`);
       c.walk = `${route.duration} on foot (${route.distance})`;
       c.transit = (await transitFact(maps, { placeId: c.id, name: c.name }, route))?.trim();
     } catch { /* no route: the straight-line distance stays */ }
@@ -379,15 +457,17 @@ const PLANNING = /\b(plan|evening|day|afternoon|morning|itinerary|things to do|w
  */
 export const gatherFacts = async (
   guide: readonly Stop[], deps: JobDeps, question: string, reference: string,
-  step: (text: string) => Promise<void>,
+  step: (text: string) => Promise<void>, tool: ToolSink = noSink,
 ): Promise<{ text: string; places: string[]; mapped: MapPlace[] }> => {
   const parts: string[] = [];
   await step(STATUS_FOR.hotel_facts as string);
+  await tool("hotel facts", "", async () => deps.facts, (f) => `${f.split("\n").filter(Boolean).length} facts`);
   parts.push("The hotel:\n" + deps.facts);
   await step(STATUS_FOR.places as string);
   const q = ` ${words(question)} `;
   const named = guide.filter((s) => [s.name, s.category, ...s.aliases].some((entry) => q.includes(` ${words(entry)} `)));
-  const found = named.length === 0 || PLANNING.test(question) ? [...guide] : named;
+  const found = await tool("city guide", named.length ? named.slice(0, 3).map((s) => s.name).join(", ") : "whole guide",
+    async () => named.length === 0 || PLANNING.test(question) ? [...guide] : named, (f) => namesOf(f));
   // The guide's minutes and directions start at the old Marktplatz location, not the hotel (Dreispitz):
   // only its names go in; walking routes are computed from HOTEL on the map.
   parts.push("Places in the hotel's city guide (central Basel, a tram ride or a long walk from the hotel):\n" + found.map((s) => `- ${s.name} (${s.category})`).join("\n"));
@@ -399,7 +479,7 @@ export const gatherFacts = async (
     await step(`Found ${list(named.slice(0, 3).map((s) => s.name))} in the city guide; working out the walking routes from the hotel`);
     for (const s of named.slice(0, 3)) {
       try {
-        const route = await within(deps.maps.directions({ query: `${s.name}, Basel` }, { mode: "walk" }), 8000);
+        const route = await tool("walking route", `hotel \u2192 ${s.name}`, () => within((deps.maps as Maps).directions({ query: `${s.name}, Basel` }, { mode: "walk" }), 8000), (r) => `${r.distance} \u00b7 ${r.duration}`);
         routes.push(`- ${s.name}: ${route.duration} on foot (${route.distance}) from the hotel. ${route.steps.slice(0, 4).map((x) => x.instruction).join(". ")}`);
         const transit = await transitFact(deps.maps, { query: `${s.name}, Basel` }, route);
         if (transit) routes.push(transit);
@@ -415,10 +495,10 @@ export const gatherFacts = async (
   if (deps.maps?.configured) {
     await step(STATUS_FOR.maps as string);
     try {
-      const results = await Promise.race([
-        deps.maps.searchPlaces(question.slice(0, 120), { max: 5, detail: true }),
+      const results = await tool("map search", question.slice(0, 120), () => Promise.race([
+        (deps.maps as Maps).searchPlaces(question.slice(0, 120), { max: 5, detail: true }),
         new Promise<never>((_, reject) => setTimeout(() => reject(new Error("maps timeout")), 4000)),
-      ]);
+      ]), (r) => namesOf(r));
       live.push(...results.map((p) => p.name));
       mapped.push(...results.map(toMapPlace));
       if (results[0]) await step(`Checked the live map: ${results.length} places, first ${results[0].name}`);
@@ -441,9 +521,11 @@ export const gatherFacts = async (
 export const delegateExtension = (deps: JobDeps): Extension => {
   const guide = loadGuide(deps.webRoot);
   /** Records the tool's output as verified and its fixed status line, in the tool's own commit. */
-  const note = async (api: { conversationId: unknown; commit: <T>(c: (tx: never) => T | Promise<T>, ctx: Context) => Promise<T> }, tool: string, output: string, context: Context): Promise<void> => {
+  const note = async (api: { conversationId: unknown; commit: <T>(c: (tx: never) => T | Promise<T>, ctx: Context) => Promise<T> }, tool: string, output: string, context: Context, args = ""): Promise<void> => {
     await api.commit(async (tx: never) => {
       const job = await (tx as { doc: (t: typeof JobDoc, id: unknown) => Promise<JobState> }).doc(JobDoc, api.conversationId);
+      // The flow view's row for the model's own tool call; a booking is shown as read, never its contents.
+      jobDebug(job.id, { t: "tool", call: `m${++callSeq}`, tool: TOOL_LABEL[tool] ?? tool, args: args.slice(0, 120), status: "done", summary: tool === "booking" ? "read" : output.replace(/\s+/g, " ").slice(0, 160) });
       job.verified.push(output.slice(0, 4000));
       job.progress.push({ at: Date.now(), text: STATUS_FOR[tool] ?? "Working on it" });
       if (job.progress.length > MAX_PROGRESS) job.progress.splice(0, job.progress.length - MAX_PROGRESS);
@@ -484,7 +566,7 @@ export const delegateExtension = (deps: JobDeps): Extension => {
           const out = found.length === 0
             ? "No place in the guide matches. The guide covers central Basel only."
             : found.map((s) => `${s.name} (${s.category})`).join("\n") + "\nWalking times: ask walking_route (from the hotel at Dreispitz).";
-          await note(api as never, "places", out, context);
+          await note(api as never, "places", out, context, term);
           return text(out);
         },
       }),
@@ -509,7 +591,7 @@ export const delegateExtension = (deps: JobDeps): Extension => {
               } catch { /* keep the no-route line */ }
             }
           }
-          await note(api as never, "walking_route", out, context);
+          await note(api as never, "walking_route", out, context, `hotel \u2192 ${term}`);
           return text(out);
         },
       }),
@@ -696,6 +778,25 @@ export const stripReasoning = (text: string): { answer: string; reasoningChars: 
   if (text.includes("<|inner_prefix|>")) return { answer: "", reasoningChars: text.length };
   return { answer: text.trim(), reasoningChars: 0 };
 };
+/**
+ * The stored form of a thinking model's answer, as a pi session stores one: the inline <|inner_prefix|> … <|inner_suffix|>
+ * reasoning becomes a thinking block, what follows the suffix the text. Keera returns it inline, so pi-durable would
+ * journal the raw tags in a text block; afterResponse runs before the entry is journaled. Reasoning that never closed
+ * (cut off) is all thinking and no text. False when there is nothing to split.
+ */
+export const splitThinking = (message: AssistantMessage): boolean => {
+  const text = message.content.filter((b) => b.type === "text").map((b) => b.text).join("");
+  if (!text.includes("<|inner_prefix|>") && !text.includes("<|inner_suffix|>")) return false;
+  const at = text.lastIndexOf("<|inner_suffix|>");
+  const thinking = (at >= 0 ? text.slice(0, at) : text).replace(/<\|inner_(?:prefix|suffix)\|>/g, "").trim();
+  const answer = at >= 0 ? text.slice(at + "<|inner_suffix|>".length).trim() : "";
+  const others = message.content.filter((b) => b.type !== "text");
+  message.content = [...others.filter((b) => b.type === "thinking"), { type: "thinking", thinking, thinkingSignature: "" },
+    ...(answer ? [{ type: "text" as const, text: answer }] : []), ...others.filter((b) => b.type !== "thinking")];
+  return true;
+};
+export const thinkingChars = (message: AssistantMessage): number =>
+  message.content.reduce((n, b) => n + (b.type === "thinking" ? b.thinking.length : 0), 0);
 /** What a voice cannot read: markdown emphasis, LaTeX boxes, list markers. */
 const spoken = (text: string): string => text
   .replace(/^\s*(?:BellBot|Concierge|Assistant)\s*:\s*/i, "")
@@ -752,6 +853,8 @@ export const durableRetryExtension = (cfg: Config, bigModel: string, fallbackMod
   name: "concierge-durable-retry",
   hooks: [hook(GenerationTask, {
     afterResponse: async (message, api, context) => {
+      // Stored as a pi session stores a thinking answer: the reasoning in a thinking block, the answer as text.
+      splitThinking(message);
       if (message.stopReason !== "stop" && message.stopReason !== "length") return;
       if (message.content.some((b) => b.type === "toolCall")) return;
       const text = answerText(message);
@@ -759,11 +862,12 @@ export const durableRetryExtension = (cfg: Config, bigModel: string, fallbackMod
       const prev = await latestPlan(api, context);
       const attempt = prev?.attempt ?? 1;
       const job = await api.snapshot(JobDoc, api.conversationId, context);
-      const reason: RetryPlan["reason"] = text.includes("<|inner_prefix|>") ? "open-reasoning" : "empty";
+      const reason: RetryPlan["reason"] = thinkingChars(message) > 0 || text.includes("<|inner_prefix|>") ? "open-reasoning" : "empty";
       const remaining = (job?.deadlineAt || Date.now() + cfg.bigBudgetMs) - Date.now();
       if (attempt >= MAX_ATTEMPTS || prev?.model === fallbackModel || remaining < 6000) {
         log(`jobs: ${job?.id} attempt ${attempt} ${reason}, no retry left (${Math.round(remaining)} ms of budget)`);
         trace("job.retry", { id: job?.id, attempt, reason, giveUp: true, remainingMs: Math.round(remaining) });
+        jobDebug(job?.id, { t: "retry", attempt, reason, giveUp: true });
         return;
       }
       // More room only helps a thought that was cut off, and only when the doubled room still fits the budget.
@@ -774,9 +878,10 @@ export const durableRetryExtension = (cfg: Config, bigModel: string, fallbackMod
         : { attempt: attempt + 1, reason, model: fallbackModel, maxTokens: FALLBACK_MAX_TOKENS };
       // Retryable for pi-durable (pi-ai's "returned an empty response"): journaled, backed off, sent again.
       message.stopReason = "error";
-      message.errorMessage = `${RETRY_MARK} ${JSON.stringify(plan)} the model returned an empty response (${reason}, ${text.length} chars)`;
+      message.errorMessage = `${RETRY_MARK} ${JSON.stringify(plan)} the model returned an empty response (${reason}, ${text.length + thinkingChars(message)} chars)`;
       log(`jobs: ${job?.id} attempt ${attempt} gave no answer (${reason}); pi-durable retries as attempt ${plan.attempt} on ${plan.model}, max_tokens ${plan.maxTokens}`);
       trace("job.retry", { id: job?.id, ...plan, remainingMs: Math.round(remaining) });
+      jobDebug(job?.id, { t: "retry", ...plan });
     },
     beforeProviderRequest: async ({ model, payload }, api, context) => {
       if (model.api !== "openai-completions") return undefined;
@@ -822,6 +927,10 @@ export type Jobs = {
   progress(id: string, text: string): Promise<void>;
   /** Listen to one job's changes; returns the unsubscribe. */
   watch(id: string, listener: (view: JobView) => void): () => void;
+  /** The flow view's live transcript of one job (tool calls, thinking deltas, retries); in memory only. */
+  debug?(id: string, listener: (e: JobDebug) => void): () => void;
+  /** The job's transcript as its conversation stores it (tool calls, thinking blocks, retries, the end). */
+  history?(id: string): Promise<JobDebug[]>;
   /** Late binding of the booking reader (the store opens after the orchestrator). */
   setBookingReader(reader: (reference: string) => Promise<unknown>): void;
   /** Timings of the durable operations, for the overhead bench. */
@@ -900,6 +1009,7 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
     if (job.last && job.last !== before.last) trace("job.progress", { id: job.id, text: job.last.split("\u0000")[1] });
     if (job.steers > before.steers) trace("job.steered", { id: job.id, text: job.lastSteer });
     if (job.status !== before.status) {
+      jobDebug(job.id, { t: "end", status: job.status, ...(job.ms !== undefined ? { ms: job.ms } : {}), ...(job.status === "done" ? { answer: job.answer, places: job.places.map((p) => p.name) } : {}) });
       trace("job." + job.status, { id: job.id, model: job.model, ms: job.ms, ...(job.reason ? { reason: job.reason } : {}), ...(job.status === "done" ? { answer: job.answer, places: job.places } : {}) });
     }
   };
@@ -921,6 +1031,131 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
   };
 
   /**
+   * The thinking model's reasoning as it streams, for the flow view only: pi-durable commits the partial answer to
+   * `pi.live` every 100 ms; this reads it about 4-5 times a second and sends what grew, markers stripped. The journal
+   * gets only the start, the end and the size.
+   */
+  const writer = (conversationId: number): EntryWriter => async (kind, data) => {
+    try {
+      const conversation = await harness.conversation(conversationId as never, ctx);
+      await conversation?.submit({ type: "write", entry: { kind, data: data as never } }, ctx);
+    } catch (error) {
+      log(`jobs: could not store ${kind}:`, error instanceof Error ? error.message : String(error));
+    }
+  };
+  /**
+   * A job's transcript as its conversation stores it, for a page that reloaded: the tool calls and results, each
+   * attempt's thinking block (with how long it took), each retry's plan, the end. Gone with the conversation.
+   */
+  const history = async (id: string): Promise<JobDebug[]> => {
+    const conversationId = await conversationOf(id);
+    if (conversationId === undefined) return [];
+    const items: { id: unknown; kind: string; data?: unknown; model?: readonly unknown[] }[] = [];
+    let cursor: unknown;
+    do {
+      const page = await harness.commit(async (tx) => (tx as unknown as { scanEntries(q: unknown, n: number, c: unknown): Promise<{ items: typeof items; next?: unknown }> })
+        .scanEntries({ conversationId }, 400, cursor), ctx);
+      items.push(...page.items);
+      cursor = page.next;
+    } while (cursor !== undefined && items.length < 4000);
+    items.sort((a, b) => Number(a.id) - Number(b.id));
+    type Block = { type: string; text?: string; thinking?: string; id?: string; name?: string; arguments?: Record<string, unknown> };
+    type Msg = { role?: string; content?: Block[] | string; toolCallId?: string; toolName?: string; isError?: boolean; details?: { ms?: number }; stopReason?: string; errorMessage?: string; model?: string };
+    const out: JobDebug[] = [];
+    const calls = new Map<string, { tool: string; args: string }>();
+    const times = items.filter((e) => e.kind === "bellbot.think").map((e) => e.data as { ms?: number; model?: string });
+    let attempt = 0;
+    const label = (name = ""): string => TOOL_LABEL[name] ?? name.replace(/_/g, " ");
+    const textOf = (m: Msg): string => typeof m.content === "string" ? m.content : (m.content ?? []).filter((b) => b.type === "text").map((b) => b.text ?? "").join("");
+    const onMessage = (m: Msg, display: boolean): void => {
+      if (m.role === "assistant") {
+        for (const b of Array.isArray(m.content) ? m.content : []) {
+          if (b.type !== "toolCall" || !b.id) continue;
+          const args = String(b.arguments?.query ?? Object.values(b.arguments ?? {}).join(", "));
+          calls.set(b.id, { tool: label(b.name), args });
+          out.push({ t: "tool", call: b.id, tool: label(b.name), args, status: "running" });
+        }
+        const thought = (Array.isArray(m.content) ? m.content : []).filter((b) => b.type === "thinking").map((b) => b.thinking ?? "").join("");
+        if (!display && thought) {
+          attempt += 1;
+          const took = times[attempt - 1];
+          out.push({ t: "think", phase: "start", chars: 0, ms: 0, attempt, model: m.model ?? took?.model ?? "" });
+          out.push({ t: "think", phase: "delta", text: thought, chars: thought.length, ms: took?.ms ?? 0, attempt });
+          out.push({ t: "think", phase: textOf(m).trim() ? "answer" : "end", chars: thought.length, ms: took?.ms ?? 0, attempt });
+        }
+        const plan = planOf(m);
+        if (plan) out.push({ t: "retry", ...plan });
+      } else if (m.role === "toolResult" && m.toolCallId) {
+        const known = calls.get(m.toolCallId) ?? { tool: label(m.toolName), args: "" };
+        const said = m.toolName === "booking" ? "read" : textOf(m).replace(/\s+/g, " ").slice(0, 200);
+        out.push({ t: "tool", call: m.toolCallId, ...known, status: m.isError ? "failed" : "done", ...(m.details?.ms !== undefined ? { ms: m.details.ms } : {}), summary: said });
+      }
+    };
+    for (const entry of items) {
+      if (entry.kind === "bellbot.toolCall" || entry.kind === "bellbot.toolResult") onMessage(entry.data as Msg, true);
+      for (const m of entry.model ?? []) onMessage(m as Msg, false);
+    }
+    const view = await read(conversationId);
+    if (view && view.status !== "running") {
+      out.push({ t: "end", status: view.status, ...(view.doneAt && view.startedAt ? { ms: view.doneAt - view.startedAt } : {}),
+        ...(view.status === "done" ? { answer: view.answer, places: (view.places ?? []).map((p) => p.name) } : {}) });
+    }
+    return out;
+  };
+
+  const streamThinking = (id: string, conversationId: number): (() => void) => {
+    let attempt = -1, sent = 0, answered = false, started = 0, busy = false, model = "";
+    const end = (): void => {
+      if (!started) return;
+      const took = Date.now() - started;
+      trace("job.think", { id, phase: "end", attempt, model, chars: sent, ms: took });
+      jobDebug(id, { t: "think", phase: "end", chars: sent, ms: took, attempt });
+      // How long it thought, beside the thinking block the answer's entry stores (a display entry).
+      void writer(conversationId)("bellbot.think", { attempt, model, chars: sent, ms: took, at: Date.now() });
+      started = 0;
+    };
+    const poll = async (): Promise<void> => {
+      if (busy) return;
+      busy = true;
+      try {
+        const gen = (await harness.snapshot(LiveDoc, conversationId as never, ctx))?.generation;
+        const message = gen?.message as { model?: string; content?: { type: string; text?: string; thinking?: string }[] } | undefined;
+        if (!gen || !message) return;
+        if (gen.attempt !== attempt) { end(); attempt = gen.attempt; sent = 0; answered = false; }
+        model = plannedModel.get(id) ?? String(message.model ?? "");
+        const blocks = message.content ?? [];
+        const thought = blocks.filter((b) => b.type === "thinking").map((b) => b.thinking ?? "").join("");
+        const text = blocks.filter((b) => b.type === "text").map((b) => b.text ?? "").join("");
+        let reasoning = thought, answer = text;
+        if (!thought) {
+          const at = text.indexOf("<|inner_suffix|>");
+          if (at >= 0) { reasoning = text.slice(0, at); answer = text.slice(at + "<|inner_suffix|>".length); }
+          else if (/thinking/i.test(model || big.modelId) || text.includes("<|inner_prefix|>")) { reasoning = text.replace(/<\|[a-z_]*\|?$/, ""); answer = ""; }
+          else reasoning = "";
+        }
+        reasoning = reasoning.replace(/<\|inner_(?:prefix|suffix)\|>/g, "");
+        if (reasoning.length > sent) {
+          if (!started) {
+            started = Date.now();
+            trace("job.think", { id, phase: "start", attempt, model });
+            jobDebug(id, { t: "think", phase: "start", chars: 0, ms: 0, attempt, model });
+          }
+          const delta = reasoning.slice(sent);
+          sent = reasoning.length;
+          jobDebug(id, { t: "think", phase: "delta", text: delta, chars: sent, ms: Date.now() - started, attempt });
+        }
+        if (!answered && answer.trim()) {
+          answered = true;
+          if (started) jobDebug(id, { t: "think", phase: "answer", chars: sent, ms: Date.now() - started, attempt });
+          end();
+        }
+      } catch { /* the next poll tries again */ } finally { busy = false; }
+    };
+    const timer = setInterval(() => { void poll(); }, 220);
+    return () => { clearInterval(timer); end(); };
+  };
+
+  /**
    * Wait for the job's run, under its budget, and settle its document once. The submission whose
    * settlement carries the answer is recorded in the job's document (the input, or after a model error
    * the `continue` on the fallback model), so a restart waits on exactly the run it left behind.
@@ -929,6 +1164,7 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
     if (tracking.has(id)) return;
     tracking.add(id);
     let ticker: NodeJS.Timeout | undefined;
+    let stopStream: (() => void) | undefined;
     try {
       const conversation = await harness.conversation(conversationId as never, ctx);
       if (conversation === undefined) return;
@@ -961,6 +1197,7 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
         await harness.commit(async (tx) => { (await tx.doc(JobDoc, conversationId as never)).submission = String(admitted.id); }, ctx);
         submission = admitted as never;
       }
+      stopStream = streamThinking(id, conversationId);
       // A guest asking at 10-20 s hears that the comparison is still going, which is true until it settles.
       if (research && !usedFallback) {
         const thinkingOn = String((submission as { id?: unknown }).id ?? "");
@@ -989,7 +1226,9 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
           // A steered run settles its input with the run's final answer: that is the one that counts.
           const entry = await conversation.commit((tx) => tx.entry(AssistantEntry, settled.answer as never), ctx);
           const message = entry?.model?.[0];
-          const { answer: raw, reasoningChars } = stripReasoning(answerText(message?.role === "assistant" ? message : undefined));
+          const said = message?.role === "assistant" ? message : undefined;
+          const { answer: raw, reasoningChars: inline } = stripReasoning(answerText(said));
+          const reasoningChars = (said ? thinkingChars(said) : 0) || inline;
           const guarded = guardFacts(firstPerson(spoken(raw)), now.verified, now.question, guideNames);
           log(`jobs: ${id} answered by ${now.model} (reasoning ${reasoningChars} chars, ${raw.length} chars answer, ${guarded.dropped.length} dropped${guarded.places.length ? `, unknown places ${JSON.stringify(guarded.places)}` : ""})`);
           if (guarded.dropped.length > 0) log(`jobs: ${id} dropped: ${JSON.stringify(guarded.dropped).slice(0, 400)}`);
@@ -1029,12 +1268,15 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
       try { await update(conversationId, (j) => { if (j.status === "running") { j.status = "failed"; j.reason = "error"; j.doneAt = Date.now(); } }); } catch { /* closed */ }
     } finally {
       clearInterval(ticker);
+      stopStream?.();
       tracking.delete(id);
     }
   };
 
   const jobs: Jobs = {
     timings,
+    debug: watchJobDebug,
+    history,
     setBookingReader: (reader) => { deps.readBooking = reader; },
     start: async (start) => {
       const t0 = performance.now();
@@ -1066,8 +1308,8 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
         if (factsFirst) {
           // Code looks the facts up before the model runs; they are the only facts it may state.
           const step = (text: string): Promise<void> => progress(conversationId, text);
-          const researched = researching ? await gatherResearch(deps, start.question, start.reference ?? "", step) : undefined;
-          const facts = researched ?? await gatherFacts(guide, deps, question, start.reference ?? "", step);
+          const researched = researching ? await gatherResearch(deps, start.question, start.reference ?? "", step, toolSink(id, writer(conversationId))) : undefined;
+          const facts = researched ?? await gatherFacts(guide, deps, question, start.reference ?? "", step, toolSink(id, writer(conversationId)));
           compare = researched?.top ?? [];
           await update(conversationId, (j) => { j.verified.push(facts.text); j.candidates = [...(j.candidates ?? []), ...facts.mapped].slice(-24); });
         }
@@ -1127,7 +1369,7 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
       void (async () => {
         let content = `The guest follows up on your answer: ${follow}\nAnswer the follow-up, keeping what you already told them in mind.`;
         if (factsFirst) {
-          const facts = await gatherFacts(guide, deps, follow, job.reference, (line) => progress(conversationId, line));
+          const facts = await gatherFacts(guide, deps, follow, job.reference, (line) => progress(conversationId, line), toolSink(id, writer(conversationId)));
           await update(conversationId, (j) => { j.verified.push(facts.text); j.candidates = [...(j.candidates ?? []), ...facts.mapped].slice(-24); });
           content = `More facts you may state (the only new ones):\n${facts.text}\n\n${content}`;
         }
