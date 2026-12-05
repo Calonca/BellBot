@@ -27,8 +27,12 @@ export type Config = {
   readonly routeJsonForm: boolean;
   /** Model used by `/api/dev/route` when the request names none (`DEV_ROUTE_MODEL`). */
   readonly routeModel: string;
-  /** Model used by `/api/dev/answer` (dev_server.py's ANSWER_MODEL). */
+  /** Tier 3, the big model: `/api/dev/answer` with `tier: "big"`, off the audio path (dev_server.py's ANSWER_MODEL). */
   readonly answerModel: string;
+  /** Tier 1, the live model on the hot path: a small local OpenAI-compatible streaming endpoint (Apertus Mini). */
+  readonly liveBaseUrl: string;
+  readonly liveModel: string;
+  readonly liveApiKey: string;
 
   /* ---- optional services, proxied until they are ported ---- */
   readonly ttsUrl: string | undefined;
@@ -66,6 +70,11 @@ export const config: Config = {
   routeJsonForm: env("DEV_ROUTE_JSON") === "1",
   routeModel: env("DEV_ROUTE_MODEL") ?? "route-model",
   answerModel: env("BELLBOT_ANSWER_MODEL") ?? "apertus-v1-5-70b",
+  // Never the 70B: the live model answers within the turn. Unset, it falls back to the local llama-server
+  // the twin provisions on 8796 (voice_setup), not to the cloud.
+  liveBaseUrl: (env("BELLBOT_LIVE_LLM_URL") ?? "http://127.0.0.1:8796/v1").replace(/\/+$/, ""),
+  liveModel: env("BELLBOT_LIVE_MODEL") ?? "apertus-mini",
+  liveApiKey: env("BELLBOT_LIVE_LLM_KEY") ?? "",
 
   ttsUrl: env("BELLBOT_TTS_URL"),
   sttUrl: env("BELLBOT_STT_URL")

@@ -22,6 +22,7 @@ import { json, type Route } from "../http/server.ts";
 import { webVersion, type WebRoots } from "../http/static.ts";
 import { GatewayError, MODEL_ID, type Gateway, type RawReply } from "../model/gateway.ts";
 import { SelectionError, type Orchestrator } from "../agent/orchestrator.ts";
+import { streamLive } from "./live.ts";
 
 /** The guest-facing rejection, re-exported: it is the router's text wherever it is read. */
 export { SELECTION_ERROR } from "../agent/orchestrator.ts";
@@ -192,14 +193,26 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator }: RouteD
         Connection: "close"
       });
     };
+    response.socket?.setNoDelay(true);
     try {
-      await orchestrator.answer(text, {
-        lang,
-        onChunk: (delta) => {
+      if (body.tier === "big") {
+        // Tier 3: the big model, asked by the page off the audio path while Tier 1 holds the floor.
+        await orchestrator.answer(text, {
+          lang,
+          onChunk: (delta) => {
+            startStream();
+            response.write(delta);
+          },
+        });
+      } else {
+        // Tier 1 (the default): the live local model, streamed delta by delta into the page's TTS.
+        const abort = new AbortController();
+        response.on("close", () => abort.abort());
+        for await (const delta of streamLive(cfg, text, lang, abort.signal)) {
           startStream();
           response.write(delta);
-        },
-      });
+        }
+      }
     } catch (error) {
       if (!streaming) {
         json(response, { ok: false, error: error instanceof Error ? error.message : ANSWER_FAILED }, 502);
