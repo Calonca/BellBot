@@ -1754,9 +1754,14 @@
   // The current guest is never reset while they are talking with BellBot (recording, transcribing, a reply in
   // progress or being spoken) or for 20 s after the last exchange, and seeing them again never reopens their
   // session. Only once they have been out of view for 8 s and the chat is idle can someone else take over.
+  // Talking means a turn or a reply: a microphone that presence opened and that rests in standby (nobody
+  // speaking) is the room listening, not a conversation to protect.
   let chatActiveAt = 0;
-  const chatBusy = () => !!S.chat && (S.chat.voice.state !== 'idle' || S.chat.working || S.chat.audio ||
+  const EXCHANGE = ['recording', 'recorded', 'transcribing', 'preparingSpeech', 'speaking'];
+  const chatBusy = () => !!S.chat && (EXCHANGE.includes(S.chat.voice.state) || S.chat.working || S.chat.audio ||
     Date.now() - chatActiveAt < 20000);
+  // A chat nobody has spoken in yet (presence opened it a moment ago) is no one's conversation yet.
+  const chatUntouched = () => !S.chat || !S.chat.lines.some((l) => l.guest);
   async function recognizeLoop() {
     recognizeRunning = true;
     const looks = [];
@@ -1802,18 +1807,20 @@
           const visitor = isVisitor();
           if (current !== seenRef) { seenRef = current; seenAt = Date.now(); }
           if (current && guests.some((g) => g.reference === current)) seenAt = Date.now();
-          const currentGone = () => visitor ? !chatBusy() : !current || (Date.now() - seenAt > 8000 && !chatBusy());
+          const currentGone = () => visitor ? chatUntouched() || !chatBusy() : !current || (Date.now() - seenAt > 8000 && !chatBusy());
           // Known guests seen steadily (2 of the last 5 looks) who are not the current guest.
           const ready = S.screen === 'gate' || S.recognize.invite ? [] : guests.filter((g) => g.reference !== current &&
             recent.filter((l) => l.refs.has(g.reference)).length >= HITS);
           if ((current || visitor) && !currentGone()) {
-            // Someone joins the guest who is talking: greet them in the same chat, once per session.
-            if (current) for (const g of ready) if (!S.recognize.greeted[g.reference]) onJoined(g);
+            // Someone joins the guest or visitor who is talking: greet them in the same chat, once per session.
+            for (const g of ready) if (!S.recognize.greeted[g.reference]) onJoined(g);
           } else if (ready.length) {
             // Two or more at once: one session (the first guest's), greeted together.
             if (await onRecognized(ready[0], ready.slice(1))) looks.length = 0;
           }
-          if (!visitor && S.screen !== 'gate' && unknown && recent.filter((l) => l.unknown > 0).length >= HITS && !guests.length) {
+          // An unfamiliar face is greeted once per presence: on BellBot's face, or as the first line of the visitor
+          // chat presence opened for them (a visitor already greeted in this presence is not greeted again).
+          if ((!visitor || !S.recognize.spokenInvite) && S.screen !== 'gate' && unknown && recent.filter((l) => l.unknown > 0).length >= HITS && !guests.length) {
             if (!current && Date.now() > S.recognize.quietUntil) {
               if (S.gate.checkedInGuest) call('session.end').catch(() => {});
               onUnknown();
@@ -1883,6 +1890,18 @@
   // An unfamiliar face never opens check-in by itself: BellBot's face stays, with a line and a Check in button.
   function onUnknown() {
     if (S.screen === 'gate') return;
+    // Presence opened the visitor chat before the face was told apart from the guests: the greeting is the chat's
+    // first line, said once per presence, and the chat (and its open microphone) stays.
+    if (isVisitor() && S.chat) {
+      const text = 'Hello! I don’t think we’ve met. Tap Check in to start, or just ask me.';
+      if (S.recognize.spokenInvite === text) return;
+      S.recognize.spokenInvite = text;
+      avatarReact('arrive');
+      S.chat.lines.push(line(false, text, { kind: 'checkin', value: '' }));
+      render();
+      if (!S.chat.working && !S.chat.audio) play(text);
+      return;
+    }
     S.recognize.hello = '';
     const fresh = !S.recognize.invite; // the loop may report the same visitor again: react once
     if (S.screen !== 'home' || S.session) { clearGuestUI(); S.screen = 'home'; }
@@ -4404,7 +4423,9 @@
       const bot = [...S.chat.lines].reverse().find((l) => !l.guest && l.text);
       if (bot) window.BellBotAvatar.say(bot.text);
     }
-    Object.assign(S.chat.voice, v); chatActiveAt = Date.now(); render();
+    Object.assign(S.chat.voice, v);
+    if (v && EXCHANGE.includes(v.state) && v.state !== 'recording') chatActiveAt = Date.now(); // a turn or a reply, not the mic resting
+    render();
   });
   // Tier 3's job: its progress, then its answer, as one bot line of its own (the next turn).
   N.on('concierge.next', (p) => {
@@ -4645,6 +4666,7 @@
   // so in its own line. A turn in flight is never cut: the guest may be in the middle of it.
   function presenceGone() {
     armedAt = 0;
+    S.recognize.spokenInvite = ''; // the presence ended: whoever stands here next is greeted afresh
     if (!S.chat || S.screen !== 'concierge' || S.chat.working || S.chat.audio) return;
     if (!['idle', 'recording', 'standby'].includes(S.chat.voice.state)) return;
     traceUi('ui.presence', { arm: false, mic: S.chat.voice.state, ms: PRESENCE_MS });
