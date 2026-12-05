@@ -253,6 +253,8 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
       if (!response.writableEnded) response.write(JSON.stringify(event) + "\n");
     };
     try {
+      // The three models behind the tiers, before anything waits on them: the flow names each step.
+      emit({ t: "models", decision: cfg.decisionModel, live: cfg.answerModel, big: cfg.bigModel });
       const timings = await runTurn(tierEndpoints(), {
         text, history, known, signal: ctrl.signal, duringReply,
         ...(interrupted ? { interrupted } : {}),

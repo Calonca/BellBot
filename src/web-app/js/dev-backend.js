@@ -970,6 +970,7 @@
             emit('concierge.ignored', { reason: e.reason });
           } else if (e.t === 'live-done') endLive();
           else if (e.t === 'decision') emit('concierge.decision', e);
+          else if (e.t === 'models') emit('concierge.models', e);
           else if (e.t === 'job') {
             if (e.action === 'started' || e.action === 'steered') pendingJob = e.id;
             if (e.action === 'cancelled' && pendingJob === e.id) pendingJob = null;
