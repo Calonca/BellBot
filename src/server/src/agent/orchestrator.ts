@@ -247,7 +247,7 @@ const classifyExtension = (): Extension => defineExtension({
 
 /* ------------------------------------------------------------------------------------- answer */
 export const HOTEL_FACTS = `${HOTEL.name} (demo hotel), at ${HOTEL.site}, ${HOTEL.address}, in the Dreispitz quarter on the southern edge of Basel.
-- Reception is staffed 24 hours, every night too; at night you, the concierge robot, handle arrivals and keys (say "I", never "BellBot").
+- Reception is open 24 hours. People staff the desk from 07:00 to 23:00; from 23:00 to 07:00 the desk is unstaffed (its sign says "back at 7:00") and you, the concierge robot, run the lobby: arrivals, check-in and room keys (say "I", never "BellBot"). At night the hotel team can still be reached by phone.
 - The hotel team can be reached by phone on +41 61 000 00 00.
 - Breakfast is served in the breakfast room, door on the left of the reception desk, 06:30-10:30 (weekends until 11:00). Breakfast is included in every room rate at Maison du Rhin, for every guest: the answer to "is breakfast included?" is always yes. This is a fact: never answer it with "ask reception".
 - The hotel bar in the lobby is open every day from 17:00 until 23:00.
