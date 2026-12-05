@@ -1011,7 +1011,7 @@ body:has(#cameraDebug[open]) .hud3d { right: calc(clamp(220px, 26vw, 300px) + 26
 .hud-turn.listening .hud-icon { background: var(--mint); color: var(--glass); animation: hud-pulse 1.6s ease-in-out infinite; }
 .hud-turn.listening .hud-level { display: flex; }
 .hud-turn.speaking .hud-icon { background: #fff; color: var(--glass); }
-.hud-turn.thinking .hud-icon .spinner { width: 18px; height: 18px; }
+.hud-turn.thinking .hud-icon .spinner { width: 18px; height: 18px; border-color: rgba(255, 255, 255, .22); border-top-color: var(--mint); }
 .hud-turn.standby { background: rgba(19, 31, 48, .72); }
 .hud-turn.standby .hud-title { font-size: 14px; color: rgba(255, 255, 255, .85); }
 @keyframes hud-pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(143, 245, 230, .5); } 50% { box-shadow: 0 0 0 7px rgba(143, 245, 230, 0); } }
