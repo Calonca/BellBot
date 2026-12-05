@@ -43,7 +43,7 @@
   function capture(stream, onFrame) {
     const ac = new AudioContext();
     const src = ac.createMediaStreamSource(stream);
-    const node = ac.createScriptProcessor(4096, 1, 1);
+    const node = ac.createScriptProcessor(1024, 1, 1) /* 21 ms at 48 kHz: barge-in reacts within a few frames */;
     const mute = ac.createGain();
     mute.gain.value = 0;
     src.connect(node); node.connect(mute); mute.connect(ac.destination);
