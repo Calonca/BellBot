@@ -124,24 +124,33 @@
     }
     return { kind: 'chat', value: '' };
   }
-  const ready = fetch('/api/dev/status').then((r) => r.json()).then((s) => { server = s; }).catch(() => {});
-  // Speech models warm up after the twin starts (whisper and Kokoro each run once; 6-11 s cold): until both
-  // are warm the conversation screen says so. Unknown (an older twin) and "off" count as nothing to wait for.
+  let serverAt = 0; // when /api/dev/status last answered: before that every gate is simply unknown
+  const ready = fetch('/api/dev/status').then((r) => r.json()).then((s) => { server = s; serverAt = performance.now(); }).catch(() => {});
+  // Speech models warm up after the twin starts (Parakeet ~3.1 s and Kokoro 2.0-2.7 s cold, tens of ms when
+  // warm; see the 2026-12-05 traces). The ready bar names every gate the first turn needs: the two speech
+  // models, the language model, the audio context and the microphone. Unknown (an older twin) counts as done.
   const speechWarmAt0 = performance.now();
-  (async function watchSpeechWarm() {
-    await ready;
-    for (let i = 0; i < 600; i++) {
-      const s = server || {};
-      const pending = ['sttWarm', 'ttsWarm'].filter((k) => s[k] === 'loading');
-      emit('speech.ready', { warm: !pending.length, stt: s.sttWarm || 'unknown', tts: s.ttsWarm || 'unknown' });
-      if (!pending.length) {
-        traceEvent('models.ready', { ms: Math.round(performance.now() - speechWarmAt0), stt: s.sttWarm, tts: s.ttsWarm, sttWarmMs: s.sttWarmMs, ttsWarmMs: s.ttsWarmMs });
-        return;
+  let speechWatchOn = false;
+  async function watchSpeechWarm() {
+    if (speechWatchOn) return;
+    speechWatchOn = true;
+    try {
+      await ready;
+      if (!serverAt) serverAt = performance.now();
+      for (let i = 0; i < 600; i++) {
+        const s = server || {};
+        const pending = ['sttWarm', 'ttsWarm'].filter((k) => s[k] === 'loading');
+        emit('speech.ready', { warm: !pending.length, stt: s.sttWarm || 'unknown', tts: s.ttsWarm || 'unknown', llm: s.llm, sttWarmMs: s.sttWarmMs, ttsWarmMs: s.ttsWarmMs });
+        if (!pending.length && s.llm !== 'preparing') {
+          traceEvent('models.ready', { ms: Math.round(performance.now() - speechWarmAt0), stt: s.sttWarm, tts: s.ttsWarm, sttWarmMs: s.sttWarmMs, ttsWarmMs: s.ttsWarmMs, llm: s.llm });
+          return;
+        }
+        await sleep(1000);
+        try { server = await (await fetch('/api/dev/status')).json(); serverAt = performance.now(); } catch (e) { /* keep the last one */ }
       }
-      await sleep(1000);
-      try { server = await (await fetch('/api/dev/status')).json(); } catch (e) { /* keep the last one */ }
-    }
-  })();
+    } finally { speechWatchOn = false; }
+  }
+  ready.then(watchSpeechWarm);
   // A keyless clone prepares the live model while the page loads, and whisper may still be warming:
   // the copy fetched at load can say "preparing". Only true ever means ready.
   async function watchPreparing() {
@@ -154,8 +163,37 @@
   // /api/dev/status again. The dev server prepares whisper in the background, so the copy fetched at
   // load can still say "preparing" when the guest finally speaks.
   async function serverStatus() {
-    try { server = await (await fetch('/api/dev/status')).json(); } catch (e) { /* keep the last one */ }
+    try { server = await (await fetch('/api/dev/status')).json(); serverAt = performance.now(); } catch (e) { /* keep the last one */ }
     return server;
+  }
+  // The gates the page's ready bar draws, in the order the guest meets them. A value the server does not
+  // state (an older twin) counts as done; only "loading" and a stated false hold a gate back.
+  let micOk = false, micError = '';
+  function readyGates() {
+    const s = server || {};
+    return {
+      known: serverAt > 0,
+      speech: serverAt > 0 && s.sttWarm !== 'loading' && s.stt !== false,
+      voice: serverAt > 0 && s.ttsWarm !== 'loading',
+      model: serverAt > 0 && s.llm === true,
+      audio: !!ctx && ctx.state === 'running',
+      mic: micOk,
+      micError,
+      sttWarmMs: typeof s.sttWarmMs === 'number' ? s.sttWarmMs : null,
+      ttsWarmMs: typeof s.ttsWarmMs === 'number' ? s.ttsWarmMs : null,
+    };
+  }
+  // The microphone opens only once the recogniser, the voice and the model can take the turn: a word
+  // said during a cold start must not become "It loaded." as the guest's first question (traces, 2026-12-05).
+  async function waitReady(ms = 25000) {
+    const t0 = performance.now();
+    for (;;) {
+      const g = readyGates();
+      if (g.speech && g.voice && g.model) return g;
+      if (performance.now() - t0 > ms) return g;
+      await sleep(500);
+      await serverStatus();
+    }
   }
   const aborts = new Set();
   async function api(path, body, { cloud = true, signal } = {}) {
@@ -1494,7 +1532,8 @@
       // One line for the device: the rate the clips are decoded to decides how they are resampled.
       traceEvent('audio.ctx', { rate: ctx.sampleRate, base: ctx.baseLatency, out: ctx.outputLatency, state: ctx.state });
       ctxState = ctx.state;
-      ctx.onstatechange = () => { traceEvent('audio.ctx', { state: ctx.state, rate: ctx.sampleRate }); ctxState = ctx.state; };
+      emit('audio.state', { state: ctx.state, rate: ctx.sampleRate });
+      ctx.onstatechange = () => { traceEvent('audio.ctx', { state: ctx.state, rate: ctx.sampleRate }); ctxState = ctx.state; emit('audio.state', { state: ctx.state, rate: ctx.sampleRate }); };
     }
     if (ctx.state === 'suspended') ctx.resume().catch(() => {});
     return ctx;
@@ -1702,6 +1741,9 @@
   }
   async function voiceStart() {
     armed = true;
+    // The first touch is the gesture an AudioContext needs: create (or resume) it here, so the reply
+    // voice's gate is real before the guest speaks rather than when the first reply happens to play.
+    try { audioContext(); } catch (e) { /* no WebAudio: the gate stays open for an older twin */ }
     // Talk in standby asks for the same turn back: the recorder never stopped, so nothing new opens.
     if (voice.state === 'standby' && rec) { setVoice('recording'); return; }
     // The microphone is still open from the last turn: a new turn starts on it, nothing is asked again.
@@ -1723,10 +1765,27 @@
       if (current !== voiceAttempt) fail('Cancelled.');
       rec.vad = vad;
       let stream;
-      try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } }); } catch (e) {
+      const gates = await waitReady();
+      if (current !== voiceAttempt) fail('Cancelled.');
+      if (!gates.speech) fail('Speech recognition is still loading. Give it a moment, then talk again.');
+      if (!gates.voice) fail('The reply voice is still loading. Give it a moment, then talk again.');
+      if (!gates.model) fail('The language model is not reachable yet. Give it a moment, then talk again.');
+      // waitReady polls the status itself: hand the page the same answer now, before the microphone opens,
+      // so the ready bar is complete in the same breath as the microphone (never Listening before it).
+      emit('speech.ready', { warm: true, stt: server.sttWarm || 'unknown', tts: server.ttsWarm || 'unknown', llm: server.llm, sttWarmMs: server.sttWarmMs, ttsWarmMs: server.ttsWarmMs });
+      emit('mic.state', { state: 'asking' });
+      try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } }); }
+      catch (e) {
         rec = null;
+        micOk = false;
+        micError = 'The browser did not give BellBot the microphone.';
+        emit('mic.state', { state: 'denied', error: micError });
         fail('The browser did not give BellBot the microphone. Allow it in the address bar, then talk again, or type your message.');
       }
+      micOk = true;
+      micError = '';
+      emit('mic.state', { state: 'open' });
+      traceEvent('mic.open', {});
       if (current !== voiceAttempt) { stream && stream.getTracks().forEach((t) => t.stop()); fail('Cancelled.'); }
       if (stream) {
         rec.stream = stream;
@@ -1959,6 +2018,18 @@
   async function voiceFinishTurn() {
     if (!rec || !['recording', 'recorded', 'standby'].includes(voice.state)) fail('The microphone couldn’t record. Try again or type your message.');
     const r = rec;
+    // Belt and braces: a gate that fell over after the microphone opened (the twin restarted, the model
+    // went away) drops the clip instead of sending it as a turn. Typed messages are unaffected.
+    if (!r.typed) {
+      const g = readyGates();
+      if (!g.speech || !g.model) {
+        traceEvent('turn.blocked', { gate: !g.speech ? 'speech' : 'model' });
+        freshRecorder(r);
+        if (voice.state !== 'standby') setVoice('standby');
+        fail(!g.speech ? 'Speech recognition is not ready yet, so that audio was not sent. Try again in a moment.'
+          : 'The language model is not ready yet, so that audio was not sent. Try again in a moment.');
+      }
+    }
     const current = voiceAttempt;
     clearTimeout(r.timer);
     let text;
@@ -2908,6 +2979,13 @@ function lookSignals(faces, video, matched) {
     'concierge.dropAnswer': () => dropAnswer(),
     'voice.status': async () => { await ready; return voiceStatus(); },
     'voice.start': () => voiceStart(),
+    // The ready bar's retry and its first reading: re-poll now, restart the warm watch after a failure.
+    'ready.status': async () => {
+      await serverStatus();
+      if (!readyGates().audio) { try { audioContext(); } catch (e) { /* no WebAudio */ } }
+      watchSpeechWarm();
+      return readyGates();
+    },
     'voice.finish': () => voiceFinish(),
     'voice.speak': (args) => voiceSpeak(args),
     'voice.stop': () => voiceStop(),
