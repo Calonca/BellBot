@@ -2123,8 +2123,12 @@
     const faceKey = key + ':' + ref;
     const faceDone = (key === 'enroll' || key === 'verify') && vci.auto.face === faceKey;
     // The steps that need no words: the camera opens, a checked ID goes on to the face, the face check starts.
-    if (key === 'identify' && free && vci.auto.id !== ref) { vci.auto.id = ref; setTimeout(() => vci && act('scanID'), 0); }
-    if (key === 'idChecked' && free && vci.auto.confirm !== ref) { vci.auto.confirm = ref; setTimeout(() => vci && act('confirm'), 0); }
+    // The prompt says "hold your ID up to the camera", so a voice check-in always opens the ID camera: on the iPad a
+    // demo stay's saved ID would pass with no card shown and the ID step would flash by.
+    const idAct = N.backend === 'native' && S.arrival.demoGuest ? 'scanIDCard' : 'scanID';
+    if (key === 'identify' && free && vci.auto.id !== ref) { vci.auto.id = ref; setTimeout(() => vci && act(idAct), 0); }
+    // The verdict stays on screen long enough to read before the face check starts.
+    if (key === 'idChecked' && free && vci.auto.confirm !== ref) { vci.auto.confirm = ref; setTimeout(() => vci && vci.key === 'idChecked' && !S.arrivalPending && act('confirm'), 2500); }
     if ((key === 'enroll' || key === 'verify') && free && vci.auto.face !== faceKey) { vci.auto.face = faceKey; setTimeout(() => vci && act('faceBegin'), 0); }
     if (!S.arrivalPending && key !== 'scanning' && key !== 'reading' && key !== 'idChecked' && !faceDone) vciSay(key);
   }
