@@ -1,0 +1,81 @@
+// End-to-end trace of the live tiers against one running server: every NDJSON event with its time.
+//   node scripts/trace-live-tiers.mjs http://127.0.0.1:8853 [scenario]
+// Scenarios: delegate, update, steer, cancel, restart-start, restart-check JOB_ID, all (default: all but restart).
+const base = (process.argv[2] ?? "http://127.0.0.1:8853").replace(/\/+$/, "");
+const scenario = process.argv[3] ?? "all";
+
+const short = (s, n = 140) => String(s).replace(/\s+/g, " ").trim().slice(0, n);
+
+/** One turn; `stopWhen(event)` closes the stream early (the guest spoke again). */
+async function turn(label, text, { job, stopWhen } = {}) {
+  const t0 = performance.now();
+  const at = () => Math.round(performance.now() - t0);
+  const ctrl = new AbortController();
+  const out = { live: "", spoken: "", events: [], job: job ?? null };
+  console.log(`\n## ${label}: "${text}"${job ? ` (pending ${job})` : ""}`);
+  const r = await fetch(`${base}/api/dev/answer`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text, job }), signal: ctrl.signal });
+  const reader = r.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "", firstD;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const e = JSON.parse(buf.slice(0, nl));
+        buf = buf.slice(nl + 1);
+        out.events.push({ at: at(), ...e });
+        if (e.t === "d") { out.live += e.text; if (firstD === undefined) { firstD = at(); console.log(`${firstD} ms  first live token`); } continue; }
+        if (e.t === "r") { if (!out.spoken) console.log(`${at()} ms  job answer, first spoken token`); out.spoken += e.text; continue; }
+        if (e.t === "live-done") console.log(`${at()} ms  live done: "${short(out.live)}"`);
+        else if (e.t === "decision") console.log(`${at()} ms  decision ${e.decision}/${e.by} (server ${e.ms} ms${e.beforeFirstToken ? ", before first token" : ""})`);
+        else if (e.t === "job") { out.job = e.id; console.log(`${at()} ms  job ${e.action} ${e.id} status=${e.status}${e.readMs !== undefined ? ` read ${e.readMs} ms` : ""}`); }
+        else if (e.t === "progress") console.log(`${at()} ms  progress: ${e.text}`);
+        else if (e.t === "hold") console.log(`${at()} ms  hold line: ${e.text}`);
+        else if (e.t === "job-done") console.log(`${at()} ms  job ${e.status}: "${short(e.answer, 300)}"`);
+        if (stopWhen && stopWhen(e)) { console.log(`${at()} ms  (page closes the stream: the guest speaks)`); ctrl.abort(); }
+      }
+    }
+  } catch (e) { if (e.name !== "AbortError") throw e; }
+  if (out.spoken) console.log(`${at()} ms  spoken: "${short(out.spoken, 400)}"`);
+  return out;
+}
+
+async function poll(id, until = (j) => j.status !== "running", timeoutMs = 90000) {
+  const t0 = performance.now();
+  for (;;) {
+    const j = await (await fetch(`${base}/api/dev/job?id=${encodeURIComponent(id)}`)).json();
+    if (!j.ok || until(j.job) || performance.now() - t0 > timeoutMs) return j;
+    await new Promise((r) => setTimeout(r, 300));
+  }
+}
+
+const plan = "Plan me an evening in Basel with kids, starting at the hotel.";
+if (scenario === "delegate" || scenario === "all") await turn("delegate", plan);
+if (scenario === "update" || scenario === "all") {
+  const a = await turn("update 1/2 delegate, guest talks on", "What should we do tomorrow with two kids if it rains?", { stopWhen: (e) => e.t === "live-done" });
+  await turn("update 2/2 ask", "Any update?", { job: a.job });
+  const j = await poll(a.job);
+  console.log(`job ${a.job} later: ${j.job?.status} "${short(j.job?.answer ?? "", 200)}"`);
+}
+if (scenario === "steer" || scenario === "all") {
+  const a = await turn("steer 1/2 delegate", "Recommend a museum for this afternoon.", { stopWhen: (e) => e.t === "progress" || e.t === "live-done" });
+  await turn("steer 2/2 follow-up", "Actually, recommend something outdoors with a view instead.", { job: a.job });
+}
+if (scenario === "cancel" || scenario === "all") {
+  const a = await turn("cancel 1/2 delegate", "Compare the cathedral and the Kunstmuseum for a first visit.", { stopWhen: (e) => e.t === "live-done" });
+  await turn("cancel 2/2 never mind", "Never mind, forget it.", { job: a.job });
+  const j = await poll(a.job, () => true);
+  console.log(`job ${a.job} after cancel: ${j.job?.status}`);
+}
+if (scenario === "restart-start") {
+  const a = await turn("restart 1/2 delegate, then the server stops", "Plan a relaxed day in Basel for two adults who like art and views.", { stopWhen: (e) => e.t === "live-done" });
+  console.log(`JOB ${a.job}`);
+}
+if (scenario === "restart-check") {
+  const id = process.argv[4];
+  const j = await poll(id);
+  console.log(`after restart, job ${id}: ${j.job?.status} progress=${JSON.stringify(j.job?.progress)} answer="${short(j.job?.answer ?? "", 300)}"`);
+}

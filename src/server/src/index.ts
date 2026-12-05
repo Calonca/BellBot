@@ -20,6 +20,7 @@ log(`  concierge      Harness over the same session: route/classify/answer`);
 log(`  model endpoint ${app.cfg.modelBaseUrl}  key ${app.cfg.modelApiKey ? "set" : "MISSING (keyless allowed)"}`);
 if (app.cfg.localLlm) log(`  live model     provisioned and started here on ${app.localLlm.url}`);
 log(`  models         ${app.gateway.list().join(", ")}`);
+log(`  live tiers     live ${app.cfg.answerModel} · decision ${app.cfg.decisionModel} · big ${app.cfg.bigModel} (fallback ${app.cfg.bigFallbackModel}) at ${app.cfg.bigBaseUrl}, durable jobs`);
 
 let closing = false;
 const shutdown = async (signal: string): Promise<void> => {

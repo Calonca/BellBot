@@ -2471,6 +2471,20 @@
   window.addEventListener('checkinvoicechange', () => { if (S.screen === 'gate') render(); });
   N.on('session.opened', (p) => openConcierge(p));
   N.on('voice.state', (v) => { if (S.chat) { Object.assign(S.chat.voice, v); chatActiveAt = Date.now(); render(); } });
+  // Tier 3's job: its progress, then its answer, as one bot line of its own (the next turn).
+  N.on('concierge.next', (p) => {
+    const c = S.chat;
+    if (!c || !p || !p.id) return;
+    let ln = c.lines.find((l) => l.jobId === p.id);
+    if (!ln) { ln = { ...line(false, ''), jobId: p.id }; c.lines.push(ln); }
+    // A late progress line never replaces the answer.
+    if (p.progress && ln.answered) return;
+    if (!p.progress) ln.answered = true;
+    ln.text = String(p.text || '');
+    ln.pending = !!p.progress;
+    chatActiveAt = Date.now();
+    render();
+  });
   N.on('concierge.delta', (p) => { if (S.chat && S.chat.streamLine) { S.chat.streamLine.text = String(p && p.text || ''); render(); } });
   N.on('voice.partial', (p) => { if (S.chat && S.chat.voice.state === 'recording') { S.chat.partial = String(p && p.text || ''); render(); } });
   N.on('voice.endpoint', (event) => {

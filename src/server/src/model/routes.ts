@@ -24,6 +24,7 @@ import { GatewayError, MODEL_ID, type Gateway, type RawReply } from "../model/ga
 import type { LocalLlm } from "./local-llm.ts";
 import { SelectionError, type Orchestrator } from "../agent/orchestrator.ts";
 import { HOTEL, MapsError, type Destination, type Maps, type TravelMode } from "../maps/google.ts";
+import { deliver, runTurn, type TierEndpoints, type TurnEvent } from "../agent/tiers.ts";
 
 /** The guest-facing rejection, re-exported: it is the router's text wherever it is read. */
 export { SELECTION_ERROR } from "../agent/orchestrator.ts";
@@ -168,14 +169,20 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     }
   };
 
+  /** The tiers' endpoints, read per request: a key saved in Operator setup moves them at once. */
+  const tierEndpoints = (): TierEndpoints => ({
+    live: { baseUrl: cfg.modelBaseUrl, apiKey: cfg.modelApiKey, model: cfg.answerModel },
+    decision: { baseUrl: cfg.modelBaseUrl, apiKey: cfg.modelApiKey, model: cfg.decisionModel },
+    jobs: orchestrator.jobs,
+  });
+
   /**
-   * `/api/dev/answer`: the reply as it is written. The page reads the body as one text stream and
-   * appends each piece (js/dev-backend.js `conciergeAnswer`), so the framing is dev_server.py's —
-   * plain UTF-8 text, flushed per delta, `Connection: close` — and not `data:` event lines, which
-   * the page would show to the guest verbatim. Headers wait for the first piece, so a turn that
-   * fails before writing can still answer 502 as the Python route did.
+   * `/api/dev/answer`: one guest turn through the live tiers (agent/tiers.ts), as NDJSON, one event per
+   * line, flushed as it happens: Tier 1's deltas (`d`), Tier 2's decision, and when the turn delegates,
+   * the durable job's progress, a hold line after 8 s, and its answer spoken by Tier 1 (`r`). The page
+   * may close the stream at any time (the guest spoke again): the live reply stops, the job does not.
    */
-  const answer = async (body: unknown, _request: IncomingMessage, response: ServerResponse): Promise<void> => {
+  const answer = async (body: unknown, request: IncomingMessage, response: ServerResponse): Promise<void> => {
     if (!isRecord(body)) {
       json(response, { ok: false, error: "invalid request" }, 400);
       return;
@@ -185,35 +192,54 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
       json(response, { ok: false, error: "Enter a request." }, 400);
       return;
     }
-    // The guest's language, as Whisper heard it: the model answers in it even if the words came out mixed.
-    const lang = typeof body.lang === "string" ? body.lang : undefined;
-    // The answer conversation is one turn by design: history is accepted on the wire and not sent.
-    let streaming = false;
-    const startStream = (): void => {
-      if (streaming) return;
-      streaming = true;
-      response.writeHead(200, {
-        "Content-Type": "text/plain; charset=utf-8",
-        "Cache-Control": "no-store",
-        Connection: "close"
-      });
-    };
+    const lang = typeof body.lang === "string" ? body.lang.replace(/[^a-z]/g, "").slice(0, 2) || undefined : undefined;
+    const history = (Array.isArray(body.history) ? body.history : []).filter(isRecord).slice(-4).map((h) => ({
+      role: h.guest ? "user" as const : "assistant" as const, content: String(h.text ?? "").slice(0, 600),
+    })).filter((h) => h.content);
+    const known = (Array.isArray(body.known) ? body.known : []).map((k) => String(k).slice(0, 600)).slice(-3);
+    const job = typeof body.job === "string" && body.job ? body.job.slice(0, 80) : undefined;
+    const reference = typeof body.reference === "string" && body.reference ? body.reference.slice(0, 40) : undefined;
+    const ctrl = new AbortController();
+    response.on("close", () => { if (!response.writableFinished) ctrl.abort(); });
+    response.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-store", Connection: "close" });
+    // Headers go out now: the page's first byte must not wait for the model.
+    response.flushHeaders();
+    const emit = (event: TurnEvent): void => { if (!response.writableEnded) response.write(JSON.stringify(event) + "\n"); };
     try {
-      await orchestrator.answer(text, {
-        lang,
-        onChunk: (delta) => {
-          startStream();
-          response.write(delta);
-        },
-      });
+      const timings = await runTurn(tierEndpoints(), {
+        text, history, known, signal: ctrl.signal,
+        ...(lang ? { lang } : {}), ...(job ? { job } : {}), ...(reference ? { reference } : {}),
+      }, emit);
+      log(`answer: decision=${timings.decision?.decision}/${timings.decision?.by}@${timings.decision?.ms} first=${timings.firstTokenMs} clause=${timings.firstClauseMs}` +
+        ` live=${timings.liveDoneMs}${timings.jobReadMs !== undefined ? ` jobRead=${timings.jobReadMs}` : ""}${timings.jobDoneMs !== undefined ? ` job=${timings.jobStatus}@${timings.jobDoneMs} spoken=${timings.deliverDoneMs}` : ""}`);
     } catch (error) {
-      if (!streaming) {
-        json(response, { ok: false, error: error instanceof Error ? error.message : ANSWER_FAILED }, 502);
-        return;
-      }
-      log("answer stream:", error instanceof Error ? error.message : String(error));
+      log("answer:", error instanceof Error ? error.message : String(error));
     }
-    startStream();
+    response.end();
+  };
+
+  /** `/api/dev/job?id=`: a pending job's state, for a page whose turn stream closed before it finished. */
+  const jobState = async (_body: unknown, request: IncomingMessage): Promise<unknown> => {
+    const id = new URL(request.url ?? "/", "http://localhost").searchParams.get("id") ?? "";
+    const view = id ? await orchestrator.jobs.get(id.slice(0, 80)) : undefined;
+    if (!view) return { ok: false, error: "unknown job" };
+    return { ok: true, job: { id: view.id, status: view.status, progress: view.progress.map((p) => p.text), answer: view.status === "done" ? view.answer : "" } };
+  };
+
+  /** `/api/dev/deliver`: a finished job spoken by Tier 1 as the next turn (NDJSON `r` events). */
+  const deliverJob = async (body: unknown, _request: IncomingMessage, response: ServerResponse): Promise<void> => {
+    const request = isRecord(body) ? body : {};
+    const view = typeof request.id === "string" ? await orchestrator.jobs.get(request.id.slice(0, 80)) : undefined;
+    if (!view || view.status !== "done") {
+      json(response, { ok: false, error: "no finished job" }, 404);
+      return;
+    }
+    const ctrl = new AbortController();
+    response.on("close", () => { if (!response.writableFinished) ctrl.abort(); });
+    response.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-store", Connection: "close" });
+    response.flushHeaders();
+    const lang = typeof request.lang === "string" ? request.lang.replace(/[^a-z]/g, "").slice(0, 2) || undefined : undefined;
+    await deliver(tierEndpoints(), view, lang, ctrl.signal, (event) => { if (!response.writableEnded) response.write(JSON.stringify(event) + "\n"); });
     response.end();
   };
 
@@ -348,6 +374,8 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     { method: "POST", path: "/api/dev/classify", handle: classify },
     { method: "POST", path: "/api/dev/test", handle: testModel },
     { method: "POST", path: "/api/dev/answer", handle: answer },
+    { method: "GET", path: "/api/dev/job", handle: jobState },
+    { method: "POST", path: "/api/dev/deliver", handle: deliverJob },
     { method: "POST", path: "/api/tts", handle: tts },
     { method: "POST", path: "/api/stt", handle: stt, binary: true },
     ...bridgeRoutes(store, orchestrator)
