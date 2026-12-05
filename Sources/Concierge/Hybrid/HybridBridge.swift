@@ -77,7 +77,11 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     private var inferenceID: UUID?
     private var voice: WayfinderVoice?
     private var voiceObserver: AnyCancellable?
-    private let arrivalSpeech = WayfinderVoice()
+    private let arrivalSpeech: WayfinderVoice = {
+        let voice = WayfinderVoice()
+        voice.listens = false // the check-in prompts only speak; the conversation's voice owns the microphone
+        return voice
+    }()
     private var scanPromptTask: Task<Void, Never>?
 
     init(engine: ApertusEngine) {

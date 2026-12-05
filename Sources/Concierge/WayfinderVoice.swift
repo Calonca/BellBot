@@ -250,7 +250,7 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
                 #if BELLBOT_TEST_GUEST
                 if playingTranscriptReply { journey?.record(.replyPlaybackFinished) }
                 #endif
-                if Self.standbyAfterReply && ParakeetSpeech.isReady {
+                if Self.standbyAfterReply && ParakeetSpeech.isReady && listens {
                     // The guest may simply answer: the microphone stays open on the same clock.
                     plane.holdStandby()
                     state = .standby
@@ -486,6 +486,12 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
 
     /// Stops and gives the audio engine back: iOS runs one echo-cancelling unit per app, so the check-in prompt's
     /// voice and the chat's voice must never both hold one (the second fails with avfaudio 'nope').
+    /// False for a voice that only speaks: its plane never opens the microphone.
+    var listens: Bool {
+        get { plane.listens }
+        set { plane.listens = newValue }
+    }
+
     func releaseAudio() {
         stop()
         plane.stop()

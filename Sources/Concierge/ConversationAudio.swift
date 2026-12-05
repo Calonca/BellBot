@@ -283,6 +283,9 @@ final class ConversationAudioPlane {
     /// Reply audio, one clause at a time. `nil` means the clause had no voice to play.
     typealias Synthesizer = (String) async throws -> (samples: [Float], sampleRate: Int)?
 
+    /// A voice that only speaks (the check-in prompts) never opens the microphone: iOS gives an app one
+    /// echo-cancelled input, and the conversation's voice needs it.
+    var listens = true
     var onSpeechStarted: ((Bool) -> Void)?
     var onEndpoint: (() -> Void)?
     var onResumed: (() -> Void)?
@@ -335,7 +338,7 @@ final class ConversationAudioPlane {
     func start() throws {
         // A reply played before the guest allowed the microphone left no tap behind, and voice
         // processing can only be switched on while the engine is stopped.
-        if isRunning, !tapped, AVAudioApplication.shared.recordPermission == .granted { stop() }
+        if listens, isRunning, !tapped, AVAudioApplication.shared.recordPermission == .granted { stop() }
         // The app has one audio session and two voices: one that deactivated it halts this engine's I/O while
         // isRunning still says yes. Rebuild instead of trusting it (starting it again fails with 'nope').
         if isRunning, !engine.isRunning { stop() }
@@ -349,7 +352,7 @@ final class ConversationAudioPlane {
         try session.setActive(true)
         // Voice processing must be on before the input format is read: enabling it swaps the node's
         // format for the one the echo canceller uses. Without it the robot hears itself.
-        if AVAudioApplication.shared.recordPermission == .granted, !tapped {
+        if listens, AVAudioApplication.shared.recordPermission == .granted, !tapped {
             // Switching voice processing on rewires the engine's I/O; on an engine that already played a
             // reply it raises an Objective-C exception that aborts the app. Start from a fresh engine and
             // enable it before anything else is connected.
@@ -383,7 +386,7 @@ final class ConversationAudioPlane {
             player = AVAudioPlayerNode()
             attached = false
             routedFormat = nil
-            if AVAudioApplication.shared.recordPermission == .granted {
+            if listens, AVAudioApplication.shared.recordPermission == .granted {
                 let node = engine.inputNode
                 tapped = node.inputFormat(forBus: 0).channelCount > 0 && installTap(on: node, voiceProcessing: false)
             }
@@ -444,6 +447,12 @@ final class ConversationAudioPlane {
         player.stop()
         finishPlayback(false)
         if engine.isRunning { engine.stop() }
+        // A stopped engine still holds its voice-processing input: drop it, so the other voice can open one.
+        if attached || tapped {
+            engine = AVAudioEngine()
+            player = AVAudioPlayerNode()
+            attached = false
+        }
         routedFormat = nil
         isRunning = false
         isCapturing = false
@@ -475,7 +484,13 @@ final class ConversationAudioPlane {
 
     func beginTurn() throws {
         try start()
-        guard tapped else { throw VoiceError.microphone }
+        if !tapped, AVAudioApplication.shared.recordPermission == .granted {
+            stop()
+            try start()
+        }
+        guard tapped else {
+            throw AVAudioApplication.shared.recordPermission == .granted ? VoiceError.recording : VoiceError.microphone
+        }
         frames = []
         preRoll = []
         partial = []
