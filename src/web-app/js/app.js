@@ -1298,7 +1298,10 @@
   let recognizeRunning = false;
   function homeUI() {
     const ask = visitorChat();
-    const line = S.recognize.invite ? `<p class="home-line ${ask ? 'above-ask' : ''}" id="homeInvite" role="status">${esc(S.recognize.invite)}</p>` : '';
+    const hello = S.recognize.invite && S.recognize.hello;
+    const line = hello ? `<div class="hello-sign" role="status" id="helloSign"><span class="hello-name">Hello ${esc(S.recognize.hello)}</span>
+        <button class="hello-signin" data-act="goCheckIn">${icon('scan-face')}Sign back in</button></div>`
+      : S.recognize.invite ? `<p class="home-line ${ask ? 'above-ask' : ''}" id="homeInvite" role="status">${esc(S.recognize.invite)}</p>` : '';
     // the browser runs its own recognition camera; on the iPad the arrival watcher reports through kioskStatus
     const camText = S.camera === 'noModel' ? 'No face model' : S.camera === 'unavailable' ? 'Camera off' : 'Camera on';
     const dot = N.backend === 'dev' ? `<span class="camera-on ${S.camera && S.camera !== 'active' ? 'off' : ''}" id="cameraOn"><i></i>${camText}</span>` : '';
@@ -1325,7 +1328,7 @@
   async function openVisitor() {
     if (S.session || S.arrivalPending || !visitorChat()) return;
     visitorListen = true;
-    S.recognize.invite = '';
+    S.recognize.invite = ''; S.recognize.hello = '';
     try { await call('session.openVisitor'); }
     catch (e) {
       visitorListen = false;
@@ -1402,6 +1405,11 @@
         if (r && r.status !== 'paused' && !off) {
           const guests = r.recognized || (r.status === 'recognized' ? [r] : []);
           const unknown = r.unknown !== undefined ? r.unknown : (r.status === 'unknown' ? 1 : 0);
+          // Any face after an empty look: react on this look, not after the 2-of-5 identity vote.
+          const prev = looks[looks.length - 1];
+          const seen = !!(guests.length || unknown), seenBefore = !!prev && !!(prev.refs.size || prev.unknown);
+          if (seen && !seenBefore) avatarReact('arrive');
+          if (!seen && seenBefore) avatarReact('lost');
           looks.push({ refs: new Set(guests.map((g) => g.reference)), unknown });
           if (looks.length > 2 * LOOKS) looks.shift();
           const recent = looks.slice(-LOOKS);
@@ -1492,6 +1500,7 @@
   // An unfamiliar face never opens check-in by itself: BellBot's face stays, with a line and a Check in button.
   function onUnknown() {
     if (S.screen === 'gate') return;
+    S.recognize.hello = '';
     const fresh = !S.recognize.invite; // the loop may report the same visitor again: react once
     if (S.screen !== 'home' || S.session) { clearGuestUI(); S.screen = 'home'; }
     if (fresh) avatarReact('arrive');
@@ -1508,7 +1517,7 @@
     clearGuestUI();
     S.gate = { loaded: true };
     S.recognize.quietUntil = 0;
-    S.recognize.invite = ''; // one presence, one greeting: the next person is greeted afresh
+    S.recognize.invite = ''; S.recognize.hello = ''; // one presence, one greeting: the next person is greeted afresh
     if (N.backend === 'native') setView('2d', true); // the browser demo keeps the view the operator chose
     render();
   }
@@ -3652,7 +3661,7 @@
     visitVersion++;
     S.automaticArrival = false;
     S.screen = 'concierge';
-    S.recognize.invite = '';
+    S.recognize.invite = ''; S.recognize.hello = '';
     const greeting = S.recognize.greeting;
     S.recognize.greeting = null;
     // Face-authenticated: opened by face recognition (it leaves a greeting) or after a face scan in this visit.
@@ -3699,7 +3708,7 @@
     S.models = null; S.setup = null; S.showingHelp = false; S.confirmingReset = false;
     S.screen = START_SCREEN;
     S.recognize.quietUntil = Date.now() + 20000; // the guest who just left is still standing there
-    Object.assign(S.recognize, { invite: '', invitedAt: 0, spokenInvite: '', greeting: null, greeted: {} });
+    Object.assign(S.recognize, { invite: '', hello: '', invitedAt: 0, spokenInvite: '', greeting: null, greeted: {} });
     S.reference = ''; S.note = ''; S.enterReference = false; S.showingOptions = false; S.arrivalPending = null;
     pendingFaceAuth = null;
     vci = null;
@@ -3725,13 +3734,20 @@
   /* ------------------------------------------------------------ events from the backend */
   N.on('kiosk.status', ({ state }) => { kioskState = state; showKioskStatus(); });
   N.on('kiosk.departure', kioskDeparture);
-  N.on('kiosk.arrival', ({ known }) => {
+  // A face just came into view (the first tracked camera frame, before any identity match): BellBot reacts now.
+  N.on('presence.state', (p) => { if (p && p.present) avatarReact('arrive'); });
+  // The guest's face left the camera (0.4 s) or came back: BellBot looks around for them, then lights up.
+  N.on('face.inView', (p) => avatarReact(p && p.inView ? 'arrive' : 'lost'));
+  N.on('kiosk.arrival', ({ known, guestName }) => {
     if (!kioskEligible() || S.screen === 'gate') return;
     if (!known) return onUnknown();
     clearGuestUI();
     if (N.backend === 'native') setView('2d', true);
     avatarReact('arrive');
-    invite('Welcome back! Tap Check in to verify your face and open your stay.');
+    // The face model knows them: a big "Hello <name>" sign with Sign back in (face verification opens the stay).
+    const first = String(guestName || '').trim().split(/\s+/)[0];
+    S.recognize.hello = first || 'again';
+    invite(first ? `Hello ${first}, sign back in.` : 'Welcome back! Tap Sign back in to verify your face and open your stay.');
   });
   N.on('gate.state', (g) => {
     S.gate = g;
@@ -4037,7 +4053,7 @@
       case 'faceRetry':
         S.note = '';
         return call('gate.retryFace').then((g) => { if (g) { S.gate = g; render(); } }, (e) => { S.note = errorText(e); render(); });
-      case 'goCheckIn': S.automaticArrival = false; S.screen = 'gate'; S.recognize.invite = ''; return render();
+      case 'goCheckIn': S.automaticArrival = false; S.screen = 'gate'; S.recognize.invite = ''; S.recognize.hello = ''; return render();
       case 'goHome': return endSession(false);
       case 'askBellBot': return openVisitor();
       case 'visitorCheckIn': S.menu = null; return startCheckIn('');

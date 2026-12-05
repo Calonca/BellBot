@@ -44,6 +44,8 @@
     concerned: { smile: -0.35, brow: 1, raise: 0.3, tilt: 0.9, lid: 0.18, droop: 0.4, eye: 0.94, cheek: 0.5, head: -3 },
     sad: { smile: -0.5, brow: 1, raise: 0.2, tilt: 1, lid: 0.35, droop: 0.8, eye: 0.9, cheek: 0.35, tear: 1, lookY: 10, head: -5 },
     sleepy: { smile: 0.25, lid: 0.55, eye: 0.95, cheek: 0.6, lookY: 6 },
+    // The guest's face just left the camera: wide eyes darting side to side, brows up and a little worried.
+    searching: { smile: 0, brow: 1, raise: 0.7, tilt: 0.45, eye: 1.12, cheek: 0.6, ear: 0.6, lookY: -4 },
   };
   // Module state, so a remounted face (home ↔ chat) keeps the feeling it was showing.
   const feel = { name: 'neutral', until: 0, steps: [], lookSide: 1 };
@@ -346,7 +348,8 @@
       if (current === 'listening' && name === 'neutral') Object.assign(target, { smile: 0, brow: 0.6, raise: 0.35 });
       if (current === 'thinking' && name === 'neutral') Object.assign(target, { smile: 0, brow: 0.9, tilt: -0.5, raise: 0.1 });
       if (feel.name === 'sad' || feel.name === 'curious') target.lookX *= feel.lookSide;
-      const k = 1 - Math.exp(-dt * 7);
+      if (name === 'searching') { target.lookX = 46 * Math.sign(Math.sin(t * 2.6)); target.head = 5 * Math.sign(Math.sin(t * 2.6)); }
+      const k = 1 - Math.exp(-dt * (name === 'searching' ? 18 : 14));
       for (const key of Object.keys(BASE)) f[key] += (target[key] - f[key]) * k;
       // Mouth opening from BellBot's real playback level; a soft loop only when no level arrives.
       let level = 0;
@@ -395,9 +398,19 @@
     if (feel.steps.length) feel.steps.push([name, ms]); else setFeeling(name, ms);
   };
   /** Someone walked up ('arrive') or walked away ('leave'). */
+  // The first camera frame with a face reacts at once; the identity match that follows seconds later
+  // must not restart the same reaction.
+  let lastReact = { what: '', at: 0 };
   window.BellBotAvatar.react = (what) => {
+    if (what === 'arrive' && lastReact.what === 'arrive' && now() - lastReact.at < 15) return;
+    if (what === 'lost' && lastReact.what !== 'arrive' && lastReact.what !== 'back') return; // nobody to lose
+    // Back within the departure window: "there you are", not a whole new welcome.
+    if (what === 'arrive' && lastReact.what === 'lost' && now() - lastReact.at < 15) what = 'back';
+    lastReact = { what, at: now() };
     feel.lookSide = Math.random() < 0.5 ? -1 : 1;
-    if (what === 'arrive') sequence([['surprised', 650], ['excited', 2200], ['happy', 2500]]);
+    if (what === 'arrive') sequence([['surprised', 450], ['excited', 2200], ['happy', 2500]]);
+    else if (what === 'back') sequence([['surprised', 250], ['happy', 2200]]);
+    else if (what === 'lost') sequence([['searching', 9000], ['concerned', 2000]]);
     else if (what === 'leave') sequence([['curious', 900], ['sad', 3200], ['neutral', 1500], ['sleepy', 6000]]);
   };
 })();

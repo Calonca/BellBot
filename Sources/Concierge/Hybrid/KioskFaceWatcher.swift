@@ -17,6 +17,11 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
     private let onStatus: (String) -> Void
     /// A face at the kiosk is presence. Identity stays with `onDecision`.
     var onPresence: ((_ present: Bool, _ faces: Int) -> Void)?
+    /// Fast and edge-triggered, for BellBot's face only: false once no face has been tracked for 0.4 s,
+    /// true on the first frame a face is back. Departure (8 s of empty scene) stays with `onDeparture`.
+    var onFaceInView: ((Bool) -> Void)?
+    private var faceInView: Bool?
+    private var faceMissingSince: TimeInterval?
     private var runID: UUID?
     private var capture: ARSession?
     private var interrupted = false
@@ -87,6 +92,8 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
         guard runID != nil else { return }
         runID = nil
         closeCamera()
+        faceInView = nil
+        faceMissingSince = nil
         // No camera, no presence: the microphone must not wait for a face nobody can see.
         reportPresence(false, faces: 0)
         onStatus("paused")
@@ -282,6 +289,14 @@ final class KioskFaceWatcher: NSObject, @preconcurrency ARSessionDelegate {
         guard capture === session, !interrupted else { return }
         let faces = frame.anchors.compactMap { $0 as? ARFaceAnchor }.filter(\.isTracked)
         preview.update(frame: frame, faces: faces)
+        if faces.isEmpty {
+            let since = faceMissingSince ?? frame.timestamp
+            faceMissingSince = since
+            if frame.timestamp - since >= 0.4, faceInView == true { faceInView = false; onFaceInView?(false) }
+        } else {
+            faceMissingSince = nil
+            if faceInView != true { faceInView = true; onFaceInView?(true) }
+        }
         if faces.isEmpty {
             observeEmptyFrame(frame)
         } else {

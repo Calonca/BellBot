@@ -510,6 +510,15 @@ button.dev-badge { pointer-events: auto; opacity: 1; cursor: pointer; border: 0;
 .home-ask .headline { font: 600 18px/22px var(--sans); text-shadow: 0 1px 8px rgba(0, 0, 0, .5); }
 .home-line { position: absolute; left: 24px; right: 24px; bottom: 128px; text-align: center; color: #fff; font: 500 20px/1.35 var(--sans); text-shadow: 0 1px 8px rgba(0, 0, 0, .5); }
 .home-line.above-ask { bottom: 188px; }
+/* A recognized guest: "Hello <name>" and one big Sign back in button, over BellBot's face. */
+.hello-sign { position: absolute; left: 24px; right: 24px; bottom: 96px; display: flex; flex-direction: column; align-items: center; gap: 18px;
+  animation: hello-in .35s cubic-bezier(.2, 1.4, .4, 1) both; pointer-events: none; }
+.hello-name { color: #fff; font: 700 52px/1.1 var(--sans); letter-spacing: -.01em; text-shadow: 0 0 24px rgba(89, 242, 255, .55), 0 2px 10px rgba(0, 0, 0, .5); }
+.hello-signin { pointer-events: auto; display: inline-flex; align-items: center; gap: 14px; min-height: 76px; padding: 0 40px; border: 0; border-radius: 999px;
+  background: var(--mint); color: var(--glass); font: 700 26px/1 var(--sans); box-shadow: 0 0 0 6px rgba(143, 245, 230, .3), 0 10px 30px rgba(0, 0, 0, .35); }
+.hello-signin svg { width: 30px; height: 30px; }
+@keyframes hello-in { from { opacity: 0; transform: translateY(24px) scale(.9); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { .hello-sign { animation: none; } }
 /* browser-only developer shortcuts, bottom-right */
 .dev-bar { position: fixed; right: 10px; bottom: 10px; z-index: 100; display: flex; gap: 8px; align-items: center; }
 .dev-bar .dev-badge { position: static; }

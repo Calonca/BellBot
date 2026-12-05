@@ -61,6 +61,10 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             self?.emit("kiosk.status", ["state": state])
         })
         watcher.onPresence = { [weak self] present, faces in self?.handlePresence(present, faces: faces) }
+        watcher.onFaceInView = { [weak self] inView in
+            guard let self, self.mayWatch else { return }
+            self.emit("face.inView", ["inView": inView])
+        }
         return watcher
     }()
 
@@ -206,7 +210,10 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         emit("gate.state", gateState())
         emitArrival()
         kioskWatcher.setDepartureArmed(true)
-        emit("kiosk.arrival", ["known": returning])
+        // The recognized guest's name, for the page's "Hello <name>, sign back in" sign.
+        var arrival: [String: Any] = ["known": returning]
+        if returning, let guest { arrival["guestName"] = guest.guestName }
+        emit("kiosk.arrival", arrival)
     }
 
     /// Presence, not identity: a face at the kiosk arms the microphone into standby and its departure
