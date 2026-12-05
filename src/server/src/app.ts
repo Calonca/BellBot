@@ -49,6 +49,8 @@ export const createApp = async (options: AppOptions = {}): Promise<App> => {
   const orchestrator = await openOrchestrator(storage, { cfg, ...(options.models === undefined ? {} : { models: options.models }) });
   // The visit state reads and writes through the Harness's Session; it never closes it.
   const store = DurableStore.over(orchestrator.session, cfg.storePath);
+  // Tier 3's read-only booking tool reads the same stay ledger the page does.
+  orchestrator.jobs.setBookingReader((reference) => store.call("stay.snapshot" as never, { reference }));
   const gateway = createGateway(cfg);
   const localLlm = startLocalLlm(cfg);
   // The operator's own routes (the browser's Keera key) answer beside the model routes: one origin.

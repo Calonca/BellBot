@@ -21,6 +21,7 @@
  * conversation serializes turns (a pending delegation would block the next live reply).
  */
 import { HOTEL_FACTS } from "./orchestrator.ts";
+import type { JobStatus, JobView, Jobs } from "./jobs.ts";
 /* ------------------------------------------------------------------------------------ prompts */
 const LANGUAGE_NAMES: Readonly<Record<string, string>> = {
   en: "English", de: "German", fr: "French", it: "Italian", es: "Spanish", pt: "Portuguese"
@@ -196,20 +197,22 @@ export const modelDecision = async (ep: Endpoint, text: string, signal?: AbortSi
 export type TierEndpoints = {
   live: Endpoint;
   decision: Endpoint;
-  big: Endpoint;
-  /** The big model must start answering within this; otherwise the fixed fallback is spoken. */
-  bigFirstTokenMs: number;
-  bigTotalMs: number;
+  /** Tier 3, durable (agent/jobs.ts). Without it a delegation is spoken as the fixed fallback. */
+  jobs?: Jobs;
+  /** After this long without an answer the guest hears where the job is (default 8 s). */
+  partialAfterMs?: number;
 };
 
 export type TurnInput = {
   text: string;
   history?: readonly Message[];
   lang?: string;
+  /** The booking this guest is on, for the job's read-only booking tool. */
+  reference?: string;
   /** Answers Tier 3 already gave this guest: handed to Tier 1 as known facts. */
   known?: readonly string[];
-  /** A question still with Tier 3, so Tier 1 can say its answer is coming. */
-  pending?: string;
+  /** The job still pending for this guest, if any: its state is read and handed to Tier 1. */
+  job?: string;
   signal: AbortSignal;
 };
 
@@ -218,9 +221,11 @@ export type TurnEvent =
   | { t: "d"; text: string }
   | { t: "decision"; decision: Decision; value: string; by: Decided["by"]; ms: number; beforeFirstToken: boolean }
   | { t: "live-done"; ms: number }
-  | { t: "big-start"; ms: number }
-  | { t: "b"; text: string }
-  | { t: "big-done"; ms: number; outcome: NonNullable<TurnTimings["bigOutcome"]> };
+  | { t: "job"; id: string; action: "started" | "steered" | "cancelled" | "read"; status: JobStatus; ms: number; readMs?: number }
+  | { t: "progress"; id: string; text: string; ms: number }
+  | { t: "hold"; id: string; text: string; ms: number }
+  | { t: "r"; id: string; text: string }
+  | { t: "job-done"; id: string; status: JobStatus; ms: number; answer: string };
 
 export type TurnTimings = {
   decision?: Decided;
@@ -228,79 +233,179 @@ export type TurnTimings = {
   firstTokenMs?: number;
   firstClauseMs?: number;
   liveDoneMs?: number;
-  bigFirstTokenMs?: number;
-  bigDoneMs?: number;
-  bigOutcome?: "answered" | "timeout" | "error" | "cancelled";
+  jobReadMs?: number;
+  jobAdmitMs?: number;
+  jobDoneMs?: number;
+  jobStatus?: JobStatus;
+  deliverFirstTokenMs?: number;
+  deliverDoneMs?: number;
 };
 
 const CLAUSE_END = /[,.!?;:](\s|$)/;
+/** "never mind": the pending job is cancelled. */
+export const CANCEL_JOB = /\b(never ?mind|forget (it|that|about it)|cancel (that|it|the search)|don'?t bother|stop (looking|searching)|no need)\b/i;
+/** "any update?": the live model reads the job and says where it is. */
+export const ASK_UPDATE = /\b(any (update|news|luck)|how long|still (working|looking|there|thinking)|what did you find|are you done|is it ready|found anything|how('s| is) it going with)\b/i;
 
-const liveSystem = (input: TurnInput, delegated: boolean): string => {
+/** Fixed hold lines while a job runs; the progress text is code-written (agent/jobs.ts STATUS_FOR). */
+export const holdLine = (progress: string | undefined): string =>
+  progress ? `Still working on it. ${progress.replace(/[.]$/, "")}.` : "Still working on it, one moment.";
+
+const jobLine = (job: JobView): string => {
+  const latest = job.progress[job.progress.length - 1]?.text;
+  switch (job.status) {
+    case "running": return `still working on the guest's question "${job.question.slice(-200)}"${latest ? ` (${latest})` : ""}; if they ask, say it is coming`;
+    case "done": return `finished; its answer (known facts, state them as such): ${job.answer}`;
+    case "cancelled": return "stopped, at the guest's request";
+    default: return "could not finish; say reception can help";
+  }
+};
+
+const liveSystem = (input: TurnInput, delegated: boolean, job: JobView | undefined, cancelled: boolean, askedUpdate: boolean): string => {
   let system = LIVE_SYSTEM + inLanguage(input.lang);
   const known = (input.known ?? []).slice(-3).map((k) => k.trim().slice(0, 600)).filter(Boolean);
   if (known.length > 0) system += "\nAnswers you already gave this guest (known facts, state them as such):\n- " + known.join("\n- ");
-  if (input.pending) system += `\nYour colleague is still preparing the answer to the guest's earlier question "${input.pending.slice(0, 200)}"; if they ask, say it is coming.`;
+  if (cancelled) system += "\nThe guest asked you to stop looking into their earlier question; you have stopped. Acknowledge it in a few words.";
+  else if (job !== undefined && askedUpdate) {
+    system += job.status === "done"
+      ? `\nThe guest asks for an update. Your colleague has finished. Tell them this answer, keeping its facts and adding none: ${job.answer}`
+      : job.status === "running"
+        ? `\nThe guest asks for an update. Your colleague is still on it${job.progress.length ? ` (${job.progress[job.progress.length - 1]?.text.toLowerCase()})` : ""}. Say so in one sentence and that the answer is coming.`
+        : "\nThe guest asks for an update. Your colleague could not finish; say reception can help.";
+  } else if (job !== undefined) system += `\nYour colleague's work for this guest: ${jobLine(job)}.`;
   if (delegated) system += LIVE_DELEGATED;
   return system;
 };
 
 /**
- * One guest turn after the page's `localRoute` said "chat". Tier 1, Tier 2 and (on delegation) Tier 3
- * all write to `emit`. Resolves when the last tier has finished; never rejects for a tier failure.
+ * The job's answer as the next turn, spoken by Tier 1 and grounded in it: the live model restates it
+ * and may add nothing. Streams `r` events; resolves with the text.
+ */
+export const deliver = async (
+  eps: TierEndpoints, job: JobView, lang: string | undefined, signal: AbortSignal,
+  emit: (event: TurnEvent) => void,
+): Promise<{ text: string; firstTokenMs?: number; doneMs: number }> => {
+  const t0 = performance.now();
+  let text = "";
+  let firstTokenMs: number | undefined;
+  const system = "You are BellBot, the night concierge robot at Maison du Rhin in Basel, speaking aloud. Your colleague " +
+    "finished looking into the guest's question. Tell the guest the answer below in your own voice, plain spoken text, " +
+    "at most four short sentences. Keep every fact exactly as given and add no fact, time, price or place of your own." +
+    inLanguage(lang) + "\nThe answer:\n" + job.answer;
+  try {
+    for await (const delta of streamChat(eps.live, [
+      { role: "system", content: system }, { role: "user", content: job.question.slice(-600) },
+    ], { maxTokens: 200, temperature: 0.2, signal })) {
+      firstTokenMs ??= Math.round(performance.now() - t0);
+      text += delta;
+      emit({ t: "r", id: job.id, text: delta });
+    }
+  } catch {
+    // The live model failed: the job's own (guarded) answer is spoken as it is.
+    if (!signal.aborted && text === "") { text = job.answer; emit({ t: "r", id: job.id, text }); }
+  }
+  return { text, ...(firstTokenMs === undefined ? {} : { firstTokenMs }), doneMs: Math.round(performance.now() - t0) };
+};
+
+/**
+ * One guest turn after the page's `localRoute` said "chat". Tier 1, Tier 2 and Tier 3 all write to
+ * `emit`. Resolves once the live reply is done and, when this turn started or steered a job, once that
+ * job has been spoken (or the page went away; the job carries on durably either way).
  */
 export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event: TurnEvent) => void): Promise<TurnTimings> => {
   const t0 = performance.now();
   const since = (): number => Math.round(performance.now() - t0);
-  const lang = inLanguage(input.lang);
   const history = (input.history ?? []).slice(-4);
   const timings: TurnTimings = {};
 
+  // The pending job first: "never mind" cancels it, anything else reads it for the live prompt.
+  let job: JobView | undefined;
+  let cancelled = false;
+  if (input.job && eps.jobs) {
+    const r0 = performance.now();
+    job = await eps.jobs.get(input.job);
+    timings.jobReadMs = Math.round((performance.now() - r0) * 10) / 10;
+    if (job && job.status === "running" && CANCEL_JOB.test(input.text)) {
+      cancelled = await eps.jobs.cancel(job.id);
+      if (cancelled) emit({ t: "job", id: job.id, action: "cancelled", status: "cancelled", ms: since() });
+    } else if (job) {
+      emit({ t: "job", id: job.id, action: "read", status: job.status, ms: since(), readMs: timings.jobReadMs });
+    }
+  }
+  const askedUpdate = job !== undefined && ASK_UPDATE.test(input.text);
+
   // Tier 2, the zero-latency half: a rule known before Tier 1 starts shapes its first clause.
-  const ruled = ruleDecision(input.text);
+  const ruled = cancelled || askedUpdate ? "none" : ruleDecision(input.text);
   let decided: Decided | undefined;
-  let bigStarted: Promise<void> | undefined;
+  let following: Promise<void> | undefined;
   const announce = (d: Decided): void => {
     if (decided !== undefined) return;
     decided = d;
     timings.decision = d;
     timings.decisionBeforeFirstToken = timings.firstTokenMs === undefined;
     emit({ t: "decision", decision: d.decision, value: d.value, by: d.by, ms: d.ms, beforeFirstToken: timings.decisionBeforeFirstToken });
-    if (d.decision === "delegate") bigStarted = big();
+    if (d.decision === "delegate") following = delegate();
   };
 
-  // Tier 3: off the audio path, budgeted, aborted with the request.
-  const big = async (): Promise<void> => {
-    const ctrl = new AbortController();
-    const cancel = (): void => ctrl.abort();
-    input.signal.addEventListener("abort", cancel, { once: true });
-    const firstToken = setTimeout(() => { if (timings.bigFirstTokenMs === undefined) ctrl.abort(); }, eps.bigFirstTokenMs);
-    const total = setTimeout(() => ctrl.abort(), eps.bigTotalMs);
-    let started = false;
-    try {
-      for await (const delta of streamChat(eps.big, [
-        { role: "system", content: BIG_SYSTEM + lang }, ...history, { role: "user", content: input.text },
-      ], { maxTokens: 220, signal: ctrl.signal })) {
-        if (!started) {
-          started = true;
-          timings.bigFirstTokenMs = since();
-          emit({ t: "big-start", ms: timings.bigFirstTokenMs });
-        }
-        emit({ t: "b", text: delta });
-      }
-      timings.bigOutcome = "answered";
-    } catch {
-      timings.bigOutcome = input.signal.aborted ? "cancelled" : started ? "answered" : "timeout";
-      if (!input.signal.aborted && !started) {
-        emit({ t: "big-start", ms: since() });
-        emit({ t: "b", text: DELEGATE_FALLBACK });
-      }
-    } finally {
-      clearTimeout(firstToken);
-      clearTimeout(total);
-      input.signal.removeEventListener("abort", cancel);
+  // Tier 3: steer the running job with a follow-up, or admit a new one; then follow it for the page.
+  const delegate = async (): Promise<void> => {
+    if (!eps.jobs) return;
+    const a0 = performance.now();
+    let id: string;
+    let action: "started" | "steered" = "started";
+    if (job && job.status === "running" && await eps.jobs.steer(job.id, input.text)) {
+      id = job.id;
+      action = "steered";
+    } else {
+      const started = await eps.jobs.start({
+        question: input.text, history, ...(input.lang ? { lang: input.lang } : {}), ...(input.reference ? { reference: input.reference } : {}),
+      });
+      id = started.id;
     }
-    timings.bigDoneMs = since();
-    if (!input.signal.aborted) emit({ t: "big-done", ms: timings.bigDoneMs, outcome: timings.bigOutcome ?? "error" });
+    timings.jobAdmitMs = Math.round(performance.now() - a0);
+    emit({ t: "job", id, action, status: "running", ms: since() });
+    await follow(id);
+  };
+
+  const follow = async (id: string): Promise<void> => {
+    const jobs = eps.jobs as Jobs;
+    let seen = 0;
+    let settledView: JobView | undefined;
+    await new Promise<void>((resolve) => {
+      let partial: NodeJS.Timeout | undefined;
+      const finish = (): void => { clearTimeout(partial); stop(); input.signal.removeEventListener("abort", finish); resolve(); };
+      const onView = (view: JobView): void => {
+        for (const p of view.progress.slice(Math.max(0, seen - (view.progress.length >= 5 ? 0 : 0)))) {
+          if (p.at <= (seenAt ?? 0)) continue;
+          seenAt = p.at;
+          emit({ t: "progress", id, text: p.text, ms: since() });
+        }
+        seen = view.progress.length;
+        if (view.status !== "running") { settledView = view; finish(); }
+      };
+      let seenAt: number | undefined;
+      const stop = jobs.watch(id, onView);
+      input.signal.addEventListener("abort", finish, { once: true });
+      partial = setTimeout(() => {
+        void jobs.get(id).then((v) => {
+          if (v?.status === "running") emit({ t: "hold", id, text: holdLine(v.progress[v.progress.length - 1]?.text), ms: since() });
+        });
+      }, eps.partialAfterMs ?? 8000);
+      // It may have settled before the watch was attached.
+      void jobs.get(id).then((v) => { if (v) onView(v); });
+    });
+    if (settledView === undefined || input.signal.aborted) return;
+    timings.jobDoneMs = since();
+    timings.jobStatus = settledView.status;
+    emit({ t: "job-done", id, status: settledView.status, ms: timings.jobDoneMs, answer: settledView.status === "done" ? settledView.answer : "" });
+    if (settledView.status === "done") {
+      const d0 = performance.now();
+      const spoken = await deliver(eps, settledView, input.lang, input.signal, emit);
+      if (spoken.firstTokenMs !== undefined) timings.deliverFirstTokenMs = since() - Math.round(performance.now() - d0) + spoken.firstTokenMs;
+      timings.deliverDoneMs = since();
+    } else if (settledView.status !== "cancelled") {
+      emit({ t: "r", id, text: DELEGATE_FALLBACK });
+    }
   };
 
   if (ruled !== undefined) announce({ decision: ruled, value: "", by: "rules", ms: since() });
@@ -314,7 +419,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
   let liveText = "";
   try {
     for await (const delta of streamChat(eps.live, [
-      { role: "system", content: liveSystem(input, ruled === "delegate") }, ...history, { role: "user", content: input.text },
+      { role: "system", content: liveSystem(input, ruled === "delegate", job, cancelled, askedUpdate) }, ...history, { role: "user", content: input.text },
     ], { maxTokens: 90, signal: input.signal })) {
       timings.firstTokenMs ??= since();
       liveText += delta;
@@ -329,11 +434,11 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
 
   await decision;
   // Tier 1 said it would look into it and nothing else delegated: keep its word.
-  if (!input.signal.aborted && LOOKING_INTO.test(liveText) && (decided === undefined || decided.decision === "none")) {
+  if (!input.signal.aborted && !cancelled && LOOKING_INTO.test(liveText) && (decided === undefined || decided.decision === "none")) {
     decided = undefined;
     announce({ decision: "delegate", value: "", by: "live", ms: since() });
   }
   if (decided === undefined) announce({ decision: "none", value: "", by: "fallback", ms: since() });
-  await bigStarted;
+  await following;
   return timings;
 };
