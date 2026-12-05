@@ -1,9 +1,14 @@
 import AVFoundation
+import FluidAudio
 import Foundation
 
 enum TurnChange: Equatable {
     case none
     case speechStarted(bargeIn: Bool)
+    /// A short silence: the guest may be done, or only drawing breath. The plane reads the words so far.
+    case paused
+    /// Speech again after a pause, before the turn ended.
+    case continued
     case endpoint
     case resumed
 }
@@ -44,26 +49,172 @@ struct EnergyVoiceDetector {
     }
 }
 
+/// Silero VAD (FluidAudio, Neural Engine): the probability that the microphone hears a human voice, not
+/// just something loud. Doors, trolleys, music and the lobby's hum stop opening turns or holding them
+/// open. It reads 256 ms at a time, so the energy gate still times each 20 ms frame; this only vetoes
+/// frames that are loud but are not speech. Until the model has loaded, the energy gate decides alone.
+@MainActor
+final class NeuralVoiceDetector {
+    private static var manager: VadManager?
+    private static var loading = false
+
+    /// Fetches (about 2 MB, once) and loads the model. Safe to call on every start.
+    static func warm() {
+        guard manager == nil, !loading, !BellBotModel.forcedOffline else { return }
+        loading = true
+        Task { @MainActor in
+            manager = try? await VadManager(config: VadConfig(defaultThreshold: 0.5))
+            loading = false
+        }
+    }
+
+    /// Hysteresis: speech opens above `enter` and closes below `exit`, so a soft syllable does not flicker.
+    var enter: Float = 0.5
+    var exit: Float = 0.35
+    private(set) var speaking = false
+    private(set) var probability: Float = 0
+    var isAvailable: Bool { Self.manager != nil }
+
+    private var pending: [Float] = []
+    private var state = VadStreamState.initial()
+    private var busy = false
+    private var generation = 0
+
+    func reset() {
+        generation += 1
+        pending = []
+        state = .initial()
+        busy = false
+        speaking = false
+        probability = 0
+    }
+
+    func feed(_ samples: [Float]) {
+        guard let manager = Self.manager else { return }
+        pending.append(contentsOf: samples)
+        // Never fall behind the microphone: a stalled model drops old audio instead of lagging.
+        if pending.count > VadManager.chunkSize * 4 { pending.removeFirst(pending.count - VadManager.chunkSize * 2) }
+        pump(manager)
+    }
+
+    private func pump(_ manager: VadManager) {
+        guard !busy, pending.count >= VadManager.chunkSize else { return }
+        let chunk = Array(pending.prefix(VadManager.chunkSize))
+        pending.removeFirst(VadManager.chunkSize)
+        busy = true
+        let input = state
+        let current = generation
+        Task { @MainActor [weak self] in
+            let result = try? await manager.processStreamingChunk(chunk, state: input)
+            guard let self, current == self.generation else { return }
+            self.busy = false
+            if let result {
+                self.state = result.state
+                self.probability = result.probability
+                self.speaking = self.speaking ? result.probability >= self.exit : result.probability >= self.enter
+            }
+            self.pump(manager)
+        }
+    }
+}
+
+/// Whether the words so far sound like a finished turn. This is what makes the robot answer
+/// "Where is the gym?" at once but wait out "I'd like to book a… um…". Rules, in every hotel language:
+/// a turn that stops on a conjunction, an article, a preposition or a filler is not over.
+enum TurnCompletion: Equatable {
+    case complete, likely, incomplete, unknown
+
+    /// How much silence ends the turn after this verdict.
+    var silence: TimeInterval {
+        switch self {
+        case .complete: return 0.35
+        case .likely: return 0.7
+        case .incomplete: return 1.6
+        case .unknown: return 0.9
+        }
+    }
+
+    static let fillers = Set([
+        "um", "umm", "uh", "uhh", "er", "erm", "ah", "eh", "hmm", "hm", "mm", "mhm", "mmhmm", "uhhuh",
+        "ok", "okay", "yeah", "yep", "yes", "right", "sure", "oh", "ja", "oui", "si", "sí", "ähm", "äh", "euh"
+    ])
+
+    /// Words a sentence does not end on.
+    static let trailing = Set([
+        // English
+        "and", "or", "but", "so", "because", "if", "then", "that", "which", "who", "the", "a", "an", "to", "of",
+        "for", "in", "on", "at", "with", "from", "about", "into", "my", "your", "our", "their", "his", "her",
+        "is", "are", "was", "were", "am", "be", "i", "i'm", "we", "we're", "can", "could", "would", "should",
+        "will", "need", "want", "like", "um", "uh", "er", "erm", "uhm", "um,", "also", "than", "when", "where",
+        "what", "how", "some", "any", "this", "these", "those", "there's", "it's", "let", "please", "maybe",
+        // German
+        "und", "oder", "aber", "weil", "dass", "der", "die", "das", "den", "dem", "des", "ein", "eine", "einen",
+        "zu", "zum", "zur", "mit", "für", "von", "im", "ich", "wir", "ähm", "äh",
+        // French
+        "et", "ou", "mais", "parce", "que", "le", "la", "les", "un", "une", "des", "du", "de", "pour", "avec",
+        "je", "nous", "euh", "dans", "au", "aux",
+        // Spanish, Italian, Portuguese
+        "y", "o", "pero", "porque", "el", "los", "las", "una", "con", "por", "para", "en", "yo", "e", "ma",
+        "il", "lo", "gli", "di", "da", "per", "che", "os", "as", "um", "uma", "com", "do", "da", "no", "na", "eu",
+        // Dutch
+        "maar", "het", "een", "van", "met", "voor", "ik", "dat"
+    ])
+
+    static func words(_ text: String) -> [String] {
+        text.lowercased()
+            .split { $0.isWhitespace }
+            .map { $0.trimmingCharacters(in: .punctuationCharacters.subtracting(CharacterSet(charactersIn: "'"))) }
+            .filter { !$0.isEmpty }
+    }
+
+    static func judge(_ text: String) -> TurnCompletion {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let spoken = words(trimmed)
+        guard let last = spoken.last else { return .unknown }
+        if trimmed.hasSuffix("...") || trimmed.hasSuffix("…") || trimmed.hasSuffix(",") || trimmed.hasSuffix("-") {
+            return .incomplete
+        }
+        if spoken.allSatisfy({ fillers.contains($0) }) {
+            // "Yes." / "Okay." answers a question; "um" alone does not.
+            return ["um", "umm", "uh", "uhh", "er", "erm", "hmm", "hm", "ähm", "äh", "euh"].contains(last) ? .incomplete : .complete
+        }
+        if trailing.contains(last) { return .incomplete }
+        if trimmed.hasSuffix("?") || trimmed.hasSuffix("!") { return .complete }
+        if trimmed.hasSuffix(".") { return spoken.count >= 2 ? .complete : .likely }
+        return spoken.count >= 3 ? .likely : .unknown
+    }
+
+    /// A barge-in only counts when it carries a real word, not "mm-hm" or "yeah" said over the robot.
+    static func hasRealWord(_ text: String) -> Bool {
+        words(text).contains { !fillers.contains($0) && $0.contains(where: { $0.isLetter || $0.isNumber }) }
+    }
+}
+
 /// Decides when the guest has finished a turn, and when they only paused.
 ///
-/// 400 ms of silence ends the turn: long enough not to cut a sentence at its comma, short enough to
-/// feel like a person listening. Silenced turns stay resumable for a grace window, because a guest
-/// who draws breath mid-thought must not be sent twice.
+/// A quarter second of silence is a pause: the plane reads the words so far and sets `endpointSilence`
+/// from them (`TurnCompletion`). Until a verdict lands the turn ends after 0.9 s. Ended turns stay
+/// resumable for a grace window, because a guest who draws breath mid-thought must not be sent twice.
 struct TurnGate {
-    var endpointSilence: TimeInterval = 0.4
+    static let defaultEndpoint: TimeInterval = 0.9
+    var pauseSilence: TimeInterval = 0.25
+    var endpointSilence: TimeInterval = TurnGate.defaultEndpoint
     var minimumVoiced: TimeInterval = 0.12
     var bargeInVoiced: TimeInterval = 0.3
 
     private(set) var hasSpeech = false
+    private(set) var paused = false
     private(set) var ended = false
     private var voiced: TimeInterval = 0
-    private var silent: TimeInterval = 0
+    private(set) var silent: TimeInterval = 0
 
     mutating func reset() {
         hasSpeech = false
+        paused = false
         ended = false
         voiced = 0
         silent = 0
+        endpointSilence = Self.defaultEndpoint
     }
 
     mutating func advance(voiced isVoiced: Bool, step: TimeInterval, playing: Bool) -> TurnChange {
@@ -72,9 +223,16 @@ struct TurnGate {
             silent = 0
             if ended {
                 ended = false
+                paused = false
                 hasSpeech = true
                 voiced = 0
+                endpointSilence = Self.defaultEndpoint
                 return .resumed
+            }
+            if paused {
+                paused = false
+                endpointSilence = Self.defaultEndpoint
+                return .continued
             }
             if !hasSpeech, voiced >= (playing ? bargeInVoiced : minimumVoiced) {
                 hasSpeech = true
@@ -84,11 +242,17 @@ struct TurnGate {
             return .none
         }
         voiced = 0
-        guard hasSpeech else { return .none }
+        guard hasSpeech, !ended else { return .none }
         silent += step
-        guard !ended, silent >= endpointSilence else { return .none }
-        ended = true
-        return .endpoint
+        if silent >= endpointSilence {
+            ended = true
+            return .endpoint
+        }
+        if !paused, silent >= pauseSilence {
+            paused = true
+            return .paused
+        }
+        return .none
     }
 }
 
@@ -168,6 +332,12 @@ struct VoiceTrace {
             voicedFrames += 1
             lastVoiced = now
         }
+    }
+
+    /// What the pause's words said about the turn: printed at once, since it decides the wait.
+    func verdict(_ verdict: TurnCompletion) {
+        guard Self.enabled else { return }
+        NSLog("BellBot voice pause id=%@ verdict=%@ wait=%ldms", id.uuidString, String(describing: verdict), Int(verdict.silence * 1000))
     }
 
     mutating func heardEndpoint(at now: TimeInterval) {
@@ -291,6 +461,12 @@ final class ConversationAudioPlane {
     var onStandby: (() -> Void)?
     /// The turn was opened but nothing was ever said, and the standby window ran out.
     var onSilence: (() -> Void)?
+    /// On-device speech-to-text for the words so far: read at each pause to judge whether the turn is over,
+    /// and over a barge-in to tell a real interruption from "mm-hm". Nil or a nil answer: acoustics alone.
+    var transcribePartial: (@MainActor ([Float]) async -> String?)?
+    /// The words of the turn, read at its last pause and unchanged since: the finished turn can use them
+    /// instead of transcribing the same audio again.
+    private(set) var settledTranscript: String?
 
     private(set) var isRunning = false
     private(set) var isCapturing = false
@@ -305,6 +481,14 @@ final class ConversationAudioPlane {
 
     private var gate = TurnGate()
     private var detector = EnergyVoiceDetector()
+    private let neural = NeuralVoiceDetector()
+    private var pauseID = 0
+    /// A guest who started talking over a reply: the reply is ducked, not stopped, until their words show
+    /// it is a real interruption (`TurnCompletion.hasRealWord`) rather than a backchannel or a noise.
+    private var pendingBargeIn = false
+    private var bargeID = 0
+    private var bargeStart = 0
+    private static let duckedVolume: Float = 0.25
     private var frames: [Float] = []
     private var preRoll: [Float] = []
     private var partial: [Float] = []
@@ -333,6 +517,7 @@ final class ConversationAudioPlane {
     // MARK: Lifecycle
 
     func start() throws {
+        NeuralVoiceDetector.warm()
         // A reply played before the guest allowed the microphone left no tap behind, and voice
         // processing can only be switched on while the engine is stopped.
         if isRunning, !tapped, AVAudioApplication.shared.recordPermission == .granted { stop() }
@@ -426,6 +611,9 @@ final class ConversationAudioPlane {
         preRoll = []
         partial = []
         idleUntil = nil
+        clearBargeIn()
+        settledTranscript = nil
+        neural.reset()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
@@ -440,6 +628,8 @@ final class ConversationAudioPlane {
         heardEnd = false
         standbyUntil = nil
         gate.reset()
+        clearBargeIn()
+        settledTranscript = nil
         stopSpeaking()
         idleUntil = ProcessInfo.processInfo.systemUptime + 2
     }
@@ -454,6 +644,8 @@ final class ConversationAudioPlane {
         partial = []
         gate.reset()
         detector.reset()
+        clearBargeIn()
+        settledTranscript = nil
         heardEnd = false
         gateUntil = 0
         standbyUntil = nil
@@ -465,13 +657,17 @@ final class ConversationAudioPlane {
 
     /// Keeps the microphone open after a reply, on the same sixty-second abandon a standby turn gets.
     func holdStandby() {
+        let now = ProcessInfo.processInfo.systemUptime
+        standbyUntil = now + Self.standbyLimit
+        idleUntil = now + Self.standbyLimit + 10
+        settledTranscript = nil
+        // The guest was already talking as the reply ended: let the barge-in check finish. If their words
+        // are real it opens the turn from standby, the same way a first word does.
+        guard !pendingBargeIn else { return }
         isCapturing = false
         frames = []
         heardEnd = false
         gate.reset()
-        let now = ProcessInfo.processInfo.systemUptime
-        standbyUntil = now + Self.standbyLimit
-        idleUntil = now + Self.standbyLimit + 10
     }
 
     /// Snapshots the turn so far as a 16 kHz mono WAV. Capture continues, so a guest who only drew
@@ -494,6 +690,8 @@ final class ConversationAudioPlane {
     }
 
     func cancelTurn() {
+        clearBargeIn()
+        settledTranscript = nil
         isCapturing = false
         frames = []
         preRoll = []
@@ -664,7 +862,9 @@ final class ConversationAudioPlane {
             onLevel?(min(1, level * 14))
         }
         let gated = now < gateUntil
-        let heard = detector.isVoiced(level: level, multiplier: gated ? 3 : 1)
+        neural.feed(samples)
+        // Loud is not enough: once Silero has loaded, a frame is voiced only while it also hears a voice.
+        let heard = detector.isVoiced(level: level, multiplier: gated ? 3 : 1) && (!neural.isAvailable || neural.speaking)
         // Before a turn has speech, only close speech with a face in view may open it (SpeechGate).
         let voiced = heard && (gate.hasSpeech || SpeechGate.mayOpenTurn(level: level))
         trace.frame(level: level, voiced: voiced, at: now)
@@ -674,18 +874,32 @@ final class ConversationAudioPlane {
         guard !nudging else { return }
         switch gate.advance(voiced: voiced, step: Double(samples.count) / Double(Self.sampleRate), playing: playing) {
         case .speechStarted(let bargeIn):
-            if bargeIn {
-                guestTookFloor = true
-                stopSpeaking()
-            }
             beginCapture(keeping: preRoll)
-            onSpeechStarted?(bargeIn)
+            if bargeIn {
+                // Over the robot's voice, only words take the floor: duck the reply and listen first.
+                bargeStart = max(0, frames.count - Int((gate.bargeInVoiced + 0.15) * Double(Self.sampleRate)))
+                confirmBargeIn()
+                return
+            }
+            onSpeechStarted?(false)
+        case .paused:
+            if !pendingBargeIn { judgePause() }
+        case .continued:
+            pauseID += 1
+            settledTranscript = nil
         case .endpoint:
+            // A barge-in that went quiet before saying a word was a backchannel: the reply carries on.
+            if pendingBargeIn {
+                rejectBargeIn()
+                return
+            }
             guard !heardEnd else { return }
             heardEnd = true
             trace.heardEndpoint(at: now)
             onEndpoint?()
         case .resumed:
+            pauseID += 1
+            settledTranscript = nil
             heardEnd = false
             trace.heardResume()
             idleUntil = ProcessInfo.processInfo.systemUptime + Self.maximumTurn + 10
@@ -693,6 +907,87 @@ final class ConversationAudioPlane {
         case .none:
             break
         }
+    }
+
+    // MARK: Turn-taking
+
+    /// Reads the words so far and sets how much more silence ends the turn. A newer pause or more speech
+    /// makes the answer stale, and a stale answer is dropped.
+    private func judgePause() {
+        pauseID += 1
+        guard let transcribe = transcribePartial, frames.count >= 4_800 else { return }
+        let id = pauseID
+        let snapshot = frames
+        Task { @MainActor [weak self] in
+            let text = await transcribe(snapshot)
+            guard let self, id == self.pauseID, self.gate.paused, !self.gate.ended, self.isCapturing else { return }
+            let verdict = TurnCompletion.judge(text ?? "")
+            self.gate.endpointSilence = verdict.silence
+            if let text, text.contains(where: { $0.isLetter || $0.isNumber }) { self.settledTranscript = text }
+            self.trace.verdict(verdict)
+        }
+    }
+
+    private func confirmBargeIn() {
+        pendingBargeIn = true
+        bargeID += 1
+        player.volume = Self.duckedVolume
+        let id = bargeID
+        Task { @MainActor [weak self] in
+            // Read the guest's words a few times as they grow; about 1.5 s of only fillers or noise is not
+            // an interruption.
+            for _ in 0..<6 {
+                guard let self, self.pendingBargeIn, id == self.bargeID else { return }
+                let heard = Array(self.frames[min(self.bargeStart, self.frames.count)...])
+                if let transcribe = self.transcribePartial, heard.count >= 4_800 {
+                    let text = await transcribe(heard)
+                    guard self.pendingBargeIn, id == self.bargeID else { return }
+                    if let text {
+                        if TurnCompletion.hasRealWord(text) {
+                            self.acceptBargeIn()
+                            return
+                        }
+                    } else if self.gate.hasSpeech, !self.gate.paused, heard.count >= 9_600 {
+                        // No transcriber answer: 600 ms of continuous voice is enough.
+                        self.acceptBargeIn()
+                        return
+                    }
+                } else if self.transcribePartial == nil, heard.count >= 9_600, !self.gate.paused {
+                    self.acceptBargeIn()
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+            guard let self, self.pendingBargeIn, id == self.bargeID else { return }
+            self.rejectBargeIn()
+        }
+    }
+
+    private func acceptBargeIn() {
+        guard pendingBargeIn else { return }
+        pendingBargeIn = false
+        player.volume = 1
+        standbyUntil = nil
+        guestTookFloor = true
+        stopSpeaking()
+        onSpeechStarted?(true)
+        // The guest may already have stopped while their words were being read.
+        if gate.paused { judgePause() }
+    }
+
+    private func rejectBargeIn() {
+        guard pendingBargeIn else { return }
+        clearBargeIn()
+        isCapturing = false
+        frames = []
+        heardEnd = false
+        gate.reset()
+    }
+
+    private func clearBargeIn() {
+        pendingBargeIn = false
+        bargeID += 1
+        player.volume = 1
     }
 
     private func append(_ samples: [Float]) {

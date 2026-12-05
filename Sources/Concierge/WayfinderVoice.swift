@@ -108,11 +108,7 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
                 guard let self, self.audioIsActive || self.state == .preparingSpeech || self.plane.isSpeaking,
                       let type = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                       type == AVAudioSession.InterruptionType.began.rawValue else { return }
-                if self.state == .recording {
-                    self.endCapture()
-                } else {
-                    self.stop()
-                }
+                self.stop()
             }
     }
 
@@ -141,46 +137,18 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
         guard granted else { throw VoiceError.microphone }
         // The screen's handler must survive a recording that did not bring its own.
         if let onEndpoint { turnHandler = onEndpoint }
-        if !recordingUsesHotelSpeech {
-            do {
-                configurePlane()
-                try plane.beginTurn()
-            } catch {
-                stop()
-                throw error
-            }
-            state = .recording
-            #if BELLBOT_TEST_GUEST
-            journey?.record(.microphoneStarted)
-            #endif
-            return
-        }
-        let audio = AVAudioSession.sharedInstance()
+        // One microphone path for both speech services: the same Silero gate, pause verdicts and barge-in.
         do {
-            try audio.setCategory(.record, mode: .default)
-            try audio.setActive(true)
-            audioIsActive = true
-            let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
-            recordingURL = url
-            let capture = try AVAudioRecorder(url: url, settings: [
-                AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16_000,
-                AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16,
-                AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false
-            ])
-            recorder = capture
-            capture.delegate = self
-            capture.isMeteringEnabled = onEndpoint != nil
-            guard capture.record(forDuration: 30) else { throw VoiceError.recording }
-            state = .recording
-            self.onEndpoint = onEndpoint
-            if onEndpoint != nil { monitorSilence(in: capture) }
-            #if BELLBOT_TEST_GUEST
-            journey?.record(.microphoneStarted)
-            #endif
+            configurePlane()
+            try plane.beginTurn()
         } catch {
             stop()
             throw error
         }
+        state = .recording
+        #if BELLBOT_TEST_GUEST
+        journey?.record(.microphoneStarted)
+        #endif
     }
 
     func finishRecording() async throws -> String {
@@ -189,18 +157,22 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
         do {
             let text: String
             if recordingUsesHotelSpeech {
-                guard let url = recordingURL else { throw VoiceError.recording }
-                endCapture()
                 state = .transcribing
+                guard let url = plane.endTurn() else { throw VoiceError.empty }
+                defer { try? FileManager.default.removeItem(at: url) }
                 let data = try Data(contentsOf: url)
-                discardRecording()
                 guard data.count > 44 else { throw VoiceError.empty }
                 text = try await transcribe(data)
             } else {
                 state = .transcribing
-                guard let url = plane.endTurn() else { throw VoiceError.empty }
-                defer { try? FileManager.default.removeItem(at: url) }
-                text = try await OfflineSpeech.transcribe(url)
+                if let settled = plane.settledTranscript {
+                    // Already read at the pause that ended the turn, and nothing was said since.
+                    text = settled
+                } else {
+                    guard let url = plane.endTurn() else { throw VoiceError.empty }
+                    defer { try? FileManager.default.removeItem(at: url) }
+                    text = try await OfflineSpeech.transcribe(url)
+                }
                 // The one-line turn trace needs the words the turn produced.
                 plane.recordTranscript(text)
                 if let language = GuestLanguage.guess(text) { guestLanguage = language }
@@ -264,6 +236,8 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
             }
             let data = try await synthesize(text)
             guard current == attempt, !Task.isCancelled else { throw CancellationError() }
+            // The hotel voice plays through its own session: release the conversation engine first.
+            plane.stop()
             let audio = AVAudioSession.sharedInstance()
             try audio.setCategory(.playback, mode: .spokenAudio)
             try audio.setActive(true)
@@ -314,6 +288,11 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
         guard !planeConfigured else { return }
         planeConfigured = true
         plane.onLevel = { [weak self] level in self?.onLevel?(level) }
+        // On-device only: pause verdicts and barge-in checks never leave the iPad.
+        plane.transcribePartial = { samples in
+            guard ParakeetSpeech.isReady else { return nil }
+            return try? await ParakeetSpeech.shared.transcribe(samples)
+        }
         plane.onSpeechStarted = { [weak self] _ in
             guard let self else { return }
             // Standing by, the guest's first word simply opens their turn: the plane already holds the
