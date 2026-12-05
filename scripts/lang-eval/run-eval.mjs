@@ -80,7 +80,7 @@ function wav16k(pcm) {
 }
 async function oneTurn(stt, wav, s, partials, speed) {
   const turn = 'e' + Math.random().toString(36).slice(2, 12);
-  const post = async (q, body) => { try { return await (await fetch(`${stt}/api/stt?${q}`, { method: 'POST', body })).json(); } catch (err) { return { ok: false, error: String(err) }; } };
+  const post = async (q, body) => { try { return await (await fetch(`${stt}/api/stt?${q}`, { method: 'POST', body, signal: AbortSignal.timeout(20000) })).json(); } catch (err) { return { ok: false, error: String(err) }; } };
   if (partials) {
     const pcm = pcmOf(wav), dur = pcm.length / 32000, start = Date.now();
     for (let t = 1.3; t < dur; t += 1.3) {
@@ -94,17 +94,29 @@ async function oneTurn(stt, wav, s, partials, speed) {
   const res = await post(`lang=${s}${partials ? '&turn=' + turn : ''}`, wav);
   return { res, ms: Date.now() - t0 };
 }
-export async function evaluate({ stt, set, page, sessions = LANGS, only = '', limit = 0, every = 1, pairs = false, partials = false, speed = 1, log = console.log }) {
+// --per-lang N: N clips per language, the short (1-2 word) ones first (up to N/2), the rest spread over the long ones.
+function perLang(manifest, n) {
+  const out = [];
+  for (const l of LANGS) {
+    const short = manifest.filter((e) => e.lang === l && e.short).slice(0, Math.floor(n / 2));
+    const long = manifest.filter((e) => e.lang === l && !e.short), k = n - short.length;
+    out.push(...short, ...long.filter((_, i) => i % Math.max(1, Math.floor(long.length / k)) === 0).slice(0, k));
+  }
+  return out;
+}
+export async function evaluate({ stt, set, page, sessions = LANGS, only = '', limit = 0, every = 1, pairs = false, partials = false, speed = 1, perLangN = 0, rows = [], log = console.log }) {
   const manifest = readFileSync(join(set, 'manifest.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
     .filter((e) => !only || (only === 'short' ? e.short : only === 'long' ? !e.short : e.source === only));
-  const items = (limit ? manifest.slice(0, limit) : manifest).filter((_, i) => i % every === 0);
+  const items = perLangN ? perLang(manifest, perLangN) : (limit ? manifest.slice(0, limit) : manifest).filter((_, i) => i % every === 0);
+  let done = 0;
   const decision = pageDecision(page);
-  const rows = [];
   const stts = String(stt).split(',');
   for (const e of items) {
     const wav = readFileSync(join(set, e.file));
     for (const s of pairs ? [e.lang, PARTNER[e.lang]] : sessions) {
      const outs = await Promise.all(stts.map((u) => oneTurn(u, wav, s, partials, speed)));
+     done += 1;
+     process.stderr.write(`[${done}/${items.length * (pairs ? 2 : sessions.length)}] ${e.id} ${s} ${outs.map((o) => o.res.language + '/' + (o.res.by || '-') + ' ' + (o.res.latencyMs || 0) + 'ms').join(' | ')}\n`);
      for (const [k, { res, ms }] of outs.entries()) {
       const words = norm(res.text);
       const loan = words.length > 0 && words.every((w) => LOANWORDS.has(w.replace(/'/g, '')));
@@ -157,13 +169,22 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
   const set = args.set || defaultSet();
   if (!set) { console.error('no lang-eval set: run scripts/lang-eval/build-set.py first'); process.exit(2); }
   const page = args.page || join(repo, 'src', 'web-app', 'js', 'dev-backend.js');
-  const { rows, kind } = await evaluate({ stt: args.stt || 'http://127.0.0.1:8815', set, page, sessions: args.sessions ? String(args.sessions).split(',') : LANGS, only: args.only || '', limit: Number(args.limit || 0), every: Number(args.every || 1), pairs: !!args.pairs, partials: !!args.partials, speed: Number(args.speed || 1) });
-  if (args.json) writeFileSync(args.json, JSON.stringify({ kind, rows }, null, 1));
-  const titles = String(args.title || '').split(',');
-  String(args.stt || 'http://127.0.0.1:8815').split(',').forEach((u, k) => {
-    const rs = rows.filter((x) => x.twin === u);
-    const ms = rs.map((x) => x.serverMs);
-    console.log(report(rs, `${titles[k] || u} (page decision: ${kind})`));
-    console.log(`STT final server p50/p95 ms: ${q(ms, 0.5)}/${q(ms, 0.95)}; client p50/p95: ${q(rs.map((x) => x.ms), 0.5)}/${q(rs.map((x) => x.ms), 0.95)}; by: ${JSON.stringify(rs.reduce((a, x) => ((a[x.by || '-'] = (a[x.by || '-'] || 0) + 1), a), {}))}\n`);
-  });
+  // Under `timeout`, SIGTERM still prints the report of the turns done so far.
+  const rows = [];
+  let printed = false;
+  const finish = (kind) => {
+    if (printed) return;
+    printed = true;
+    if (args.json) writeFileSync(args.json, JSON.stringify({ kind, rows }, null, 1));
+    const titles = String(args.title || '').split(',');
+    String(args.stt || 'http://127.0.0.1:8815').split(',').forEach((u, k) => {
+      const rs = rows.filter((x) => x.twin === u);
+      const ms = rs.map((x) => x.serverMs);
+      console.log(report(rs, `${titles[k] || u} (page decision: ${kind})`));
+      console.log(`STT final server p50/p95 ms: ${q(ms, 0.5)}/${q(ms, 0.95)}; client p50/p95: ${q(rs.map((x) => x.ms), 0.5)}/${q(rs.map((x) => x.ms), 0.95)}; by: ${JSON.stringify(rs.reduce((a, x) => ((a[x.by || '-'] = (a[x.by || '-'] || 0) + 1), a), {}))}\n`);
+    });
+  };
+  process.on('SIGTERM', () => { finish('partial run'); process.exit(124); });
+  const { kind } = await evaluate({ rows, stt: args.stt || 'http://127.0.0.1:8815', set, page, sessions: args.sessions ? String(args.sessions).split(',') : LANGS, only: args.only || '', limit: Number(args.limit || 0), every: Number(args.every || 1), pairs: !!args.pairs, partials: !!args.partials, speed: Number(args.speed || 1), perLangN: Number(args['per-lang'] || 0) });
+  finish(kind);
 }

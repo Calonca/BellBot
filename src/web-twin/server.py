@@ -687,6 +687,9 @@ class LidWorker:
 
 # How long a final may wait for LID once Parakeet is done: 0, the final never blocks on language ID (owner, #210).
 LID_GRACE = float(os.environ.get("LID_GRACE_MS", "0")) / 1000
+# A final with no partial behind it (a short "Danke.", under the page's first 1.3 s partial) may wait this much
+# longer for its own LID, run beside Parakeet: without it, short switches fall back from 67% to 29% (#210).
+LID_NOPARTIAL_GRACE = float(os.environ.get("LID_NOPARTIAL_GRACE_MS", "120")) / 1000
 # The mel window for a clip of 3 s or less (a short final with no partial): smaller is faster (see the lang-eval note).
 LID_SHORT_FRAMES = int(os.environ.get("LID_SHORT_FRAMES", "0") or 0)
 
@@ -937,7 +940,8 @@ class ParakeetSTT:
                 elif turns and not partial:
                     cached, csec = turns.get(turn)
                     need = min(lid_sec, csec if cached and csec >= min(2.0, 0.6 * lid_sec) else lid_sec)
-                    lid, fresh = turns.wait(turn, need, time.monotonic() + LID_GRACE)
+                    grace = LID_GRACE if cached else max(LID_GRACE, LID_NOPARTIAL_GRACE)
+                    lid, fresh = turns.wait(turn, need, time.monotonic() + grace)
                     if not fresh and not lid:
                         self.lid_late = True  # keep the session language
                 # The voice says another language than the model the hint picked: decode once more on the right one.
