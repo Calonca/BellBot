@@ -53,6 +53,12 @@ MODEL_NAME = "ggml-tiny.en-q5_1.bin"
 MODEL_URL = ("https://huggingface.co/ggerganov/whisper.cpp/resolve/"
              "5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny.en-q5_1.bin")
 MODEL_SHA256 = "c77c5766f1cef09b6b7d47f21b546cbddd4157886b3b5d6d4f709e91e66c7c2b"
+# Silero VAD v5.1.2 for whisper.cpp (MIT), pinned exactly as scripts/prepare-speech.sh pins it: without it
+# whisper-server decodes room noise and invents "you", "yes yes", "thank you".
+VAD_NAME = "ggml-silero-v5.1.2.bin"
+VAD_URL = ("https://huggingface.co/ggml-org/whisper-vad/resolve/"
+           "9ffd54a1e1ee413ddf265af9913beaf518d1639b/ggml-silero-v5.1.2.bin")
+VAD_SHA256 = "29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf"
 # The whole first run: download, build, model. Generous because the app's model comes from Hugging
 # Face, and a slow link can spend most of this on that one file (measured: about 15 minutes here);
 # the download itself is streamed, so a stopped network still fails fast.
@@ -280,6 +286,7 @@ def ensure_whisper(progress=None, cfg=None):
         cached_server = _find_server(SOURCE) if os.path.isdir(SOURCE) else None
         cached_model = os.path.join(MODELS, MODEL_NAME)
         if cached_server and _matches(cached_model, MODEL_SHA256):
+            ensure_vad(progress)
             progress.update(phase="cached", percent=100, message="found in %s" % _rel(CACHE))
             return cached_server, cached_model, None
 
@@ -304,6 +311,7 @@ def ensure_whisper(progress=None, cfg=None):
             else:
                 _download(MODEL_URL, cached_model, MODEL_SHA256, progress, MODEL_NAME, (86, 98), deadline)
                 model = cached_model
+            ensure_vad(progress)
         except _SetupError as e:
             progress.update(phase="failed", message=str(e))
             return None, None, str(e)
@@ -384,6 +392,28 @@ _KOKORO_LOCK = threading.Lock()
 def kokoro_python(venv=None):
     """The interpreter inside the provisioned venv (POSIX layout: this repo's hosts are macOS/Linux)."""
     return os.path.join(venv or KOKORO_VENV, "bin", "python")
+
+
+def default_vad():
+    """Where the Silero VAD for whisper-server lives (beside the whisper model), whether or not it exists yet."""
+    return os.path.join(MODELS, VAD_NAME)
+
+
+def ensure_vad(progress=None):
+    """Download the pinned Silero VAD next to the whisper model if it is missing or wrong.
+
+    Returns (path, error). Small (885 KB), so it is fetched even on a cached setup; a failure leaves STT
+    working ungated (the twin logs it) rather than refusing to transcribe.
+    """
+    path = default_vad()
+    if _matches(path, VAD_SHA256):
+        return path, None
+    try:
+        os.makedirs(MODELS, exist_ok=True)
+        _download(VAD_URL, path, VAD_SHA256, progress or Progress(), VAD_NAME, (98, 99), time.monotonic() + 300)
+        return path, None
+    except Exception as e:  # never fatal: whisper still runs, without the gate
+        return None, "Silero VAD download failed (%s)" % e
 
 
 def default_whisper():

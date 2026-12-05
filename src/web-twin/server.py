@@ -729,6 +729,19 @@ def main():
     # guest prompt. Nothing waits for it, and a failed warm-up leaves /api/tts working.
     if twin.tts.available:
         threading.Thread(target=twin.tts.warm, name="kokoro-warm", daemon=True).start()
+    # The speech gate: whisper without Silero VAD decodes noise into words, so fetch the pinned model if it
+    # is missing and restart whisper-server with --vad on its next request.
+    if twin.stt.available and not twin.stt.vad:
+        def fetch_vad():
+            path, err = voice_setup.ensure_vad()
+            if err:
+                print("  whisper: transcribing without the speech gate — %s" % err, flush=True)
+            elif twin.stt.proc and twin.stt.proc.poll() is None and "--vad" not in (twin.stt.proc.args or []):
+                with twin.stt.lock:
+                    twin.stt.close()
+                    twin.stt.proc = None
+                print("  whisper: speech gate ready (%s)" % os.path.basename(path), flush=True)
+        threading.Thread(target=fetch_vad, name="vad-fetch", daemon=True).start()
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     print("BellBot web twin on http://%s:%d/" % (args.host if args.host != "0.0.0.0" else "localhost", args.port))
