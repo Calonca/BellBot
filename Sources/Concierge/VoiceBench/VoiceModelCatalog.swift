@@ -58,7 +58,7 @@ enum VoiceModelCatalog {
     /// Speaker IDs of Kokoro v1.0 in sherpa-onnx's voices.bin (54 voices). Kokoro has no German voice:
     /// for German the English voices read espeak-ng's German phonemes.
     private static let kokoroVoices: [VoiceOption] = {
-        let english: Set<VoiceLanguage> = [.en, .de]
+        let english: Set<VoiceLanguage> = [.en] // German gets a native German voice, not an English one
         return [
             VoiceOption(key: "3", name: "af_heart (US, female)", languages: english),
             VoiceOption(key: "2", name: "af_bella (US, female)", languages: english),

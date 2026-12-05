@@ -223,6 +223,8 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
         playingTranscriptReply = replyID != nil && replyID == transcriptReply
         #endif
         let current = attempt
+        // Speak the reply in its own language's accent, typed or spoken turn alike.
+        if let language = GuestLanguage.guess(text) { guestLanguage = language }
         state = .preparingSpeech
         do {
             if !useHotelSpeech && !VoiceBenchWorker.hasInstalledGuestVoice {
@@ -396,8 +398,14 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
 
     /// One clause of the reply, in the resident open guest voice (Kokoro). Never the iPad's own (closed) voice:
     /// a clause the guest voice cannot render is skipped, and the reply's text stays on screen.
+    /// A native speaker for every language: Kokoro where it has one (English, French, Italian),
+    /// otherwise the iPad's own voice for that language (German), never an English voice reading it.
     private static func synthesizeClause(_ text: String, language: VoiceLanguage) async throws -> (samples: [Float], sampleRate: Int)? {
-        guard let output = try? await VoiceBenchWorker.guestVoice.synthesizeGuestReply(text, language: language),
+        if let output = try? await VoiceBenchWorker.guestVoice.synthesizeGuestReply(text, language: language),
+           !output.samples.isEmpty {
+            return (output.samples, output.sampleRate)
+        }
+        guard let output = try? await SystemVoiceEngine.synthesize(text: text, language: language),
               !output.samples.isEmpty else { return nil }
         return (output.samples, output.sampleRate)
     }
@@ -532,7 +540,7 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
     }
 
     private func synthesize(_ text: String) async throws -> Data {
-        let body = try JSONEncoder().encode(["text": text])
+        let body = try JSONEncoder().encode(["text": text, "language": guestLanguage.rawValue])
         return try await send(path: "v1/speech/synthesize", type: "application/json", body: body)
     }
 
