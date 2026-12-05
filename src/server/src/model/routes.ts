@@ -28,7 +28,7 @@ import type { LocalLlm } from "./local-llm.ts";
 import { SelectionError, type Orchestrator } from "../agent/orchestrator.ts";
 import { HOTEL, MapsError, type Destination, type Maps, type TravelMode } from "../maps/google.ts";
 import { TILE_ATTRIBUTION, loadTiles } from "../maps/tiles.ts";
-import { deliver, runTurn, type SegmentSignals, type TierEndpoints, type TurnEvent } from "../agent/tiers.ts";
+import { deliver, hollowAnswer, runTurn, type SegmentSignals, type TierEndpoints, type TurnEvent } from "../agent/tiers.ts";
 
 /** The guest-facing rejection, re-exported: it is the router's text wherever it is read. */
 export { SELECTION_ERROR } from "../agent/orchestrator.ts";
@@ -208,12 +208,20 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
    * may close the stream at any time (the guest spoke again): the live reply stops, the job does not.
    */
   let turnSeq = 0;
+  // The guest's words still waiting for a reply they heard. A segment that cuts the previous reply before any of
+  // it played (barge-in from preparingSpeech) continues the same utterance: it is sent joined to the words before
+  // it, and the cancelled reply leaves the history. One sentence split by pauses used to become five turns.
+  type Utterance = { parts: string[]; at: number; liveDone: boolean; ignored: boolean };
+  let openUtterance: Utterance | undefined;
+  const RESUME_WINDOW_MS = 12_000;
+  const norm = (s: string): string => s.toLowerCase().replace(/\s+/g, " ").trim();
   const answer = async (body: unknown, request: IncomingMessage, response: ServerResponse): Promise<void> => {
     if (!isRecord(body)) {
       json(response, { ok: false, error: "invalid request" }, 400);
       return;
     }
-    const text = String(body.text ?? "").trim().slice(0, 1200);
+    const said = String(body.text ?? "").trim().slice(0, 1200);
+    let text = said;
     if (!text) {
       json(response, { ok: false, error: "Enter a request." }, 400);
       return;
@@ -223,7 +231,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     // one-shot answer with main's area tools. The browser page asks for the tiers.
     const booking = isRecord(body.booking) ? body.booking as BookingInput : undefined;
     if (body.tiers !== true) return legacyAnswer(text, lang, response, booking);
-    const history = (Array.isArray(body.history) ? body.history : []).filter(isRecord).slice(-4).map((h) => ({
+    let fullHistory = (Array.isArray(body.history) ? body.history : []).filter(isRecord).map((h) => ({
       role: h.guest ? "user" as const : "assistant" as const, content: String(h.text ?? "").slice(0, 600),
     })).filter((h) => h.content);
     const known = (Array.isArray(body.known) ? body.known : []).map((k) => String(k).slice(0, 600)).slice(-3);
@@ -236,7 +244,31 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     const segment = isRecord(body.segment) ? segmentSignals(body.segment) : undefined;
     const pageDelivers = body.pageDelivers === true;
     const cut = isRecord(body.interrupted) ? body.interrupted : undefined;
-    const interrupted = cut ? { spoken: String(cut.spoken ?? "").slice(0, 1200), unsaid: String(cut.unsaid ?? "").slice(0, 1200) } : undefined;
+    const cutReply = cut ? { spoken: String(cut.spoken ?? "").slice(0, 1200), unsaid: String(cut.unsaid ?? "").slice(0, 1200) } : undefined;
+    // Nothing of the last reply was heard (or its stream was closed before the live reply finished and no audio was
+    // reported): this segment continues the guest's previous words.
+    const prev = openUtterance;
+    const continues = prev !== undefined && !prev.ignored && Date.now() - prev.at < RESUME_WINDOW_MS &&
+      (cutReply ? cutReply.spoken.trim() === "" : !prev.liveDone);
+    const parts = continues ? [...prev.parts, said].slice(-6) : [said];
+    if (continues) {
+      text = parts.join(" ").slice(-1200);
+      // The earlier fragments and the replies nobody heard leave the history: the joined text replaces them.
+      const left = prev.parts.map(norm);
+      let i = fullHistory.length;
+      while (i > 0 && left.length > 0) {
+        const h = fullHistory[i - 1] as { role: "user" | "assistant"; content: string };
+        const at = h.role === "user" ? left.lastIndexOf(norm(h.content)) : -1;
+        if (h.role === "assistant") i -= 1;
+        else if (at >= 0) { left.splice(at, 1); i -= 1; }
+        else break;
+      }
+      fullHistory = fullHistory.slice(0, i);
+    }
+    const history = fullHistory.slice(-4);
+    const interrupted = continues ? undefined : cutReply;
+    const mine: Utterance = { parts, at: Date.now(), liveDone: false, ignored: false };
+    openUtterance = mine;
     const ctrl = new AbortController();
     response.on("close", () => { if (!response.writableFinished) ctrl.abort(); });
     response.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-store", Connection: "close" });
@@ -246,12 +278,13 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     // Token deltas are not traced one by one; the turn's live and spoken text close it.
     const turn = `turn-${++turnSeq}`;
     let liveText = "", spokenText = "";
-    trace("turn.start", { turn, text, ...(job ? { job } : {}), ...(jobs.length ? { jobs } : {}), duringReply: body.duringReply === true, interrupted: interrupted !== undefined, ...(segment ? { segment } : {}) });
+    trace("turn.start", { turn, text, ...(job ? { job } : {}), ...(jobs.length ? { jobs } : {}), duringReply: body.duringReply === true, interrupted: cutReply !== undefined, ...(continues ? { joined: parts.length, said } : {}), ...(segment ? { segment } : {}) });
     const emit = (event: TurnEvent): void => {
       if (event.t === "d") liveText += event.text;
       else if (event.t === "r") spokenText += event.text;
       else trace(event.t === "decision" ? "tier2.decision" : event.t === "job" ? `tier3.${event.action}` : event.t === "route" ? "tier2.route" : `turn.${event.t}`, { turn, ...event });
-      if (event.t === "live-done") trace("tier1.live", { turn, text: liveText });
+      if (event.t === "live-done") { mine.liveDone = true; trace("tier1.live", { turn, text: liveText }); }
+      if ((event.t === "decision" && (event.decision === "side" || event.decision === "noise")) || event.t === "ignored" || event.t === "backchannel") mine.ignored = true;
       if (!response.writableEnded) response.write(JSON.stringify(event) + "\n");
     };
     try {
@@ -311,6 +344,8 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     const id = new URL(request.url ?? "/", "http://localhost").searchParams.get("id") ?? "";
     const view = id ? await orchestrator.jobs.get(id.slice(0, 80)) : undefined;
     if (!view) return { ok: false, error: "unknown job" };
+    // A job that found nothing concrete reads as cancelled: the page drops it instead of speaking filler.
+    if (view.status === "done" && hollowAnswer(view.answer)) return { ok: true, job: { id: view.id, status: "cancelled", progress: view.progress.map((p) => p.text), answer: "" } };
     return { ok: true, job: { id: view.id, status: view.status, progress: view.progress.map((p) => p.text), answer: view.status === "done" ? view.answer : "" } };
   };
 
@@ -320,6 +355,12 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     const view = typeof request.id === "string" ? await orchestrator.jobs.get(request.id.slice(0, 80)) : undefined;
     if (!view || view.status !== "done") {
       json(response, { ok: false, error: "no finished job" }, 404);
+      return;
+    }
+    if (hollowAnswer(view.answer)) {
+      trace("job.dropped", { id: view.id, reason: "hollow", answer: view.answer });
+      response.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-store", Connection: "close" });
+      response.end();
       return;
     }
     const ctrl = new AbortController();
