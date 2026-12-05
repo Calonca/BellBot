@@ -1007,6 +1007,7 @@
       // Only when it changed: a redraw would replay the hello sign's and the face-check dialog's entrance.
       const homeEl = tablet.content.querySelector('.home-ui'), homeHTML = homeUI();
       if (homeEl.dataset.html !== homeHTML) { homeEl.innerHTML = homeHTML; homeEl.dataset.html = homeHTML; }
+      patchSignIn();
     } else {
       setKind('gate', '<div class="session"><div class="gate"></div></div>');
       tablet.content.querySelector('.gate').innerHTML = gateView(w, h);
@@ -1447,20 +1448,32 @@
   function signInDialog() {
     const g = S.gate || {};
     const d = S.signIn;
-    const [stage, stageIcon] = STAGES[g.stage] || STAGES.center;
-    const value = 0.65 * (g.stepPercent || 0) / 100 + 0.35 * (g.progress || 0) / 12;
+    // The scan's stage, message and progress change many times a second: patchSignIn writes them in place,
+    // so the dialog (and the native camera placed over its preview box) is never rebuilt mid-scan.
     const body = d.error
       ? `<p class="signin-msg error" role="alert">${esc(d.error)}</p>
          <div class="signin-actions"><button class="btn-bordered large" data-act="signInClose">Close</button>
          ${g.deskRequired ? '' : `<button class="hello-signin small" data-act="signBackIn">${icon('rotate-cw')}Try again</button>`}</div>`
       : `<div class="scan-preview signin-preview" id="scanPreview" aria-hidden="true"></div>
-         <p class="signin-stage">${icon(stageIcon)}${g.busy ? stage : 'Starting the camera…'}</p>
-         <p class="signin-msg" id="depthStatus" aria-live="polite">${esc(g.busy ? g.message || '' : '')}</p>
-         <div class="bar" role="progressbar" aria-label="Face check progress" aria-valuenow="${Math.round(value * 100)}"><i style="width:${Math.min(100, value * 100)}%"></i></div>
+         <p class="signin-stage"><span data-signin-icon></span><span data-signin-stage></span></p>
+         <p class="signin-msg" id="depthStatus" aria-live="polite" data-signin-msg></p>
+         <div class="bar" role="progressbar" aria-label="Face check progress" data-signin-bar><i></i></div>
          <div class="signin-actions"><button class="btn-bordered large" data-act="signInClose">Cancel</button></div>`;
     return `<div class="signin-backdrop"><div class="signin-dialog" role="dialog" aria-modal="true" aria-label="Face check">
       <h2 class="signin-title">${d.name ? `Welcome back, ${esc(d.name)}` : 'Welcome back'}</h2>
       <p class="signin-sub">Look at the iPad to sign back in.</p>${body}</div></div>`;
+  }
+  function patchSignIn() {
+    const root = S.signIn && tablet && tablet.content.querySelector('.signin-dialog');
+    if (!root) return;
+    const g = S.gate || {};
+    const [stage, stageIcon] = STAGES[g.stage] || STAGES.center;
+    const value = Math.min(100, (0.65 * (g.stepPercent || 0) / 100 + 0.35 * (g.progress || 0) / 12) * 100);
+    const set = (sel, fn) => { const el = root.querySelector(sel); if (el) fn(el); };
+    set('[data-signin-icon]', (el) => { if (el.dataset.icon !== stageIcon) { el.dataset.icon = stageIcon; el.innerHTML = icon(stageIcon); } });
+    set('[data-signin-stage]', (el) => { const t = g.busy ? stage : 'Starting the camera…'; if (el.textContent !== t) el.textContent = t; });
+    set('[data-signin-msg]', (el) => { const t = g.busy ? g.message || '' : ''; if (el.textContent !== t) el.textContent = t; });
+    set('[data-signin-bar]', (el) => { el.setAttribute('aria-valuenow', String(Math.round(value))); el.firstElementChild.style.width = `${value}%`; });
   }
   let homeModelsLoading = false;
   function loadHomeModels() {

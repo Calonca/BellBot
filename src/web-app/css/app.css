@@ -520,7 +520,9 @@ button.dev-badge { pointer-events: auto; opacity: 1; cursor: pointer; border: 0;
 .hello-signin.small { min-height: 60px; padding: 0 28px; font-size: 20px; }
 /* Sign back in: the face check as a dialog over BellBot's face. */
 .signin-backdrop { position: absolute; inset: 0; z-index: 20; display: grid; place-items: center; background: rgba(2, 6, 17, .62);
-  backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); animation: hello-in .25s ease-out both; }
+  backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); animation: signin-fade .2s ease-out both; }
+/* Opacity only: the native camera is placed over the preview box, so the box must not move while it fades in. */
+@keyframes signin-fade { from { opacity: 0; } to { opacity: 1; } }
 .signin-dialog { width: min(520px, 92%); padding: 28px 28px 24px; border-radius: 28px; background: rgba(12, 30, 56, .96);
   box-shadow: 0 0 0 1px rgba(143, 245, 230, .25), 0 24px 60px rgba(0, 0, 0, .5); color: #fff; text-align: center; display: flex; flex-direction: column; gap: 12px; align-items: center; }
 .signin-title { margin: 0; font: 700 30px/1.15 var(--sans); }
