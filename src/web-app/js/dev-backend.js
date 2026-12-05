@@ -927,6 +927,7 @@
     answerAt = performance.now();
     deltaFirst = false;
     answerRun = run;
+    guestTurns += 1;
     let liveDone, liveFailed;
     const live = new Promise((res, rej) => { liveDone = res; liveFailed = rej; });
     const interrupted = lastReply && lastReply.truncated && !lastReply.sent ? { spoken: lastReply.spoken, unsaid: lastReply.unsaid } : null;
@@ -935,7 +936,7 @@
     // last spoke, how loud the room was. The server triages "was this said to me?" with them (agent/tiers.ts).
     const segment = segmentSignals();
     const body = { tiers: true, text, history: (history || []).slice(-6), lang: guestLang, known: knownAnswers.slice(-3), duringReply: replyActive(), ...(booking ? { booking, reference: booking.reference } : {}),
-      ...(segment ? { segment } : {}), ...(interrupted ? { interrupted } : {}), ...(pendingJob ? { job: pendingJob } : {}) };
+      ...(segment ? { segment } : {}), ...(interrupted ? { interrupted } : {}), ...(pendingJob ? { job: pendingJob } : {}), pageDelivers: true };
     (async () => {
       let r;
       try {
@@ -943,7 +944,6 @@
         if (!r.ok || !r.body) { const j = await r.json().catch(() => ({})); throw new Error(j.error || 'Keera couldn’t answer right now.'); }
       } catch (e) { aborts.delete(ctrl); run.done = true; if (run.speaker) run.speaker.end(); return liveFailed(e.name === 'AbortError' ? new Error('Cancelled.') : e); }
       let pending = '', isLive = true;
-      const job = { id: null, text: '', pending: '', run: null };
       const endLive = () => {
         if (!isLive) return;
         isLive = false;
@@ -953,6 +953,7 @@
         // From here on the stream is the job's: a new turn's cancel must not cut it.
         aborts.delete(ctrl);
         liveDone({ text: run.text.trim(), ...(run.ignored ? { ignored: true, reason: run.ignored } : {}) });
+        pumpSpeech();
       };
       try {
         await readNdjson(r, (e) => {
@@ -972,110 +973,183 @@
           else if (e.t === 'decision') emit('concierge.decision', e);
           else if (e.t === 'models') emit('concierge.models', e);
           else if (e.t === 'job') {
+            if (e.action === 'started') jobStarted(e.id);
             if (e.action === 'started' || e.action === 'steered') pendingJob = e.id;
-            if (e.action === 'cancelled' && pendingJob === e.id) pendingJob = null;
+            if (e.action === 'cancelled') jobCancelled(e.id);
             emit('concierge.job', e);
-            if (e.action === 'started') paceStart(e.id);
-          } else if (e.t === 'progress') pace(e.id, e.text + '…');
-          else if (e.t === 'hold') pace(e.id, e.text);
-          else if (e.t === 'job-done') { paceEnd(e.id); if (pendingJob === e.id) pendingJob = null; }
-          else if (e.t === 'r') {
-            if (job.id !== e.id) {
-              if (claimedJobs.has(e.id)) return;
-              paceEnd(e.id);
-              claimedJobs.add(e.id); job.id = e.id;
-              job.run = { sentences: [], spoken: 0, speaker: null, done: false, firstCut: false };
-              startDelivery(job.run);
-            }
-            job.text += e.text; job.pending += e.text;
-            job.pending = cutClauses(job.run, job.pending, false);
-            feedAnswer(job.run);
-            emit('concierge.next', { id: e.id, text: job.text.trim() });
-          }
+          } else if (e.t === 'progress' && e.say) queueProgress(e.id, e.say, e.text);
+          else if (e.t === 'job-done') jobDone(e.id, e.status);
         });
       } catch (e) { /* closed: the guest spoke, or the page cancelled */ }
       endLive();
-      if (job.run) {
-        job.pending = cutClauses(job.run, job.pending, true);
-        job.run.done = true;
-        feedAnswer(job.run);
-        knownAnswers.push(job.text.trim());
-        if (pendingJob === job.id) pendingJob = null;
-        emit('concierge.next', { id: job.id, text: job.text.trim(), final: true });
-      } else if (pendingJob) watchJob(pendingJob);
+      if (pendingJob && jobsById.get(pendingJob)?.state === 'running') watchJob(pendingJob);
     })();
     return live;
   }
-  // Progress lines are the job's real steps, but most take milliseconds: none is shown or spoken before
-  // the job has run PROGRESS_AFTER_MS, then at most one every PROGRESS_EVERY_MS, always the latest.
-  const PROGRESS_AFTER_MS = 2500, PROGRESS_EVERY_MS = 3000;
-  const pacers = new Map();
-  function paceStart(id) { if (!pacers.has(id)) pacers.set(id, { start: performance.now(), latest: '', said: '', lastAt: -Infinity, timer: null, done: false }); }
-  function paceEnd(id) { const p = pacers.get(id); if (p) { p.done = true; clearTimeout(p.timer); p.timer = null; } }
-  function pace(id, text) {
-    paceStart(id);
-    const p = pacers.get(id);
-    if (p.done || claimedJobs.has(id)) return;
-    p.latest = text;
-    if (p.timer) return;
-    const at = Math.max(p.start + PROGRESS_AFTER_MS, p.lastAt + PROGRESS_EVERY_MS);
-    p.timer = setTimeout(() => {
-      p.timer = null;
-      if (p.done || claimedJobs.has(id) || p.latest === p.said) return;
-      p.said = p.latest;
-      p.lastAt = performance.now();
-      emit('concierge.next', { id, text: p.latest, progress: true });
-      // Shown always; spoken only into silence, so it never cuts a reply that is playing.
-      if (!['speaking', 'preparingSpeech'].includes(voice.state)) speakLine(p.latest);
-    }, Math.max(0, at - performance.now()));
-  }
-  // A job whose stream closed before it finished (the guest spoke): ask after it until it settles.
+
+  /* ------------------------------------------------------------ one speech queue */
+  // Everything BellBot says after the live reply goes through here: the job's waiting lines and its answer.
+  // The live reply (acknowledgement included) is the guest's turn and always goes first; a queued item
+  // plays only when the floor is free (the guest is not speaking, no turn is being answered, nothing plays)
+  // and has stayed free for a short pause. An answer cut by the guest or by a new live reply comes back
+  // at the next pause ("as I was saying"); one whose job was cancelled or replaced by a newer job is
+  // dropped; a waiting line that went stale is dropped. Nothing is said twice (claimedJobs).
+  const ANSWER_GAP_MS = 600, PROGRESS_GAP_MS = 400, PROGRESS_STALE_MS = 4000;
+  const RESUME = { en: 'So, as I was saying.', de: 'Also, wie gesagt.', fr: 'Donc, comme je disais.', it: 'Dunque, dicevo.' };
   const JOB_FALLBACK = 'I couldn\'t put a good answer together just now. Reception can help you with that.';
+  const speech = { items: [], cur: null, timer: null };
+  const jobsById = new Map();     // id -> { id, turnAt, state: running|ready|spoken|cancelled|dropped, startedAt }
+  let guestTurns = 0, floorBusyAt = 0;
+  const BUSY_STATES = ['recording', 'transcribing', 'recorded', 'speaking', 'preparingSpeech'];
+  const liveBusy = () => !!(answerRun && (!answerRun.done || answerRun.speakerPending));
+  const floorTaken = () => ['recording', 'transcribing', 'recorded'].includes(voice.state) || !!playback || liveBusy();
+  function jobStarted(id) {
+    // A new job while an older answer still waits: the guest moved to a new request, the old answer is stale.
+    for (const j of jobsById.values()) if (j.id !== id && (j.state === 'ready' || j.state === 'running')) { j.state = 'dropped'; traceEvent('speech.drop', { id: j.id, why: 'superseded' }); }
+    if (!jobsById.has(id)) jobsById.set(id, { id, turnAt: guestTurns, state: 'running', startedAt: performance.now() });
+    pumpSpeech();
+  }
+  function jobCancelled(id) {
+    const j = jobsById.get(id);
+    if (j) j.state = 'cancelled';
+    if (pendingJob === id) pendingJob = null;
+    pumpSpeech();
+  }
+  function jobDone(id, status) {
+    if (pendingJob === id) pendingJob = null;
+    const j = jobsById.get(id) || { id, turnAt: guestTurns, state: 'running', startedAt: performance.now() };
+    jobsById.set(id, j);
+    if (j.state !== 'running' || claimedJobs.has(id)) return;
+    if (status === 'cancelled') { j.state = 'cancelled'; return; }
+    claimedJobs.add(id);
+    j.state = 'ready';
+    traceEvent('speech.ready', { id, status, ms: Math.round(performance.now() - j.startedAt) });
+    const item = { kind: 'answer', prio: 2, jobId: id, at: performance.now(), text: '', fetched: false, resumes: 0, prefix: 0, start: 0,
+      run: { sentences: [], spoken: 0, speaker: null, done: false, firstCut: false } };
+    if (status !== 'done') { item.fetched = true; item.text = JOB_FALLBACK; item.run.sentences.push(JOB_FALLBACK); item.run.done = true; emit('concierge.next', { id, text: JOB_FALLBACK, final: true }); }
+    speech.items = speech.items.filter((x) => !(x.kind === 'progress' && x.jobId === id));
+    speech.items.push(item);
+    pumpSpeech();
+  }
+  function queueProgress(id, say, step) {
+    const j = jobsById.get(id);
+    if (!j || j.state !== 'running') return;
+    traceEvent('speech.progress', { id, say, step, ms: Math.round(performance.now() - j.startedAt) });
+    emit('concierge.next', { id, text: say, progress: true });
+    speech.items = speech.items.filter((x) => !(x.kind === 'progress' && x.jobId === id));
+    speech.items.push({ kind: 'progress', prio: 1, jobId: id, at: performance.now(), text: say });
+    pumpSpeech();
+  }
+  // The answer's words, phrased by the live model when it is about to be said: "By the way, about …" when
+  // the guest has spoken since they asked, "I've looked into it: …" when not.
+  async function fetchAnswer(item) {
+    if (item.fetched) return;
+    item.fetched = true;
+    const j = jobsById.get(item.jobId);
+    const moved = !!j && guestTurns > j.turnAt;
+    const t0 = performance.now();
+    let pending = '';
+    try {
+      const r = await fetch('/api/dev/deliver', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: item.jobId, lang: guestLang, moved }) });
+      if (!r.ok || !r.body) throw new Error('deliver ' + r.status);
+      await readNdjson(r, (e) => {
+        if (e.t !== 'r') return;
+        if (!item.text) traceEvent('speech.answer.first', { id: item.jobId, moved, ms: Math.round(performance.now() - t0) });
+        item.text += e.text;
+        pending = cutClauses(item.run, pending + e.text, false);
+        feedAnswer(item.run);
+        emit('concierge.next', { id: item.jobId, text: item.text.trim() });
+      });
+      pending = cutClauses(item.run, pending, true);
+    } catch (e) {
+      if (!item.text) { item.text = JOB_FALLBACK; item.run.sentences.push(JOB_FALLBACK); }
+    }
+    item.run.done = true;
+    feedAnswer(item.run);
+    knownAnswers.push(item.text.trim());
+    emit('concierge.next', { id: item.jobId, text: item.text.trim(), final: true });
+    pumpSpeech();
+  }
+  function itemAlive(item) {
+    const j = jobsById.get(item.jobId);
+    if (item.kind === 'answer') return !j || (j.state !== 'cancelled' && j.state !== 'dropped');
+    return !!j && j.state === 'running' && performance.now() - item.at < PROGRESS_STALE_MS;
+  }
+  function pumpSpeech() {
+    clearTimeout(speech.timer);
+    speech.timer = null;
+    const before = speech.items.length;
+    speech.items = speech.items.filter(itemAlive);
+    if (speech.items.length < before) traceEvent('speech.drop', { n: before - speech.items.length });
+    if (speech.cur || !speech.items.length) return;
+    const now = performance.now();
+    if (floorTaken()) { floorBusyAt = now; speech.timer = setTimeout(pumpSpeech, 150); return; }
+    speech.items.sort((x, y) => y.prio - x.prio || x.at - y.at);
+    const item = speech.items[0];
+    // The words are written while the pause settles, but not in the first instant: a turn that has just been
+    // transcribed is about to start, and it decides whether this is "by the way".
+    if (item.kind === 'answer' && !item.fetched && now - floorBusyAt >= 250) fetchAnswer(item);
+    else if (item.kind === 'answer' && !item.fetched) { speech.timer = setTimeout(pumpSpeech, 260 - (now - floorBusyAt)); return; }
+    const wait = (item.kind === 'answer' ? ANSWER_GAP_MS : PROGRESS_GAP_MS) - (now - floorBusyAt);
+    if (wait > 0) { speech.timer = setTimeout(pumpSpeech, wait); return; }
+    speech.items.shift();
+    playItem(item);
+  }
+  function playItem(item) {
+    speech.cur = item;
+    const j = jobsById.get(item.jobId);
+    if (!lastReadAloud || !serverVoice(guestLang)) {
+      // Text only: the line is already in the chat.
+      if (item.kind === 'answer' && j) j.state = 'spoken';
+      speech.cur = null;
+      return pumpSpeech();
+    }
+    traceEvent('speech.play', { kind: item.kind, id: item.jobId, resumed: item.resumes > 0, ms: j ? Math.round(performance.now() - j.startedAt) : undefined });
+    const speaker = streamSpeaker({ onClose: (heard) => itemClosed(item, heard) });
+    if (item.kind === 'progress') { speaker.push(item.text); speaker.end(); return; }
+    item.prefix = 0;
+    // "As I was saying" only when part of it was heard; an answer cut in its first words starts again.
+    if (item.resumes > 0 && item.run.spoken > 0) { speaker.push(RESUME[guestLang] || RESUME.en); item.prefix = 1; }
+    item.start = item.run.spoken;
+    item.run.speaker = speaker;
+    feedAnswer(item.run);
+  }
+  function itemClosed(item, heard) {
+    if (speech.cur === item) speech.cur = null;
+    if (item.kind === 'answer') {
+      item.run.speaker = null;
+      const j = jobsById.get(item.jobId);
+      const done = Math.max(0, heard.done - item.prefix);
+      if (item.run.done && item.start + done >= item.run.sentences.length) {
+        if (j) j.state = 'spoken';
+        traceEvent('speech.answer.spoken', { id: item.jobId, ms: j ? Math.round(performance.now() - j.startedAt) : undefined });
+      } else if (item.resumes < 2 && (!j || (j.state !== 'cancelled' && j.state !== 'dropped'))) {
+        // Cut before the end (the guest spoke, or a live reply took the floor): the rest comes back later.
+        item.run.spoken = item.start + done;
+        item.resumes += 1;
+        item.at = performance.now();
+        speech.items.push(item);
+        traceEvent('speech.answer.cut', { id: item.jobId, heard: done, of: item.run.sentences.length });
+      }
+    }
+    floorBusyAt = performance.now();
+    pumpSpeech();
+  }
+  // A job whose stream closed before it finished (the page reloaded the stream, or it failed): ask after it.
   const watching = new Set();
   async function watchJob(id) {
     if (watching.has(id)) return;
     watching.add(id);
     try {
-      for (let i = 0; i < 180 && pendingJob === id; i++) {
+      for (let i = 0; i < 180; i++) {
         await new Promise((r) => setTimeout(r, 700));
-        if (claimedJobs.has(id)) return;
+        const known = jobsById.get(id);
+        if (claimedJobs.has(id) || (known && known.state !== 'running')) return;
         const j = await fetch('/api/dev/job?id=' + encodeURIComponent(id)).then((r) => r.json()).catch(() => null);
         if (!j || !j.ok || j.job.status === 'running') continue;
-        if (claimedJobs.has(id)) return;
-        claimedJobs.add(id);
-        if (pendingJob === id) pendingJob = null;
-        if (j.job.status !== 'done') {
-          if (j.job.status !== 'cancelled') { emit('concierge.next', { id, text: JOB_FALLBACK, final: true }); speakLine(JOB_FALLBACK); }
-          return;
-        }
-        const r = await fetch('/api/dev/deliver', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, lang: guestLang }) });
-        if (!r.ok || !r.body) return;
-        const run = { sentences: [], spoken: 0, speaker: null, done: false, firstCut: false };
-        startDelivery(run);
-        let text = '', pending = '';
-        await readNdjson(r, (e) => {
-          if (e.t !== 'r') return;
-          text += e.text; pending = cutClauses(run, pending + e.text, false); feedAnswer(run);
-          emit('concierge.next', { id, text: text.trim() });
-        }).catch(() => {});
-        cutClauses(run, pending, true); run.done = true; feedAnswer(run);
-        knownAnswers.push(text.trim());
-        emit('concierge.next', { id, text: text.trim(), final: true });
-        return;
+        return jobDone(id, j.job.status);
       }
     } finally { watching.delete(id); }
-  }
-  // The job's answer is the next turn: it waits for the guest to finish speaking, then takes the voice.
-  async function startDelivery(run) {
-    if (!lastReadAloud) return;
-    for (let i = 0; i < 100 && (voice.state === 'recording' || (answerRun && !answerRun.done)); i++) await new Promise((r) => setTimeout(r, 200));
-    run.speaker = streamSpeaker();
-    feedAnswer(run);
-  }
-  function speakLine(text) {
-    if (!lastReadAloud || voice.state === 'recording') return;
-    const speaker = streamSpeaker();
-    speaker.push(text); speaker.end();
   }
   function feedAnswer(run) {
     if (!run.speaker) return;
@@ -1086,7 +1160,9 @@
     lastReadAloud = true;
     const run = answerRun;
     if (!run) return;
-    run.speaker = streamSpeaker();
+    // The live reply holds the floor until its audio ends: the speech queue waits for it.
+    run.speakerPending = true;
+    run.speaker = streamSpeaker({ onClose: () => { run.speakerPending = false; floorBusyAt = performance.now(); pumpSpeech(); } });
     feedAnswer(run);
     return run.speaker.finished;
   }
@@ -1131,8 +1207,10 @@
   function setVoice(state) {
     if (state === 'recording' && voice.state !== 'recording') voice.since = performance.now();
     if (state !== 'speaking' && state !== 'preparingSpeech' && (voice.state === 'speaking' || voice.state === 'preparingSpeech')) lastSpokeAt = performance.now();
+    if (BUSY_STATES.includes(state) || BUSY_STATES.includes(voice.state)) floorBusyAt = performance.now();
     voice.state = state;
     emit('voice.state', voiceStatus());
+    if (speech.items.length && !speech.cur) pumpSpeech();
   }
   // A turn starts on an empty buffer: what the microphone heard while nobody was speaking (standby, a
   // finished reply) is not the guest's words. The stream and its meter stay open, so nothing is reopened.
@@ -1777,7 +1855,7 @@
       .catch(() => { traceEvent('tts.fail', { ms: Math.round(performance.now() - t0) }); return null; });
   };
   // A voice that takes sentences as they arrive: each is rendered at once and played in order.
-  function streamSpeaker() {
+  function streamSpeaker(opts = {}) {
     stopPlayback();
     tapStart();
     const current = voiceAttempt;
@@ -1786,6 +1864,7 @@
     if (!kokoro) {
       const note = textOnlyNote();
       setVoice('idle');
+      if (opts.onClose) queueMicrotask(() => opts.onClose({ texts: [], started: 0, done: 0 }));
       return { finished: note ? Promise.reject(note) : Promise.resolve(), push() {}, end() {} };
     }
     const queue = [], urls = [];
@@ -1806,6 +1885,7 @@
       cutByGuest = false;
       tapFlush();
       urls.forEach((u) => URL.revokeObjectURL(u));
+      if (opts.onClose) try { opts.onClose(heard); } catch (e) { /* the queue's bookkeeping */ }
       if (playback && playback.id === current) playback = null;
       // The reply is over: back to idle first, so restVoice re-arms the normal listening (standby), not
       // the louder barge-in bar that only applies while BellBot is actually talking.
@@ -2155,7 +2235,7 @@ function lookSignals(faces, video, matched) {
     recognizer.as = null;
     if (pendingChooser) pendingChooser(null);
     if (gate.busy || gate.resetting) stop('Scan ended.');
-    cancelConcierge(); voiceStop(); ledger = null; localOnly = false; sessionFaceVerified = false; proposals.clear(); sessionModel = null; choseModel = false;
+    cancelConcierge(); voiceStop(); speech.items.length = 0; jobsById.clear(); pendingJob = null; ledger = null; localOnly = false; sessionFaceVerified = false; proposals.clear(); sessionModel = null; choseModel = false;
     voice.useHotelSpeech = false;
     emit('dev.sheet', null);
     startArrival();

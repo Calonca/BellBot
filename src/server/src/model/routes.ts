@@ -233,6 +233,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     // The kiosk's cheap signals for this segment (face count, facing, proximity, time since BellBot spoke,
     // loudness): bounded here, never trusted for anything but the triage preamble and the rule gate.
     const segment = isRecord(body.segment) ? segmentSignals(body.segment) : undefined;
+    const pageDelivers = body.pageDelivers === true;
     const cut = isRecord(body.interrupted) ? body.interrupted : undefined;
     const interrupted = cut ? { spoken: String(cut.spoken ?? "").slice(0, 1200), unsaid: String(cut.unsaid ?? "").slice(0, 1200) } : undefined;
     const ctrl = new AbortController();
@@ -256,7 +257,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
       // The three models behind the tiers, before anything waits on them: the flow names each step.
       emit({ t: "models", decision: cfg.decisionModel, live: cfg.answerModel, big: cfg.bigModel });
       const timings = await runTurn(tierEndpoints(), {
-        text, history, known, signal: ctrl.signal, duringReply,
+        text, history, known, signal: ctrl.signal, duringReply, pageDelivers,
         ...(interrupted ? { interrupted } : {}),
         ...(segment ? { segment } : {}),
         ...(lang ? { lang } : {}), ...(job ? { job } : {}), ...(reference ? { reference } : {}), ...(booking ? { booking } : {}),
@@ -325,7 +326,9 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     response.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-store", Connection: "close" });
     response.flushHeaders();
     const lang = typeof request.lang === "string" ? request.lang.replace(/[^a-z]/g, "").slice(0, 2) || undefined : undefined;
-    await deliver(tierEndpoints(), view, lang, ctrl.signal, (event) => { if (!response.writableEnded) response.write(JSON.stringify(event) + "\n"); });
+    const t0 = performance.now();
+    const spoken = await deliver(tierEndpoints(), view, lang, ctrl.signal, (event) => { if (!response.writableEnded) response.write(JSON.stringify(event) + "\n"); }, false, request.moved === true);
+    trace("job.delivered", { id: view.id, moved: request.moved === true, firstTokenMs: spoken.firstTokenMs, ms: Math.round(performance.now() - t0), text: spoken.text });
     response.end();
   };
 

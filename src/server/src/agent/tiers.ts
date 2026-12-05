@@ -25,7 +25,7 @@
  */
 import { HOTEL_FACTS } from "./orchestrator.ts";
 import { bookingPrompt, type BookingInput } from "./booking.ts";
-import { HOTEL_WHERE, guardFacts, type JobStatus, type JobView, type Jobs } from "./jobs.ts";
+import { HOTEL_WHERE, THIRD_PERSON, guardFacts, type JobStatus, type JobView, type Jobs } from "./jobs.ts";
 import { log } from "../log.ts";
 /* ------------------------------------------------------------------------------------ prompts */
 const LANGUAGE_NAMES: Readonly<Record<string, string>> = {
@@ -45,8 +45,10 @@ export const LIVE_SYSTEM = "You are BellBot, the night concierge robot at Maison
   "For anything about the hotel use only the facts below. If the guest asks for a hotel fact that is not below " +
   "(a time, price, name, number, service or availability), you do not know it, neither yes nor no: say you will check " +
   "with reception. Never guess and never promise to bring, send or arrange anything. " +
-  "If answering needs planning, recommendations or knowledge beyond these facts, say in one short sentence " +
-  "\"let me look into that\" and do not attempt the answer. " +
+  "If answering needs planning, recommendations or knowledge beyond these facts, say in one short natural sentence " +
+  "what you will look into, in the guest's own terms (\"Let me look into the trams to the airport for you.\"), and do not attempt the answer. " +
+  "You are BellBot: always speak as yourself, in the first person; never name BellBot in the third person and never mention " +
+  "models, tools, colleagues or a system. " +
   "If the guest's words make no sense together (a garbled speech transcript), reply only: " + JSON.stringify("Sorry, could you say that again?") + " " +
   "If the guest asks whether you can hear them, say yes, you can hear them, and ask what they need. " +
   "A question about you yourself (your name, your surname, where you are, what you are) is always meaningful: " +
@@ -60,7 +62,8 @@ export const LIVE_DELEGATED = "\nThe full answer to this message is being prepar
   "State no facts and do not answer it yourself.";
 
 export const BIG_SYSTEM = `You are the planning mind behind BellBot, the night concierge robot at ${HOTEL_WHERE}. ` +
-  "BellBot told the guest it is looking into their question; your reply is spoken next, in BellBot's voice. " +
+  "BellBot told the guest it is looking into their question; your reply is spoken next, in BellBot's voice: write as BellBot, " +
+  "in the first person, and never name BellBot in the third person. " +
   "Answer in at most four short spoken sentences, plain text, no lists or markdown. " +
   "You may use general knowledge of Basel; say when opening hours or prices are worth checking. " +
   "For the hotel use only these facts. Never say you booked, ordered or reserved anything: rides and " +
@@ -108,7 +111,7 @@ const NEEDS_THINKING = /\b(plan|itinerary|schedule|recommend|suggest|ideas?|comp
 export const LIVE_PINNED = "\nAnswer this yourself from the hotel facts. Never say you will look into it. If the facts do not have it, " +
   "say reception can help; for their room or booking, answer from their booking below.";
 /** Tier 1's own words for "this needs work": a live line that says it makes the turn a delegation. */
-export const LOOKING_INTO = /\b(let me look (into|that up|it up)|look(ing)? into (that|it|this))\b/i;
+export const LOOKING_INTO = /\b(let me (look (into|that up|it up)|check(?! with (reception|the front desk))|find (you|out)|look up|see what)|look(ing)? into (that|it|this|the|your))\b/i;
 
 /** The guest's language, and their own room and stay: Tier 1 and code answer these, never Tier 3. */
 const LANGUAGE = /\b(speak|language|languages|english|german|deutsch|french|fran[cç]ais|italian|italiano|spanish|espa[nñ]ol|translate)\b/i;
@@ -311,17 +314,59 @@ export const modelDecision = async (ep: Endpoint, text: string, segment?: Segmen
  * into that". Its own short prompt with two worked turns, so the 8B neither recites hotel facts nor
  * copies one fixed example.
  */
-export const ACK_SYSTEM = "You are BellBot, a hotel concierge robot, speaking aloud. The guest's question is being looked into. " +
-  "Reply with one short sentence: name what they asked in three to six words, then say \"let me look into that.\" " +
-  "Never answer the question, never state a fact.";
+export const ACK_SYSTEM = "You are BellBot, a hotel concierge robot, speaking aloud to a guest. You are about to look into their " +
+  "request yourself. Reply with ONE short, warm, natural sentence in the first person that says what you are going to check, " +
+  "in the guest's own terms, the way a good receptionist would (\"Let me check the trams to the airport for you.\"). Vary the " +
+  "wording. Never answer the question, never state a fact, a time, a price or a place, and never mention models, colleagues " +
+  "or a system.";
 const ackMessages = (input: TurnInput): Message[] => [
   { role: "system", content: ACK_SYSTEM + inLanguage(input.lang) },
   { role: "user", content: "Where could we eat something late tonight near the river?" },
-  { role: "assistant", content: "Somewhere to eat late by the river, let me look into that." },
+  { role: "assistant", content: "Let me find you somewhere to eat late near the river." },
   { role: "user", content: "How old is the town hall and who built it?" },
-  { role: "assistant", content: "The town hall's history, let me look into that." },
+  { role: "assistant", content: "Good question, let me look into the town hall's history for you." },
+  { role: "user", content: "How do I get to the airport early tomorrow?" },
+  { role: "assistant", content: "Let me check the best way to the airport for you." },
   { role: "user", content: input.text },
 ];
+
+/**
+ * The waiting line while a job runs: the live model phrases the job's real current step (code-written,
+ * agent/jobs.ts) as one short first-person sentence in the guest's language. It may name only what the step
+ * names; a line the fact guard rejects falls back to the step itself.
+ */
+export const PROGRESS_SYSTEM = "You are BellBot, a hotel concierge robot, speaking aloud while you look into the guest's request. " +
+  "Say in ONE short sentence (at most fourteen words) that starts with \"I'm\" or \"I've\" what you have done and what you are doing " +
+  "right now, taken only from the steps below (\"I've gone through the city guide and I'm now checking the map near the hotel.\"). " +
+  "Do not answer the request, do not name a place, and add no fact, time or price. " +
+  "Never mention models, colleagues or a system.";
+export const phraseProgress = async (
+  eps: TierEndpoints, question: string, step: string, done: readonly string[], lang: string | undefined, signal: AbortSignal,
+): Promise<string> => {
+  let text = "";
+  const ctrl = new AbortController();
+  const stop = (): void => ctrl.abort();
+  signal.addEventListener("abort", stop, { once: true });
+  const timer = setTimeout(stop, 1500);
+  try {
+    for await (const delta of streamChat(eps.live, [
+      { role: "system", content: PROGRESS_SYSTEM + inLanguage(lang) },
+      { role: "user", content: `The guest's request: ${question.slice(-300)}\nSteps already done: ${done.join("; ") || "none"}\nWhat you are doing right now: ${step}` },
+    ], { maxTokens: 40, temperature: 0.5, signal: ctrl.signal })) text += delta;
+  } catch {
+    text = "";
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", stop);
+  }
+  text = text.replace(/\s+/g, " ").trim().replace(/^["“]|["”]$/g, "");
+  const sentence = text.match(/^[^.!?]*[.!?…]?/)?.[0]?.trim() ?? "";
+  if (!sentence || THIRD_PERSON.test(sentence) || guardFacts(sentence, [step, ...done, question], question).dropped.length > 0) {
+    return lang && lang !== "en" ? "" : `${step}…`;
+  }
+  return sentence;
+};
+
 
 /* ------------------------------------------------------------------------------- one turn */
 export type TierEndpoints = {
@@ -353,6 +398,11 @@ export type TurnInput = {
   segment?: SegmentSignals;
   /** BellBot's previous reply was cut off by this turn: what was actually heard, and what was not. */
   interrupted?: { spoken: string; unsaid: string };
+  /**
+   * The page's speech queue speaks a finished job itself (POST /api/dev/deliver when the floor is free), so
+   * the turn stream only reports job-done and paced, phrased progress lines; it does not deliver.
+   */
+  pageDelivers?: boolean;
   signal: AbortSignal;
 };
 
@@ -367,7 +417,7 @@ export type TurnEvent =
   // Which models this turn runs, so the page can name them: the decision, the live reply, the big job.
   | { t: "models"; decision: string; live: string; big: string }
   | { t: "job"; id: string; action: "started" | "steered" | "cancelled" | "read"; status: JobStatus; ms: number; readMs?: number }
-  | { t: "progress"; id: string; text: string; ms: number }
+  | { t: "progress"; id: string; text: string; ms: number; say?: string }
   | { t: "hold"; id: string; text: string; ms: number }
   | { t: "r"; id: string; text: string }
   | { t: "job-done"; id: string; status: JobStatus; ms: number; answer: string };
@@ -417,7 +467,9 @@ export const holdLine = (progress: string | undefined): string =>
 const jobLine = (job: JobView): string => {
   const latest = job.progress[job.progress.length - 1]?.text;
   switch (job.status) {
-    case "running": return `still working on the guest's question "${job.question.slice(-200)}"${latest ? ` (${latest})` : ""}; if they ask, say it is coming`;
+    case "running": return `you are still looking into "${job.question.slice(-200)}" (so far: ${job.progress.map((p) => p.text).join("; ") || "just started"}${latest ? `; now: ${latest}` : ""}). ` +
+      "If the guest now asks something else, answer that normally and do not mention the research; if they ask about that request, " +
+      "say you are on it and will tell them in a moment. You will tell them the result yourself as soon as you have it";
     case "done": return `finished; its answer was already spoken to the guest: ${job.answer}`;
     case "cancelled": return "stopped, at the guest's request";
     default: return "could not finish; say reception can help";
@@ -467,13 +519,23 @@ const liveSystem = (input: TurnInput, delegated: boolean, job: JobView | undefin
   return system;
 };
 
+/** The retelling: BellBot's own research, first person, the facts exactly as found. */
+export const DELIVER_SYSTEM = `You are BellBot, the night concierge robot at ${HOTEL_WHERE}, speaking aloud. ` +
+  "You looked into the guest's request yourself, and below is what you found. Tell the guest, in the first person, as your own " +
+  "research. Plain spoken text, at most four short sentences. Keep every fact exactly as given and add no fact, time, price, " +
+  "address or place of your own. Never speak of BellBot in the third person and never mention a colleague, a model, a tool, " +
+  "a search or a system. ";
+export const DELIVER_NOW = "Open with a short natural phrase such as \"I've looked into it:\" or \"I checked, and\" (vary it).";
+export const DELIVER_MOVED = "The conversation has moved on since they asked, so open with \"By the way, about\" and their request " +
+  "in three to five words, then a colon, then what you found.";
+
 /**
  * The job's answer as the next turn, spoken by Tier 1 and grounded in it: the live model restates it
  * and may add nothing. Streams `r` events; resolves with the text.
  */
 export const deliver = async (
   eps: TierEndpoints, job: JobView, lang: string | undefined, signal: AbortSignal,
-  emit: (event: TurnEvent) => void, asLive = false,
+  emit: (event: TurnEvent) => void, asLive = false, moved = false,
 ): Promise<{ text: string; firstTokenMs?: number; doneMs: number }> => {
   const t0 = performance.now();
   let text = "";
@@ -493,15 +555,12 @@ export const deliver = async (
       const sentence = m ? m[1] as string : all ? pending : "";
       if (!sentence.trim()) { if (all) pending = ""; return; }
       pending = m ? m[3] as string : "";
-      if (guardFacts(sentence, evidence, job.question).dropped.length === 0) out((text ? " " : "") + sentence.trim());
+      if (!THIRD_PERSON.test(sentence) && guardFacts(sentence, evidence, job.question).dropped.length === 0) out((text ? " " : "") + sentence.trim());
       if (!m) return;
     }
   };
   const say = (delta: string): void => { pending += delta; flush(false); };
-  const system = "You are BellBot, the night concierge robot at Maison du Rhin in Basel, speaking aloud. Your colleague " +
-    "finished looking into the guest's question. Tell the guest the answer below in your own voice, plain spoken text, " +
-    "at most four short sentences. Keep every fact exactly as given and add no fact, time, price or place of your own." +
-    inLanguage(lang) + "\nThe answer:\n" + job.answer;
+  const system = DELIVER_SYSTEM + (moved ? DELIVER_MOVED : DELIVER_NOW) + inLanguage(lang) + "\nWhat you found:\n" + job.answer;
   try {
     for await (const delta of streamChat(eps.live, [
       { role: "system", content: system }, { role: "user", content: job.question.slice(-600) },
@@ -600,20 +659,45 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
     let settledView: JobView | undefined;
     await new Promise<void>((resolve) => {
       let partial: NodeJS.Timeout | undefined;
-      const finish = (): void => { clearTimeout(partial); stop(); input.signal.removeEventListener("abort", finish); resolve(); };
+      const finish = (): void => { clearTimeout(partial); clearInterval(partial); stop(); input.signal.removeEventListener("abort", finish); resolve(); };
       const onView = (view: JobView): void => {
         for (const p of view.progress) {
           const key = `${p.at}:${p.text}`;
           if (seenKeys.has(key)) continue;
           seenKeys.add(key);
-          emit({ t: "progress", id, text: p.text, ms: since() });
+          if (!input.pageDelivers) emit({ t: "progress", id, text: p.text, ms: since() });
         }
         if (view.status !== "running") { settledView = view; finish(); }
       };
       const seenKeys = new Set<string>();
       const stop = jobs.watch(id, onView);
       input.signal.addEventListener("abort", finish, { once: true });
-      partial = setTimeout(() => {
+      if (input.pageDelivers) {
+        // Waiting lines, phrased by the live model from the job's real steps: none before 2.5 s (a fast job
+        // says nothing), then at most one every 3 s, only on a new step or after 9 s on the same one, four at most.
+        const t1 = performance.now();
+        let lastSaid = -Infinity, lastStep = "", lines = 0, phrasing = false;
+        const tick = async (): Promise<void> => {
+          if (settledView || phrasing || lines >= 4 || input.signal.aborted) return;
+          const now = performance.now();
+          if (now - t1 < 2500 || now - lastSaid < 3000) return;
+          phrasing = true;
+          try {
+            const v = await jobs.get(id);
+            if (!v || v.status !== "running") return;
+            const steps = v.progress.map((p) => p.text);
+            const step = steps[steps.length - 1] ?? "Thinking it through";
+            if (step === lastStep && now - lastSaid < 9000) return;
+            const say = await phraseProgress(eps, v.question, step, steps.slice(0, -1), input.lang, input.signal);
+            if (settledView) return; // it finished while the line was written: say nothing
+            lastStep = step; lastSaid = performance.now(); lines += 1;
+            if (say) emit({ t: "progress", id, text: step, say, ms: since() });
+          } finally { phrasing = false; }
+        };
+        const ticker = setInterval(() => { void tick(); }, 250);
+        partial = ticker;
+        input.signal.addEventListener("abort", () => clearInterval(ticker), { once: true });
+      } else partial = setTimeout(() => {
         void jobs.get(id).then((v) => {
           if (v?.status === "running") emit({ t: "hold", id, text: holdLine(v.progress[v.progress.length - 1]?.text), ms: since() });
         });
@@ -625,6 +709,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
     timings.jobDoneMs = since();
     timings.jobStatus = settledView.status;
     emit({ t: "job-done", id, status: settledView.status, ms: timings.jobDoneMs, answer: settledView.status === "done" ? settledView.answer : "" });
+    if (input.pageDelivers) return;
     if (settledView.status === "done") {
       const d0 = performance.now();
       const spoken = await deliver(eps, settledView, input.lang, input.signal, emit);
