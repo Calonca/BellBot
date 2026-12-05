@@ -873,7 +873,7 @@
   function modelsState() {
     const local = [
       { id: 'local:mini', name: 'Apertus Mini', short: 'Mini', label: 'Apertus Mini', pickerLabel: 'Apertus Mini · On the iPad only', available: false, cloud: false },
-      { id: 'local:eightB', name: 'Apertus v1.5 8B', short: '8B', label: 'Apertus v1.5 8B', pickerLabel: 'Apertus v1.5 8B IQ3_M · On the iPad only · Default', default: true, quantization: 'IQ3_M', available: false, cloud: false },
+      { id: 'local:eightB', name: 'Apertus v1.5 8B BellBot-tuned', short: '8B', label: 'Apertus v1.5 8B BellBot-tuned', pickerLabel: 'Apertus v1.5 8B BellBot-tuned IQ4_XS · On the iPad only · Default', default: true, quantization: 'IQ4_XS', available: false, cloud: false },
     ];
     const cloud = catalog.map((id) => ({ id: 'cloud:' + id, name: keeraLabel(id), short: keeraLabel(id), label: keeraLabel(id), pickerLabel: keeraLabel(id) + (ctl.offline ? ' · Cloud offline' : ' · Keera cloud'), available: !ctl.offline, cloud: true }));
     const all = localOnly ? local : local.concat(cloud);

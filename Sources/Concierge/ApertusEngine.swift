@@ -15,7 +15,7 @@ enum LocalApertusModel: Hashable, Sendable {
 
     static let eightBModelURL = URL.applicationSupportDirectory
         .appendingPathComponent("ApertusWeights", isDirectory: true)
-        .appendingPathComponent("apertus-v1.5-8b-text-iq3_m.gguf")
+        .appendingPathComponent("apertus-v1.5-8b-bellbot-del2-iq4_xs.gguf")
 
     var logName: String { self == .eightB ? "eightB" : "mini" }
 }

@@ -6,13 +6,13 @@ extension EnvironmentValues {
 
 extension LocalApertusModel {
     var shortLabel: String { self == .eightB ? "8B" : "Mini" }
-    var displayName: String { self == .eightB ? "Apertus v1.5 8B" : "Apertus Mini" }
-    /// The 8B only counts as installed at the exact size of the IQ3_M file, so the label can name it.
-    var quantization: String? { self == .eightB ? "IQ3_M" : nil }
+    var displayName: String { self == .eightB ? "Apertus v1.5 8B BellBot-tuned" : "Apertus Mini" }
+    /// The 8B only counts as installed at the exact size of the deletion-tuned IQ4_XS file, so the label can name it.
+    var quantization: String? { self == .eightB ? "IQ4_XS" : nil }
     var isDefault: Bool { DefaultModels.selection == .local(self) }
     /// One label for the native and web pickers: name, quantization, where it runs, and whether it is the default.
     var pickerLabel: String {
-        let name = self == .eightB ? "Apertus v1.5 8B" : "Apertus Mini 1.5B"
+        let name = self == .eightB ? "Apertus v1.5 8B BellBot-tuned" : "Apertus Mini 1.5B"
         let quant = quantization.map { " " + $0 } ?? ""
         let place = installed ? "On this iPad" : (self == .eightB ? "Downloading for this iPad" : "Missing from app")
         return name + quant + " · " + place + (isDefault ? " · Default" : "")
