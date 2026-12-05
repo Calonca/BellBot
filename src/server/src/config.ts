@@ -17,6 +17,11 @@ export type Config = {
    * `/api/maps/places`, `/api/maps/route`. Never sent to the page. Empty: the tools are not offered.
    */
   readonly mapsServerKey: string;
+  /**
+   * Who answers the area tools and the map sheet (`MAPS_PROVIDER`): "osm" (default) for OpenStreetMap
+   * data and open-source services, no key; "google" for the Google Maps Platform with `mapsServerKey`.
+   */
+  readonly mapsProvider: "osm" | "google";
   readonly host: string;
   /**
    * When set (`BELLBOT_ACCESS_TOKEN`), every `/api/*` and `/durable/*` request must carry
@@ -132,6 +137,12 @@ const startLocalLlm = explicitBase === undefined && env("BELLBOT_LIVE_LLM_URL") 
 /** The mode a route table was opened in decides JSON form and schema; those cannot change mid-open. */
 const localStart = explicitBase === undefined && !keeraMode;
 
+/** A path on the speech server, when BELLBOT_SPEECH_URL names one. */
+function speechUrl(pathname: string): string | undefined {
+  const base = env("BELLBOT_SPEECH_URL");
+  return base === undefined ? undefined : base.replace(/\/+$/, "") + pathname;
+}
+
 /** Swap the running key. Called by /api/operator/keera-key after the .env is written. */
 export const setModelApiKey = (value: string): void => {
   modelApiKey = value;
@@ -144,6 +155,7 @@ export const config: Config = {
   lobbyImage: env("BELLBOT_LOBBY_IMAGE") ?? path.join(repoRoot, "src/robot-model/render_lobby.png"),
   mapsBrowserKey: env("GOOGLE_MAPS_BROWSER_KEY") ?? "",
   mapsServerKey: env("GOOGLE_MAPS_SERVER_KEY") ?? env("GOOGLE_MAPS_API_KEY") ?? "",
+  mapsProvider: env("MAPS_PROVIDER") === "google" ? "google" : "osm",
   host: env("BELLBOT_HOST") ?? "127.0.0.1",
   accessToken: env("BELLBOT_ACCESS_TOKEN") ?? "",
   port: number("BELLBOT_PORT", 8791),
@@ -200,8 +212,10 @@ export const config: Config = {
   },
   bigBudgetMs: number("BELLBOT_BIG_BUDGET_MS", 45_000),
 
-  ttsUrl: env("BELLBOT_TTS_URL"),
-  sttUrl: env("BELLBOT_STT_URL")
+  // BELLBOT_SPEECH_URL names the speech server (src/web-twin/server.py: Kokoro, Piper, Parakeet) once;
+  // BELLBOT_TTS_URL / BELLBOT_STT_URL still point either service somewhere else.
+  ttsUrl: env("BELLBOT_TTS_URL") ?? speechUrl("/api/tts"),
+  sttUrl: env("BELLBOT_STT_URL") ?? speechUrl("/api/stt")
 };
 
 /** The served roots, in the shape `src/http/static.ts` wants. */

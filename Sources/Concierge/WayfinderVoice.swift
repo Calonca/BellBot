@@ -67,6 +67,9 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
     enum State { case idle, recording, recorded, transcribing, standby, preparingSpeech, speaking }
     @Published private(set) var state = State.idle
     @Published var useHotelSpeech = false
+    /// The language the guest speaks, read from each on-device transcript (`GuestLanguage`). A transcript with no
+    /// clear language keeps the current one. BellBot's voice reads replies in it.
+    private(set) var guestLanguage = VoiceLanguage.en
     private(set) static var requestingMicrophonePermission = false
     private var recordingUsesHotelSpeech = false
     private var synthesizer: AVSpeechSynthesizer?
@@ -116,6 +119,11 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
     func startRecording(onEndpoint: (() -> Void)? = nil) async throws {
         stop()
         recordingUsesHotelSpeech = useHotelSpeech
+        // On the iPad only Parakeet reads speech: until it has downloaded and loaded, the guest types.
+        if !recordingUsesHotelSpeech && !ParakeetSpeech.isReady {
+            ParakeetSpeech.start()
+            throw VoiceError.missingModel
+        }
         if recordingUsesHotelSpeech {
             try requireRemoteAccess()
             _ = try HotelSpeechService.configured()
@@ -195,6 +203,7 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
                 text = try await OfflineSpeech.transcribe(url)
                 // The one-line turn trace needs the words the turn produced.
                 plane.recordTranscript(text)
+                if let language = GuestLanguage.guess(text) { guestLanguage = language }
             }
             guard current == attempt, !Task.isCancelled else { throw CancellationError() }
             #if BELLBOT_TEST_GUEST
@@ -216,14 +225,22 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
         let current = attempt
         state = .preparingSpeech
         do {
+            if !useHotelSpeech && !VoiceBenchWorker.hasInstalledGuestVoice {
+                // Open voices only: until the Kokoro guest voice has downloaded (its progress is in
+                // models.downloads), the reply is text only. No fallback to the system voice.
+                GuestVoiceDefault.start()
+                stop()
+                return
+            }
             if !useHotelSpeech {
                 // Clause by clause: the first words leave while the rest is still being synthesized,
                 // and the microphone stays open so the guest can take the floor back.
                 configurePlane()
                 try plane.start()
                 state = .speaking
+                let language = guestLanguage
                 let interrupted = try await plane.speak(clauses: SpokenReply.clauses(text)) { clause in
-                    try await Self.synthesizeClause(clause)
+                    try await Self.synthesizeClause(clause, language: language)
                 }
                 guard current == attempt else { throw CancellationError() }
                 if interrupted {
@@ -233,7 +250,7 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
                 #if BELLBOT_TEST_GUEST
                 if playingTranscriptReply { journey?.record(.replyPlaybackFinished) }
                 #endif
-                if Self.standbyAfterReply {
+                if Self.standbyAfterReply && ParakeetSpeech.isReady {
                     // The guest may simply answer: the microphone stays open on the same clock.
                     plane.holdStandby()
                     state = .standby
@@ -273,6 +290,12 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
     /// it leaves the screen's `turnHandler` alone: nothing here may start a recording.
     func arm() throws {
         guard state == .idle else { return }
+        // On the iPad only Parakeet reads speech: until it has downloaded and loaded, standby stays shut and
+        // the guest types, exactly as `startRecording` refuses a turn.
+        if !useHotelSpeech && !ParakeetSpeech.isReady {
+            ParakeetSpeech.start()
+            return
+        }
         configurePlane()
         try plane.start()
         plane.holdStandby()
@@ -359,44 +382,24 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
     private func speakNudge() async {
         nudge = nil
         guard state == .standby else { return }
+        let language = guestLanguage
         do {
             configurePlane()
             try plane.start()
             try await plane.nudge(clauses: SpokenReply.clauses(Self.nudgeLine)) { clause in
-                try await Self.synthesizeClause(clause)
+                try await Self.synthesizeClause(clause, language: language)
             }
         } catch {
             // A nudge that could not be spoken is not something the guest needs to be told about.
         }
     }
 
-    /// One clause of the reply: the resident guest voice, else the iPad's own voice.
-    private static func synthesizeClause(_ text: String) async throws -> (samples: [Float], sampleRate: Int)? {
-        if let output = try? await VoiceBenchWorker.guestVoice.synthesizeGuestReply(text), !output.samples.isEmpty {
-            return (output.samples, output.sampleRate)
-        }
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".caf")
-        defer { try? FileManager.default.removeItem(at: url) }
-        try await OfflineSpeech.render(try OfflineSpeech.utterance(for: text), to: url)
-        return try samples(at: url)
-    }
-
-    private static func samples(at url: URL) throws -> (samples: [Float], sampleRate: Int) {
-        let file = try AVAudioFile(forReading: url)
-        guard file.length > 0, let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat,
-                                                            frameCapacity: AVAudioFrameCount(file.length)) else {
-            throw VoiceError.invalidAudio
-        }
-        try file.read(into: buffer)
-        guard let channels = buffer.floatChannelData, buffer.frameLength > 0 else { throw VoiceError.invalidAudio }
-        let frames = Int(buffer.frameLength)
-        let channelCount = Int(buffer.format.channelCount)
-        var mix = [Float](repeating: 0, count: frames)
-        for channel in 0..<channelCount {
-            let data = channels[channel]
-            for index in 0..<frames { mix[index] += data[index] / Float(channelCount) }
-        }
-        return (mix, Int(buffer.format.sampleRate))
+    /// One clause of the reply, in the resident open guest voice (Kokoro). Never the iPad's own (closed) voice:
+    /// a clause the guest voice cannot render is skipped, and the reply's text stays on screen.
+    private static func synthesizeClause(_ text: String, language: VoiceLanguage) async throws -> (samples: [Float], sampleRate: Int)? {
+        guard let output = try? await VoiceBenchWorker.guestVoice.synthesizeGuestReply(text, language: language),
+              !output.samples.isEmpty else { return nil }
+        return (output.samples, output.sampleRate)
     }
 
     func audioRecorderDidFinishRecording(_ recorder: AVAudioRecorder, successfully flag: Bool) {

@@ -1,10 +1,10 @@
-/* Spoken guidance for the check-in screen. Call prompt with fixed, guest-independent copy. */
+/* Spoken guidance for the check-in screen. Call prompt with fixed, guest-independent copy.
+   Open voices only: the iPad speaks it with its Kokoro voice (arrival.speakPrompt); a browser asks the dev
+   server's /api/tts (Kokoro). Without either the prompt stays on screen, never the system's closed voice. */
 (() => {
   'use strict';
   const bridge = window.bellbotNative;
   const native = bridge?.backend === 'native';
-  const synthesis = native ? null : window.speechSynthesis;
-  let localVoice = null;
   let serverVoice = false;
   let audio = null;
   let audioURL = null;
@@ -25,7 +25,6 @@
     playback = null;
     if (native) bridge.call('arrival.stopPrompt').catch(() => {});
     else {
-      synthesis.cancel();
       if (audio) { audio.pause(); audio.src = ''; audio = null; }
       if (audioURL) { URL.revokeObjectURL(audioURL); audioURL = null; }
     }
@@ -41,7 +40,7 @@
   function play() {
     if (!available || muted || !active || attempted || !promptText || document.hidden) return;
     attempted = true;
-    const current = native ? {} : new SpeechSynthesisUtterance(promptText);
+    const current = {};
     playback = current;
     const failed = () => {
       if (playback !== current) return;
@@ -56,18 +55,12 @@
         attempted = false;
         if (activation !== startingActivation) play();
       }).catch(failed);
-    } else if (localVoice) {
-      current.voice = localVoice;
-      current.lang = localVoice.lang;
-      current.onend = () => { if (playback === current) playback = null; };
-      current.onerror = failed;
-      try { synthesis.speak(current); } catch { failed(); }
     } else {
       speakWithServer(current, failed);
     }
   }
 
-  /* A browser with no installed voice still has the dev server's Kokoro behind /api/tts. */
+  /* A browser speaks the prompt with the server's open voice (Kokoro behind /api/tts), never its own. */
   function speakWithServer(current, failed) {
     fetch('/api/tts', {
       method: 'POST',
@@ -92,7 +85,7 @@
       .then(response => (response.ok ? response.json() : null))
       .then(status => {
         const tts = status && status.tts;
-        if (tts === true) {
+        if (tts === true && (status.ttsLangs || ['en']).includes('en')) {
           serverVoice = true;
           refreshAvailability();
           if (!guestMuted) setMuted(false);
@@ -124,12 +117,11 @@
   }
 
   function refreshVoices() {
-    localVoice = synthesis?.getVoices().find(voice => voice.localService && /^en(?:[-_]|$)/i.test(voice.lang));
     refreshAvailability();
   }
 
   function refreshAvailability() {
-    setAvailable(Boolean((localVoice && window.SpeechSynthesisUtterance) || serverVoice));
+    setAvailable(Boolean(serverVoice && window.Audio));
   }
 
   window.CheckInVoice = {
@@ -159,10 +151,12 @@
       if (active) { activation++; play(); }
       else { cancel(); attempted = false; }
     });
-    bridge.call('arrival.promptAvailable').then(value => setAvailable(value === true)).catch(() => {});
+    const askAvailable = () => bridge.call('arrival.promptAvailable').then(value => setAvailable(value === true)).catch(() => {});
+    askAvailable();
+    // The open guest voice may still be downloading: ask again as its progress arrives.
+    bridge.on('models.downloads', () => { if (!available) askAvailable(); });
   } else {
     refreshVoices();
-    synthesis?.addEventListener('voiceschanged', refreshVoices);
     probeServerVoice();
   }
   window.addEventListener('pagehide', stop);

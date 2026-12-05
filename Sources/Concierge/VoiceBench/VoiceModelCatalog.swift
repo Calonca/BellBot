@@ -7,6 +7,8 @@ enum VoiceModelID: String, CaseIterable, Sendable {
     case chatterboxQ4 = "chatterbox-mtl-q4"
     case chatterboxCommunity = "chatterbox-mtl-q4lm-fp32"
     case qwen3 = "qwen3-tts"
+    /// Speech recognition, not a voice: downloaded through the same pinned files and `ModelDownloader`.
+    case parakeetUltra = "parakeet-ultra-coreml"
 }
 
 struct VoiceModelSpec: Identifiable {
@@ -24,17 +26,26 @@ struct VoiceModelSpec: Identifiable {
 }
 
 enum VoiceModelCatalog {
+    /// Apple's closed system voice, for comparison only. BellBot speaks with open-weights voices at runtime, so
+    /// this is hidden unless a developer turns it on: launch argument `-BellBotDevSystemVoice YES`.
     static let system = VoiceModelSpec(
-        id: .system, name: "iPad system voice", summary: "Play a sample using the voice installed on this iPad.",
+        id: .system, name: "iPad system voice (dev only, closed)",
+        summary: "Dev comparison only: Apple's closed voice. BellBot never uses it for guests.",
         computeNote: "", voices: [VoiceOption(key: "default", name: "iPad default", languages: Set(VoiceLanguage.allCases))],
         files: [], makeEngine: nil, unavailableReason: nil)
 
     static let all: [VoiceModelSpec] = [system, kokoroInt8, kokoroFP32, chatterboxQ4, chatterboxCommunity, qwen3]
 
+    /// Off by default; the launch argument `-BellBotDevSystemVoice YES` turns it on for one launch.
+    static var systemVoiceAllowed: Bool { UserDefaults.standard.bool(forKey: "BellBotDevSystemVoice") }
+
+    /// What the voice screen offers: the open models, plus the system voice only when a developer allowed it.
+    static var choices: [VoiceModelSpec] { all.filter { $0.id != .system || systemVoiceAllowed } }
+
     /// BellBot's voice on the iPad: Kokoro v1.0 int8, speaker af_heart, on the CPU. It sounds far more natural
     /// than the compact system voice, needs 160 MB (fp32: 372 MB), has no token loop, and keeps all speech on the
     /// iPad. Chatterbox's CPU token loop is too slow for live replies, and Qwen3-TTS has no engine here.
-    /// The app downloads it at launch (`GuestVoiceDefault`); until it arrives, replies use the system voice.
+    /// The app downloads it at launch (`GuestVoiceDefault`); until it arrives, replies are text only (no closed voice).
     static let guestDefault = kokoroInt8
     static let guestDefaultVoiceKey = "3" // af_heart (US, female)
 
@@ -114,6 +125,18 @@ enum VoiceModelCatalog {
         summary: "Qwen3-TTS 12 Hz (Alibaba Qwen, Apache-2.0): talker LM + 15-step code predictor + codec decoder, 10 languages including DE, FR, IT.",
         computeNote: "", voices: [], files: [], makeEngine: nil,
         unavailableReason: "ONNX exports exist (onnx-community, and a mobile int4 build of about 0.8 GB), but nobody has a Swift loop for them: running one means porting the two-level generation loop (talker KV cache, 15-codebook predictor, streaming codec) first. The ready Swift packages use Core ML or MLX and need iOS 18, while this app targets iOS 17.")
+
+    // MARK: Speech recognition
+
+    /// What the guest says, on the iPad: Parakeet Ultra (moondream, CC-BY-4.0, a post-training of NVIDIA Parakeet TDT
+    /// 0.6B v3) as FluidInference's Core ML build, run by FluidAudio on the Neural Engine. 25 languages, including
+    /// DE, FR, IT, and the iPad's only speech-to-text. Not a voice, so it is not in `all`; `ParakeetSpeech` downloads
+    /// it at launch, and voice input is unavailable until it is ready.
+    static let speechRecognition = VoiceModelSpec(
+        id: .parakeetUltra, name: "Parakeet Ultra 0.6B · Core ML",
+        summary: "Parakeet Ultra (moondream, CC-BY-4.0) on NVIDIA Parakeet TDT 0.6B v3 (CC-BY-4.0), Core ML build by FluidInference, run by FluidAudio (Apache-2.0).",
+        computeNote: "Encoder, decoder and joint on the Neural Engine; the mel preprocessor on the CPU.",
+        voices: [], files: VoiceModelFiles.parakeetUltra, makeEngine: nil, unavailableReason: nil)
 
     private static let runtimeMissing = "This build has no ONNX Runtime / sherpa-onnx. Run scripts/prepare-voice-bench.sh and link the frameworks (src/voice-bench/INTEGRATION.md)."
 }

@@ -21,6 +21,7 @@
  * conversation serializes turns (a pending delegation would block the next live reply).
  */
 import { HOTEL_FACTS } from "./orchestrator.ts";
+import { UPSELL_LIVE, bookingFor, bookingForModel, type BookingInput } from "./booking.ts";
 import { guardFacts, type JobStatus, type JobView, type Jobs } from "./jobs.ts";
 /* ------------------------------------------------------------------------------------ prompts */
 const LANGUAGE_NAMES: Readonly<Record<string, string>> = {
@@ -91,7 +92,7 @@ const SMALL_TALK = /^(hi|hello|hey|hallo|gr[üu]ezi|bonjour|ciao|good (morning|a
 const NEEDS_THINKING = /\b(plan|itinerary|schedule|recommend|suggest|ideas?|compare|difference between|explain|why|history|tell me (about|more)|what should (i|we) do|where should (i|we)|things to do|spend (a|the|my|our)|day trip|with (kids|children|a baby|my family)|romantic|budget|rainy day|best (way|place|time|restaurant|museum))\b/i;
 /** Hotel facts, language, room and stay: Tier 1 answers from the facts and never promises to look further. */
 export const LIVE_PINNED = "\nAnswer this yourself from the hotel facts. Never say you will look into it. If the facts do not have it, " +
-  "say reception can help; for their room or booking, say it is on their stay screen.";
+  "say reception can help; for their room or booking, answer from their booking below.";
 /** Tier 1's own words for "this needs work": a live line that says it makes the turn a delegation. */
 export const LOOKING_INTO = /\b(let me look (into|that up|it up)|look(ing)? into (that|it|this))\b/i;
 
@@ -248,6 +249,8 @@ export type TurnInput = {
   lang?: string;
   /** The booking this guest is on, for the job's read-only booking tool. */
   reference?: string;
+  /** What the page knows of the guest's booking; missing details are generated from the reference. */
+  booking?: BookingInput;
   /** Answers Tier 3 already gave this guest: handed to Tier 1 as known facts. */
   known?: readonly string[];
   /** The job still pending for this guest, if any: its state is read and handed to Tier 1. */
@@ -316,6 +319,7 @@ const jobLine = (job: JobView): string => {
 
 const liveSystem = (input: TurnInput, delegated: boolean, job: JobView | undefined, cancelled: boolean, askedUpdate: boolean): string => {
   let system = LIVE_SYSTEM + inLanguage(input.lang);
+  if (input.booking || input.reference) system += "\nThe guest's booking:\n" + bookingForModel(bookingFor(input.booking ?? { reference: input.reference })) + "\n" + UPSELL_LIVE;
   const known = (input.known ?? []).slice(-3).map((k) => k.trim().slice(0, 600)).filter(Boolean);
   if (known.length > 0) system += "\nAnswers you already gave this guest (known facts, state them as such):\n- " + known.join("\n- ");
   if (input.interrupted && input.interrupted.spoken.trim()) {

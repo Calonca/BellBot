@@ -7,8 +7,10 @@ Serves the twin page, the 3D lobby (src/robot-sim) and a small JSON API:
   GET  /api/config   models, fixture stay, which optional services are available
   POST /api/assess   C2 identity assessment on Apertus (team grammar + prompt), facts built here
   POST /api/chat     a free-form concierge reply (the app's conversation instruction)
-  POST /api/tts      Kokoro speech as WAV (optional)
-  POST /api/stt      whisper.cpp transcription of a recorded clip (optional)
+  POST /api/tts      speech as WAV (optional): Kokoro for en/fr/it/es/pt, Piper for de
+  POST /api/stt      transcription of a recorded clip (optional): Parakeet TDT 0.6B Ultra int8 on
+                     sherpa-onnx (?partial=1 marks a live partial, which is skipped rather than queued
+                     while another clip decodes)
   POST /api/attempts read, record or reset the three-strike counter kept with the stay
                      (on disk, idempotent per requestId; reset = an explicit new visit)
 
@@ -17,19 +19,20 @@ Settings come from environment variables, or from twin.local.json next to this f
 the .env named by LLM_ENV_FILE (default: the repo-root .env). It stays in this process: never sent to the browser,
 never logged, never written anywhere.
 
-Standard library only. Kokoro runs in its own Python environment: KOKORO_PYTHON when set,
-otherwise the one src/web-app/dev_server.py provisions (voice_setup.ensure_kokoro) — so a fresh clone
-speaks with no configuration. The dev server reports "tts": "preparing" while it does that.
+Standard library only. Kokoro runs in its own Python environment: KOKORO_PYTHON when set, otherwise the
+one voice_setup.ensure_kokoro() provisions (.build-voice/kokoro-venv and Models/). Piper, the German
+voice, runs in PIPER_PYTHON (default: the Kokoro environment) from Models/piper/ (scripts/get-face-models.sh).
+Parakeet runs in the one named by "stt": {"python": ...} (sherpa-onnx installed; default: the venv
+voice_setup.ensure_parakeet() provisions in .build-voice/), provisioned in the background on start.
 """
 import argparse
 import datetime as dt
+import io
 import json
 import os
 import re
 import shutil
 import signal
-import socket
-import struct
 import subprocess
 import sys
 import tempfile
@@ -37,6 +40,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import wave
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -44,7 +48,7 @@ if HERE not in sys.path:  # so "import attempts" works however the server is sta
     sys.path.insert(0, HERE)
 
 from attempts import AttemptStore  # noqa: E402  (needs HERE on sys.path first)
-import voice_setup  # noqa: E402  (the dev server's provisioning: see default_kokoro() below)
+import voice_setup  # noqa: E402  (provisioning: default_kokoro(), ensure_parakeet())
 
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 STATIC = os.path.join(HERE, "static")
@@ -79,6 +83,11 @@ REASONS = ["mrzCheckDigit", "nameMismatch", "dobMismatch", "expired", "docNumber
 VERDICTS = ["consistent", "needsReview", "inconsistent"]
 KOKORO_VOICES = {"en": ("en-us", "af_heart"), "fr": ("fr-fr", "ff_siwis"), "it": ("it", "if_sara"),
                  "es": ("es", "ef_dora"), "pt": ("pt-br", "pf_dora")}
+# Kokoro has no German. German is Piper's open de_DE-thorsten-medium (Piper 1.5, CC0 data and base),
+# fetched into the git-ignored Models/piper/ by scripts/get-face-models.sh; PIPER_MODEL picks another.
+PIPER_LANGS = ("de",)
+PIPER_DEFAULT_MODEL = os.path.join(os.path.dirname(os.path.dirname(HERE)), "Models", "piper",
+                                   "de_DE-thorsten-medium.onnx")
 
 
 def _today():
@@ -113,9 +122,16 @@ def load_config():
         with open(local) as f:
             cfg = json.load(f)
     for k in ("LLM_ENV_FILE", "LLM_BASE_URL", "ATTEMPTS_FILE", "KOKORO_PYTHON", "KOKORO_MODEL",
-              "KOKORO_VOICES", "WHISPER_SERVER", "WHISPER_MODEL"):
+              "KOKORO_VOICES", "PIPER_PYTHON", "PIPER_MODEL"):
         if os.environ.get(k):
             cfg[k] = os.environ[k]
+    # "stt": {"engine": "parakeet" (the only one), "model_dir", "python", "provider", "threads"};
+    # STT_ENGINE, STT_MODEL_DIR, STT_PYTHON, STT_PROVIDER and STT_THREADS override it.
+    stt = dict(cfg.get("stt") or {})
+    for k in ("engine", "model_dir", "python", "provider", "threads"):
+        if os.environ.get("STT_" + k.upper()):
+            stt[k] = os.environ["STT_" + k.upper()]
+    cfg["stt"] = {k: (os.path.expanduser(v) if isinstance(v, str) else v) for k, v in stt.items()}
     return {k: (os.path.expanduser(v) if isinstance(v, str) else v) for k, v in cfg.items()}
 
 
@@ -318,7 +334,7 @@ class KokoroTTS:
     """Kokoro speech as WAV.
 
     KOKORO_PYTHON/KOKORO_MODEL/KOKORO_VOICES (environment or twin.local.json) win when set, exactly
-    as WHISPER_SERVER/WHISPER_MODEL do for STT. When none is set the paths are the provisioned ones
+    as STT_PYTHON/STT_MODEL_DIR do for Parakeet. When none is set the paths are the provisioned ones
     (voice_setup.default_kokoro: .build-voice/kokoro-venv and Models/), so the dev server speaks
     with no configuration; until provisioning has finished use_provisioned() adopts what it resolved.
     """
@@ -342,7 +358,7 @@ class KokoroTTS:
     def use_provisioned(self, python, model, voices):
         """Adopt the paths voice_setup.ensure_kokoro() resolved (the dev server calls this once done).
 
-        An explicit KOKORO_* still wins, as an explicit WHISPER_SERVER/WHISPER_MODEL does.
+        An explicit KOKORO_* still wins, as an explicit STT_MODEL_DIR does.
         """
         if not self.configured:
             self.py, self.model, self.voices = python, model, voices
@@ -399,120 +415,308 @@ class KokoroTTS:
             self.proc.kill()
 
 
-# ---------------------------------------------------------------------------------------------- STT
+class PiperTTS(KokoroTTS):
+    """German: a Piper voice in its own worker (piper_worker.py), same protocol as Kokoro's."""
 
-class WhisperSTT:
-    def __init__(self, cfg):
-        self.bin = cfg.get("WHISPER_SERVER")
-        self.model = cfg.get("WHISPER_MODEL")
-        self.configured = bool(self.bin or self.model)
-        if not self.configured:
-            # Same fallback as Kokoro: the provisioned whisper.cpp build and the app's pinned model,
-            # so a fresh clone transcribes with no WHISPER_* set (the Python dev server is gone, #99).
-            self.bin, self.model = voice_setup.default_whisper()
-        self.ffmpeg = shutil.which("ffmpeg")
-        self.state, self.warm_ms = "loading", None  # "loading" until warm() has transcribed once
-        # Silero VAD, pinned beside the whisper model (scripts/prepare-speech.sh): tiny.en loops on the
-        # silence and room noise after the guest's words ("Hello there." x7, "You You You"); with only
-        # the speech decoded it answers once, as OfflineWhisper.m does on the iPad.
-        self.vad = cfg.get("WHISPER_VAD_MODEL")
+    def __init__(self, cfg, kokoro_python=None):
+        # Default: Kokoro's environment, configured or provisioned (it has onnxruntime and phonemizer).
+        self.py = cfg.get("PIPER_PYTHON") or cfg.get("KOKORO_PYTHON") or kokoro_python
+        self.model = cfg.get("PIPER_MODEL") or PIPER_DEFAULT_MODEL
+        self.voice = os.path.basename(self.model)[:-len(".onnx")] if self.model.endswith(".onnx") else "piper"
         self.proc = None
-        self.port = None
         self.lock = threading.Lock()
-        self.available = bool(self.bin and self.model and self.ffmpeg and os.path.exists(self.bin)
-                              and os.path.exists(self.model))
+        self.available = bool(self.py and os.path.exists(self.py) and os.path.exists(self.model)
+                              and os.path.exists(self.model + ".json"))
 
     def _start(self):
         if self.proc and self.proc.poll() is None:
             return
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            self.port = s.getsockname()[1]
-        # No context carry-over, no non-speech tokens, temperature fallback (the request sends the increment).
-        args = [self.bin, "-m", self.model, "-l", "auto", "-t", "4", "-bo", "1", "-bs", "1", "-mc", "0", "-sns"]
-        vad = self.vad or os.path.join(os.path.dirname(self.model), "ggml-silero-v5.1.2.bin")
-        # whisper.cpp 1.8.2's --vad corrupts the heap (malloc(): corrupted top size in log_mel_spectrogram) with
-        # the multilingual base model on non-English speech, so the gate is only used with an English-only
-        # model unless WHISPER_VAD=1 forces it. The page's Silero VAD and hallucination filter gate the rest.
-        english_only = ".en" in os.path.basename(self.model)
-        if os.path.exists(vad) and (english_only or os.environ.get("WHISPER_VAD") == "1"):
-            args += ["--vad", "-vm", vad]
-        self.proc = subprocess.Popen(args + ["--host", "127.0.0.1", "--port", str(self.port)],
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            if self.proc.poll() is not None:
-                raise RuntimeError("whisper-server exited")
-            try:
-                urllib.request.urlopen("http://127.0.0.1:%d/" % self.port, timeout=1).read()
-                return
-            except Exception:
-                time.sleep(0.2)
-        raise RuntimeError("whisper-server did not start")
+        self.proc = subprocess.Popen([self.py, "-I", os.path.join(HERE, "piper_worker.py"), self.model],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                     text=True, bufsize=1)
+        if not self.proc.stdout.readline().startswith('{"ready"'):
+            self.proc.kill()
+            self.proc = None
+            raise RuntimeError("Piper worker failed to start")
 
-    def warm(self):
-        """Start whisper-server and transcribe 3 s of whisper.cpp's own jfk.wav, so the first guest turn does
-        not pay the model load and the first decode (measured after a restart: 6-10 s, then about 0.5 s)."""
-        t0 = time.perf_counter()
-        try:
-            sample = os.path.join(voice_setup.SOURCE, "samples", "jfk.wav")
-            if os.path.exists(sample):
-                with open(sample, "rb") as f:
-                    pcm = f.read()[44:44 + 3 * 32000]
-                hdr = (b"RIFF" + struct.pack("<I", 36 + len(pcm)) + b"WAVEfmt "
-                       + struct.pack("<IHHIIHH", 16, 1, 1, 16000, 32000, 2, 16) + b"data" + struct.pack("<I", len(pcm)))
-                self.transcribe(hdr + pcm, "en")
-            else:
-                with self.lock:
-                    self._start()
-            self.warm_ms = round((time.perf_counter() - t0) * 1000)
-            self.state = "warm"
-            print("  whisper: warm (%.1f s)" % (self.warm_ms / 1000), flush=True)
-        except Exception as e:
-            self.state = "failed"
-            print("  whisper: warm-up failed — %s" % e, flush=True)
-
-    def transcribe(self, audio, lang):
-        with tempfile.TemporaryDirectory(prefix="twin-stt-") as tmp:
-            src, wav = os.path.join(tmp, "in.bin"), os.path.join(tmp, "in.wav")
-            with open(src, "wb") as f:
-                f.write(audio)
-            subprocess.run([self.ffmpeg, "-loglevel", "error", "-y", "-i", src, "-ac", "1", "-ar", "16000", wav],
-                           check=True, timeout=30)
-            with open(wav, "rb") as f:
-                wav_bytes = f.read()
-        bd = "----webtwin"
-        dur = max(0.0, (len(wav_bytes) - 44) / 32000)
-        fields = [("response_format", "verbose_json"), ("temperature", "0.0"), ("temperature_inc", "0.2"),
-                  ("language", lang or "auto")]
-        if dur < 24:  # a shorter encoder window for short clips, as in the team's live STT
-            fields.append(("audio_ctx", str(min(1500, max(768, int(dur * 50) + 128)))))  # under ~768 whisper loops and misreads the language
-        parts = [(f"--{bd}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n"
-                  "Content-Type: audio/wav\r\n\r\n").encode() + wav_bytes]
-        parts += [f"\r\n--{bd}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}".encode() for k, v in fields]
-        parts.append(f"\r\n--{bd}--\r\n".encode())
+    def synth(self, text, lang):
         with self.lock:
             self._start()
-            req = urllib.request.Request("http://127.0.0.1:%d/inference" % self.port, data=b"".join(parts),
-                                         headers={"Content-Type": "multipart/form-data; boundary=" + bd})
-            with urllib.request.urlopen(req, timeout=60) as r:
-                data = json.loads(r.read().decode("utf-8", "replace"))
-        text = " ".join(data.get("text", "").split())
-        # Last guard against a decode loop: a sentence or word repeated back to back is said once.
-        text = re.sub(r"(\b[^.!?]+[.!?])(?:\s+\1)+", r"\1", text, flags=re.I)
-        text = re.sub(r"\b(\w+)(?:\s+\1\b)+", r"\1", text, flags=re.I)
-        if re.fullmatch(r"[\s.\-_,!?…]*", text) or (text.startswith("[") and text.endswith("]")):
+            fd, out = tempfile.mkstemp(suffix=".wav", prefix="twin-tts-")
+            os.close(fd)
+            try:
+                self.proc.stdin.write(json.dumps({"text": text, "out": out}) + "\n")
+                self.proc.stdin.flush()
+                reply = json.loads(self.proc.stdout.readline() or "{}")
+                if not reply.get("ok"):
+                    raise RuntimeError(reply.get("error", "Piper failed"))
+                with open(out, "rb") as f:
+                    return f.read(), reply.get("seconds", 0), self.voice
+            finally:
+                os.unlink(out)
+
+
+class SpeechTTS:
+    """The server's voices, all open weights: Kokoro for its languages, Piper for German."""
+
+    def __init__(self, cfg):
+        self.kokoro = KokoroTTS(cfg)
+        self.piper = PiperTTS(cfg, self.kokoro.py)
+        self.langs = sorted(([l for l in KOKORO_VOICES] if self.kokoro.available else [])
+                            + ([l for l in PIPER_LANGS] if self.piper.available else []))
+        self.available = bool(self.langs)
+
+    def engine(self, lang):
+        if lang in PIPER_LANGS:
+            return self.piper if self.piper.available else None
+        return self.kokoro if self.kokoro.available and lang in KOKORO_VOICES else None
+
+    def synth(self, text, lang):
+        return self.engine(lang).synth(text, lang)
+
+    def warm(self):
+        if self.kokoro.available:
+            self.kokoro.warm()
+
+    # Readiness for /api/ready: Kokoro's warm-up (Piper loads on its first German sentence).
+    @property
+    def state(self):
+        return self.kokoro.state if self.kokoro.available else ("warm" if self.piper.available else "off")
+
+    @property
+    def warm_ms(self):
+        return self.kokoro.warm_ms if self.kokoro.available else None
+
+    def close(self):
+        self.kokoro.close()
+        self.piper.close()
+
+
+# ---------------------------------------------------------------------------------------------- STT
+
+# Parakeet does not report the language it heard, so it is read from the words: function words and
+# letters of the hotel's four languages. No clear winner gives "", and the page keeps the guest's language.
+LANG_WORDS = {
+    "en": "the a an is are was what where when how can could i you my me your it to of in on at for and "
+          "do does there this that please thanks thank yes hello hi get have has room",
+    "de": "der die das ist sind ich du sie wir mein meine wo wie was wann kann können gibt es ein eine "
+          "einen und nicht zum zur mit nach bitte danke ja nein hallo im auf für bis haben habe",
+    "fr": "le la les est sont je tu vous nous mon ma mes où comment quand quel quelle puis-je pouvez "
+          "il y a un une des et pas au aux du pour avec merci oui bonjour est-ce que qu'il c'est "
+          "je voudrais ici aussi ce cette j' qu' n' s'",
+    "it": "il lo la gli le è sono io tu lei noi mio mia dove come quando quale posso può c'è un una "
+          "uno e non al alla allo del della per con grazie sì ciao buongiorno che mi ci i ora devo dopo qui "
+          "anche questo questa vorrei dov' com' quant' nell' dell' all' sull'",
+}
+LANG_WORDS = {k: set(v.split()) for k, v in LANG_WORDS.items()}
+LANG_LETTERS = {"de": "äöüß", "fr": "çêâîôûëœ", "it": "ìò"}
+
+
+def guess_lang(text):
+    t = text.lower().replace("’", "'")
+    words = re.findall(r"[a-zà-ÿœ]+(?:'[a-zà-ÿ]*)?|[a-zà-ÿ]+-[a-zà-ÿ]+", t)
+    score = {k: sum(1 for w in words if w in v or w.split("'")[0] + "'" in v) for k, v in LANG_WORDS.items()}
+    for k, letters in LANG_LETTERS.items():
+        score[k] += 2 * sum(t.count(c) for c in letters)
+    best = sorted(score.items(), key=lambda kv: -kv[1])
+    return best[0][0] if best[0][1] > 0 and best[0][1] > best[1][1] else ""
+
+
+class ParakeetSTT:
+    """Parakeet TDT 0.6B in a warm worker process: Ultra int8 on sherpa-onnx (parakeet_worker.py), or
+    with "provider": "webgpu", v3 (fp16 encoder) on onnx-asr + ONNX Runtime WebGPU (parakeet_webgpu_worker.py).
+    model_dir and python default to what voice_setup.ensure_parakeet() provisions.
+
+    One clip decodes at a time. A final transcript waits its turn; a live partial (partial=True) is
+    skipped instead when a clip is decoding or a final is waiting, so partials never delay a final."""
+
+    def __init__(self, cfg):
+        stt = cfg.get("stt") or {}
+        self.provider = stt.get("provider") or "cpu"  # "webgpu": onnx-asr; "cuda": a GPU build of sherpa-onnx
+        default_py, default_dir = voice_setup.parakeet_paths(voice_setup.parakeet_flavour(cfg))
+        self.model_dir = stt.get("model_dir") or default_dir
+        self.py = stt.get("python") or default_py
+        self.threads = int(stt.get("threads") or 4)
+        self.ffmpeg = shutil.which("ffmpeg")
+        self.proc = None
+        self.start_lock = threading.Lock()
+        self.cond = threading.Condition()
+        self.busy, self.finals_waiting = False, 0
+        self.configure(self.py, self.model_dir)
+
+    def configure(self, python, model_dir):
+        """Point at a (newly provisioned) interpreter and model folder."""
+        self.py, self.model_dir = python, model_dir
+        marker = "config.json" if self.provider == "webgpu" else "tokens.txt"
+        self.available = bool(model_dir and os.path.exists(python)
+                              and os.path.isfile(os.path.join(model_dir, marker)))
+
+    def _start(self):
+        with self.start_lock:
+            self._start_locked()
+
+    def _start_locked(self):
+        if self.proc and self.proc.poll() is None:
+            return
+        worker = "parakeet_webgpu_worker.py" if self.provider == "webgpu" else "parakeet_worker.py"
+        self.proc = subprocess.Popen([self.py, "-I", os.path.join(HERE, worker), self.model_dir,
+                                      str(self.threads), self.provider],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                     text=True, bufsize=1)
+        ready = self.proc.stdout.readline()
+        if not ready.startswith('{"ready"'):
+            self.proc.kill()
+            self.proc = None
+            raise RuntimeError("Parakeet worker failed to start (%s)" % (
+                ready.strip()[:200] if ready.startswith('{"error"') else "is its runtime installed in %s?" % self.py))
+
+    def warm(self):
+        """Loads the model now, so the first guest does not wait for it."""
+        self._start()
+
+    @staticmethod
+    def _is_16k_mono(audio):
+        if audio[:4] != b"RIFF" or audio[8:12] != b"WAVE":
+            return False
+        try:
+            with wave.open(io.BytesIO(audio), "rb") as w:
+                return w.getnchannels() == 1 and w.getsampwidth() == 2 and w.getframerate() == 16000
+        except Exception:
+            return False
+
+    def transcribe(self, audio, lang, partial=False):
+        with self.cond:
+            if partial and (self.busy or self.finals_waiting):
+                return None  # stale by the time it would run: the next partial or the final has newer audio
+            if not partial:
+                self.finals_waiting += 1
+                while self.busy:
+                    self.cond.wait()
+                self.finals_waiting -= 1
+            self.busy = True
+        try:
+            with tempfile.TemporaryDirectory(prefix="twin-stt-") as tmp:
+                wav = os.path.join(tmp, "in.wav")
+                if self._is_16k_mono(audio):  # the page already records 16 kHz mono PCM16
+                    with open(wav, "wb") as f:
+                        f.write(audio)
+                else:
+                    if not self.ffmpeg:
+                        raise RuntimeError("audio is not 16 kHz mono WAV and ffmpeg is missing")
+                    src = os.path.join(tmp, "in.bin")
+                    with open(src, "wb") as f:
+                        f.write(audio)
+                    subprocess.run([self.ffmpeg, "-loglevel", "error", "-y", "-i", src, "-ac", "1", "-ar", "16000",
+                                    "-c:a", "pcm_s16le", wav], check=True, timeout=30)
+                self._start()
+                self.proc.stdin.write(json.dumps({"wav": wav}) + "\n")
+                self.proc.stdin.flush()
+                reply = json.loads(self.proc.stdout.readline() or "{}")
+        finally:
+            with self.cond:
+                self.busy = False
+                self.cond.notify_all()
+        if not reply.get("ok"):
+            raise RuntimeError(reply.get("error", "Parakeet failed"))
+        text = " ".join(reply.get("text", "").split())
+        if re.fullmatch(r"[\s.\-_,!?…]*", text):
             text = ""
-        names = {"english": "en", "german": "de", "french": "fr", "italian": "it"}
-        detected = data.get("language", "")
-        # Whisper's own read of each segment, so a caller can drop text it invented for noise.
-        segments = [{"noSpeechProb": g.get("no_speech_prob"), "avgLogprob": g.get("avg_logprob")}
-                    for g in data.get("segments") or [] if isinstance(g, dict)]
-        return text, names.get(detected, detected[:2]), segments
+        # Parakeet writes what was said in the language it was said in; it never translates.
+        return text, guess_lang(text), []
 
     def close(self):
         if self.proc:
-            self.proc.terminate()
+            self.proc.kill()
+
+
+def stt_engine(cfg):
+    engine = (cfg.get("stt") or {}).get("engine") or "parakeet"
+    if engine != "parakeet":
+        raise ValueError("unknown stt engine: %s (Parakeet is the only one)" % engine)
+    return engine
+
+
+def make_stt(cfg):
+    return ParakeetSTT(cfg)
+
+
+class SpeechSetup:
+    """Parakeet with no configuration: voice_setup.ensure_parakeet() provisions it (a venv with pinned
+    sherpa-onnx and the pinned model, in .build-voice/), then the worker loads it warm.
+
+    Runs in the background so the server is usable at once. status() is "preparing" until the first
+    run resolves, then true, or false with the reason. "provider": "webgpu" falls back to the CPU model
+    when the GPU path cannot be provisioned or loaded. There is no other engine to fall back to.
+    """
+
+    def __init__(self, twin):
+        self.twin = twin
+        self.progress = voice_setup.Progress()
+        self.progress.update(phase="start", percent=3, message="preparing speech recognition")
+        self.state, self.detail, self.engine = "preparing", "preparing speech recognition", ""
+
+    def start(self):
+        threading.Thread(target=self._run, name="stt-setup", daemon=True).start()
+
+    def _run(self):
+        try:
+            stt_engine(self.twin.cfg)
+            error = self._parakeet(self.twin.cfg)
+        except Exception as e:  # never a traceback in the status JSON
+            error = str(e)
+        if error:
+            self.state, self.detail = "failed", "Parakeet is not available: %s" % error
+            print("  parakeet: not available — %s" % error, flush=True)
+
+    def _cpu_instead(self, cfg, why):
+        stt = cfg.get("stt") or {}
+        if stt.get("provider") != "webgpu" or stt.get("model_dir"):
+            return False
+        print("  parakeet (webgpu): %s; trying the CPU model" % why, flush=True)
+        cfg["stt"] = dict(stt, provider="cpu")
+        return True
+
+    def _parakeet(self, cfg):
+        python, model_dir, error = voice_setup.ensure_parakeet(self.progress, cfg=cfg)
+        if error:
+            return self._parakeet(cfg) if self._cpu_instead(cfg, error) else error
+        stt = self.twin.stt
+        if not isinstance(stt, ParakeetSTT) or stt.provider != (cfg["stt"].get("provider") or "cpu"):
+            stt = ParakeetSTT(cfg)
+        stt.configure(python, model_dir)
+        try:
+            if not stt.available:
+                raise RuntimeError("%s is not a Parakeet model folder" % model_dir)
+            stt.warm()
+        except Exception as e:
+            stt.close()
+            return self._parakeet(cfg) if self._cpu_instead(cfg, e) else str(e)
+        old, self.twin.stt = self.twin.stt, stt
+        if old is not stt:
+            old.close()
+        self.engine = "parakeet-" + ("webgpu" if stt.provider == "webgpu" else "cpu")
+        self.state, self.detail = "ready", ""
+        shown = os.path.relpath(model_dir, REPO) if model_dir.startswith(REPO) else model_dir
+        print("  parakeet: ready (%s, %s)" % (shown, stt.provider), flush=True)
+        return None
+
+    def status(self):
+        """"stt": "preparing" until the first run finishes, then true or false (with the reason)."""
+        if self.state == "preparing":
+            return {"stt": "preparing", "sttDetail": self.progress.snapshot()["message"], "sttEngine": ""}
+        if self.state == "ready" and self.twin.stt.available:
+            return {"stt": True, "sttDetail": "", "sttEngine": self.engine}
+        return {"stt": False, "sttDetail": self.detail or "speech recognition is not available", "sttEngine": ""}
+
+    def not_ready(self):
+        """None when /api/stt can transcribe, else (http status, sentence) for the page."""
+        status = self.status()
+        if status["stt"] == "preparing":
+            return 503, ("Speech recognition is still being set up (%d%%). Try again in a moment, or type "
+                         "what you said." % self.progress.snapshot()["percent"])
+        if status["stt"] is not True:
+            return 404, status["sttDetail"]
+        return None
 
 
 # ---------------------------------------------------------------------------------------------- HTTP
@@ -522,8 +726,9 @@ class Twin:
         self.cfg = load_config()
         self.secrets = Secrets(self.cfg)
         self.keera = Keera(self.secrets)
-        self.tts = KokoroTTS(self.cfg)
-        self.stt = WhisperSTT(self.cfg)
+        self.tts = SpeechTTS(self.cfg)
+        self.stt = make_stt(self.cfg)
+        self.speech = SpeechSetup(self)  # started by main(): provisions and loads Parakeet in the background
         # Three-strike counter, keyed by booking reference and written to disk: it outlives
         # both the page and this process. Default location is git-ignored; ATTEMPTS_FILE
         # (twin.local.json or the environment) can point somewhere else.
@@ -572,13 +777,14 @@ class Handler(SimpleHTTPRequestHandler):
         if self.path == "/api/ready":
             # Readiness per speech model: "loading" until its warm-up ran once, then "warm" (or "failed"/"off").
             t = self.twin
-            return self._json({"stt": t.stt.state if t.stt.available else "off", "sttWarmMs": t.stt.warm_ms,
+            sp = {"preparing": "loading", "ready": "warm"}.get(t.speech.state, "failed")  # Parakeet loads warm
+            return self._json({"stt": sp, "sttWarmMs": getattr(t.speech, "warm_ms", None),
                                "tts": t.tts.state if t.tts.available else "off", "ttsWarmMs": t.tts.warm_ms})
         if self.path == "/api/config":
             t = self.twin
             return self._json({
                 "models": MODELS, "defaultModel": DEFAULT_MODEL, "llm": t.secrets.available,
-                "tts": t.tts.available, "stt": t.stt.available, "fixture": fixture(),
+                "tts": t.tts.available, "ttsLangs": t.tts.langs, **t.speech.status(), "fixture": fixture(),
                 "contract": {"system": C2_SYSTEM, "grammar": t.keera.grammar, "chatSystem": CHAT_SYSTEM},
             })
         return super().do_GET()
@@ -696,11 +902,11 @@ class Handler(SimpleHTTPRequestHandler):
         text = str(req.get("text") or "").strip()[:600]
         lang = req.get("lang") or "en"
         if not t.tts.available:
-            # The dev server provisions the voice in the background; a sentence, never a traceback.
+            # No voice yet (not provisioned or not configured); a sentence, never a traceback.
             return self._json({"ok": False, "error": "The hotel voice is still being set up; "
                                "BellBot answers in text until it is ready."}, 503)
-        if not text or lang not in KOKORO_VOICES:
-            return self._json({"ok": False, "error": "no Kokoro voice for this language"}, 404)
+        if not text or not t.tts.engine(lang):
+            return self._json({"ok": False, "error": "no voice for this language"}, 404)
         t0 = time.perf_counter()
         wav, synth_s, voice = t.tts.synth(text, lang)
         self.send_response(200)
@@ -713,10 +919,15 @@ class Handler(SimpleHTTPRequestHandler):
 
     def stt(self, audio, lang):
         t = self.twin
-        if not t.stt.available:
-            return self._json({"ok": False, "error": "whisper is not configured"}, 404)
+        blocked = t.speech.not_ready()  # never wait blind: still preparing (503), or why it is missing (404)
+        if blocked:
+            return self._json({"ok": False, "error": blocked[1]}, blocked[0])
         t0 = time.perf_counter()
-        text, detected, segments = t.stt.transcribe(audio, lang)
+        out = t.stt.transcribe(audio, lang, partial="partial=1" in self.path)
+        if out is None:  # a live partial skipped while another clip decodes: no words this time
+            return self._json({"ok": True, "text": "", "language": "", "segments": [], "skipped": True,
+                               "latencyMs": round((time.perf_counter() - t0) * 1000)})
+        text, detected, segments = out
         return self._json({"ok": True, "text": text, "language": detected, "segments": segments,
                            "latencyMs": round((time.perf_counter() - t0) * 1000)})
 
@@ -739,15 +950,13 @@ def main():
         failure = voice_setup.ensure_face_models()
         print("  Browser models: %s" % ("ready" if failure is None else "not fetched — " + failure), flush=True)
     threading.Thread(target=face_models, name="face-models", daemon=True).start()
-    # whisper too: the first transcription after a start paid the model load (6-10 s measured live).
-    if twin.stt.available:
-        threading.Thread(target=twin.stt.warm, name="whisper-warm", daemon=True).start()
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     print("BellBot web twin on http://%s:%d/" % (args.host if args.host != "0.0.0.0" else "localhost", args.port))
-    print("  Apertus: %s · Kokoro: %s · whisper: %s" % (
+    print("  Apertus: %s · voices (Kokoro, Piper): %s · %s: %s" % (
         "ready" if twin.secrets.available else "no key (set LLM_API_KEY, or put it in the repo-root .env)",
-        "ready" if twin.tts.available else "off", "ready" if twin.stt.available else "off"), flush=True)
+        ", ".join(twin.tts.langs) or "off", "parakeet", "preparing"), flush=True)
+    twin.speech.start()  # first run provisions Parakeet in .build-voice/ (venv + model); never blocks the page
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

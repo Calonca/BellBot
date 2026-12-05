@@ -39,6 +39,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { KEERA_MODEL_IDS, LIVE_MODEL_ID, config, type Config } from "../config.ts";
 import { delegateExtension, delegateFactsExtension, openJobs, type JobDeps, type Jobs } from "./jobs.ts";
 import { log } from "../log.ts";
+import { UPSELL_INSTRUCTION, bookingTool, type BookingInput } from "./booking.ts";
 import { HOTEL, MapsError, placesForModel, routeForModel, type Maps, type Place, type Route, type TravelMode } from "../maps/google.ts";
 
 /* -------------------------------------------------------------------------------------- router */
@@ -247,6 +248,7 @@ const classifyExtension = (): Extension => defineExtension({
 /* ------------------------------------------------------------------------------------- answer */
 export const HOTEL_FACTS = `${HOTEL.name} (demo hotel), at ${HOTEL.site}, ${HOTEL.address}, in the Dreispitz quarter on the southern edge of Basel.
 - Reception is staffed 24 hours; at night BellBot handles arrivals and keys.
+- The hotel team can be reached by phone on +41 61 000 00 00.
 - Breakfast: breakfast room, door on the left of the reception desk, 06:30-10:30 (weekends until 11:00).
 - Lifts on the right of the lobby; rooms 210-215 and the gym are along the corridor past the lifts.
 - Gym: open 24 hours with the room key. Lounge with seating by the night window.
@@ -259,7 +261,7 @@ export const ANSWER_SYSTEM = "You are BellBot, the night concierge robot at Mais
   "anything.\n" + HOTEL_FACTS;
 
 /**
- * The guest's language, as Whisper heard it. The page sends the two-letter code; the model is told
+ * The guest's language, as speech recognition heard it. The page sends the two-letter code; the model is told
  * to answer in it even when the words came out mixed. Kept as a reader so the section stays a
  * single rendered string per turn, and reset after each answer.
  */
@@ -267,7 +269,7 @@ const LANGUAGE_NAMES: Readonly<Record<string, string>> = {
   en: "English", de: "German", fr: "French", it: "Italian", es: "Spanish", pt: "Portuguese"
 };
 
-/** Added when the area tools are offered: Google Maps answers questions about the neighbourhood. */
+/** Added when the area tools are offered: the maps answer questions about the neighbourhood. */
 export const AREA_INSTRUCTION = "You do not know routes, tram lines, travel times, distances or opening hours yourself. " +
   "For any question about places, restaurants, shops, pharmacies, sights or how to get somewhere outside the hotel, " +
   "first call search_places or get_directions (mode transit for trams, buses and trains) and answer only from " +
@@ -276,7 +278,7 @@ export const AREA_INSTRUCTION = "You do not know routes, tram lines, travel time
 
 export const answerSystemFor = (lang: string | undefined, area = false): string => {
   const name = lang === undefined ? undefined : LANGUAGE_NAMES[lang];
-  const base = area ? `${ANSWER_SYSTEM}\n${AREA_INSTRUCTION}` : ANSWER_SYSTEM;
+  const base = `${area ? `${ANSWER_SYSTEM}\n${AREA_INSTRUCTION}` : ANSWER_SYSTEM}\n${UPSELL_INSTRUCTION}`;
   return name === undefined ? base : base + "\nThe guest speaks " + name + ": answer in " + name + ".";
 };
 
@@ -292,7 +294,7 @@ const mapsFailure = (tool: string, error: unknown) => {
 };
 
 /**
- * Read-only area tools over the hosted Google Maps Platform. They book nothing and write nothing, so
+ * Read-only area tools over the hotel's maps (OpenStreetMap or Google). They book nothing and write nothing, so
  * a restart may rerun them (`replay: "safe"`): the worst case is a second identical lookup.
  */
 /**
@@ -307,7 +309,7 @@ export type AreaSuggestions = {
 export const areaTools = (maps: Maps, found: (finding: AreaSuggestions) => void = () => {}) => [
   defineTool({
     name: "search_places",
-    description: "Search Google Maps for places near the hotel: a category (pharmacy, cafe, vegan restaurant, ATM) or a named place. Returns names, distance from the hotel, opening status and today's hours.",
+    description: `Search ${maps.source} for places near the hotel: a category (pharmacy, cafe, vegan restaurant, ATM) or a named place. Returns names, distance from the hotel, opening status and today's hours when known.`,
     parameters: {
       type: "object",
       properties: {
@@ -333,7 +335,7 @@ export const areaTools = (maps: Maps, found: (finding: AreaSuggestions) => void 
   }),
   defineTool({
     name: "get_directions",
-    description: "Directions from the hotel to a place via Google Maps, with travel time and steps. Use transit for trams and trains.",
+    description: `Directions from the hotel to a place via ${maps.source}, with travel time and steps. Use transit for trams, buses and trains.`,
     parameters: {
       type: "object",
       properties: {
@@ -356,15 +358,15 @@ export const areaTools = (maps: Maps, found: (finding: AreaSuggestions) => void 
   }),
 ];
 
-const answerExtension = (language: () => string | undefined, maps: Maps | undefined, found: (finding: AreaSuggestions) => void): Extension => defineExtension({
+const answerExtension = (language: () => string | undefined, maps: Maps | undefined, found: (finding: AreaSuggestions) => void, booking: () => BookingInput | undefined): Extension => defineExtension({
   name: "concierge-answer",
   sections: [{ key: "concierge-answer", tag: false, render: () => answerSystemFor(language(), maps?.configured === true) }],
-  tools: maps?.configured ? areaTools(maps, found) : [],
+  tools: [bookingTool(booking), ...(maps?.configured ? areaTools(maps, found) : [])],
   // A tool call needs more room than a three-sentence reply; thinking models need room to think.
   hooks: [payloadHook((model, payload) => ({
     ...payload,
     temperature: 0.3,
-    max_tokens: model.id.toLowerCase().includes("thinking") ? 2048 : maps?.configured ? 400 : 160,
+    max_tokens: model.id.toLowerCase().includes("thinking") ? 2048 : 400,
   }))],
 });
 
@@ -413,6 +415,8 @@ export type Orchestrator = {
     options: Omit<TurnOptions, "reference"> & {
       onChunk: (delta: string) => void;
       lang?: string;
+      /** The guest's booking as the page knows it; missing details are generated from the reference. */
+      booking?: BookingInput;
       /** Places and routes the area tools found, once the reply is complete; not called when none ran. */
       onSuggestions?: (suggestions: AreaSuggestions) => void;
     }
@@ -436,7 +440,7 @@ export type OrchestratorOptions = {
   routeSchema?: boolean;
   /** The host's configuration; the process environment's otherwise. */
   cfg?: Config;
-  /** Hosted Google Maps for the answer's area tools; without it (or its key) the tools are not offered. */
+  /** The maps behind the answer's area tools; unconfigured (Google without a key), the tools are not offered. */
   maps?: Maps;
 };
 
@@ -649,7 +653,8 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
   const classifier = classifyExtension();
   /** Set for the duration of one `answer()` turn: the tools report what they found here. */
   let answerFound: ((finding: AreaSuggestions) => void) | undefined;
-  const answerer = answerExtension(() => answerLanguage, options.maps, (finding) => answerFound?.(finding));
+  let answerBooking: BookingInput | undefined;
+  const answerer = answerExtension(() => answerLanguage, options.maps, (finding) => answerFound?.(finding), () => answerBooking);
   const registry = createRegistry();
   registry.install(router);
   registry.install(classifier);
@@ -852,6 +857,7 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
       // Two-letter code only, as the page sends it; anything else leaves the prompt as it was.
       const lang = typeof answerOptions.lang === "string" ? answerOptions.lang.replace(/[^a-z]/g, "").slice(0, 2) : undefined;
       answerLanguage = lang === "" ? undefined : lang;
+      answerBooking = answerOptions.booking;
       // Collected per turn (answers are serialized); the latest search and route win.
       const suggestions: AreaSuggestions = {};
       // A tool round ends one model message and the next begins without a space ("…check.Yes"): add one.
@@ -883,11 +889,12 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
             bucket.delete(onChunk);
             if (bucket.size === 0) listeners.delete(sessionId);
           }
-        }, options.maps?.configured ? ANSWER_MAX_TURNS : 1);
+        }, ANSWER_MAX_TURNS);
         if (suggestions.places !== undefined || suggestions.route !== undefined) answerOptions.onSuggestions?.(suggestions);
       } finally {
         // The next answer must not inherit this one's language or its findings.
         answerLanguage = undefined;
+        answerBooking = undefined;
         answerFound = undefined;
       }
     },

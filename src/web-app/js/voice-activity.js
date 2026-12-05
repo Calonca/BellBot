@@ -32,6 +32,7 @@
       const ort = window.ort;
       ort.env.wasm.wasmPaths = new URL(BASE, location.href).href;
       ort.env.wasm.numThreads = 1;
+      ort.env.wasm.proxy = true; // inference in a worker, off the page's frames (one runtime with the face recognizer)
       session = await ort.InferenceSession.create(BASE + 'silero_vad.onnx', { executionProviders: ['wasm'] });
       return true;
     })().catch((e) => { console.warn('[vad]', e); return false; });
@@ -52,7 +53,8 @@
     let frame = new Float32Array(FRAME), filled = 0, pos = 0, last = 0, stopped = false, base = 0;
     const ort = window.ort;
     let state = session && new ort.Tensor('float32', new Float32Array(2 * 128), [2, 1, 128]);
-    const sr = session && new ort.Tensor('int64', BigInt64Array.from([BigInt(RATE)]), []);
+    // A fresh rate tensor per run: the worker takes ownership of (detaches) every input it is sent.
+    const sr = () => new ort.Tensor('int64', BigInt64Array.from([BigInt(RATE)]), []);
     let context = new Float32Array(CONTEXT), queue = Promise.resolve();
 
     function infer(f, end) {
@@ -62,7 +64,7 @@
       context = f.slice(FRAME - CONTEXT);
       queue = queue.then(async () => {
         if (stopped) return;
-        const out = await session.run({ input: new ort.Tensor('float32', x, [1, CONTEXT + FRAME]), state, sr });
+        const out = await session.run({ input: new ort.Tensor('float32', x, [1, CONTEXT + FRAME]), state, sr: sr() });
         state = out.stateN;
         if (!stopped) onFrame({ prob: out.output.data[0], end });
       }).catch((e) => console.warn('[vad]', e));

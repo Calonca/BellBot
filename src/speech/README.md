@@ -1,6 +1,6 @@
 # BellBot speech
 
-The iPad uses bundled Whisper and Apple speech playback by default. This optional private server runs faster-whisper tiny.en on CPU and returns English PCM16 WAV from eSpeak NG when a guest selects the hotel speech service.
+The iPad transcribes on device with Parakeet Ultra (FluidAudio, downloaded after launch; voice input is off until it arrives) and speaks with Kokoro. This optional private server runs faster-whisper tiny.en on CPU and returns English PCM16 WAV from eSpeak NG when a guest selects the hotel speech service.
 
 | Request | Input | Result |
 | --- | --- | --- |

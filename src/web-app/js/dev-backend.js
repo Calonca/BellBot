@@ -1,6 +1,6 @@
 /* BellBot dev backend: runs the web UI in a desktop browser, without the iPad.
    Real through the server in src/server (node src/index.ts): the concierge as a pi-durable Harness,
-   the durable visit state, Kokoro voice and whisper when their URLs are configured.
+   the durable visit state, open voices and Parakeet when their URLs are configured.
    Faked here: local ID reading and assessment, signed IDs, TrueDepth enrollment/verification, Keychain records, reservations.
    Dev controls: press ` (backquote) or the "Dev controls" button to force sensor outcomes.
    Contract: BRIDGE.md. The Keera key stays in the dev server; this file never sees it. */
@@ -897,7 +897,7 @@
       }
     }
   }
-  async function conciergeAnswer({ text, history }) {
+  async function conciergeAnswer({ text, history, booking }) {
     if (ctl.offline || localOnly) fail(OFFLINE);
     await ready;
     if (!server.llm) fail('Enter a valid Keera API key.');
@@ -911,7 +911,7 @@
     const live = new Promise((res, rej) => { liveDone = res; liveFailed = rej; });
     const interrupted = lastReply && lastReply.truncated && !lastReply.sent ? { spoken: lastReply.spoken, unsaid: lastReply.unsaid } : null;
     if (interrupted) lastReply.sent = true;
-    const body = { tiers: true, text, history: (history || []).slice(-6), lang: guestLang, known: knownAnswers.slice(-3), duringReply: replyActive(),
+    const body = { tiers: true, text, history: (history || []).slice(-6), lang: guestLang, known: knownAnswers.slice(-3), duringReply: replyActive(), ...(booking ? { booking, reference: booking.reference } : {}),
       ...(interrupted ? { interrupted } : {}), ...(pendingJob ? { job: pendingJob } : {}) };
     (async () => {
       let r;
@@ -1092,7 +1092,9 @@
   const voice = { state: 'idle', useHotelSpeech: false };
   const voiceStatus = () => ({ state: voice.state, useHotelSpeech: voice.useHotelSpeech, hotelSpeechAvailable: !localOnly && !!(server.tts && server.stt),
     // Always listening needs a real microphone: the typed stand-in would pop its sheet after every turn.
-    autoListen: !localOnly && ctl.mic !== 'typed' && !!navigator.mediaDevices && !!window.MediaRecorder });
+    autoListen: !localOnly && ctl.mic !== 'typed' && !!navigator.mediaDevices && !!window.MediaRecorder,
+    // the guest's language, as speech recognition last heard it (the hotel video's narration follows it)
+    language: guestLang });
   function setVoice(state) { if (state === 'recording' && voice.state !== 'recording') voice.since = performance.now(); voice.state = state; emit('voice.state', voiceStatus()); }
   // A turn starts on an empty buffer: what the microphone heard while nobody was speaking (standby, a
   // finished reply) is not the guest's words. The stream and its meter stay open, so nothing is reopened.
@@ -1111,7 +1113,6 @@
     if (rec?.cancelTranscript) rec.cancelTranscript();
     if (rec) { if (rec.meter) rec.meter(); clearInterval(rec.partials); rec.capture && rec.capture.stop(); rec.stream && rec.stream.getTracks().forEach((t) => t.stop()); clearTimeout(rec.timer); rec = null; }
     if (playback) { playback.stop(); playback = null; }
-    try { speechSynthesis.cancel(); } catch (e) { /* none */ }
     if (voice.state !== 'idle') setVoice('idle');
   }
   // Full duplex: one microphone stream for the whole conversation. It keeps listening while BellBot
@@ -1119,7 +1120,6 @@
   function stopPlayback() {
     voiceAttempt++;
     if (playback) { playback.stop(); playback = null; }
-    try { speechSynthesis.cancel(); } catch (e) { /* none */ }
   }
   const micAlive = () => rec && !rec.typed && rec.stream && rec.stream.active && rec.capture;
   // The screen always listens: once the guest has touched the page the microphone stays armed, and
@@ -1158,7 +1158,7 @@
     const current = voiceAttempt;
     await ready;
     if (current !== voiceAttempt) fail('Cancelled.');
-    if (server.stt !== true) await serverStatus(); // the background whisper setup may have finished
+    if (server.stt !== true) await serverStatus(); // the background Parakeet setup may have finished
     if (current !== voiceAttempt) fail('Cancelled.');
     // The real microphone is asked for even when this dev server cannot transcribe: the guest gets the
     // browser's permission prompt and the level meter either way, and a refusal is reported, not hidden.
@@ -1199,7 +1199,9 @@
     r.sent = r.capture.samples();
     traceEvent("stt.partial.send", { samples: r.sent });
     try {
-      const res = await transcribeSwiss(r.capture.wav(r.from));
+      // A partial only needs the last few seconds: re-sending the whole turn grows without bound on an
+      // always-open microphone (it once passed the server's 1 MiB body limit and every request failed).
+      const res = await transcribeSwiss(r.capture.wav(Math.max(r.from, r.sent - 8 * 16000)), true);
       const words = res.ok ? heardWords(res, r) : '';
       if (r === rec && voice.state === 'recording' && words) emit('voice.partial', { text: words });
     } catch (e) { /* the final transcript still runs */ }
@@ -1248,7 +1250,8 @@
         }
       } else if (!spoke) run = 0;
       else if (!off) { quiet = 0; r.speechMs += ms; }
-      else if ((quiet += ms) > 400 && attempt === voiceAttempt && voice.state === 'recording') {
+      else if ((quiet += ms) > 400 && r === rec && voice.state === 'recording') {
+        // (the live microphone is this recorder; the attempt id changes whenever BellBot speaks, so it is not compared)
         // End of speech: 400 ms of quiet ends the turn; speech that returns inside the grace window
         // keeps the same turn, as it does on the iPad.
         spoke = false;
@@ -1314,6 +1317,14 @@
       // passing trolley) has nothing to answer yet, so the turn stands by instead of ending: the
       // recorder stays open, the partial is cleared, and nothing is transcribed until the guest
       // speaks. Only a minute of standby resets it; a turn with speech hits the 30 s cap in voiceStart.
+      // Hard cap on any spoken turn, however it started (voiceStart, standby, a barge-in): background
+      // talk or a TV can keep the speech gate open for minutes, and the guest then never gets an answer.
+      if (r.spoke && live && voice.state === 'recording' && voice.since && now - voice.since > 15000 && now - endedAt > 15000) {
+        traceEvent('voice.cap', { ms: Math.round(now - voice.since) });
+        spoke = false;
+        endedAt = now;
+        emit('voice.endpoint', {});
+      }
       if (!r.spoke && live && now - quietSince > 5000) {
         if (voice.state === 'recording') { emit('voice.partial', { text: '' }); setVoice('standby'); }
         else if (voice.state === 'standby' && now - quietSince > 60000) { quietSince = now - 5001; freshRecorder(r); }
@@ -1337,7 +1348,8 @@
     } else {
       // The stream and its meter stay open: the guest may interrupt the reply this turn starts. The
       // words of this turn are taken now, before the buffer is trimmed for the next one.
-      const turnWav = r.capture.wav(r.from);
+      // At most the last 28 s: a turn is capped at 30 s, and a stale start must never make an unbounded upload.
+      const turnWav = r.capture.wav(Math.max(r.from, r.capture.samples() - 28 * 16000));
       r.sent = 0;
       if (current !== voiceAttempt) fail('Cancelled.');
       if (!r.spoke) {
@@ -1404,29 +1416,32 @@
       setTimeout(() => input.focus(), 0);
     });
   }
-  // Languages heard and spoken: Whisper detects the guest's language; Kokoro has voices for these, and any
-  // other language (German, for one) is spoken by the browser's own voice for it.
+  // Languages heard and spoken: Whisper detects the guest's language; the dev server speaks the languages it
+  // lists in ttsLangs, all with open voices (Kokoro; Piper for German). Without one the reply stays text only.
   let guestLang = 'en';
   // Only Switzerland's languages (German, French, Italian; Romansh isn't in Whisper) plus English, the hotel's
   // default. Anything else Whisper thinks it heard is transcribed again in the guest's current language.
   const SWISS_LANGS = new Set(['de', 'fr', 'it', 'en']);
-  async function transcribeSwiss(wav) {
+  // A partial may be skipped by the server while another clip decodes (Parakeet), so finals never wait for it.
+  async function transcribeSwiss(wav, partial) {
     const t0 = performance.now();
-    const res = await (await fetch('/api/stt', { method: 'POST', body: wav })).json();
+    const res = await (await fetch(partial ? '/api/stt?partial=1' : '/api/stt', { method: 'POST', body: wav })).json();
     const seg = (x) => (Array.isArray(x.segments) ? x.segments.map((g) => [+(g.noSpeechProb || 0).toFixed(2), +(g.avgLogprob || 0).toFixed(2)]) : []);
-    traceEvent('stt.result', { ms: Math.round(performance.now() - t0), bytes: wav.size || wav.byteLength, ok: res.ok, lang: res.language, text: res.text, seg: seg(res) });
+    traceEvent('stt.result', { ms: Math.round(performance.now() - t0), bytes: wav.size || wav.byteLength, ok: res.ok, partial: !!partial, lang: res.language, text: res.text, seg: seg(res) });
     if (!res.ok || !res.language || SWISS_LANGS.has(res.language)) return res;
     const again = await (await fetch('/api/stt?lang=' + guestLang, { method: 'POST', body: wav })).json();
     traceEvent('stt.result.relang', { ms: Math.round(performance.now() - t0), lang: guestLang, text: again.text, seg: seg(again) });
     return again;
   }
-  const KOKORO_LANGS = new Set(['en', 'fr', 'it']);
-  const BCP47 = { en: 'en-US', de: 'de-CH', fr: 'fr-CH', it: 'it-CH', es: 'es-ES', pt: 'pt-PT' };
-  // A machine with no voices at all (no Kokoro behind /api/tts, no system voices): the utterance fails
-  // in milliseconds and playing nothing is not an answer, so the guest is told once, in their words.
-  const NO_VOICE = 'This browser has no voice installed, so BellBot cannot read replies aloud. Its replies are on screen.';
+  // "preparing" is a string, and must not read as ready: only true means the voice is there.
+  const serverVoice = (lang) => server.tts === true && !localOnly && (server.ttsLangs || ['en', 'fr', 'it']).includes(lang);
+  // No open voice for the reply (no server TTS, or not for this language): the text is already in the chat,
+  // so nothing is spoken; the first time, one quiet note says why. Never the browser's own (closed) voice.
+  let textOnlyNoted = false;
+  const textOnlyNote = () => (textOnlyNoted ? null
+    : (textOnlyNoted = true, Object.assign(new Error('Voice is off: no open voice is available for this language. The reply is in the chat.'), { textOnly: true })));
   // One TTS request, traced: the flow view keeps the render (tts.*) and the playback (audio.*) apart.
-  const fetchTts = (sentence) => {
+  const renderTts = (sentence) => {
     const t0 = performance.now();
     traceEvent('tts.start', { text: String(sentence).slice(0, 120) });
     return fetch('/api/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: sentence, lang: guestLang }) })
@@ -1438,14 +1453,17 @@
       })
       .catch(() => { traceEvent('tts.fail', { ms: Math.round(performance.now() - t0) }); return null; });
   };
-  const renderTts = (sentence) => fetchTts(sentence);
   // A voice that takes sentences as they arrive: each is rendered at once and played in order.
   function streamSpeaker() {
     stopPlayback();
     const current = voiceAttempt;
     setVoice('preparingSpeech');
-    // "preparing" is a string, and must not read as ready: only true means the voice is there.
-    const kokoro = server.tts === true && !localOnly && KOKORO_LANGS.has(guestLang);
+    const kokoro = serverVoice(guestLang);
+    if (!kokoro) {
+      const note = textOnlyNote();
+      setVoice('idle');
+      return { finished: note ? Promise.reject(note) : Promise.resolve(), push() {}, end() {} };
+    }
     const queue = [], urls = [];
     let ended = false, playing = false, audio = null, closed = false, resolveFinished;
     // What the guest actually heard: sentences pushed, started and finished (reply.truncated).
@@ -1464,25 +1482,20 @@
       cutByGuest = false;
       urls.forEach((u) => URL.revokeObjectURL(u));
       if (playback && playback.id === current) playback = null;
-      if (current === voiceAttempt) restVoice();
+      // The reply is over: back to idle first, so restVoice re-arms the normal listening (standby), not
+      // the louder barge-in bar that only applies while BellBot is actually talking.
+      if (current === voiceAttempt) { if (voice.state === 'speaking' || voice.state === 'preparingSpeech') setVoice('idle'); restVoice(); }
       resolveFinished();
     };
-    playback = { id: current, stop: () => { ended = true; queue.length = 0; if (audio) audio.pause(); try { speechSynthesis.cancel(); } catch (e) { /* none */ } close(); } };
-    const started = () => { traceEvent('audio.play', { synth: kokoro ? 'kokoro' : 'system' }); if (current === voiceAttempt && voice.state !== 'speaking') setVoice('speaking'); };
+    playback = { id: current, stop: () => { ended = true; queue.length = 0; if (audio) audio.pause(); close(); } };
+    const started = () => { traceEvent('audio.play', { synth: 'kokoro' }); if (current === voiceAttempt && voice.state !== 'speaking') setVoice('speaking'); };
     const next = async () => {
       if (closed || current !== voiceAttempt) return;
       if (playing) heard.done = Math.min(heard.started, heard.done + 1);
       if (!queue.length) { playing = false; if (ended) close(); return; }
       playing = true;
       heard.started += 1;
-      const item = queue.shift();
-      if (!kokoro) {
-        const u = new SpeechSynthesisUtterance(item);
-        u.lang = BCP47[guestLang] || guestLang;
-        u.onstart = started; u.onend = next; u.onerror = next;
-        return speechSynthesis.speak(u);
-      }
-      const url = await item;
+      const url = await queue.shift();
       if (closed || current !== voiceAttempt) { if (url) URL.revokeObjectURL(url); return; }
       if (!url) return next();
       urls.push(url);
@@ -1492,7 +1505,7 @@
     };
     return {
       finished,
-      push(sentence) { heard.texts.push(String(sentence)); queue.push(kokoro ? renderTts(sentence) : sentence); if (!playing) next(); },
+      push(sentence) { heard.texts.push(String(sentence)); queue.push(renderTts(sentence)); if (!playing) next(); },
       end() { ended = true; if (!playing) close(); },
     };
   }
@@ -1510,12 +1523,12 @@
       if (out.length && out[out.length - 1].length < 30) out[out.length - 1] += p; else out.push(p);
       return out;
     }, []).map((x) => x.trim()).filter(Boolean);
-    const render = fetchTts;
-    let first = server.tts === true && !localOnly && KOKORO_LANGS.has(guestLang) && sentences.length ? await render(sentences[0]) : null;
+    const render = renderTts;
+    let first = serverVoice(guestLang) && sentences.length ? await render(sentences[0]) : null;
     if (current !== voiceAttempt) { if (first) URL.revokeObjectURL(first); return; }
     await new Promise((resolve, reject) => {
       const urls = [];
-      const finish = (err) => { traceEvent('audio.end', { error: err ? String(err.message || err) : '' }); if (playback && playback.id === current) playback = null; urls.forEach((u) => u && URL.revokeObjectURL(u)); if (current === voiceAttempt) restVoice(); err ? reject(err) : resolve(); };
+      const finish = (err) => { traceEvent('audio.end', { error: err ? String(err.message || err) : '' }); if (playback && playback.id === current) playback = null; urls.forEach((u) => u && URL.revokeObjectURL(u)); if (current === voiceAttempt) { if (voice.state === 'speaking' || voice.state === 'preparingSpeech') setVoice('idle'); restVoice(); } err ? reject(err) : resolve(); };
       if (first) {
         let audio = null, stopped = false;
         playback = { id: current, stop: () => { stopped = true; if (audio) audio.pause(); finish(); } };
@@ -1532,23 +1545,7 @@
             .catch(() => finish(new Error('The reply could not be played. Its text is available in the chat.')));
         };
         playAt(0, Promise.resolve(first));
-      } else if (window.speechSynthesis) {
-        const u = new SpeechSynthesisUtterance(text);
-        if (localOnly) {
-          const localVoice = speechSynthesis.getVoices().find((v) => v.localService && /^en\b/i.test(v.lang));
-          if (!localVoice) return finish(new Error('No local English voice is installed. Read the reply in the chat.'));
-          u.voice = localVoice;
-        }
-        u.lang = BCP47[guestLang] || guestLang;
-        let spoke = false; // did any sound actually leave the speaker?
-        playback = { id: current, stop: () => finish() };
-        u.onstart = () => { spoke = true; traceEvent('audio.play', { synth: 'system' }); if (current === voiceAttempt) setVoice('speaking'); };
-        u.onend = () => finish();
-        // Nothing played and nothing failed: no voice is installed, so say so instead of going quiet.
-        u.onerror = () => finish(spoke ? undefined : new Error(NO_VOICE));
-        speechSynthesis.speak(u);
-        setTimeout(() => { if (!spoke && voice.state === 'preparingSpeech' && current === voiceAttempt) finish(new Error(NO_VOICE)); }, 4000); // headless: no voices
-      } else finish(new Error('No system voice is installed for English.'));
+      } else finish(textOnlyNote()); // no open voice: text only
     });
   }
 
@@ -1841,7 +1838,7 @@
         <b>Face scan result</b>${opt('face', 'pass', 'Pass (the guest)')}${opt('face', 'unsure', 'Unsure (quality)')}${opt('face', 'fail', 'Fail (another person)')}${opt('face', 'liveness', 'Liveness fail (no depth)')}
         <b>ID camera</b>${opt('id', 'normal', 'Choose a card')}${opt('id', 'unreadable', 'Unreadable')}${opt('id', 'notSpecimen', 'No SPECIMEN marking')}${opt('id', 'expired', 'Expired')}
         <b>Arrival check (on-device model)</b>${opt('check', 'normal', 'Simulated on-device assessment')}${opt('check', 'fail', 'Check fails')}${opt('check', 'missing', '8B not installed')}
-        <b>Microphone</b>${opt('mic', 'auto', 'Mic + whisper, else typed')}${opt('mic', 'typed', 'Always typed')}
+        <b>Microphone</b>${opt('mic', 'auto', 'Mic + Parakeet, else typed')}${opt('mic', 'typed', 'Always typed')}
         <label style="display:block;margin-top:6px"><input type="checkbox" id="dcOffline" ${ctl.offline ? 'checked' : ''}> Offline (no Keera)</label>
         <label style="display:block"><input type="checkbox" id="dcFakeDownload" ${ctl.fakeDownload ? 'checked' : ''}> Replay the 8B download (UI review)</label>
         <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">
@@ -1861,7 +1858,8 @@
       box.querySelector('#dcArrivalHint').textContent = !kioskWatching ? 'Arrival detection paused.' : !enrolled ? 'Check in and enroll a demo guest to simulate recognition.' : '';
       const d = durableBackend();
       const where = d.state === 'up' ? `node · pi-durable ${d.piDurable} · ${d.store}` : d.state === 'probing' ? 'probing…' : `local — ${d.url} unreachable`;
-      box.querySelector('#dcStatus').textContent = `Server: Apertus ${server.llm === true ? 'on' : server.llm === 'preparing' ? 'preparing' : 'off (no key)'} · Kokoro ${server.tts === true ? 'on' : server.tts === 'preparing' ? 'preparing' : 'off'} · whisper ${server.stt === true ? 'on' : server.stt === 'preparing' ? 'preparing' : 'off'}\ndurable: ${where}`;
+      const state = (v, on) => (v === true ? on : v === 'preparing' ? 'preparing' : 'off');
+      box.querySelector('#dcStatus').textContent = `Server: Apertus ${server.llm === true ? 'on' : server.llm === 'preparing' ? 'preparing' : 'off (no key)'} · voices ${state(server.tts, (server.ttsLangs || []).join('/') || 'on')} · ${server.sttEngine || 'speech-to-text'} ${state(server.stt, 'on')}\ndurable: ${where}`;
       box.querySelector('#dcStatus').style.whiteSpace = 'pre-wrap';
     };
     refreshPanel = status;
@@ -1923,7 +1921,7 @@
       await ready;
       if (visit !== visitEpoch) return;
       const html = `<div class="overlay"><div class="dev-sheet" role="dialog" aria-label="Voice models"><h3>Voice models (dev)</h3>
-        <p>Kokoro on the dev server: ${server.tts ? 'ready' : 'not configured'}. whisper: ${server.stt ? 'ready' : 'not configured'}. Browser voice: ${'speechSynthesis' in window ? 'available' : 'none'}.</p>
+        <p>Open voices on the dev server (Kokoro, Piper for German): ${server.tts ? (server.ttsLangs || []).join(', ') || 'ready' : 'not configured'}. ${server.sttEngine || 'speech-to-text'}: ${server.stt === true ? 'ready' : 'not configured'}. Without a voice, replies are text only.</p>
         <p>Speech detection: ${(await window.BellBotVAD.load()) ? 'Silero VAD in the browser.' : 'Silero VAD model missing (run scripts/get-face-models.sh), so a loudness gate decides; noise may pass it.'}</p>
         <p>The iPad's voice bench (Chatterbox, system voices) is native only.</p><button class="cancel" data-act="dev:close">Close</button></div></div>`;
       return emit('dev.sheet', html);
@@ -2147,7 +2145,7 @@
       await ready;
       // The key lives on the server: the only thing the page learns is whether one is configured.
       const s = await serverStatus();
-      return { issuerInstalled: true, issuerStaged: false, eightBInstalled: downloads.ready, eightBNote: 'Not used in the browser (Apertus runs on the server endpoint).', eightBFile: 'apertus-v1.5-8b-text-q4_k_m.gguf', keeraConfigured: !!s.keeraConfigured, speechHost: s.tts ? 'dev server (Kokoro, whisper)' : null, speechAddress: '', webUI: true };
+      return { issuerInstalled: true, issuerStaged: false, eightBInstalled: downloads.ready, eightBNote: 'Not used in the browser (Apertus runs on the server endpoint).', eightBFile: 'apertus-v1.5-8b-text-q4_k_m.gguf', keeraConfigured: !!s.keeraConfigured, speechHost: s.tts ? 'speech server (Kokoro, Piper, Parakeet)' : null, speechAddress: '', webUI: true };
     },
     'operator.chooseIssuerKey': () => ({ message: 'The browser uses a built-in demo issuer. Hotel public key installed.' }),
     'operator.importEightB': () => fail('The offline 8B model runs only on the iPad. In a browser, Apertus runs on Keera through the dev server.'),
@@ -2169,7 +2167,7 @@
       await serverStatus();
       return { message: 'Key removed from the dev server.' };
     },
-    'operator.saveSpeech': () => fail('In a browser the dev server provides speech (Kokoro and whisper).'),
+    'operator.saveSpeech': () => fail('In a browser the speech server provides speech (Kokoro, Piper and Parakeet).'),
     'operator.setWebUI': () => fail('The native SwiftUI screens exist only on the iPad.'),
     'lobby.call': () => {},
   };

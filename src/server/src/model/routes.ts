@@ -13,6 +13,7 @@
  * `/api/tts`, `/api/stt` pass through to the services named in config, so the page keeps one origin.
  * `/api/dev/call` and `/durable/*` answer the bridge table this process owns.
  */
+import type { BookingInput } from "../agent/booking.ts";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Config } from "../config.ts";
 import type { DurableState } from "../durable/store.ts";
@@ -23,7 +24,8 @@ import { webVersion, type WebRoots } from "../http/static.ts";
 import { GatewayError, MODEL_ID, type Gateway, type RawReply } from "../model/gateway.ts";
 import type { LocalLlm } from "./local-llm.ts";
 import { SelectionError, type Orchestrator } from "../agent/orchestrator.ts";
-import { HOTEL, MapsError, type Destination, type LatLng, type Maps, type TravelMode } from "../maps/google.ts";
+import { HOTEL, MapsError, type Destination, type Maps, type TravelMode } from "../maps/google.ts";
+import { TILE_ATTRIBUTION, loadTiles } from "../maps/tiles.ts";
 import { deliver, runTurn, type TierEndpoints, type TurnEvent } from "../agent/tiers.ts";
 
 /** The guest-facing rejection, re-exported: it is the router's text wherever it is read. */
@@ -47,7 +49,7 @@ export type RouteDeps = {
   readonly orchestrator: Orchestrator;
   /** The local live model this server provisions and starts (external endpoint: state "external"). */
   readonly localLlm: LocalLlm;
-  /** Hosted Google Maps behind the server key (Places API, Routes API), budgeted to the free caps. */
+  /** The maps behind the area tools and the map sheet: OpenStreetMap services, or Google with the server key. */
   readonly maps: Maps;
 };
 
@@ -197,8 +199,9 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     }
     const lang = typeof body.lang === "string" ? body.lang.replace(/[^a-z]/g, "").slice(0, 2) || undefined : undefined;
     // Plain-text callers (the iPad's HotelServer, which reads the body as one string) keep the
-    // one-shot answer with main's Google Maps area tools. The browser page asks for the tiers.
-    if (body.tiers !== true) return legacyAnswer(text, lang, response);
+    // one-shot answer with main's area tools. The browser page asks for the tiers.
+    const booking = isRecord(body.booking) ? body.booking as BookingInput : undefined;
+    if (body.tiers !== true) return legacyAnswer(text, lang, response, booking);
     const history = (Array.isArray(body.history) ? body.history : []).filter(isRecord).slice(-4).map((h) => ({
       role: h.guest ? "user" as const : "assistant" as const, content: String(h.text ?? "").slice(0, 600),
     })).filter((h) => h.content);
@@ -229,7 +232,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
       const timings = await runTurn(tierEndpoints(), {
         text, history, known, signal: ctrl.signal, duringReply,
         ...(interrupted ? { interrupted } : {}),
-        ...(lang ? { lang } : {}), ...(job ? { job } : {}), ...(reference ? { reference } : {}),
+        ...(lang ? { lang } : {}), ...(job ? { job } : {}), ...(reference ? { reference } : {}), ...(booking ? { booking } : {}),
       }, emit);
       trace("turn.done", { turn, ...timings, ...(spokenText ? { spoken: spokenText } : {}) });
       log(`answer: decision=${timings.decision?.decision}/${timings.decision?.by}@${timings.decision?.ms} first=${timings.firstTokenMs} clause=${timings.firstClauseMs}` +
@@ -241,7 +244,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
   };
 
   /** The one-shot plain-text answer (orchestrator.answer), as main had it, for callers that read plain text. */
-  const legacyAnswer = async (text: string, lang: string | undefined, response: ServerResponse): Promise<void> => {
+  const legacyAnswer = async (text: string, lang: string | undefined, response: ServerResponse, booking?: BookingInput): Promise<void> => {
     let streaming = false;
     const startStream = (): void => {
       if (streaming) return;
@@ -251,6 +254,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     try {
       await orchestrator.answer(text, {
         lang,
+        ...(booking ? { booking } : {}),
         onChunk: (delta) => {
           startStream();
           response.write(delta);
@@ -307,6 +311,34 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     }
   };
 
+  /**
+   * What the speech server says about itself (its `/api/config`): which languages have an open voice,
+   * and whether speech recognition is ready, still "preparing", or off and why. Unreachable or not
+   * configured, both are off with one sentence; the page then answers in text and takes typed words.
+   */
+  const speechStatus = async (): Promise<Record<string, unknown>> => {
+    const base = cfg.ttsUrl ?? cfg.sttUrl;
+    const off = (detail: string) => ({ tts: false, ttsLangs: [], stt: false, sttDetail: detail, sttEngine: "" });
+    if (base === undefined) return off("speech recognition is not available");
+    let speech: unknown;
+    try {
+      const reply = await fetch(new URL("/api/config", base), { signal: AbortSignal.timeout(1500) });
+      speech = reply.ok ? await reply.json() : undefined;
+    } catch {
+      speech = undefined;
+    }
+    if (!isRecord(speech)) return off("the speech server is not reachable");
+    const ready = (value: unknown) => (value === "preparing" ? "preparing" : value === true);
+    return {
+      tts: cfg.ttsUrl === undefined ? false : ready(speech.tts),
+      ttsLangs: cfg.ttsUrl !== undefined && Array.isArray(speech.ttsLangs) ? speech.ttsLangs : [],
+      stt: cfg.sttUrl === undefined ? false : ready(speech.stt),
+      sttDetail: cfg.sttUrl === undefined ? "speech recognition is not available"
+        : typeof speech.sttDetail === "string" ? speech.sttDetail : "",
+      sttEngine: typeof speech.sttEngine === "string" ? speech.sttEngine : ""
+    };
+  };
+
   // The twin's per-model readiness (GET /api/ready next to /api/stt): "loading" until each speech model has
   // been warmed once. An older twin without the route reads as unknown, and the page treats unknown as warm.
   const speechReady = async (): Promise<Record<string, unknown>> => {
@@ -331,9 +363,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
       llmUrl: cfg.modelBaseUrl,
       // The one bit the page may know about the key: whether the dev server holds one.
       keeraConfigured: cfg.modelApiKey !== "",
-      tts: cfg.ttsUrl !== undefined,
-      stt: cfg.sttUrl !== undefined,
-      sttDetail: cfg.sttUrl === undefined ? "speech recognition is not available" : "",
+      ...(await speechStatus()),
       models: [...cfg.models],
       defaultModel: cfg.defaultModel
     };
@@ -366,7 +396,11 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     }
     const url = new URL(request.url ?? "/api/stt", "http://localhost");
     const lang = (url.searchParams.get("lang") ?? "").replace(/[^a-z]/g, "").slice(0, 3);
-    const query = lang ? `?lang=${lang}` : "";
+    // A live partial (?partial=1) is skipped by the speech server while a final decodes.
+    const params = new URLSearchParams();
+    if (lang) params.set("lang", lang);
+    if (url.searchParams.get("partial") === "1") params.set("partial", "1");
+    const query = params.size ? `?${params}` : "";
     const bodyBuffer = Buffer.isBuffer(body) ? body : Buffer.from(typeof body === "string" ? body : "");
     await proxy(request, response, cfg.sttUrl + query, {
       body: bodyBuffer,
@@ -376,7 +410,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
 
   const tts = async (body: unknown, request: IncomingMessage, response: ServerResponse): Promise<void> => {
     if (cfg.ttsUrl === undefined) {
-      json(response, { ok: false, error: "Kokoro is not configured" }, 404);
+      json(response, { ok: false, error: "no speech voice is configured (Kokoro, Piper)" }, 404);
       return;
     }
     await proxy(request, response, cfg.ttsUrl, {
@@ -394,7 +428,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
       });
       return { ok: true, hotel: HOTEL, places: places.sort((a, b) => a.meters - b.meters) };
     } catch (error) {
-      json(response, { ok: false, error: error instanceof MapsError ? error.message : "Google Maps is unavailable." }, 502);
+      json(response, { ok: false, error: error instanceof MapsError ? error.message : `${maps.source} is unavailable.` }, 502);
     }
   };
 
@@ -414,24 +448,18 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     try {
       return { ok: true, route: await maps.directions(destination, { mode }) };
     } catch (error) {
-      json(response, { ok: false, error: error instanceof MapsError ? error.message : "Google Maps is unavailable." }, 502);
+      json(response, { ok: false, error: error instanceof MapsError ? error.message : `${maps.source} is unavailable.` }, 502);
     }
   };
 
-  // The map picture for the page: a Static Maps PNG fetched with the server key, as a data URL, so the
-  // iPad's page needs neither a browser key nor the Maps JavaScript SDK.
-  const mapsStatic = async (body: unknown, _request: IncomingMessage, response: ServerResponse) => {
+  // Map tiles for the page's map, as data URLs (maps/tiles.ts): the iPad's page reaches no tile host itself.
+  const mapsTiles = async (body: unknown, _request: IncomingMessage, response: ServerResponse) => {
     const b = isRecord(body) ? body : {};
     try {
-      const png = await maps.staticMap({
-        places: Array.isArray(b.places) ? b.places as LatLng[] : [],
-        ...(Number.isInteger(b.selected) ? { selected: b.selected as number } : {}),
-        ...(typeof b.encodedPath === "string" ? { encodedPath: b.encodedPath } : {}),
-        width: Number(b.width), height: Number(b.height),
-      });
-      return { ok: true, image: `data:image/png;base64,${Buffer.from(png).toString("base64")}` };
+      const tiles = await loadTiles({ z: Number(b.z), tiles: Array.isArray(b.tiles) ? b.tiles as [number, number][] : [] });
+      return { ok: true, tiles, attribution: TILE_ATTRIBUTION };
     } catch (error) {
-      json(response, { ok: false, error: error instanceof MapsError ? error.message : "Google Maps is unavailable." }, 502);
+      json(response, { ok: false, error: error instanceof MapsError ? error.message : "The map is unavailable." }, 502);
     }
   };
 
@@ -439,11 +467,11 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     {
       method: "GET",
       path: "/api/maps/config",
-      handle: () => ({ browserKey: cfg.mapsBrowserKey, places: maps.configured, hotel: HOTEL, usage: maps.usage() }),
+      handle: () => ({ browserKey: cfg.mapsProvider === "google" ? cfg.mapsBrowserKey : "", places: maps.configured, source: maps.source, attribution: TILE_ATTRIBUTION, hotel: HOTEL, usage: maps.usage() }),
     },
     { method: "POST", path: "/api/maps/places", handle: mapsPlaces },
     { method: "POST", path: "/api/maps/route", handle: mapsRoute },
-    { method: "POST", path: "/api/maps/static", handle: mapsStatic },
+    { method: "POST", path: "/api/maps/tiles", handle: mapsTiles },
     { method: "GET", path: "/api/dev/status", handle: status },
     { method: "GET", path: "/api/dev/version", handle: async () => ({ version: await webVersion(roots) }) },
     {

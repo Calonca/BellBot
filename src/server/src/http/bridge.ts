@@ -6,6 +6,7 @@
  * origin, with the reply object the native bridge uses (BRIDGE.md, "Transport"). Rejections carry
  * the store's guest-facing text verbatim; nothing is invented at this layer.
  */
+import type { BookingInput } from "../agent/booking.ts";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Method } from "../bridge/contract.ts";
 import { BridgeError, type DurableState } from "../durable/store.ts";
@@ -95,6 +96,7 @@ const conciergeCall = async (orchestrator: Orchestrator, method: string, args: R
       },
       ...(model === undefined ? {} : { model }),
       ...(lang === undefined ? {} : { lang }),
+      ...(args.booking && typeof args.booking === "object" ? { booking: args.booking as BookingInput } : {}),
     });
     return { ok: true, result: { text: reply } };
   } catch (error) {

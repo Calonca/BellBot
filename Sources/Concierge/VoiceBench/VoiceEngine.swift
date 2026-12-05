@@ -108,16 +108,19 @@ actor VoiceBenchWorker {
 
     static var hasInstalledGuestVoice: Bool { installedGuestModel != nil }
 
-    func synthesizeGuestReply(_ text: String) throws -> SynthesisOutput? {
+    /// In the guest's language: the default voice when it speaks it (af_heart reads English and German),
+    /// otherwise Kokoro's first voice for that language.
+    func synthesizeGuestReply(_ text: String, language: VoiceLanguage = .en) throws -> SynthesisOutput? {
         try Task.checkCancellation()
+        let voices = Self.installedGuestModel?.voices.filter { $0.languages.contains(language) } ?? []
         guard let spec = Self.installedGuestModel,
-              let voice = spec.voices.first(where: { $0.key == VoiceModelCatalog.guestDefaultVoiceKey && $0.languages.contains(.en) }) else {
+              let voice = voices.first(where: { $0.key == VoiceModelCatalog.guestDefaultVoiceKey }) ?? voices.first else {
             unload()
             return nil
         }
         if loaded != spec.id { _ = try load(spec, compute: .cpu) }
         try Task.checkCancellation()
-        return try engine?.synthesize(text: text, language: .en, voice: voice)
+        return try engine?.synthesize(text: text, language: language, voice: voice)
     }
 
     /// Loads the installed guest voice now, so BellBot's first spoken line does not wait for it.
@@ -159,6 +162,9 @@ actor VoiceBenchWorker {
         let output: SynthesisOutput
         do {
             if model == .system {
+                guard VoiceModelCatalog.systemVoiceAllowed else {
+                    throw VoiceBenchError("The system voice is dev only (launch argument -BellBotDevSystemVoice YES).")
+                }
                 output = try await SystemVoiceEngine.synthesize(text: text, language: language)
             } else if model == loaded, let engine {
                 output = try engine.synthesize(text: text, language: language, voice: voice)

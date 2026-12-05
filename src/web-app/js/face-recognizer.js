@@ -30,6 +30,7 @@
       const ort = window.ort;
       ort.env.wasm.wasmPaths = new URL(BASE, location.href).href;
       ort.env.wasm.numThreads = 1;
+      ort.env.wasm.proxy = true; // inference in a worker: a 640×640 YuNet run must not block the page's frames
       const opt = { executionProviders: ['wasm'] };
       det = await ort.InferenceSession.create(BASE + 'yunet.onnx', opt);
       rec = await ort.InferenceSession.create(BASE + 'sface.onnx', opt);

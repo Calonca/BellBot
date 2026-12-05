@@ -20,8 +20,6 @@ xcrun --sdk iphoneos --show-sdk-path >/dev/null || fail "Complete the iOS platfo
 
 [[ -s Models/ApertusMini.gguf ]] || fail "Prepare the language model with scripts/prepare-model.sh."
 [[ -s Vendor/llama.xcframework/Info.plist ]] || fail "Prepare the runtime with scripts/prepare-runtime.sh."
-[[ -s Models/ggml-tiny.en-q5_1.bin && -s Vendor/whisper.xcframework/Info.plist ]] ||
-  fail "Prepare speech support with scripts/prepare-speech.sh."
 
 team=${DEVELOPMENT_TEAM:-}
 if [[ -z "$team" ]]; then
@@ -89,9 +87,9 @@ xcrun xcodebuild -quiet -project Concierge.xcodeproj -scheme Concierge -configur
   BELLBOT_WEB_UI_DEFAULT="$web_ui" BELLBOT_DISPLAY_NAME="$display_name" \
   EXCLUDED_SOURCE_FILE_NAMES=ApertusMini.gguf COMPILER_INDEX_STORE_ENABLE=NO build
 
-for resource in Concierge ApertusMini.gguf ggml-tiny.en-q5_1.bin web-app/index.html web-app/js/app.js \
+for resource in Concierge ApertusMini.gguf web-app/index.html web-app/js/app.js \
   robot-sim/index.html render_lobby.png \
-  Frameworks/llama.framework/llama Frameworks/whisper.framework/whisper embedded.mobileprovision; do
+  Frameworks/llama.framework/llama embedded.mobileprovision; do
   [[ -s "$app/$resource" ]] || fail "The built app is missing $resource."
 done
 codesign --verify --deep --strict "$app"

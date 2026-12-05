@@ -66,7 +66,9 @@ export type Route = {
   /** The same path in Google's encoded form, for the static map. */
   encodedPath?: string;
   warnings: string[];
+  /** A link that opens this route for the guest, and the name of what it opens. */
   mapsUri: string;
+  mapsName?: string;
 };
 
 export class MapsError extends Error {
@@ -225,46 +227,11 @@ export type Maps = {
   searchPlaces(query: string, options?: SearchOptions): Promise<Place[]>;
   /** Directions from the hotel to `destination`. */
   directions(destination: Destination, options?: { mode?: TravelMode; language?: string }): Promise<Route>;
-  /** A Google map image (PNG) of the hotel, numbered places and an optional route line. */
-  staticMap(request: StaticMapRequest): Promise<Uint8Array>;
-  usage(): ReturnType<Budget["usage"]>;
-};
-
-export type StaticMapRequest = {
-  /** Numbered pins, in list order (at most 9). The hotel is always drawn. */
-  places?: LatLng[];
-  /** Index into `places` drawn as the selected pin. */
-  selected?: number;
-  /** A route in Google's encoded polyline form. */
-  encodedPath?: string;
-  width?: number;
-  height?: number;
-};
-
-const validLatLng = (p: unknown): p is LatLng =>
-  typeof p === "object" && p !== null &&
-  Number.isFinite((p as LatLng).lat) && Math.abs((p as LatLng).lat) <= 90 &&
-  Number.isFinite((p as LatLng).lng) && Math.abs((p as LatLng).lng) <= 180;
-
-/** The Static Maps query for `request`, without the key; it doubles as the cache key. */
-export const staticMapQuery = (request: StaticMapRequest): URLSearchParams => {
-  const clamp = (n: unknown, fallback: number) => Math.round(Math.min(Math.max(Number(n) || fallback, 120), 640));
-  const places = (Array.isArray(request.places) ? request.places : []).filter(validLatLng).slice(0, 9);
-  const path = typeof request.encodedPath === "string" && /^[\x3f-\x7e]{2,8000}$/.test(request.encodedPath) ? request.encodedPath : "";
-  const at = (p: LatLng) => `${p.lat.toFixed(6)},${p.lng.toFixed(6)}`;
-  const query = new URLSearchParams({
-    size: `${clamp(request.width, 640)}x${clamp(request.height, 400)}`,
-    scale: "2",
-    language: "en",
-    region: "CH",
-  });
-  // BellBot's colours on Google's map: an ink hotel pin, pine numbered places, a pine route.
-  query.append("style", "feature:poi.business|visibility:off");
-  query.append("markers", `color:0x1A3029|label:H|${at(HOTEL.location)}`);
-  places.forEach((p, i) => query.append("markers",
-    `${i === request.selected ? "color:0x1A4A3B" : "size:mid|color:0x2F8F7A"}|label:${i + 1}|${at(p)}`));
-  if (path) query.append("path", `color:0x1F6F5CFF|weight:6|enc:${path}`);
-  return query;
+  /** Who answers: shown to the guest ("Places and routes from …") and named in the model's tools. */
+  readonly source: string;
+  /** The credit the data's licence asks for, shown on the map. */
+  readonly attribution: string;
+  usage(): unknown;
 };
 
 const bias = (radius = 3000) => ({
@@ -341,25 +308,7 @@ export const createMaps = (options: { key: string; usageFile: string }): Maps =>
     });
   };
 
-  const imageMemo = memo<Uint8Array>(30 * 60_000, 60);
-
-  const staticMap: Maps["staticMap"] = (request) => {
-    const query = staticMapQuery(request);
-    return imageMemo(query.toString(), async () => {
-      if (!key) throw new MapsError("Google Maps is not configured on this server (GOOGLE_MAPS_SERVER_KEY).");
-      if (!budget.has("staticMaps")) throw new MapsError("The map's free monthly allowance is used up.");
-      budget.spend("staticMaps");
-      const url = `https://maps.googleapis.com/maps/api/staticmap?${query}&key=${encodeURIComponent(key)}`;
-      const response = await fetch(url, { signal: AbortSignal.timeout(8000) });
-      if (!response.ok || !(response.headers.get("content-type") ?? "").startsWith("image/")) {
-        log(`maps: staticmap ${response.status} ${(await response.text().catch(() => "")).slice(0, 160)}`);
-        throw new MapsError(`Google Maps answered ${response.status} for the map image.`);
-      }
-      return new Uint8Array(await response.arrayBuffer());
-    });
-  };
-
-  return { configured: key !== "", searchPlaces, directions, staticMap, usage: budget.usage };
+  return { configured: key !== "", source: "Google Maps", attribution: "Map data ©Google", searchPlaces, directions, usage: budget.usage };
 };
 
 const toRoute = (data: any, target: Route["destination"], mode: TravelMode): Route => {
@@ -390,6 +339,7 @@ const toRoute = (data: any, target: Route["destination"], mode: TravelMode): Rou
     ...(route.polyline?.encodedPolyline ? { encodedPath: route.polyline.encodedPolyline } : {}),
     warnings: route.warnings ?? [],
     mapsUri: maps.toString(),
+    mapsName: "Google Maps",
   };
 };
 
