@@ -3504,7 +3504,7 @@
     }
     if (s.idTest) return idTestPage(s.idTest);
     const idTestEntry = group('ID card verification', rowEl('<button class="btn-plain" data-act="openIdTest" id="openIdTest">Test ID card verification</button>'),
-      'Scans one side of a specimen card. Apple Vision reads it and Apertus 8B on this iPad checks it. Nothing is sent to the cloud.');
+      'Scans one side of a specimen card. PaddleOCR reads it and Apertus 8B on this iPad checks it. Nothing is sent to the cloud.');
     return `<div class="page-head"><button class="btn btn-plain" data-act="closeSetup">Done</button><span class="headline">Operator setup</span><span style="width:44px"></span></div>
       <div class="page-body" data-keep-scroll="setup"><div class="inner">${idTestEntry}${demo}${dev ? issuer + eightB + tests + keera + speech + ui
         : group('More settings', rowEl(`<button class="btn-plain" data-act="present" data-screen="operatorSetup" ${busy ? 'disabled' : ''}>Hotel key, models, keys and speech</button>`))}
@@ -3523,7 +3523,7 @@
     const kv = (k, v) => rowEl(`<span class="grow">${k}</span><span class="mono">${esc(v)}</span>`);
     let out = '';
     if (r) {
-      out = group('Read from the card (Apple Vision)',
+      out = group('Read from the card (PaddleOCR)',
         kv('Name', r.guestName) + kv('Document ending', '••••' + r.documentEnding) + kv('Portrait found', r.portrait ? 'Yes' : 'No')
         + kv('Checksums and dates', 'Valid'));
       const v = r.verdict && VERDICT[r.verdict];

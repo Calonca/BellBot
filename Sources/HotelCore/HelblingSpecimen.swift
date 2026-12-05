@@ -22,9 +22,11 @@ enum HelblingSpecimen {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(secondsFromGMT: 0)!
         func date(_ value: String) -> Date? {
-            guard value.range(of: #"^[0-9]{2}[. /-][0-9]{2}[. /-][0-9]{4}$"#, options: .regularExpression) != nil else { return nil }
-            let parts = value.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
-            let components = DateComponents(year: parts[2], month: parts[1], day: parts[0])
+            // OCR can drop a faint separator dot ("1609 2034"); the eight digits still read DD MM YYYY.
+            guard value.range(of: #"^[0-9]{2}[. /-]?[0-9]{2}[. /-]?[0-9]{4}$"#, options: .regularExpression) != nil else { return nil }
+            let digits = value.filter(\.isNumber).compactMap { $0.wholeNumberValue }
+            func number(_ range: Range<Int>) -> Int { digits[range].reduce(0) { $0 * 10 + $1 } }
+            let components = DateComponents(year: number(4..<8), month: number(2..<4), day: number(0..<2))
             guard let date = calendar.date(from: components), calendar.date(date, matchesComponents: components) else { return nil }
             return date
         }

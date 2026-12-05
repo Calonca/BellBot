@@ -220,7 +220,7 @@ AttemptRecord = {
 - Mirror the native texts (DepthScanner messages, PassportAssessmentSession failures, ReservationError, scanner errors).
 - `face.begin` runs a simulated scan (stages center → turn → returnToCenter → complete, 12 samples) with mock controls
   in a camera overlay placed at the `face.preview` rect; controls for "the guest" and "another person".
-- The browser simulates one capture of the specimen’s photo side. The iPad shows live framing guidance, reads the printed fields and portrait from that side using Apple Vision, and assesses the fields using local Apertus.
+- The browser simulates one capture of the specimen’s photo side. The iPad shows live framing guidance, reads the printed fields and portrait from that side using PaddleOCR on the iPad, and assesses the fields using local Apertus.
 - Local models (`local:*`) are not available in a browser: `available: false`.
 - **Browser speech detection.** In the browser, Silero VAD v5 (`js/voice-activity.js`, model fetched by
   `scripts/get-face-models.sh`) decides when the guest speaks, not loudness: speech starts after 250 ms

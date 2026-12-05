@@ -58,3 +58,6 @@ maps-usage.json
 # The deletion-tuning mask and its importance matrix are small (about 30 MB) and committed on purpose.
 !weights/bellbot-deletion-tuning/model.safetensors
 !weights/bellbot-deletion-tuning/apertus-v1.5-8b-bellbot-del2-imatrix.gguf
+
+# On-device OCR weights (PaddleOCR PP-OCRv5, 6 MB) ship with the app
+!Models/TextRecognition/*.mlpackage/Data/com.apple.CoreML/weights/weight.bin

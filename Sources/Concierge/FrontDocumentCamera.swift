@@ -122,25 +122,24 @@ enum DocumentPageReader {
 
     private static func printedPortrait(in page: CGImage) throws -> Data? {
         let faces = VNDetectFaceRectanglesRequest()
-        let print = VNRecognizeTextRequest()
-        print.recognitionLevel = .fast
         let handler = VNImageRequestHandler(cgImage: page)
-        do { try handler.perform([faces, print]) }
+        do { try handler.perform([faces]) }
         catch {
             // Vision can fail to load its accelerated face model even after the OCR succeeded.
             guard #available(macOS 14, iOS 17, *),
                   let cpu = try faces.supportedComputeStageDevices[.main]?.first(where: { if case .cpu = $0 { return true }; return false })
             else { throw error }
             faces.setComputeDevice(cpu, for: .main)
-            try handler.perform([faces, print])
+            try handler.perform([faces])
         }
+        let print = try PaddleTextReader.textBoxes(page)
         // Swiss-style cards repeat the portrait as a small ghost image: take the main face when every other is much smaller.
         let boxes = (faces.results ?? []).sorted { $0.boundingBox.width > $1.boundingBox.width }
         guard let main = boxes.first, boxes.dropFirst().allSatisfy({ $0.boundingBox.width < 0.6 * main.boundingBox.width }),
               let face = Optional(main.boundingBox),
               face.width > 0.045, face.width < 0.52, face.height < 0.88,
               CGRect(x: 0.015, y: 0.015, width: 0.97, height: 0.97).contains(face),
-              (print.results ?? []).filter({ !$0.boundingBox.intersects(face) }).count >= 2 else { return nil }
+              print.filter({ !$0.intersects(face) }).count >= 2 else { return nil }
         let padded = face.insetBy(dx: -0.28 * face.width, dy: -0.28 * face.height)
             .intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
         let w = CGFloat(page.width), h = CGFloat(page.height)
@@ -599,7 +598,7 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
                             guard !self.closed else { return }
                             switch progress {
                             case .readingText:
-                                self.showPrompt("Reading the print. You can lower your ID.", detail: "Apple Vision is reading the captured photo on this iPad.", speak: true)
+                                self.showPrompt("Reading the print. You can lower your ID.", detail: "PaddleOCR is reading the captured photo on this iPad.", speak: true)
                             case .checkingPortrait:
                                 self.showPrompt("Text read. Checking the portrait.", detail: "You can put your ID down.", speak: true)
                             }
