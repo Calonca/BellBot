@@ -221,6 +221,9 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
         private let prompt = UILabel()
         private let detail = UILabel()
         private let shutter = UIButton(type: .system)
+        private let flip = UIButton(type: .system)
+        private var position: AVCaptureDevice.Position = .front
+        private var cameraInput: AVCaptureDeviceInput?
         private var outline: DocumentFrame?
         private var frameSize: CGSize = .zero
         private var reading = false
@@ -281,7 +284,16 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
             cancel.tintColor = .white
             cancel.setTitle("Cancel", for: .normal)
             cancel.addTarget(self, action: #selector(cancelled), for: .touchUpInside)
-            let buttons = UIStackView(arrangedSubviews: [cancel, shutter])
+            var flipStyle = UIButton.Configuration.plain()
+            flipStyle.image = UIImage(systemName: "arrow.triangle.2.circlepath.camera")
+            flipStyle.imagePadding = 8
+            flipStyle.title = "Flip camera"
+            flip.configuration = flipStyle
+            flip.tintColor = .white
+            flip.isEnabled = false
+            flip.accessibilityLabel = "Switch between the front and back camera"
+            flip.addTarget(self, action: #selector(flipCamera), for: .touchUpInside)
+            let buttons = UIStackView(arrangedSubviews: [cancel, shutter, flip])
             buttons.alignment = .center
             buttons.spacing = 20
             for subview in [instructions, cameraArea, buttons] {
@@ -294,6 +306,7 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
                 shutter.widthAnchor.constraint(greaterThanOrEqualToConstant: 64),
                 cancel.heightAnchor.constraint(greaterThanOrEqualToConstant: 56),
                 cancel.widthAnchor.constraint(greaterThanOrEqualToConstant: 56),
+                flip.heightAnchor.constraint(greaterThanOrEqualToConstant: 56),
                 instructions.topAnchor.constraint(equalTo: safe.topAnchor, constant: 12),
                 instructions.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 20),
                 instructions.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -20),
@@ -334,7 +347,7 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
         private func start() {
             let session = session, output = output, guideOutput = guideOutput, guideFrames = guideFrames
             queue.async { [self] in
-                guard let camera = AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front),
+                guard let camera = Self.camera(at: .front),
                       let input = try? AVCaptureDeviceInput(device: camera) else {
                     DispatchQueue.main.async { self.fail("A front TrueDepth camera is required to scan the specimen.") }
                     return
@@ -347,6 +360,7 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
                     return
                 }
                 session.addInput(input)
+                self.cameraInput = input
                 guard session.canAddOutput(output) else {
                     session.commitConfiguration()
                     DispatchQueue.main.async { self.fail("The front camera cannot capture a document.") }
@@ -362,12 +376,62 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
                 session.startRunning()
                 DispatchQueue.main.async { [self] in
                     guard !self.closed else { return }
-                    let rotation = AVCaptureDevice.RotationCoordinator(device: camera, previewLayer: self.preview)
-                    self.rotation = rotation
-                    self.previewRotation = rotation.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.initial, .new]) { [weak self] coordinator, _ in
-                        let angle = coordinator.videoRotationAngleForHorizonLevelPreview
-                        DispatchQueue.main.async { self?.updatePreviewRotation(angle) }
+                    self.follow(camera)
+                    self.shutter.isEnabled = true
+                    self.flip.isEnabled = Self.camera(at: .back) != nil
+                }
+            }
+        }
+
+        private nonisolated static func camera(at position: AVCaptureDevice.Position) -> AVCaptureDevice? {
+            position == .front
+                ? AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front)
+                    ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
+                : AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+        }
+
+        private func follow(_ camera: AVCaptureDevice) {
+            previewRotation = nil
+            let rotation = AVCaptureDevice.RotationCoordinator(device: camera, previewLayer: preview)
+            self.rotation = rotation
+            previewRotation = rotation.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.initial, .new]) { [weak self] coordinator, _ in
+                let angle = coordinator.videoRotationAngleForHorizonLevelPreview
+                DispatchQueue.main.async { self?.updatePreviewRotation(angle) }
+            }
+        }
+
+        @objc private func flipCamera() {
+            guard !closed, !reading, flip.isEnabled else { return }
+            let next: AVCaptureDevice.Position = position == .front ? .back : .front
+            guard let camera = Self.camera(at: next) else { return }
+            flip.isEnabled = false
+            shutter.isEnabled = false
+            let session = session
+            queue.async { [self] in
+                guard let input = try? AVCaptureDeviceInput(device: camera) else {
+                    DispatchQueue.main.async { self.flip.isEnabled = true; self.shutter.isEnabled = true }
+                    return
+                }
+                session.beginConfiguration()
+                if let old = self.cameraInput { session.removeInput(old) }
+                var switched = false
+                if session.canAddInput(input) {
+                    session.addInput(input)
+                    self.cameraInput = input
+                    switched = true
+                } else if let old = self.cameraInput, session.canAddInput(old) {
+                    session.addInput(old)
+                }
+                session.commitConfiguration()
+                DispatchQueue.main.async { [self] in
+                    guard !self.closed else { return }
+                    if switched {
+                        self.position = next
+                        self.follow(camera)
+                        self.showPrompt(next == .back ? "Using the back camera." : "Using the front camera.",
+                                        detail: "Show the photo side of your ID. Keep all four corners in view.")
                     }
+                    self.flip.isEnabled = true
                     self.shutter.isEnabled = true
                 }
             }
@@ -510,6 +574,7 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
             guard !closed, !reading, shutter.isEnabled, let rotation else { return }
             reading = true
             shutter.isEnabled = false
+            flip.isEnabled = false
             shutter.configuration?.showsActivityIndicator = true
             shutter.configuration?.title = "Checking photo"
             guideOutput.setSampleBufferDelegate(nil, queue: nil)
