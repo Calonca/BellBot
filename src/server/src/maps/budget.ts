@@ -1,6 +1,6 @@
 /**
  * Keeps the hosted Google Maps calls inside Google's free monthly caps (per SKU, since March 2025:
- * Essentials 10,000 (Routes, Static Maps), Pro 5,000, Enterprise 1,000; Text Search IDs-only is unlimited). Each SKU gets a
+ * Essentials 10,000, Pro 5,000, Enterprise 1,000; Text Search IDs-only is unlimited). Each SKU gets a
  * ceiling below its cap; past it the call is refused before it reaches Google. Counts persist in a JSON
  * file per calendar month (UTC; Google's month is Pacific, the margin covers the hours between).
  *
@@ -9,15 +9,13 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { log } from "../log.ts";
 
-export type Sku = "textSearchPro" | "textSearchEnterprise" | "computeRoutes" | "staticMaps";
+export type Sku = "textSearchPro" | "textSearchEnterprise" | "computeRoutes";
 
 /** Free cap minus a margin for other clients of the same key. */
 export const CEILINGS: Readonly<Record<Sku, number>> = {
   textSearchPro: Number(process.env.MAPS_CAP_TEXT_SEARCH_PRO ?? 4000),
   textSearchEnterprise: Number(process.env.MAPS_CAP_TEXT_SEARCH_ENTERPRISE ?? 800),
   computeRoutes: Number(process.env.MAPS_CAP_COMPUTE_ROUTES ?? 8000),
-  // Maps Static API: Essentials, 10,000 free a month.
-  staticMaps: Number(process.env.MAPS_CAP_STATIC_MAPS ?? 8000),
 };
 
 type Usage = { month: string; counts: Partial<Record<Sku, number>> };

@@ -89,11 +89,14 @@ start_server() {
   # Truncate before the subshell starts: the parent parses the port out of this file, and a
   # second start that read the *first* server's banner would poll a dead port for the whole
   # timeout. That race is why a green run on one machine went red on another.
+  # No area tools: Google without a key leaves them off, so the test reaches no public map service
+  # (OpenStreetMap needs no key and would offer them).
   : > "$work/server.log"
   ( cd src/server && exec env \
       BELLBOT_HOST=127.0.0.1 BELLBOT_PORT=0 \
       BELLBOT_DURABLE_STORE="$work/state.sqlite" \
       LLM_BASE_URL="http://127.0.0.1:${stub_port}/v1" LLM_API_KEY=unused \
+      MAPS_PROVIDER=google GOOGLE_MAPS_SERVER_KEY= GOOGLE_MAPS_API_KEY= \
       node src/index.ts ) >"$work/server.log" 2>&1 &
   server_pid=$!
   base=""

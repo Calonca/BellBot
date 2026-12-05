@@ -268,7 +268,7 @@ const LANGUAGE_NAMES: Readonly<Record<string, string>> = {
   en: "English", de: "German", fr: "French", it: "Italian", es: "Spanish", pt: "Portuguese"
 };
 
-/** Added when the area tools are offered: Google Maps answers questions about the neighbourhood. */
+/** Added when the area tools are offered: the maps answer questions about the neighbourhood. */
 export const AREA_INSTRUCTION = "You do not know routes, tram lines, travel times, distances or opening hours yourself. " +
   "For any question about places, restaurants, shops, pharmacies, sights or how to get somewhere outside the hotel, " +
   "first call search_places or get_directions (mode transit for trams, buses and trains) and answer only from " +
@@ -293,7 +293,7 @@ const mapsFailure = (tool: string, error: unknown) => {
 };
 
 /**
- * Read-only area tools over the hosted Google Maps Platform. They book nothing and write nothing, so
+ * Read-only area tools over the hotel's maps (OpenStreetMap or Google). They book nothing and write nothing, so
  * a restart may rerun them (`replay: "safe"`): the worst case is a second identical lookup.
  */
 /**
@@ -308,7 +308,7 @@ export type AreaSuggestions = {
 export const areaTools = (maps: Maps, found: (finding: AreaSuggestions) => void = () => {}) => [
   defineTool({
     name: "search_places",
-    description: "Search Google Maps for places near the hotel: a category (pharmacy, cafe, vegan restaurant, ATM) or a named place. Returns names, distance from the hotel, opening status and today's hours.",
+    description: `Search ${maps.source} for places near the hotel: a category (pharmacy, cafe, vegan restaurant, ATM) or a named place. Returns names, distance from the hotel, opening status and today's hours when known.`,
     parameters: {
       type: "object",
       properties: {
@@ -334,7 +334,7 @@ export const areaTools = (maps: Maps, found: (finding: AreaSuggestions) => void 
   }),
   defineTool({
     name: "get_directions",
-    description: "Directions from the hotel to a place via Google Maps, with travel time and steps. Use transit for trams and trains.",
+    description: `Directions from the hotel to a place via ${maps.source}, with travel time and steps. Use transit for trams, buses and trains.`,
     parameters: {
       type: "object",
       properties: {
@@ -439,7 +439,7 @@ export type OrchestratorOptions = {
   routeSchema?: boolean;
   /** The host's configuration; the process environment's otherwise. */
   cfg?: Config;
-  /** Hosted Google Maps for the answer's area tools; without it (or its key) the tools are not offered. */
+  /** The maps behind the answer's area tools; unconfigured (Google without a key), the tools are not offered. */
   maps?: Maps;
 };
 

@@ -1,7 +1,7 @@
 import Foundation
 import Security
 
-/// The hosted BellBot server (`src/server`, on the Daytona sandbox): live Google Maps places and routes, and the
+/// The hosted BellBot server (`src/server`, on the Daytona sandbox): live places, routes and map tiles, and the
 /// concierge answer with its area tools. The page reaches it only through `server.post`, so the token stays in the
 /// Keychain, the page's CSP stays `connect-src 'self'`, and only the whitelisted routes can be called.
 ///
@@ -12,7 +12,7 @@ struct HotelServer: Codable {
     let baseURL: URL
     let token: String
 
-    static let routes: Set<String> = ["/api/maps/places", "/api/maps/route", "/api/maps/static", "/api/dev/answer"]
+    static let routes: Set<String> = ["/api/maps/places", "/api/maps/route", "/api/maps/tiles", "/api/dev/answer"]
 
     private var isValid: Bool {
         baseURL.scheme?.lowercased() == "https" && baseURL.host?.isEmpty == false &&
