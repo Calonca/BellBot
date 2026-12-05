@@ -6,7 +6,7 @@ enum VoiceError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .missingVoice(let language): return "No system voice is installed for \(language)."
-        case .missingModel: return "The bundled English speech model is missing. Reinstall BellBot."
+        case .missingModel: return "Voice input is ready once speech recognition has downloaded to this iPad. You can type a message."
         case .offlineOnly: return "This session is running in offline-only mode."
         case .unconfigured: return "Voice is unavailable until the hotel sets up its speech service. You can type a message."
         case .configuration: return "Check the speech service’s HTTPS address and access key in Operator setup."
@@ -20,10 +20,6 @@ enum VoiceError: LocalizedError {
 }
 
 enum OfflineSpeech {
-    static let bundledModel = Bundle.main.url(forResource: "ggml-tiny.en-q5_1", withExtension: "bin")
-    /// Silero v5.1.2 (ggml), bundled next to the Whisper model. It is the speech/non-speech gate:
-    /// without it tiny.en turns silence, noise and tones into "You". Missing means ungated, not broken.
-    static let bundledVADModel = Bundle.main.url(forResource: "ggml-silero-v5.1.2", withExtension: "bin")
     static let testSentence = "Welcome to the hotel. Your room is ready."
 
     static func utterance(for text: String, locale: String = "en-US") throws -> AVSpeechUtterance {
@@ -42,10 +38,8 @@ enum OfflineSpeech {
         return utterance
     }
 
-    static func transcribe(_ url: URL, model: URL? = bundledModel, vadModel: URL? = bundledVADModel) async throws -> String {
-        guard let model else {
-            throw VoiceError.missingModel
-        }
+    /// Parakeet Ultra (`ParakeetSpeech`), the iPad's only speech-to-text, in any of the hotel's languages.
+    static func transcribe(_ url: URL) async throws -> String {
         // Read the bounded recording before suspension so the guest can discard it immediately.
         let file = try AVAudioFile(forReading: url)
         guard file.length > 0, Double(file.length) / file.processingFormat.sampleRate <= 35,
@@ -66,14 +60,14 @@ enum OfflineSpeech {
             return input
         }
         guard status != .error, let channel = output.floatChannelData?[0] else { throw VoiceError.invalidAudio }
-        let data = Data(bytes: channel, count: Int(output.frameLength) * MemoryLayout<Float>.size)
-        // The energy floor inside BBTranscribeAudioWithVAD is only a cheap pre-filter; Silero VAD is the gate.
-        // A nil VAD path decodes exactly as before.
-        let vadPath = vadModel?.path
-        if vadPath == nil { NSLog("BellBot: bundled VAD model missing; transcribing without the speech gate.") }
-        let text = await Task.detached(priority: .userInitiated) { BBTranscribeAudioWithVAD(model.path, vadPath, data) }.value
+        let samples = Array(UnsafeBufferPointer(start: channel, count: Int(output.frameLength)))
+        // Cheap pre-filter: digital silence and non-finite input never reach the model.
+        let energy = samples.reduce(0.0) { $0 + Double($1) * Double($1) }
+        guard energy.isFinite, energy / Double(max(samples.count, 1)) >= 1e-8 else { throw VoiceError.empty }
+        let text = try await ParakeetSpeech.shared.transcribe(samples)
         try Task.checkCancellation()
-        guard let text, !text.isEmpty else { throw VoiceError.empty }
+        // Silence comes back as nothing or as a lone full stop.
+        guard text.contains(where: { $0.isLetter || $0.isNumber }) else { throw VoiceError.empty }
         return text
     }
 }
@@ -153,11 +147,11 @@ extension OfflineSpeech {
         }
     }
 
-    @MainActor static func check(model: URL? = bundledModel, vadModel: URL? = bundledVADModel) async throws -> String {
+    @MainActor static func check() async throws -> String {
         let utterance = try utterance(for: testSentence)
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".caf")
         defer { try? FileManager.default.removeItem(at: url) }
         try await render(utterance, to: url)
-        return try await transcribe(url, model: model, vadModel: vadModel)
+        return try await transcribe(url)
     }
 }

@@ -30,6 +30,7 @@ struct HotelConciergeApp: App {
                     guard phase == .active else { return }
                     DefaultModelDownloads.shared.start()
                     GuestVoiceDefault.start()
+                    ParakeetSpeech.start()
                     KeeraKeyTransfer.startIfRequested()
                 }
         }

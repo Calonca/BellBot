@@ -74,7 +74,7 @@ struct TurnGate {
     }
 }
 
-/// 16-bit mono PCM in a WAVE container: what Whisper reads and what the hotel service accepts.
+/// 16-bit mono PCM in a WAVE container: what `OfflineSpeech` reads and what the hotel service accepts.
 enum PulseCodeWave {
     static func data(_ samples: [Float], sampleRate: Int) -> Data {
         var data = Data(capacity: 44 + samples.count * 2)

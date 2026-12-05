@@ -6,15 +6,13 @@ Quantized revision: cec44a8c27def2fad9785a3c6a8209f8d6fbda30
 The app uses llama.cpp release b12977, distributed under the MIT License.
 https://github.com/ggml-org/llama.cpp/releases/tag/b12977
 
-Offline English dictation uses OpenAI Whisper tiny.en (MIT License).
-Model and license: https://github.com/openai/whisper
-The Q5_1 weights were converted for whisper.cpp by ggerganov.
-Quantized model: https://huggingface.co/ggerganov/whisper.cpp/blob/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny.en-q5_1.bin
-The app bundles whisper.cpp v1.8.2, distributed under the MIT License.
-Runtime: https://github.com/ggml-org/whisper.cpp/releases/tag/v1.8.2
-Speech detection uses Silero VAD v5.1.2 (MIT License), converted to ggml by ggml-org.
-Model: https://github.com/snakers4/silero-vad
-Converted model: https://huggingface.co/ggml-org/whisper-vad/blob/9ffd54a1e1ee413ddf265af9913beaf518d1639b/ggml-silero-v5.1.2.bin
+Speech recognition uses Parakeet Ultra by moondream, CC BY 4.0
+(https://creativecommons.org/licenses/by/4.0/). Model: https://huggingface.co/moondream/parakeet-ultra
+It is a post-training of NVIDIA Parakeet TDT 0.6B v3, CC BY 4.0. Base model: https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3
+Changes: converted to Core ML by FluidInference (int8 encoder), CC BY 4.0.
+Downloaded model: https://huggingface.co/FluidInference/parakeet-ultra-coreml (revision 95eaa59a39d4394f047a4dc5cce480388a60d1b6)
+Runtime: FluidAudio v0.18.5 (Apache License 2.0), https://github.com/FluidInference/FluidAudio,
+with NemoTextProcessing from FluidInference/text-processing-rs (Apache License 2.0).
 
 Face verification uses Intel Open Model Zoo face-reidentification-retail-0095,
 converted to Core ML. The Apache 2.0 license accompanies the model.

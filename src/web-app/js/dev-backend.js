@@ -1,6 +1,6 @@
 /* BellBot dev backend: runs the web UI in a desktop browser, without the iPad.
    Real through the server in src/server (node src/index.ts): the concierge as a pi-durable Harness,
-   the durable visit state, Kokoro voice and whisper when their URLs are configured.
+   the durable visit state, open voices and Parakeet when their URLs are configured.
    Faked here: local ID reading and assessment, signed IDs, TrueDepth enrollment/verification, Keychain records, reservations.
    Dev controls: press ` (backquote) or the "Dev controls" button to force sensor outcomes.
    Contract: BRIDGE.md. The Keera key stays in the dev server; this file never sees it. */
@@ -944,7 +944,7 @@
     const current = voiceAttempt;
     await ready;
     if (current !== voiceAttempt) fail('Cancelled.');
-    if (server.stt !== true) await serverStatus(); // the background whisper setup may have finished
+    if (server.stt !== true) await serverStatus(); // the background Parakeet setup may have finished
     if (current !== voiceAttempt) fail('Cancelled.');
     // The real microphone is asked for even when this dev server cannot transcribe: the guest gets the
     // browser's permission prompt and the level meter either way, and a refusal is reported, not hidden.
@@ -1578,7 +1578,7 @@
         <b>Face scan result</b>${opt('face', 'pass', 'Pass (the guest)')}${opt('face', 'unsure', 'Unsure (quality)')}${opt('face', 'fail', 'Fail (another person)')}${opt('face', 'liveness', 'Liveness fail (no depth)')}
         <b>ID camera</b>${opt('id', 'normal', 'Choose a card')}${opt('id', 'unreadable', 'Unreadable')}${opt('id', 'notSpecimen', 'No SPECIMEN marking')}${opt('id', 'expired', 'Expired')}
         <b>Arrival check (on-device model)</b>${opt('check', 'normal', 'Simulated on-device assessment')}${opt('check', 'fail', 'Check fails')}${opt('check', 'missing', '8B not installed')}
-        <b>Microphone</b>${opt('mic', 'auto', 'Mic + whisper, else typed')}${opt('mic', 'typed', 'Always typed')}
+        <b>Microphone</b>${opt('mic', 'auto', 'Mic + Parakeet, else typed')}${opt('mic', 'typed', 'Always typed')}
         <label style="display:block;margin-top:6px"><input type="checkbox" id="dcOffline" ${ctl.offline ? 'checked' : ''}> Offline (no Keera)</label>
         <label style="display:block"><input type="checkbox" id="dcFakeDownload" ${ctl.fakeDownload ? 'checked' : ''}> Replay the 8B download (UI review)</label>
         <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">
@@ -1883,7 +1883,7 @@
       await ready;
       // The key lives on the server: the only thing the page learns is whether one is configured.
       const s = await serverStatus();
-      return { issuerInstalled: true, issuerStaged: false, eightBInstalled: downloads.ready, eightBNote: 'Not used in the browser (Apertus runs on the server endpoint).', eightBFile: 'apertus-v1.5-8b-text-q4_k_m.gguf', keeraConfigured: !!s.keeraConfigured, speechHost: s.tts ? 'dev server (Kokoro, whisper)' : null, speechAddress: '', webUI: true };
+      return { issuerInstalled: true, issuerStaged: false, eightBInstalled: downloads.ready, eightBNote: 'Not used in the browser (Apertus runs on the server endpoint).', eightBFile: 'apertus-v1.5-8b-text-q4_k_m.gguf', keeraConfigured: !!s.keeraConfigured, speechHost: s.tts ? 'speech server (Kokoro, Piper, Parakeet)' : null, speechAddress: '', webUI: true };
     },
     'operator.chooseIssuerKey': () => ({ message: 'The browser uses a built-in demo issuer. Hotel public key installed.' }),
     'operator.importEightB': () => fail('The offline 8B model runs only on the iPad. In a browser, Apertus runs on Keera through the dev server.'),
@@ -1905,7 +1905,7 @@
       await serverStatus();
       return { message: 'Key removed from the dev server.' };
     },
-    'operator.saveSpeech': () => fail('In a browser the dev server provides speech (Kokoro and whisper).'),
+    'operator.saveSpeech': () => fail('In a browser the speech server provides speech (Kokoro, Piper and Parakeet).'),
     'operator.setWebUI': () => fail('The native SwiftUI screens exist only on the iPad.'),
     'lobby.call': () => {},
   };

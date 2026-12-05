@@ -829,7 +829,23 @@
 
   // Progress arrives several times a second: patch these two slots instead of re-rendering the tablet,
   // so a booking reference being typed and a running scan keep their place.
+  // The "Speech recognition" row of models.downloads (the iPad's Parakeet), as a percent while it downloads.
+  function speechPercent() {
+    const row = (S.downloads.models || []).find((m) => m.id === 'parakeet-ultra-coreml');
+    return row && row.state === 'downloading' ? Math.round((row.done || 0) / Math.max(row.total || 1, 1) * 100) : null;
+  }
+
+  function speechWaitText(sr) {
+    const pct = speechPercent();
+    if (sr.state === 'downloading') return 'Voice input after download' + (pct === null ? '' : ` · ${pct}%`) + ' · type meanwhile';
+    if (sr.state === 'loading') return 'Voice input loading · type meanwhile';
+    return 'Voice input unavailable · type instead';
+  }
+
+  let shownSpeechPercent = null;
   function syncDownloads() {
+    const pct = speechPercent();
+    if (S.chat && S.chat.voice.speechRecognition && pct !== shownSpeechPercent) { shownSpeechPercent = pct; render(); }
     const line = downloadLine();
     for (const slot of document.querySelectorAll('[data-download-line]')) slot.innerHTML = line;
     // Every row of the default set, not just the first: the guest voice downloads through the same
@@ -1371,13 +1387,17 @@
     const st = c.voice.state;
     // There is no Talk button: the screen always listens, and standby is where it rests. What is left
     // is the control a live turn needs — stop the playback, cancel the transcription, discard a clip.
+    // iPad: Parakeet is the only speech-to-text, so voice input waits for its download (typing works).
+    // The browser dev backend sends no speechRecognition, so its microphone is never held back here.
+    const sr = c.voice.speechRecognition;
+    const micOff = !c.voice.useHotelSpeech && !!sr && sr.state !== 'ready' && ['idle', 'standby'].includes(st) && !c.working;
     const symbol = st === 'recorded' ? 'audio-waveform' : 'square';
     const vtitle = { preparingSpeech: 'Stop playback', speaking: 'Stop playback', recorded: 'Transcribe recording', transcribing: 'Cancel transcription' }[st];
     const round = portrait && !compact;
     const voiceBtn = vtitle ? round
       ? `<button class="voice-btn round" data-act="voice" id="guestVoice"><span class="disc">${icon(symbol, symbol === 'square' ? 'fill' : '')}</span><span class="headline">${vtitle}</span></button>`
       : `<button class="voice-btn" data-act="voice" id="guestVoice">${icon(symbol, symbol === 'square' ? 'fill' : '')}${vtitle}</button>` : '';
-    const stateLine = `<div class="voice-state" id="guestState" aria-label="${esc(voiceStatus())}"><i class="${st === 'recording' ? 'rec' : ''}"></i>${esc(st === 'idle' && !c.working ? (c.voice.useHotelSpeech ? 'Hotel speech service' : 'On-device voice') : voiceStatus())}</div>`;
+    const stateLine = `<div class="voice-state" id="guestState" aria-label="${esc(voiceStatus())}"><i class="${st === 'recording' ? 'rec' : ''}"></i>${esc(micOff ? speechWaitText(sr) : st === 'idle' && !c.working ? (c.voice.useHotelSpeech ? 'Hotel speech service' : 'On-device voice') : voiceStatus())}</div>`;
     const guestTurn = last?.guest ? last : c.lines[c.lines.length - 2];
     const capturing = st === 'recording' || st === 'recorded' || st === 'transcribing';
     const caption = capturing ? c.partial : (guestTurn?.spoken ? guestTurn.text : '');

@@ -30,7 +30,7 @@ Contract: `src/web-app/BRIDGE.md`. The shared build page lets the operator selec
 | `models.*` | `BellBotModel`, `BellBotCatalog.shared` |
 | `concierge.route` | `WayfinderRouter().route` (Keera or local `ApertusEngine`) |
 | `concierge.classify` | `KeeraClient().classify` or `ApertusEngine.classify` |
-| `voice.*` | `WayfinderVoice` (OfflineSpeech / Whisper, or the hotel speech service) |
+| `voice.*` | `WayfinderVoice` (OfflineSpeech / Parakeet via FluidAudio, or the hotel speech service) |
 | `operator.setWebUI` | `HybridUISetting` |
 | `native.present` | `ModelSelectionSetup`, `LocalModelTestView` or `VoiceBenchView` |
 | `lobby.call` / `lobby.event` | `window.bellbot` in the robot-sim frame (allow-list) |

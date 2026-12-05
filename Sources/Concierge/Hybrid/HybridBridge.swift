@@ -108,6 +108,12 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             guard let self, self.kioskPageReady else { return }
             self.emit("face.debugLabels", ["faces": faces])
         }
+        // Voice input is unavailable until Parakeet is ready. Only the few status changes are sent: a voice.state
+        // marks the chat as active, so download progress stays in models.downloads.
+        ParakeetSpeech.onChange = { [weak self] in
+            guard let self else { return }
+            self.emit("voice.state", self.voiceStatus())
+        }
         scanner.load()
     }
 
@@ -466,7 +472,10 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
                 self?.emit("voice.endpoint", ["state": "recorded"])
             }
             return nil
-        case "voice.finish": return ["text": try await currentVoice().finishRecording()]
+        case "voice.finish":
+            let voice = currentVoice()
+            let text = try await voice.finishRecording()
+            return ["text": text, "language": voice.guestLanguage.rawValue]
         case "voice.speak":
             let voice = currentVoice()
             try await voice.speak(string(args["text"]))
@@ -854,16 +863,21 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             }
             return row
         }
-        return ["models": rows + [guestVoiceDownload()]]
+        return ["models": rows + [
+            // BellBot's open voice (Kokoro): the page shows "Preparing BellBot voice" while replies are text only.
+            voiceModelDownload(VoiceModelCatalog.guestDefault, title: "BellBot voice", short: "Voice",
+                               installed: VoiceBenchWorker.hasInstalledGuestVoice),
+            // Parakeet, the only speech-to-text: "Preparing Speech recognition" while voice input is unavailable.
+            voiceModelDownload(ParakeetSpeech.spec, title: "Speech recognition", short: "Speech",
+                               installed: ParakeetSpeech.isInstalled),
+        ]]
     }
 
-    /// BellBot's open voice (Kokoro), after the default models: the page shows "Preparing BellBot voice"
-    /// with its progress while replies are text only.
-    private func guestVoiceDownload() -> [String: Any] {
-        let spec = VoiceModelCatalog.guestDefault
-        var row: [String: Any] = ["id": spec.id.rawValue, "title": "BellBot voice", "short": "Voice",
+    /// A model `ModelDownloader` fetches after the default models, in the same row shape.
+    private func voiceModelDownload(_ spec: VoiceModelSpec, title: String, short: String, installed: Bool) -> [String: Any] {
+        var row: [String: Any] = ["id": spec.id.rawValue, "title": title, "short": short,
                                   "detail": spec.name, "repo": spec.files.first?.repo ?? "", "total": spec.totalBytes]
-        if VoiceBenchWorker.hasInstalledGuestVoice {
+        if installed {
             row["state"] = "ready"
             row["done"] = spec.totalBytes
             return row
@@ -985,7 +999,25 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         case .speaking: state = "speaking"
         }
         let available = !localOnly && !BellBotModel.forcedOffline && (try? HotelSpeechService.configured()) != nil
-        return ["state": state, "useHotelSpeech": voice?.useHotelSpeech ?? false, "hotelSpeechAvailable": available]
+        return ["state": state, "useHotelSpeech": voice?.useHotelSpeech ?? false, "hotelSpeechAvailable": available,
+                "language": voice?.guestLanguage.rawValue ?? VoiceLanguage.en.rawValue,
+                "speechRecognition": speechRecognitionStatus()]
+    }
+
+    /// On-device voice input (Parakeet): `state` is ready, loading, downloading or failed; `text` says why the
+    /// microphone is off until it is ready. The download's progress is the "Speech recognition" row of models.downloads.
+    private func speechRecognitionStatus() -> [String: Any] {
+        switch ParakeetSpeech.status {
+        case .ready:
+            return ["state": "ready", "text": ""]
+        case .loading:
+            return ["state": "loading", "text": "Voice input is loading. You can type a message."]
+        case .failed:
+            return ["state": "failed", "text": "Voice input is unavailable on this iPad. You can type a message."]
+        case .downloading:
+            return ["state": "downloading",
+                    "text": "Voice input is ready once speech recognition has downloaded. You can type a message."]
+        }
     }
 
     // MARK: Helpers

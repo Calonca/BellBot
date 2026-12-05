@@ -7,6 +7,8 @@ enum VoiceModelID: String, CaseIterable, Sendable {
     case chatterboxQ4 = "chatterbox-mtl-q4"
     case chatterboxCommunity = "chatterbox-mtl-q4lm-fp32"
     case qwen3 = "qwen3-tts"
+    /// Speech recognition, not a voice: downloaded through the same pinned files and `ModelDownloader`.
+    case parakeetUltra = "parakeet-ultra-coreml"
 }
 
 struct VoiceModelSpec: Identifiable {
@@ -123,6 +125,18 @@ enum VoiceModelCatalog {
         summary: "Qwen3-TTS 12 Hz (Alibaba Qwen, Apache-2.0): talker LM + 15-step code predictor + codec decoder, 10 languages including DE, FR, IT.",
         computeNote: "", voices: [], files: [], makeEngine: nil,
         unavailableReason: "ONNX exports exist (onnx-community, and a mobile int4 build of about 0.8 GB), but nobody has a Swift loop for them: running one means porting the two-level generation loop (talker KV cache, 15-codebook predictor, streaming codec) first. The ready Swift packages use Core ML or MLX and need iOS 18, while this app targets iOS 17.")
+
+    // MARK: Speech recognition
+
+    /// What the guest says, on the iPad: Parakeet Ultra (moondream, CC-BY-4.0, a post-training of NVIDIA Parakeet TDT
+    /// 0.6B v3) as FluidInference's Core ML build, run by FluidAudio on the Neural Engine. 25 languages, including
+    /// DE, FR, IT, and the iPad's only speech-to-text. Not a voice, so it is not in `all`; `ParakeetSpeech` downloads
+    /// it at launch, and voice input is unavailable until it is ready.
+    static let speechRecognition = VoiceModelSpec(
+        id: .parakeetUltra, name: "Parakeet Ultra 0.6B · Core ML",
+        summary: "Parakeet Ultra (moondream, CC-BY-4.0) on NVIDIA Parakeet TDT 0.6B v3 (CC-BY-4.0), Core ML build by FluidInference, run by FluidAudio (Apache-2.0).",
+        computeNote: "Encoder, decoder and joint on the Neural Engine; the mel preprocessor on the CPU.",
+        voices: [], files: VoiceModelFiles.parakeetUltra, makeEngine: nil, unavailableReason: nil)
 
     private static let runtimeMissing = "This build has no ONNX Runtime / sherpa-onnx. Run scripts/prepare-voice-bench.sh and link the frameworks (src/voice-bench/INTEGRATION.md)."
 }

@@ -15,6 +15,8 @@ KOKORO_FP32 = ("csukuangfj/kokoro-multi-lang-v1_0", "f7b96bb6bef5c5da4d3aa4f4e04
 KOKORO_INT8 = ("csukuangfj/kokoro-int8-multi-lang-v1_0", "57adb37fc0e8d4bd430cfc1b8f8c2294945b9af2")
 CHATTERBOX_Q4 = ("verify01234/chatterbox-multilingual-ONNX-q4", "7e5e8f671ed2987df1bd52d5c0ec43632ea95717")
 CHATTERBOX_COMMUNITY = ("onnx-community/chatterbox-multilingual-ONNX", "452d3f434aa592098f1eedac9099f33642ab2da5")
+# Speech recognition: Parakeet Ultra (moondream, on NVIDIA Parakeet TDT 0.6B v3), Core ML build for FluidAudio.
+PARAKEET_ULTRA = ("FluidInference/parakeet-ultra-coreml", "95eaa59a39d4394f047a4dc5cce480388a60d1b6")
 
 # Kokoro: the model, its voices and tokens, and espeak-ng's data. The lexicons, jieba dictionary and
 # Chinese text-normalization files are left out: the app phonemizes every language with espeak-ng.
@@ -27,6 +29,11 @@ CHATTERBOX_Q4_FILES = {"tokenizer.json", "default_voice.wav", "onnx/embed_tokens
 CHATTERBOX_COMMUNITY_FILES = {"tokenizer.json", "default_voice.wav"} | {
     f"onnx/{name}{suffix}" for name in ("embed_tokens", "speech_encoder", "language_model_q4", "conditional_decoder")
     for suffix in (".onnx", ".onnx_data")}
+
+# The four compiled Core ML bundles and the vocabulary that FluidAudio's `AsrModels.loadLocal` reads.
+def parakeet(path):
+    return path == "parakeet_vocab.json" or path.split("/")[0] in (
+        "Preprocessor.mlmodelc", "Encoder.mlmodelc", "Decoder.mlmodelc", "JointDecisionv3.mlmodelc")
 
 
 def tree(repo, revision):
@@ -68,6 +75,8 @@ def main():
         swift_list("chatterboxQ4", *CHATTERBOX_Q4, CHATTERBOX_Q4_FILES.__contains__),
         "",
         swift_list("chatterboxCommunity", *CHATTERBOX_COMMUNITY, CHATTERBOX_COMMUNITY_FILES.__contains__),
+        "",
+        swift_list("parakeetUltra", *PARAKEET_ULTRA, parakeet),
         "}",
         "",
     ]
