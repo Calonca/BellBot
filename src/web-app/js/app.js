@@ -602,6 +602,7 @@
     audio.level = Math.max(0, Math.min(1, Number(p?.level) || 0));
     audio.peak = Math.max(audio.level, audio.peak * 0.97);
     if (audioVisible()) audioLevelEl.style.width = `${Math.round(audio.level * 100)}%`;
+    hudLevel(audio.level);
   });
   async function audioAction(name, label, run) {
     audioNoteEl.textContent = '';
@@ -816,6 +817,137 @@
   readyDock.className = 'ready-dock';
   document.body.appendChild(readyDock);
 
+  /* ------------------------------------------------------------ 3D HUD: the voice state in screen space
+     In the Third person view the guest's screen is a small texture on the robot, so the ready bar, the turn
+     line and the captions are unreadable there (owner test, 2026-12-05). This overlay mirrors them in the
+     window's top-right corner, clear of the robot, the guest, the view switch and the Debug panel. It reads
+     the same state the tablet draws (S.ready, S.chat.voice, the chat lines, voice.level) and hides in the
+     Robot screen view, which already shows all of it. */
+  const HUD_COPY = {
+    en: { listening: 'Listening — speak now', listenSub: 'BellBot hears you', speaking: 'BellBot is speaking', speakSub: 'Just talk to interrupt',
+      thinking: 'Thinking…', standby: 'Standby — look at the screen', standbySub: 'The microphone opens when you face BellBot', heard: 'Heard', ready: 'Ready — say hello' },
+    it: { listening: 'In ascolto — parli pure', listenSub: 'BellBot la sente', speaking: 'BellBot sta parlando', speakSub: 'Parli pure per interromperlo',
+      thinking: 'Sto pensando…', standby: 'In attesa — guardi lo schermo', standbySub: 'Il microfono si apre quando guarda BellBot', heard: 'Ho sentito', ready: 'Pronto — mi saluti' },
+    de: { listening: 'Ich höre zu — sprechen Sie jetzt', listenSub: 'BellBot hört Sie', speaking: 'BellBot spricht', speakSub: 'Sprechen Sie einfach, um zu unterbrechen',
+      thinking: 'Ich denke nach…', standby: 'Bereit — schauen Sie auf den Bildschirm', standbySub: 'Das Mikrofon öffnet sich, wenn Sie BellBot ansehen', heard: 'Gehört', ready: 'Bereit — sagen Sie Hallo' },
+    fr: { listening: 'À l’écoute — parlez maintenant', listenSub: 'BellBot vous entend', speaking: 'BellBot parle', speakSub: 'Parlez pour l’interrompre',
+      thinking: 'Je réfléchis…', standby: 'En veille — regardez l’écran', standbySub: 'Le micro s’ouvre quand vous regardez BellBot', heard: 'Entendu', ready: 'Prêt — dites bonjour' },
+  };
+  const HUD_GATE = { speech: 'Speech', voice: 'Voice', model: 'Model', mic: 'Mic' };
+  const hudEl = document.createElement('div');
+  hudEl.className = 'hud3d';
+  hudEl.hidden = true;
+  hudEl.innerHTML = '<div class="hud-ready" role="status"><div class="hud-ready-head"><span class="hud-ready-title">Getting ready</span><span class="hud-ready-ms"></span></div>'
+    + '<div class="hud-gates">' + READY_ORDER.map((k) => '<div class="hud-gate" data-gate="' + k + '"><span>' + HUD_GATE[k] + '</span><b></b><div class="hud-gate-bar"><i></i></div></div>').join('') + '</div><p class="hud-ready-note"></p></div>'
+    + '<div class="hud-turn" role="status" aria-live="polite"><span class="hud-icon"></span><div class="hud-turn-text"><b class="hud-title"></b><small class="hud-sub"></small></div>'
+    + '<span class="hud-level" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span></div>'
+    + '<p class="hud-job"></p><p class="hud-heard"><span class="hud-heard-k"></span><span class="hud-heard-t"></span></p><p class="hud-said"><span class="hud-heard-k">BellBot</span><span class="hud-said-t"></span></p>';
+  document.body.appendChild(hudEl);
+  const hudQ = (s) => hudEl.querySelector(s);
+  const hud = { kind: '', readyShown: false, readyDoneAt: 0, heardKey: '', heardAt: 0, saidKey: '', saidAt: 0 };
+  function hudLang() {
+    let l = S.chat && S.chat.voice && S.chat.voice.language;
+    if (!l) { try { l = vci && vci.lang; } catch (e) { /* before the check-in code has loaded */ } }
+    l = String(l || 'en').slice(0, 2).toLowerCase();
+    return HUD_COPY[l] ? l : 'en';
+  }
+  function hudTurn() {
+    const c = S.chat;
+    if (!c) return 'standby';
+    let m = 'ready';
+    try { m = mood(); } catch (e) { /* tour not declared yet */ }
+    const st = c.voice.state;
+    if (c.playback || st === 'speaking' || m === 'speaking') return 'speaking';
+    if (st === 'recording' || st === 'recorded' || st === 'standby') return 'listening';
+    if (st === 'transcribing' || st === 'preparingSpeech' || c.working) return 'thinking';
+    return 'standby';
+  }
+  const setText = (el, t) => { if (el.textContent !== t) el.textContent = t; };
+  function renderHud() {
+    const show = S.view === '3d' && !S.pendingView && S.sceneReady && S.screen !== 'setup';
+    if (hudEl.hidden === show) hudEl.hidden = !show;
+    document.body.classList.toggle('hud-on', show);
+    if (!show) return;
+    const now = performance.now();
+    const L = HUD_COPY[hudLang()];
+    // Ready strip: the four gates, then it fades once all are done.
+    // Once everything has been ready, a microphone closed by an empty lobby is standby, not "getting ready".
+    const r = S.ready;
+    const micOnly = r.allTraced && READY_ORDER.every((k) => (k === 'mic' ? !r.gates[k].failed : r.gates[k].done));
+    const pending = readyKnown() && !readyNow() && !micOnly;
+    if (pending) { hud.readyShown = true; hud.readyDoneAt = 0; }
+    else if (hud.readyShown && !hud.readyDoneAt) hud.readyDoneAt = now;
+    const strip = pending || (hud.readyShown && now - hud.readyDoneAt < 1800);
+    const readyBox = hudQ('.hud-ready');
+    readyBox.hidden = !strip;
+    readyBox.classList.toggle('done', !pending);
+    if (strip) {
+      const failed = READY_ORDER.find((k) => r.gates[k].failed);
+      setText(hudQ('.hud-ready-title'), failed ? r.gates[failed].failed : pending ? 'Getting ready' : L.ready);
+      readyBox.classList.toggle('failed', !!failed);
+      setText(hudQ('.hud-ready-ms'), pending ? ((now - r.t0) / 1000).toFixed(1) + ' s' : '');
+      // The step still open, in words: "Mic · waiting for someone in front of the camera".
+      const open = READY_ORDER.find((k) => !r.gates[k].done);
+      const og = open && r.gates[open];
+      setText(hudQ('.hud-ready-note'), og && !og.failed ? READY_LABEL[open] + ' · ' + (og.note || READY_WAIT[open]) : '');
+      for (const k of READY_ORDER) {
+        const g = r.gates[k], el = hudEl.querySelector('[data-gate="' + k + '"]');
+        const pct = g.done || g.failed ? 100 : g.est > 0 ? Math.min(88, Math.round(((now - r.t0) / g.est) * 88)) : 8;
+        el.className = 'hud-gate ' + (g.failed ? 'failed' : g.done ? 'done' : '');
+        el.querySelector('i').style.width = pct + '%';
+        setText(el.querySelector('b'), g.done ? '✓' : g.failed ? '!' : pct + '%');
+        el.title = g.failed || g.note || (g.done ? 'ready' : READY_WAIT[k]);
+      }
+    }
+    // Turn line: when to talk. Hidden while the strip says the guest cannot talk yet.
+    const c = S.chat;
+    const kind = pending ? '' : hudTurn();
+    const turn = hudQ('.hud-turn');
+    turn.hidden = !kind;
+    if (kind !== hud.kind) {
+      hud.kind = kind;
+      turn.className = 'hud-turn ' + kind;
+      hudQ('.hud-icon').innerHTML = !kind ? '' : kind === 'thinking' ? '<span class="spinner small"></span>' : icon({ listening: 'mic', speaking: 'volume-2', standby: 'eye' }[kind]);
+    }
+    const job = c ? [...c.lines].reverse().find((l) => l.jobId && l.pending && l.text) : null;
+    if (kind) {
+      setText(hudQ('.hud-title'), L[kind]);
+      setText(hudQ('.hud-sub'), kind === 'listening' ? L.listenSub : kind === 'speaking' ? L.speakSub : kind === 'standby' ? L.standbySub : '');
+    }
+    // A Tier 3 job still working: its latest progress line, one line.
+    const jobEl = hudQ('.hud-job');
+    jobEl.hidden = !(job && !pending);
+    if (job) setText(jobEl, job.text);
+    // What BellBot heard: the live partial while the guest talks, then their last spoken line for a few seconds.
+    let heard = '', hkey = '';
+    if (c && kind === 'listening' && c.partial) { heard = c.partial; hkey = 'p'; }
+    else if (c) {
+      const g = [...c.lines].reverse().find((l) => l.guest);
+      if (g && g.spoken) { heard = g.text; hkey = 'l' + g.id; }
+    }
+    if (hkey !== hud.heardKey) { hud.heardKey = hkey; hud.heardAt = now; }
+    const heardEl = hudQ('.hud-heard');
+    const showHeard = !!heard && !pending && (hkey === 'p' || now - hud.heardAt < 7000);
+    heardEl.hidden = !showHeard;
+    heardEl.classList.toggle('live', hkey === 'p');
+    if (showHeard) { setText(hudQ('.hud-heard-k'), L.heard); setText(hudQ('.hud-heard-t'), '“' + heard + '”'); }
+    // BellBot's current line: while it speaks or thinks, and a while after.
+    const last = c ? [...c.lines].reverse().find((l) => !l.guest && l.text && !(l.jobId && l.pending)) : null;
+    const skey = last ? last.id + ':' + last.text.length : '';
+    if (skey !== hud.saidKey) { hud.saidKey = skey; hud.saidAt = now; }
+    const saidEl = hudQ('.hud-said');
+    const showSaid = !!last && !pending && (kind === 'speaking' || now - hud.saidAt < 10000);
+    saidEl.hidden = !showSaid;
+    if (showSaid) setText(hudQ('.hud-said-t'), last.text);
+  }
+  function hudLevel(level) {
+    if (hudEl.hidden || hud.kind !== 'listening') return;
+    const bars = hudEl.querySelectorAll('.hud-level i');
+    const shape = [0.55, 0.85, 1, 0.85, 0.55];
+    bars.forEach((b, i) => { b.style.transform = 'scaleY(' + Math.max(0.18, Math.min(1, level * 2.6 * shape[i])).toFixed(2) + ')'; });
+  }
+  setInterval(renderHud, 200);
+
   function render() {
     const active = document.activeElement;
     const focusId = active && active.id;
@@ -845,12 +977,13 @@
     syncRecognize();
     // The bar must be on screen whatever the screen is (the plain URL opens the 3D lobby, where the
     // home/chat markup is not mounted): dock it at the bottom when the screen does not already carry it.
-    if (readyKnown() && !readyNow() && !document.getElementById('readyBar')) readyDock.innerHTML = readyBar();
+    if (readyKnown() && !readyNow() && !document.getElementById('readyBar') && !(S.view === '3d' && S.sceneReady)) readyDock.innerHTML = readyBar();
     else readyDock.innerHTML = '';
     startReadyPaint();
     requestAnimationFrame(syncPreview);
     mirrorMood();
     traceUI();
+    renderHud();
   }
 
   /* ------------------------------------------------------------ UI trace: what is on screen */
