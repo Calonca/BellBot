@@ -1168,9 +1168,10 @@
   const mark = (name, detail) => { try { performance.mark('bb:' + name, { detail }); } catch (e) { /* old WebKit */ } };
   function duckPlayback(by = 'voice') {
     if (ducked || !playback) return;
-    const a = playback.audio ? playback.audio() : null;
-    ducked = { audio: null, synth: false };
-    if (a && !a.paused) { a.pause(); ducked.audio = a; }
+    const c = playback.clip ? playback.clip() : null;
+    ducked = { clip: null, hold: null, synth: false };
+    // A clip already playing is ramped down and keeps its place (a paused element used to click on resume).
+    if (c && c.started && !c.stopped) { c.duck(); ducked.clip = c; }
     else { try { if (speechSynthesis.speaking) { speechSynthesis.pause(); ducked.synth = true; } } catch (e) { /* none */ } }
     mark('barge-stop', { by });
   }
@@ -1178,14 +1179,93 @@
     if (!ducked) return;
     const d = ducked;
     ducked = null;
-    if (d.audio && playback && playback.audio && playback.audio() === d.audio) {
-      d.audio.play().then(() => { if (voice.state === 'preparingSpeech') setVoice('speaking'); }).catch(() => {});
-    }
+    if (d.clip && playback && playback.clip && playback.clip() === d.clip) d.clip.unduck();
+    if (d.hold && playback && playback.clip && playback.clip() === d.hold) { d.hold.start(); if (voice.state === 'preparingSpeech') setVoice('speaking'); }
     if (d.synth) try { speechSynthesis.resume(); } catch (e) { /* none */ }
     mark('barge-undo');
   }
   // A clip that is ready while the reply is ducked waits for the un-duck instead of starting.
-  const heldByDuck = (a) => { if (!ducked) return false; ducked.audio = a; return true; };
+  const heldByDuck = (clip) => { if (!ducked) return false; ducked.hold = clip; return true; };
+
+  /* ------------------------------------------------------------ TTS playback (WebAudio)
+     Kokoro writes a 24 kHz mono WAV; the iPad's audio runs at 44.1 or 48 kHz. An <audio> element resamples
+     the clip itself and starts it on an arbitrary sample at full gain, so the first sample (never exactly 0)
+     and the resampling smear around it reach the speaker as a click, and every sentence after the first
+     starts on top of the previous one's cut tail: that was the crackle at the start of a reply (#138).
+     decodeAudioData resamples the clip to the context's own rate, and every clip here starts and stops on a
+     short linear ramp; a duck is a ramp too, never an instant gain jump. */
+  let ctx = null;
+  const CLIP_RAMP = 0.01; // 10 ms: long enough to kill the click, short enough to be inaudible
+  function audioContext() {
+    if (!ctx) ctx = new (window.AudioContext || window.webkitAudioContext)();
+    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+    return ctx;
+  }
+  // A clip is decoded once: a reply's sentences are played once, and the URL is revoked after.
+  function decodeClip(url) {
+    const ac = audioContext();
+    return fetch(url).then((r) => r.arrayBuffer()).then((b) => new Promise((res, rej) => ac.decodeAudioData(b, res, rej)));
+  }
+  // One decoded clip on its own gain, so its start, its end and a duck are all linear ramps.
+  function clipPlayer(buffer, { onEnded, onError } = {}) {
+    const ac = audioContext();
+    const src = ac.createBufferSource();
+    src.buffer = buffer;
+    const gain = ac.createGain();
+    src.connect(gain).connect(ac.destination);
+    gain.gain.setValueAtTime(0.0001, ac.currentTime);
+    const clip = {
+      started: false, stopped: false, muted: false, t0: 0, dur: buffer.duration || 0, gain,
+      // The tail ramp, re-applied after a duck cancelled whatever was scheduled.
+      scheduleTail() {
+        const at = clip.t0 + clip.dur;
+        if (!(at > ac.currentTime + CLIP_RAMP)) return;
+        gain.gain.setValueAtTime(gain.gain.value || 1, Math.max(ac.currentTime, at - CLIP_RAMP));
+        gain.gain.linearRampToValueAtTime(0.0001, at);
+      },
+      start() {
+        if (clip.started) return;
+        clip.started = true;
+        const t = ac.currentTime;
+        clip.t0 = t;
+        gain.gain.cancelScheduledValues(t);
+        gain.gain.setValueAtTime(0.0001, t);
+        gain.gain.linearRampToValueAtTime(1, t + CLIP_RAMP);
+        clip.scheduleTail();
+        src.onended = () => { if (!clip.stopped) { clip.stopped = true; onEnded && onEnded(); } };
+        src.start(t);
+        src.stop(t + clip.dur + 0.02);
+      },
+      duck() {
+        const t = ac.currentTime;
+        gain.gain.cancelScheduledValues(t);
+        gain.gain.setValueAtTime(Math.max(0.0001, gain.gain.value || 1), t);
+        gain.gain.linearRampToValueAtTime(0.0001, t + CLIP_RAMP * 1.5);
+      },
+      unduck() {
+        if (clip.stopped) return;
+        const t = ac.currentTime;
+        gain.gain.cancelScheduledValues(t);
+        gain.gain.setValueAtTime(Math.max(0.0001, gain.gain.value || 0.0001), t);
+        gain.gain.linearRampToValueAtTime(1, t + CLIP_RAMP * 1.5);
+        clip.scheduleTail();
+      },
+      // A stopped clip is ramped out, never cut: a cut mid-sample is the same click at the other end.
+      stop() {
+        if (clip.stopped) return;
+        const t = ac.currentTime;
+        try {
+          gain.gain.cancelScheduledValues(t);
+          gain.gain.setValueAtTime(Math.max(0.0001, gain.gain.value || 1), t);
+          gain.gain.linearRampToValueAtTime(0.0001, t + CLIP_RAMP);
+          src.stop(t + CLIP_RAMP + 0.005);
+        } catch (e) { /* already stopped */ }
+        clip.stopped = true;
+      },
+    };
+    src.onerror = () => { if (!clip.stopped) { clip.stopped = true; onError && onError(); } };
+    return clip;
+  }
   // The screen always listens: once the guest has touched the page the microphone stays armed, and
   // after a reply it rests in standby instead of going dark. There is no Talk button to press.
   let armed = false;
@@ -1502,8 +1582,12 @@
         let res;
         try { res = await transcribeSwiss(turnWav); } catch (e) { res = { ok: false }; }
         mark('stt-final', { text: res && res.text });
-        // The guest's language, as Whisper heard it: the answer and BellBot's voice follow it.
-        if (res && res.ok && SWISS_LANGS.has(res.language) && spokenText(res.text)) guestLang = res.language;
+        // The guest's language, as speech recognition heard it: the answer and BellBot's voice follow it.
+        // Parakeet reports none of its own (#134), so a turn with no language leaves the last one in place.
+        if (res && res.ok && SWISS_LANGS.has(res.language) && spokenText(res.text) && res.language !== guestLang) {
+          traceEvent('voice.language', { from: guestLang, to: res.language, engine: res.engine });
+          guestLang = res.language;
+        }
         if (current !== voiceAttempt) fail('Cancelled.');
         // The dev server's own sentence (still preparing, or why whisper is missing) beats a guess.
         if (!res.ok) { voiceStop(); fail(res.error || 'The microphone couldn’t record. Try again or type your message.'); }
@@ -1549,12 +1633,17 @@
   // A partial may be skipped by the server while another clip decodes (Parakeet), so finals never wait for it.
   async function transcribeSwiss(wav, partial) {
     const t0 = performance.now();
-    const res = await (await fetch(partial ? '/api/stt?partial=1' : '/api/stt', { method: 'POST', body: wav })).json();
+    // The guest's current language goes with the clip as the hint: the speech server decodes a known
+    // non-English language on its multilingual model at once instead of trying the English one first, and
+    // a turn in another language still wins, because the words decide (twin server.py, guess_lang).
+    const query = (partial ? '?partial=1&' : '?') + 'lang=' + guestLang;
+    const res = await (await fetch('/api/stt' + query, { method: 'POST', body: wav })).json();
     const seg = (x) => (Array.isArray(x.segments) ? x.segments.map((g) => [+(g.noSpeechProb || 0).toFixed(2), +(g.avgLogprob || 0).toFixed(2)]) : []);
-    traceEvent('stt.result', { ms: Math.round(performance.now() - t0), bytes: wav.size || wav.byteLength, ok: res.ok, partial: !!partial, lang: res.language, text: res.text, seg: seg(res) });
-    if (!res.ok || !res.language || SWISS_LANGS.has(res.language)) return res;
-    const again = await (await fetch('/api/stt?lang=' + guestLang, { method: 'POST', body: wav })).json();
-    traceEvent('stt.result.relang', { ms: Math.round(performance.now() - t0), lang: guestLang, text: again.text, seg: seg(again) });
+    traceEvent('stt.result', { ms: Math.round(performance.now() - t0), bytes: wav.size || wav.byteLength, ok: res.ok, partial: !!partial, lang: res.language, hint: guestLang, engine: res.engine, text: res.text, seg: seg(res) });
+    if (partial || !res.ok || !res.language || SWISS_LANGS.has(res.language)) return res;
+    // A language the hotel does not speak: hear the clip again with no hint at all, so the words alone decide.
+    const again = await (await fetch('/api/stt' + (partial ? '?partial=1' : ''), { method: 'POST', body: wav })).json();
+    traceEvent('stt.result.relang', { ms: Math.round(performance.now() - t0), lang: again.language, text: again.text, seg: seg(again) });
     return again;
   }
   // "preparing" is a string, and must not read as ready: only true means the voice is there.
@@ -1611,7 +1700,7 @@
       if (current === voiceAttempt) { if (voice.state === 'speaking' || voice.state === 'preparingSpeech') setVoice('idle'); restVoice(); }
       resolveFinished();
     };
-    playback = { id: current, audio: () => audio, stop: () => { ended = true; queue.length = 0; if (audio) audio.pause(); try { speechSynthesis.cancel(); } catch (e) { /* none */ } close(); } };
+    playback = { id: current, clip: () => audio, stop: () => { ended = true; queue.length = 0; if (audio) audio.stop(); try { speechSynthesis.cancel(); } catch (e) { /* none */ } close(); } };
     const started = () => { traceEvent('audio.play', { synth: 'kokoro' }); if (current === voiceAttempt && voice.state !== 'speaking') setVoice('speaking'); };
     const next = async () => {
       if (closed || current !== voiceAttempt) return;
@@ -1623,10 +1712,12 @@
       if (closed || current !== voiceAttempt) { if (url) URL.revokeObjectURL(url); return; }
       if (!url) return next();
       urls.push(url);
-      audio = new Audio(url);
-      audio.onended = next; audio.onerror = next;
+      const buffer = await decodeClip(url).catch(() => null);
+      if (!buffer || closed || current !== voiceAttempt) return next();
+      audio = clipPlayer(buffer, { onEnded: next, onError: next });
       if (heldByDuck(audio)) return;
-      audio.play().then(started).catch(next);
+      started();
+      audio.start();
     };
     return {
       finished,
@@ -1656,19 +1747,24 @@
       const finish = (err) => { traceEvent('audio.end', { error: err ? String(err.message || err) : '' }); if (playback && playback.id === current) playback = null; urls.forEach((u) => u && URL.revokeObjectURL(u)); if (current === voiceAttempt) { if (voice.state === 'speaking' || voice.state === 'preparingSpeech') setVoice('idle'); restVoice(); } err ? reject(err) : resolve(); };
       if (first) {
         let audio = null, stopped = false;
-        playback = { id: current, audio: () => audio, stop: () => { stopped = true; if (audio) audio.pause(); finish(); } };
+        playback = { id: current, clip: () => audio, stop: () => { stopped = true; if (audio) audio.stop(); finish(); } };
         const playAt = async (i, urlP) => {
           const url = await urlP;
           if (stopped || current !== voiceAttempt) return;
           if (!url) return i + 1 < sentences.length ? playAt(i + 1, render(sentences[i + 1])) : finish();
           urls.push(url);
           const next = i + 1 < sentences.length ? render(sentences[i + 1]) : null;
-          audio = new Audio(url);
-          audio.onended = () => (next ? playAt(i + 1, next) : finish());
-          audio.onerror = () => finish(new Error('The reply could not be played. Its text is available in the chat.'));
+          const buffer = await decodeClip(url).catch(() => null);
+          if (!buffer) return finish(new Error('The reply could not be played. Its text is available in the chat.'));
+          if (stopped || current !== voiceAttempt) return;
+          audio = clipPlayer(buffer, {
+            onEnded: () => (next ? playAt(i + 1, next) : finish()),
+            onError: () => finish(new Error('The reply could not be played. Its text is available in the chat.')),
+          });
           if (heldByDuck(audio)) return;
-          audio.play().then(() => { traceEvent('audio.play', { synth: 'kokoro' }); if (current === voiceAttempt && voice.state !== 'speaking') setVoice('speaking'); })
-            .catch(() => finish(new Error('The reply could not be played. Its text is available in the chat.')));
+          traceEvent('audio.play', { synth: 'kokoro', rate: audioContext().sampleRate });
+          if (current === voiceAttempt && voice.state !== 'speaking') setVoice('speaking');
+          audio.start();
         };
         playAt(0, Promise.resolve(first));
       } else finish(textOnlyNote()); // no open voice: text only
