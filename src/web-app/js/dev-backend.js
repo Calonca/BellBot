@@ -1086,7 +1086,10 @@
     if (floorTaken()) { floorBusyAt = now; speech.timer = setTimeout(pumpSpeech, 150); return; }
     speech.items.sort((x, y) => y.prio - x.prio || x.at - y.at);
     const item = speech.items[0];
-    if (item.kind === 'answer' && !item.fetched) fetchAnswer(item); // the words are written while the pause settles
+    // The words are written while the pause settles, but not in the first instant: a turn that has just been
+    // transcribed is about to start, and it decides whether this is "by the way".
+    if (item.kind === 'answer' && !item.fetched && now - floorBusyAt >= 250) fetchAnswer(item);
+    else if (item.kind === 'answer' && !item.fetched) { speech.timer = setTimeout(pumpSpeech, 260 - (now - floorBusyAt)); return; }
     const wait = (item.kind === 'answer' ? ANSWER_GAP_MS : PROGRESS_GAP_MS) - (now - floorBusyAt);
     if (wait > 0) { speech.timer = setTimeout(pumpSpeech, wait); return; }
     speech.items.shift();

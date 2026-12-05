@@ -300,7 +300,7 @@ export const delegateExtension = (deps: JobDeps): Extension => {
 
 /* ---------------------------------------------------------------------------- fact guard */
 /** A sentence that steps out of BellBot's own voice: third person, or the machinery behind it. */
-export const THIRD_PERSON = /\b(BellBot (is|was|has|acknowledges|will|can|suggests|recommends|found|told)|the system|language model|AI model|the model|my colleague|planning mind|big model|tier \d)\b/i;
+export const THIRD_PERSON = /\b(BellBot (is|was|has|acknowledges|will|can|suggests|recommends|found|told)|the system|language model|AI model|the model|my colleague|planning mind|big model|tier \d|area tools?|the tools?|a tool|tool call|function call|the API)\b/i;
 /** A street address or a Swiss postcode: "Freilager-Platz 1", "Hutgasse 15", "4142 Münchenstein". */
 const ADDRESS = /\b[\p{L}-]*(?:strasse|straße|gasse|platz|weg|graben|berg|ring|allee|street|road|avenue|rue|via)\s+\d{1,4}[a-z]?\b|\b(?:at|on)\s+number\s+\d{1,4}\b|\b[1-9]\d{3}\s+\p{Lu}[\p{L}-]+/giu;
 const TIME = /\b\d{1,2}[:.]\d{2}\b|\b\d{1,2}\s?(?:am|pm|uhr|h)\b|\b(?:noon|midnight)\b/gi;
