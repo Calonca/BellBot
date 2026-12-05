@@ -12,9 +12,19 @@
   let emit = () => {};
   // Live trace to the server log (POST /api/dev/trace), batched every 500 ms. voice.level is sampled once a second.
   const traceQueue = []; let traceLevelAt = 0; const traceT0 = performance.now();
+  // The page's own views follow these events too (the debug panel's voice flow): a listener is called
+  // with (name, payload, ms) as each one is traced. Nothing here waits on it, and a listener cannot break it.
+  const traceListeners = new Set();
+  window.bellbotTraceSubscribe = (fn) => { if (typeof fn === 'function') traceListeners.add(fn); return () => traceListeners.delete(fn); };
   // concierge.delta carries the whole text so far on every token: traced as the first delta (with ms since
   // the answer was asked for) and the final text once the deltas stop, not once per token.
   let deltaFirst = false, deltaLast = '', deltaTimer = null, answerAt = 0;
+  // One traced event: batched for the server log and handed to the page's own listeners as it happens,
+  // so a view in the page sees the same names the server does (concierge.first, not every delta).
+  function record(name, payload, t) {
+    traceQueue.push({ t, name, payload });
+    if (traceListeners.size) for (const fn of traceListeners) { try { fn(name, payload, t); } catch (e) { /* a view must not break the trace */ } }
+  }
   function traceEvent(name, payload) {
     const t = Math.round(performance.now() - traceT0);
     if (name === 'voice.level') { if (t - traceLevelAt < 1000) return; traceLevelAt = t; }
@@ -22,18 +32,18 @@
       const text = String((payload && payload.text) || '');
       if (!deltaFirst || text.length < deltaLast.length) {
         deltaFirst = true;
-        traceQueue.push({ t, name: 'concierge.first', payload: { ms: answerAt ? Math.round(performance.now() - answerAt) : null, text: text.slice(0, 80) } });
+        record('concierge.first', { ms: answerAt ? Math.round(performance.now() - answerAt) : null, text: text.slice(0, 80) }, t);
       }
       deltaLast = text;
       clearTimeout(deltaTimer);
       deltaTimer = setTimeout(() => {
-        traceQueue.push({ t: Math.round(performance.now() - traceT0), name: 'concierge.text', payload: { ms: answerAt ? Math.round(performance.now() - answerAt - 800) : null, text: deltaLast.slice(0, 600) } });
+        record('concierge.text', { ms: answerAt ? Math.round(performance.now() - answerAt - 800) : null, text: deltaLast.slice(0, 600) }, Math.round(performance.now() - traceT0));
         deltaFirst = false;
         deltaLast = '';
       }, 800);
       return;
     }
-    traceQueue.push({ t, name, payload });
+    record(name, payload, t);
   }
   window.bellbotTrace = traceEvent;
   setInterval(() => {
@@ -1415,8 +1425,20 @@
   // A machine with no voices at all (no Kokoro behind /api/tts, no system voices): the utterance fails
   // in milliseconds and playing nothing is not an answer, so the guest is told once, in their words.
   const NO_VOICE = 'This browser has no voice installed, so BellBot cannot read replies aloud. Its replies are on screen.';
-  const renderTts = (sentence) => fetch('/api/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: sentence, lang: guestLang }) })
-    .then((r) => (r.ok ? r.blob() : null)).then((b) => (b ? URL.createObjectURL(b) : null)).catch(() => null);
+  // One TTS request, traced: the flow view keeps the render (tts.*) and the playback (audio.*) apart.
+  const fetchTts = (sentence) => {
+    const t0 = performance.now();
+    traceEvent('tts.start', { text: String(sentence).slice(0, 120) });
+    return fetch('/api/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: sentence, lang: guestLang }) })
+      .then((r) => (r.ok ? r.blob() : null))
+      .then((b) => {
+        if (b) traceEvent('tts.done', { ms: Math.round(performance.now() - t0), bytes: b.size, text: String(sentence).slice(0, 60) });
+        else traceEvent('tts.fail', { ms: Math.round(performance.now() - t0), text: String(sentence).slice(0, 60) });
+        return b ? URL.createObjectURL(b) : null;
+      })
+      .catch(() => { traceEvent('tts.fail', { ms: Math.round(performance.now() - t0) }); return null; });
+  };
+  const renderTts = (sentence) => fetchTts(sentence);
   // A voice that takes sentences as they arrive: each is rendered at once and played in order.
   function streamSpeaker() {
     stopPlayback();
@@ -1433,6 +1455,7 @@
     const close = () => {
       if (closed) return;
       closed = true;
+      traceEvent('audio.end', { heard: heard.done });
       if (replying === heard) replying = null;
       if (cutByGuest && heard.done < heard.texts.length) {
         lastReply = { spoken: heard.texts.slice(0, heard.started).join(' '), unsaid: heard.texts.slice(heard.started).join(' '), truncated: true, sent: false };
@@ -1445,7 +1468,7 @@
       resolveFinished();
     };
     playback = { id: current, stop: () => { ended = true; queue.length = 0; if (audio) audio.pause(); try { speechSynthesis.cancel(); } catch (e) { /* none */ } close(); } };
-    const started = () => { if (current === voiceAttempt && voice.state !== 'speaking') setVoice('speaking'); };
+    const started = () => { traceEvent('audio.play', { synth: kokoro ? 'kokoro' : 'system' }); if (current === voiceAttempt && voice.state !== 'speaking') setVoice('speaking'); };
     const next = async () => {
       if (closed || current !== voiceAttempt) return;
       if (playing) heard.done = Math.min(heard.started, heard.done + 1);
@@ -1487,13 +1510,12 @@
       if (out.length && out[out.length - 1].length < 30) out[out.length - 1] += p; else out.push(p);
       return out;
     }, []).map((x) => x.trim()).filter(Boolean);
-    const render = (sentence) => fetch('/api/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: sentence, lang: guestLang }) })
-      .then((r) => (r.ok ? r.blob() : null)).then((b) => (b ? URL.createObjectURL(b) : null)).catch(() => null);
+    const render = fetchTts;
     let first = server.tts === true && !localOnly && KOKORO_LANGS.has(guestLang) && sentences.length ? await render(sentences[0]) : null;
     if (current !== voiceAttempt) { if (first) URL.revokeObjectURL(first); return; }
     await new Promise((resolve, reject) => {
       const urls = [];
-      const finish = (err) => { if (playback && playback.id === current) playback = null; urls.forEach((u) => u && URL.revokeObjectURL(u)); if (current === voiceAttempt) restVoice(); err ? reject(err) : resolve(); };
+      const finish = (err) => { traceEvent('audio.end', { error: err ? String(err.message || err) : '' }); if (playback && playback.id === current) playback = null; urls.forEach((u) => u && URL.revokeObjectURL(u)); if (current === voiceAttempt) restVoice(); err ? reject(err) : resolve(); };
       if (first) {
         let audio = null, stopped = false;
         playback = { id: current, stop: () => { stopped = true; if (audio) audio.pause(); finish(); } };
@@ -1506,7 +1528,7 @@
           audio = new Audio(url);
           audio.onended = () => (next ? playAt(i + 1, next) : finish());
           audio.onerror = () => finish(new Error('The reply could not be played. Its text is available in the chat.'));
-          audio.play().then(() => { if (current === voiceAttempt && voice.state !== 'speaking') setVoice('speaking'); })
+          audio.play().then(() => { traceEvent('audio.play', { synth: 'kokoro' }); if (current === voiceAttempt && voice.state !== 'speaking') setVoice('speaking'); })
             .catch(() => finish(new Error('The reply could not be played. Its text is available in the chat.')));
         };
         playAt(0, Promise.resolve(first));
@@ -1520,7 +1542,7 @@
         u.lang = BCP47[guestLang] || guestLang;
         let spoke = false; // did any sound actually leave the speaker?
         playback = { id: current, stop: () => finish() };
-        u.onstart = () => { spoke = true; if (current === voiceAttempt) setVoice('speaking'); };
+        u.onstart = () => { spoke = true; traceEvent('audio.play', { synth: 'system' }); if (current === voiceAttempt) setVoice('speaking'); };
         u.onend = () => finish();
         // Nothing played and nothing failed: no voice is installed, so say so instead of going quiet.
         u.onerror = () => finish(spoke ? undefined : new Error(NO_VOICE));
