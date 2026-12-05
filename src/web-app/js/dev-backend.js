@@ -994,7 +994,8 @@
     const body = { tiers: true, text, history: (history || []).slice(-6), lang: guestLang, known: knownAnswers.slice(-3), duringReply: replyActive(), ...(booking ? { booking, reference: booking.reference } : {}),
       ...(segment ? { segment } : {}), ...(interrupted ? { interrupted } : {}), ...(interruptedTurnId ? { interruptedTurnId } : {}), ...(pendingJob ? { job: pendingJob } : {}), ...(liveJobs.length ? { jobs: liveJobs.slice() } : {}), pageDelivers: true,
       turnId, conversation: conversationId() };
-    traceEvent('turn.id', { turnId, conversation: body.conversation, retry: !!given });
+    traceEvent('turn.id', { turnId, conversation: body.conversation, retry: !!given, ...(pendingMic ? { mic: pendingMic } : {}) });
+    pendingMic = '';
     // A dropped connection is retried with the same turnId: the server attaches to the running turn or replays the
     // finished one, so the retry never starts a second model run or a second job. A cancel is never retried.
     const open = async () => {
@@ -1464,8 +1465,20 @@
   }
   /* Dev capture: a ScriptProcessor tap on the reply's gain nodes collects what was actually played (up to
      10 s per reply) and POSTs it, plus the first raw /api/tts WAV of that reply, to /api/dev/audio, which
-     writes .build-voice/audio-debug/<turn>.played.wav and <turn>.raw.wav (git-ignored). */
-  const tap = { node: null, chunks: [], samples: 0, recording: false, turn: 0, raw: null };
+     writes .build-voice/audio-debug/reply-<stamp>-<turnId>.played.wav and .raw.wav (git-ignored). The guest's own
+     microphone turn is kept too, as guest-<stamp>-<id>.wav (16 kHz mono, exactly what /api/stt heard), so a live
+     session becomes a labelled evaluation set (scripts/lang-eval). Names never repeat: an earlier session's
+     turn-N files were overwritten by the next session's turn-N. Opt-in: only with ?audiodebug=1, local only. */
+  const tap = { node: null, chunks: [], samples: 0, recording: false, turn: 0, raw: null, name: '' };
+  const debugStamp = () => new Date().toISOString().replace(/[-:]/g, '').replace(/\..*/, '').replace('T', '-');
+  let pendingMic = '';
+  function keepGuestAudio(wav) {
+    if (!AUDIODEBUG || !wav) return '';
+    const name = 'guest-' + debugStamp() + '-' + mintId('m').slice(2) + '.wav';
+    void postAudio(name, wav);
+    traceEvent('audio.guest', { file: '.build-voice/audio-debug/' + name, bytes: wav.size || wav.byteLength || 0 });
+    return (pendingMic = name);
+  }
   function tapNode() {
     if (!AUDIODEBUG) return null;
     const ac = audioContext();
@@ -1497,18 +1510,19 @@
     return pcm;
   }
   const postAudio = (name, body) => fetch('/api/dev/audio?name=' + encodeURIComponent(name), { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body }).catch(() => {});
-  function tapStart() {
+  function tapStart(turnId) {
     if (!AUDIODEBUG) return;
     tap.chunks = []; tap.samples = 0; tap.recording = true; tap.turn = ++clipSeq; tap.raw = null;
+    tap.name = 'reply-' + debugStamp() + '-' + String(turnId || 'clip' + tap.turn).replace(/[^a-zA-Z0-9-]/g, '').slice(0, 40);
   }
   function tapFlush() {
     if (!AUDIODEBUG || !tap.recording) return;
     tap.recording = false;
     const rate = ctx ? ctx.sampleRate : 0;
     const turn = tap.turn;
-    if (tap.chunks.length && tap.samples > 0) void postAudio(`turn-${turn}.played.wav`, wavFromFloats(tap.chunks, rate));
-    if (tap.raw) void postAudio(`turn-${turn}.raw.wav`, tap.raw);
-    traceEvent('audio.capture', { turn, ms: Math.round(1000 * tap.samples / (rate || 1)), raw: !!tap.raw });
+    if (tap.chunks.length && tap.samples > 0) void postAudio(`${tap.name}.played.wav`, wavFromFloats(tap.chunks, rate));
+    if (tap.raw) void postAudio(`${tap.name}.raw.wav`, tap.raw);
+    traceEvent('audio.capture', { turn, file: '.build-voice/audio-debug/' + tap.name, ms: Math.round(1000 * tap.samples / (rate || 1)), raw: !!tap.raw });
     tap.chunks = []; tap.samples = 0;
   }
   // What a decoded clip looks like on its own: head and tail peaks, DC offset, clipping (all in one pass).
@@ -1924,6 +1938,7 @@
       // At most the last 28 s: a turn is capped at 30 s, and a stale start must never make an unbounded upload.
       const turnWav = r.capture.wav(Math.max(r.from, r.capture.samples() - 28 * 16000));
       r.sent = 0;
+      if (r.spoke) keepGuestAudio(turnWav);
       if (current !== voiceAttempt) fail('Cancelled.');
       if (!r.spoke) {
         // The microphone never heard speech: nothing is sent, and the turn ends quietly.
@@ -2090,7 +2105,7 @@
   // A voice that takes sentences as they arrive: each is rendered at once and played in order.
   function streamSpeaker(opts = {}) {
     stopPlayback();
-    tapStart();
+    tapStart(opts.turnId);
     const current = voiceAttempt;
     setVoice('preparingSpeech');
     const kokoro = serverVoice(guestLang);
