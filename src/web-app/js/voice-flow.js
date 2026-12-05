@@ -254,6 +254,18 @@
           text: cancelled ? 'dropped for the route' : String(p.error || 'failed') });
         return;
       }
+      case 'concierge.route': {
+        // Where the segment went: live, a new job, or an existing job by id (follow-up, status, cancel).
+        const t = owner();
+        const id = String(p.job || '').slice(0, 14);
+        t.route = p.target + (id ? ' ' + id : '');
+        if (p.target === 'followup' || p.target === 'status' || p.target === 'cancel') {
+          const what = p.target === 'followup' ? (p.action === 'resumed' ? 'follow-up resumes' : 'follow-up into') : p.target === 'status' ? 'status of' : 'cancel';
+          edgeOn('t1>t3', what + ' ' + id);
+          node('t3', { state: 'active', text: what + ' job ' + id, full: 'Routed by ' + (p.by || '?') + ': ' + what + ' job ' + (p.job || '') });
+        }
+        return;
+      }
       case 'concierge.job': {
         const t = owner();
         const st = String(p.status || '');
@@ -261,9 +273,10 @@
         t.jobStatus = st;
         t.jobAt = t.jobAt || at;
         const id = String(p.id || '').slice(0, 8);
-        if (st === 'running' || st === 'started') {
-          edgeOn('t1>t3', 'delegate');
-          node('t3', { state: 'active', text: 'job ' + id, full: 'Thinking job ' + id + ' running' });
+        if ((st === 'running' || st === 'started') && p.action !== 'read') {
+          const verb = p.action === 'steered' ? 'steered' : p.action === 'resumed' ? 'resumed' : 'delegate';
+          edgeOn('t1>t3', verb);
+          node('t3', { state: 'active', text: (verb === 'delegate' ? '' : verb + ' ') + 'job ' + id, full: 'Thinking job ' + p.id + ' ' + verb });
         }
         if (st === 'done') { edgeDone('t1>t3', p.ms); t.job = p.ms == null ? t.job : p.ms; node('t3', { state: 'done', ms: t.job, text: 'answer ready' }); }
         if (st === 'failed' || st === 'cancelled' || st === 'interrupted') {

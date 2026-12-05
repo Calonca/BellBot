@@ -84,7 +84,17 @@ export const DECISION_SYSTEM = "You triage one speech segment heard by a hotel c
   "Worked examples: \"can you hear me?\" is none; \"Put it first time.\" is unclear; \"plan our evening, dinner then a museum, and explain why\" is delegate; \"[segment faces=2 facing=no] yeah people have Revolut so they can just use it\" is side, because not one word is for BellBot.\n" +
   "value = the place, category or destination for map, navigate, nearby and ride; empty otherwise. Reply with JSON only.";
 
-export const DECISIONS = ["none", "delegate", "unclear", "side", "noise", "map", "navigate", "nearby", "ride", "stay"] as const;
+export const DECISIONS = ["none", "delegate", "unclear", "side", "noise", "map", "navigate", "nearby", "ride", "stay", "followup", "status"] as const;
+/**
+ * The open jobs, numbered for the decision model: with them it can route a segment to a job (a follow-up that
+ * goes into that job's conversation, or a status question about it) instead of a new job or a live answer.
+ */
+export const decisionJobs = (jobs: readonly { status: string; question: string }[]): string => jobs.length === 0 ? "" :
+  "\nResearch you are already doing or did for this guest (job number, status, request):\n" +
+  jobs.map((j, i) => `${i + 1}. ${j.status}: ${j.question.replace(/\s+/g, " ").slice(-160)}`).join("\n") +
+  "\nstatus = the guest asks how one of these is going, whether there is news, or what you found so far (\"how's it going?\", \"any news?\"). " +
+  "followup = the guest adds to, corrects or continues one of these requests (\"make it vegetarian\", \"actually tomorrow\", \"and after that?\"). " +
+  "For status and followup set job to the job number; otherwise job is empty. A new, unrelated request that needs thinking is delegate.";
 /** Tier 1's whole line for a transcript nobody can make sense of: code-written, never a Tier 3 job. */
 export const SAY_AGAIN = "Sorry, could you say that again?";
 /** How long Tier 1's first words wait for the decision model when no rule decided. */
@@ -92,8 +102,8 @@ export const DECISION_WINDOW_MS = 300;
 export type Decision = (typeof DECISIONS)[number];
 export const DECISION_SCHEMA = {
   type: "object",
-  properties: { decision: { type: "string", enum: [...DECISIONS] }, value: { type: "string", maxLength: 60 } },
-  required: ["decision", "value"],
+  properties: { decision: { type: "string", enum: [...DECISIONS] }, value: { type: "string", maxLength: 60 }, job: { type: "string", maxLength: 4 } },
+  required: ["decision", "value", "job"],
   additionalProperties: false,
 } as const;
 
@@ -102,7 +112,7 @@ export const DECISION_SCHEMA = {
 export const DELEGATE_FALLBACK = "I couldn't put a good answer together just now. Reception can help you with that.";
 
 /* ---------------------------------------------------------------------------- tier 2 rules */
-export type Decided = { decision: Decision; value: string; by: "rules" | "model" | "live" | "fallback"; ms: number };
+export type Decided = { decision: Decision; value: string; by: "rules" | "model" | "live" | "fallback"; ms: number; job?: string };
 
 const HOTEL_FACT = /\b(breakfast|wi-?fi|wireless|internet|password|check-?in|check-?out|checkout|gym|lift|elevator|reception|lounge|room \d{3}|key|towel|luggage|parking|pool|spa|sauna|laundry|minibar|pillow|where are you|address|surname)\b/i;
 const SMALL_TALK = /^(hi|hello|hey|hallo|gr[üu]ezi|bonjour|ciao|good (morning|afternoon|evening|night)|thanks?|thank you|merci|danke|ok(ay)?|cool|great|nice|bye|goodbye|see you|how are you|how('s| is) it going|how are things|who are you|what('s| is) your (name|surname|job)|where are you( from| located| based)?|where (is|are) (the hotel|this|it)|what can you do|are you (a robot|real|human|there|listening|awake)|yes|no|sure|((can|do) you (still )?(hear|heard|see|understand) me|you (there|ok\b))|hello[?.!]*$)/i;
@@ -289,14 +299,14 @@ export const noisePrior = (text: string): boolean => {
 export const triageEarly = (text: string, segment: SegmentSignals | undefined): "side" | "noise" | undefined =>
   noisePrior(text) ? "noise" : sidePrior(text, segment) ? "side" : undefined;
 /** Tier 2's one call: `{decision, value}` under a JSON schema, temperature 0, a handful of tokens. */
-export const modelDecision = async (ep: Endpoint, text: string, segment?: SegmentSignals, signal?: AbortSignal): Promise<{ decision: Decision; value: string }> => {
+export const modelDecision = async (ep: Endpoint, text: string, segment?: SegmentSignals, signal?: AbortSignal, jobs: readonly JobView[] = []): Promise<{ decision: Decision; value: string; job?: string }> => {
   const response = await fetch(`${ep.baseUrl}/chat/completions`, {
     method: "POST",
     headers: headers(ep),
     body: JSON.stringify({
       model: ep.model,
-      messages: [{ role: "system", content: DECISION_SYSTEM }, { role: "user", content: segmentPreamble(segment) + text }],
-      max_tokens: 40,
+      messages: [{ role: "system", content: DECISION_SYSTEM + decisionJobs(jobs) }, { role: "user", content: segmentPreamble(segment) + text }],
+      max_tokens: 48,
       temperature: 0,
       response_format: { type: "json_schema", json_schema: { name: "decision", strict: true, schema: DECISION_SCHEMA } },
     }),
@@ -304,9 +314,16 @@ export const modelDecision = async (ep: Endpoint, text: string, segment?: Segmen
   });
   if (!response.ok) throw new Error(`decision endpoint answered ${response.status}`);
   const body = await response.json() as { choices?: { message?: { content?: string } }[] };
-  const parsed = JSON.parse(body.choices?.[0]?.message?.content ?? "{}") as { decision?: unknown; value?: unknown };
+  const parsed = JSON.parse(body.choices?.[0]?.message?.content ?? "{}") as { decision?: unknown; value?: unknown; job?: unknown };
   if (!DECISIONS.includes(parsed.decision as Decision)) throw new Error("decision outside the schema");
-  return { decision: parsed.decision as Decision, value: typeof parsed.value === "string" ? parsed.value.trim().slice(0, 60) : "" };
+  let decision = parsed.decision as Decision;
+  // A job route names a job the guest really has; anything else is a plain live answer.
+  const target = jobs[Number(String(parsed.job ?? "").trim()) - 1] ?? (jobs.length === 1 ? jobs[0] : undefined);
+  if ((decision === "followup" || decision === "status") && target === undefined) decision = "none";
+  return {
+    decision, value: typeof parsed.value === "string" ? parsed.value.trim().slice(0, 60) : "",
+    ...((decision === "followup" || decision === "status") && target ? { job: target.id } : {}),
+  };
 };
 
 /**
@@ -392,6 +409,8 @@ export type TurnInput = {
   known?: readonly string[];
   /** The job still pending for this guest, if any: its state is read and handed to Tier 1. */
   job?: string;
+  /** Every job the page still holds for this guest (running or recently answered), newest last: routing targets. */
+  jobs?: readonly string[];
   /** The guest spoke while BellBot's reply was still playing (ducked, not stopped). */
   duringReply?: boolean;
   /** The kiosk's cheap signals for this speech segment (face count, facing, proximity, timing, loudness). */
@@ -416,7 +435,9 @@ export type TurnEvent =
   | { t: "live-done"; ms: number }
   // Which models this turn runs, so the page can name them: the decision, the live reply, the big job.
   | { t: "models"; decision: string; live: string; big: string }
-  | { t: "job"; id: string; action: "started" | "steered" | "cancelled" | "read"; status: JobStatus; ms: number; readMs?: number }
+  | { t: "job"; id: string; action: "started" | "steered" | "resumed" | "cancelled" | "read"; status: JobStatus; ms: number; readMs?: number }
+  /** Where this segment went: a live answer, a new job, or an existing job (follow-up, status, cancel), by rule or model. */
+  | { t: "route"; target: "live" | "new" | "followup" | "status" | "cancel" | "side" | "noise"; job?: string; action?: string; by: string; ms: number }
   | { t: "progress"; id: string; text: string; ms: number; say?: string }
   | { t: "hold"; id: string; text: string; ms: number }
   | { t: "r"; id: string; text: string }
@@ -459,6 +480,95 @@ export const isBackchannel = (text: string, duringReply: boolean): boolean =>
 export const CANCEL_JOB = /\b(never ?mind|forget (it|that|about it)|cancel (that|it|the search)|don'?t bother|stop (looking|searching)|no need)\b/i;
 /** "any update?": the live model reads the job and says where it is. */
 export const ASK_UPDATE = /\b(any (update|news|luck)|how long|still (working|looking|there|thinking)|what did you find|are you done|is it ready|found anything|how('s| is) it going with)\b/i;
+
+/** "how's it going?" and friends: a status question only while a job of this guest is running. */
+export const ASK_STATUS = /^(?:so,?\s*|and,?\s*|hey,?\s*)?(?:how('s| is) it going|how are you getting on|how far are you|any (progress|news)|news\??|what have you (found|got)( so far)?|what do you have so far|status)\b/i;
+/** A correction, an addition or a continuation of an earlier request: it goes into that job's conversation. */
+export const FOLLOW_UP = /^(?:oh,?\s*)?(?:and |also |actually|wait|instead|make it|change (it|that)|but |what about|how about|and what about|plus |no,? (make|i meant|rather)|rather )|\b(make it|instead|actually|rather than|vegetarian|vegan|gluten|for (two|three|four|five|\d+)( people| of us)?|tomorrow|after that|then what|cheaper|closer|nearer|with (kids|children|a baby|my (wife|husband|family|partner))|take that into account|one more thing)\b/i;
+/** How a segment reaches an existing job: a status question, a follow-up (steer or resume), or "never mind". */
+export type JobRoute = { kind: "status" | "followup" | "cancel"; job: JobView; by: "rules" | "model" };
+
+const contentWords = (s: string): Set<string> => new Set(s.toLowerCase().match(/[a-zà-ÿ]{4,}/g) ?? []);
+/** The job a segment is about: the one sharing the most content words with it, else the newest (page order). */
+export const targetJob = (text: string, views: readonly JobView[]): JobView | undefined => {
+  const said = contentWords(text);
+  let best: JobView | undefined, score = -1;
+  views.forEach((v) => {
+    const s = [...contentWords(v.question + " " + v.steers.join(" "))].filter((w) => said.has(w)).length;
+    if (s >= score) { best = v; score = s; }
+  });
+  return best;
+};
+/** Zero-latency routing of a segment to one of the guest's jobs (the decision model covers the rest). */
+export const routeJob = (text: string, views: readonly JobView[], now = Date.now()): JobRoute | undefined => {
+  if (views.length === 0) return undefined;
+  const running = views.filter((v) => v.status === "running");
+  if (running.length > 0 && CANCEL_JOB.test(text)) return { kind: "cancel", job: targetJob(text, running) as JobView, by: "rules" };
+  if (ASK_UPDATE.test(text) || (running.length > 0 && ASK_STATUS.test(text.trim()))) {
+    return { kind: "status", job: targetJob(text, running.length > 0 ? running : views) as JobView, by: "rules" };
+  }
+  if (FOLLOW_UP.test(text)) {
+    if (running.length > 0) return { kind: "followup", job: targetJob(text, running) as JobView, by: "rules" };
+    // A finished job is resumed only on a fresh follow-up that is about it (or opens like one, within 10 min).
+    const recent = views.filter((v) => v.status === "done" && now - (v.doneAt || 0) < 10 * 60_000);
+    const job = targetJob(text, recent);
+    // Within three minutes any follow-up cue continues the newest answered job ("actually, make it vegetarian").
+    if (job && (refersBack(text, job.question + " " + job.answer) || now - (job.doneAt || 0) < 3 * 60_000 ||
+      /^(?:and |also |what about|how about|and what about|then what|after that)/i.test(text.trim()))) {
+      return { kind: "followup", job, by: "rules" };
+    }
+  }
+  return undefined;
+};
+
+/** What the guest hears when a correction went into the running job. */
+export const STEER_ACK: Record<string, string> = {
+  en: "Got it, I'll take that into account.", de: "Verstanden, das berücksichtige ich.", fr: "Compris, j'en tiens compte.", it: "Capito, ne tengo conto.",
+};
+
+/**
+ * "How's it going?" while a job runs: the live model tells the job's REAL intermediate state (the steps done, the
+ * places a step found, what it is doing now, what the guest added), guarded so it names nothing the steps do not.
+ */
+export const STATUS_SYSTEM = "You are BellBot, a hotel concierge robot, speaking aloud. The guest asks how your research on their " +
+  "request is going. Below is exactly where you are. In at most two short first-person sentences, tell them what you have done so " +
+  "far and what you are doing right now, using only these steps (you may name the places a step names), and that you will tell " +
+  "them as soon as it is ready. Do not answer the request itself, add no fact, time or price, and never mention models, colleagues or a system.";
+export const statusFacts = (job: JobView, now = Date.now()): string => {
+  const steps = job.progress.map((p) => p.text);
+  return `The guest's request: ${job.question.slice(-300)}\n` +
+    (job.steers.length ? `What the guest added since: ${job.steers.join("; ")}\n` : "") +
+    `Steps done: ${steps.slice(0, -1).join("; ") || "none yet"}\nWhat you are doing right now: ${steps[steps.length - 1] ?? "thinking it through"}\n` +
+    `Working on it for ${Math.max(1, Math.round((now - job.startedAt) / 1000))} seconds.`;
+};
+export const phraseStatus = async (
+  eps: TierEndpoints, job: JobView, lang: string | undefined, signal: AbortSignal, out: (sentence: string) => void,
+): Promise<string> => {
+  let said = "", pending = "";
+  const evidence = [job.question, ...job.steers, ...job.progress.map((p) => p.text)];
+  const flush = (all: boolean): void => {
+    for (;;) {
+      const m = pending.match(/^([\s\S]*?[.!?])(\s+)([\s\S]*)$/);
+      const sentence = m ? m[1] as string : all ? pending : "";
+      if (!sentence.trim()) { if (all) pending = ""; return; }
+      pending = m ? m[3] as string : "";
+      if (!THIRD_PERSON.test(sentence) && guardFacts(sentence, evidence, job.question).dropped.length === 0) {
+        const piece = (said ? " " : "") + sentence.trim();
+        said += piece;
+        out(piece);
+      }
+      if (!m) return;
+    }
+  };
+  try {
+    for await (const delta of streamChat(eps.live, [
+      { role: "system", content: STATUS_SYSTEM + inLanguage(lang) }, { role: "user", content: statusFacts(job) },
+    ], { maxTokens: 70, temperature: 0.3, signal })) { pending += delta; flush(false); }
+    flush(true);
+  } catch { pending = ""; }
+  if (!said && !signal.aborted) { said = holdLine(job.progress[job.progress.length - 1]?.text) + " The answer is coming."; out(said); }
+  return said;
+};
 
 /** Fixed hold lines while a job runs; the progress text is code-written (agent/jobs.ts STATUS_FOR). */
 export const holdLine = (progress: string | undefined): string =>
@@ -595,29 +705,37 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
     input.interrupted && i === all.length - 1 && m.role === "assistant" ? { ...m, content: `${input.interrupted.spoken.trim()} —` } : m);
 
   // The pending job first: "never mind" cancels it, anything else reads it for the live prompt.
+  // Every job the guest still has is read (a commit-free snapshot each, ~0.1 ms): the routing targets.
   let job: JobView | undefined;
   let cancelled = false;
-  if (input.job && eps.jobs) {
+  const views: JobView[] = [];
+  const wanted = [...new Set([...(input.jobs ?? []), ...(input.job ? [input.job] : [])])].slice(-4);
+  if (wanted.length > 0 && eps.jobs) {
     const r0 = performance.now();
-    job = await eps.jobs.get(input.job);
+    for (const id of wanted) { const v = await eps.jobs.get(id); if (v) views.push(v); }
     timings.jobReadMs = Math.round((performance.now() - r0) * 10) / 10;
-    if (job && job.status === "running" && CANCEL_JOB.test(input.text)) {
-      cancelled = await eps.jobs.cancel(job.id);
-      if (cancelled) emit({ t: "job", id: job.id, action: "cancelled", status: "cancelled", ms: since() });
-    } else if (job) {
-      emit({ t: "job", id: job.id, action: "read", status: job.status, ms: since(), readMs: timings.jobReadMs });
-    }
   }
-  const askedUpdate = job !== undefined && ASK_UPDATE.test(input.text);
+  // Zero-latency routing to an existing job: a status question, a follow-up into it, or "never mind".
+  let route = routeJob(input.text, views);
+  job = route?.job ?? views.find((v) => v.id === input.job) ?? [...views].reverse().find((v) => v.status === "running") ?? views[views.length - 1];
+  if (route?.kind === "cancel" && eps.jobs) {
+    cancelled = await eps.jobs.cancel(route.job.id);
+    if (cancelled) emit({ t: "job", id: route.job.id, action: "cancelled", status: "cancelled", ms: since() });
+  } else if (job) {
+    emit({ t: "job", id: job.id, action: "read", status: job.status, ms: since(), readMs: timings.jobReadMs });
+  }
+  if (route) emit({ t: "route", target: route.kind, job: route.job.id, by: route.by, ms: since() });
+  const askedUpdate = route?.kind === "status";
+  const followUp = route?.kind === "followup";
 
   // Tier 2, the zero-latency half: a rule known before Tier 1 starts shapes its first clause. A rule never
   // delegates while the addressee is in doubt (two faces, none turned to the kiosk): two people talking to each
   // other must not start a 70B job on one phrase, so the model decides inside the window instead.
-  const ruledByRule = cancelled || askedUpdate ? "none" : ruleDecision(input.text);
+  const ruledByRule = cancelled || askedUpdate || followUp ? "none" : ruleDecision(input.text);
   // A filler or a half sentence is no message yet ("and um", "that's the"): noise, so nothing is said.
-  const early = cancelled || askedUpdate ? undefined : triageEarly(input.text, input.segment);
+  const early = cancelled || askedUpdate || followUp ? undefined : triageEarly(input.text, input.segment);
   const ruled = early !== undefined ? undefined : ruledByRule === "delegate" && addresseeInDoubt(input.segment) ? undefined : ruledByRule;
-  const pinned = !cancelled && !askedUpdate && staysLocal(input.text);
+  const pinned = !cancelled && !askedUpdate && !followUp && staysLocal(input.text);
   let decided: Decided | undefined;
   let following: Promise<void> | undefined;
   // A side talk or a noise segment is never answered: Tier 1 is aborted before a word plays, no job runs.
@@ -630,8 +748,33 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
     timings.decision = d;
     timings.decisionBeforeFirstToken = timings.firstTokenMs === undefined;
     emit({ t: "decision", decision: d.decision, value: d.value, by: d.by, ms: d.ms, beforeFirstToken: timings.decisionBeforeFirstToken });
-    if (d.decision === "side" || d.decision === "noise") { ignored = d.decision; releaseIgnored(); }
+    if (d.decision === "side" || d.decision === "noise") { ignored = d.decision; releaseIgnored(); emit({ t: "route", target: d.decision, by: d.by, ms: since() }); }
     else if (d.decision === "delegate") following = delegate();
+    else if (d.decision === "followup" && d.job && !route) {
+      // The model routed it to a job the rules missed: the words go into that job's conversation.
+      const target = views.find((v) => v.id === d.job);
+      if (target) { route = { kind: "followup", job: target, by: "model" }; following = intoJob(target); }
+    } else if (d.decision === "status" && d.job && !route) {
+      const target = views.find((v) => v.id === d.job);
+      if (target) { route = { kind: "status", job: target, by: "model" }; emit({ t: "route", target: "status", job: target.id, by: "model", ms: since() }); }
+    } else if (!route) emit({ t: "route", target: "live", by: d.by, ms: since() });
+  };
+
+  /** A follow-up into an existing job: steered while it runs, resumed on its own conversation once it answered. */
+  let jobAction: "steered" | "resumed" | undefined;
+  const intoJob = async (target: JobView): Promise<void> => {
+    if (!eps.jobs) return;
+    const a0 = performance.now();
+    let action: "steered" | "resumed" = "steered";
+    let ok = target.status === "running" && await eps.jobs.steer(target.id, input.text);
+    // It finished meanwhile (a steer on an idle conversation is rejected): continue it instead.
+    if (!ok) { ok = await eps.jobs.resume(target.id, input.text); action = "resumed"; }
+    if (!ok) return;
+    jobAction = action;
+    timings.jobAdmitMs = Math.round(performance.now() - a0);
+    emit({ t: "job", id: target.id, action, status: "running", ms: since() });
+    emit({ t: "route", target: "followup", job: target.id, action, by: route?.by ?? "rules", ms: since() });
+    await follow(target.id);
   };
 
   // Tier 3: steer the running job with a follow-up, or admit a new one; then follow it for the page.
@@ -639,18 +782,15 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
     if (!eps.jobs) return;
     const a0 = performance.now();
     let id: string;
-    let action: "started" | "steered" = "started";
-    if (job && job.status === "running" && await eps.jobs.steer(job.id, input.text)) {
-      id = job.id;
-      action = "steered";
-    } else {
-      const started = await eps.jobs.start({
-        question: input.text, history, ...(input.lang ? { lang: input.lang } : {}), ...(input.reference ? { reference: input.reference } : {}),
-      });
-      id = started.id;
-    }
+    // A new request is a new job beside the running ones (several can be alive); corrections are follow-ups.
+    const action = "started" as const;
+    const started = await eps.jobs.start({
+      question: input.text, history, ...(input.lang ? { lang: input.lang } : {}), ...(input.reference ? { reference: input.reference } : {}),
+    });
+    id = started.id;
     timings.jobAdmitMs = Math.round(performance.now() - a0);
     emit({ t: "job", id, action, status: "running", ms: since() });
+    emit({ t: "route", target: "new", job: id, by: decided?.by ?? "rules", ms: since() });
     await follow(id);
   };
 
@@ -724,13 +864,33 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
   if (ruled !== undefined) announce({ decision: ruled, value: "", by: "rules", ms: since() });
 
   // Tier 2, the model half: beside Tier 1, never in front of it.
-  const decision = ruled !== undefined || early !== undefined ? Promise.resolve() : modelDecision(eps.decision, input.text, input.segment, input.signal)
+  const decision = ruled !== undefined || early !== undefined ? Promise.resolve() : modelDecision(eps.decision, input.text, input.segment, input.signal, views)
     .then((d) => announce({ ...d, by: "model", ms: since() }))
     .catch(() => { /* advisory: Tier 1 has answered either way */ });
 
   // Tier 1: always, now.
   let liveText = "";
-  if (askedUpdate && job !== undefined && !cancelled) {
+  const say = (piece: string): void => {
+    timings.firstTokenMs ??= since();
+    liveText += piece;
+    if (timings.firstClauseMs === undefined && CLAUSE_END.test(liveText)) timings.firstClauseMs = since();
+    emit({ t: "d", text: piece });
+  };
+  if (followUp && route) {
+    // The words go into the job's own conversation; Tier 1 only acknowledges (a steer) or says what it will check (a resume).
+    following = intoJob(route.job);
+    if (route.job.status === "running") say(STEER_ACK[(input.lang ?? "en").slice(0, 2)] ?? STEER_ACK.en as string);
+    else {
+      // The ack knows what it continues, so it cannot invent a trip the guest never asked about.
+      const ack = ackMessages(input);
+      (ack[0] as Message).content += `\nThis continues the guest's earlier request, which you already answered: "${route.job.question.replace(/\s+/g, " ").slice(-240)}".`;
+      try { for await (const delta of streamChat(eps.live, ack, { maxTokens: 40, signal: input.signal })) say(delta); } catch { /* the job still runs */ }
+      if (!liveText.trim()) say("Let me look into that too.");
+    }
+  } else if (askedUpdate && job !== undefined && !cancelled && job.status === "running") {
+    // "How's it going?": the job's real intermediate state, phrased by the live model and guarded against it.
+    await phraseStatus(eps, job, input.lang, input.signal, say);
+  } else if (askedUpdate && job !== undefined && !cancelled) {
     // "Any update?": the 8B ignored the job state it was handed ("no further updates"), so the update is
     // not left to it. Done: Tier 1 restates the job's answer under the grounded deliver prompt. Running or
     // failed: a code-written line from the job's own progress.
@@ -793,7 +953,21 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
       clearTimeout(timer);
       timings.decisionWindowMs = since();
       const shaped = decided?.decision;
-      if (ignored !== undefined) {
+      if (route?.by === "model" && (shaped === "status" || shaped === "followup")) {
+        // The model routed it to a job inside the window: Tier 1's own words give way to the job's state or an ack.
+        liveCtrl.abort();
+        await primary;
+        pending.length = 0;
+        open = true;
+        const target = route.job;
+        if (shaped === "status") {
+          if (target.status === "running") await phraseStatus(eps, target, input.lang, input.signal, (p) => { pending.push(p); flush(); });
+          else { pending.push(target.status === "done" ? target.answer : DELEGATE_FALLBACK); flush(); }
+        } else {
+          pending.push(target.status === "running" ? STEER_ACK[(input.lang ?? "en").slice(0, 2)] ?? STEER_ACK.en as string : "Let me look into that too.");
+          flush();
+        }
+      } else if (ignored !== undefined) {
         // Said to someone else, or not speech: not one word of Tier 1 is released and no job runs.
         liveCtrl.abort();
         await primary;
@@ -832,7 +1006,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
     return timings;
   }
   // Tier 1 said it would look into it and nothing else delegated: keep its word.
-  if (!input.signal.aborted && !cancelled && !askedUpdate && !pinned && LOOKING_INTO.test(liveText) && (decided === undefined || decided.decision === "none")) {
+  if (!input.signal.aborted && !cancelled && !askedUpdate && !followUp && route === undefined && !pinned && LOOKING_INTO.test(liveText) && (decided === undefined || decided.decision === "none")) {
     decided = undefined;
     announce({ decision: "delegate", value: "", by: "live", ms: since() });
   }

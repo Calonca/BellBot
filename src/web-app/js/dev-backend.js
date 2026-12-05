@@ -873,6 +873,10 @@
   const FILLER = /^\s*(m+|mhm+|mm+[- ]hmm+|h+h*m*|uh[- ]?huh|ah+|aha)[\s.!?,…]*$/i;
   const replyActive = () => !!replying;
   let pendingJob = null;          // the job still working for this guest; sent with every turn
+  // Every job this guest still has (running, or answered and resumable), newest last: the server routes a segment
+  // to one of them (a status question, a follow-up into it) or starts a new one beside them.
+  let liveJobs = [];
+  const touchJob = (id) => { liveJobs = liveJobs.filter((x) => x !== id).concat(id).slice(-4); };
   const knownAnswers = [];        // what Tier 3 already told the guest: Tier 1 states it as fact
   const claimedJobs = new Set();  // a job's answer is spoken once, by whichever stream gets it first
   let lastReadAloud = false;
@@ -936,7 +940,7 @@
     // last spoke, how loud the room was. The server triages "was this said to me?" with them (agent/tiers.ts).
     const segment = segmentSignals();
     const body = { tiers: true, text, history: (history || []).slice(-6), lang: guestLang, known: knownAnswers.slice(-3), duringReply: replyActive(), ...(booking ? { booking, reference: booking.reference } : {}),
-      ...(segment ? { segment } : {}), ...(interrupted ? { interrupted } : {}), ...(pendingJob ? { job: pendingJob } : {}), pageDelivers: true };
+      ...(segment ? { segment } : {}), ...(interrupted ? { interrupted } : {}), ...(pendingJob ? { job: pendingJob } : {}), ...(liveJobs.length ? { jobs: liveJobs.slice() } : {}), pageDelivers: true };
     (async () => {
       let r;
       try {
@@ -972,10 +976,12 @@
           } else if (e.t === 'live-done') endLive();
           else if (e.t === 'decision') emit('concierge.decision', e);
           else if (e.t === 'models') emit('concierge.models', e);
+          else if (e.t === 'route') { traceEvent('concierge.route', e); emit('concierge.route', e); }
           else if (e.t === 'job') {
             if (e.action === 'started') jobStarted(e.id);
-            if (e.action === 'started' || e.action === 'steered') pendingJob = e.id;
-            if (e.action === 'cancelled') jobCancelled(e.id);
+            if (e.action === 'resumed') jobResumed(e.id);
+            if (e.action === 'started' || e.action === 'steered' || e.action === 'resumed') { pendingJob = e.id; touchJob(e.id); }
+            if (e.action === 'cancelled') { jobCancelled(e.id); liveJobs = liveJobs.filter((x) => x !== e.id); }
             emit('concierge.job', e);
           } else if (e.t === 'progress' && e.say) queueProgress(e.id, e.say, e.text);
           else if (e.t === 'job-done') jobDone(e.id, e.status);
@@ -1005,8 +1011,15 @@
   const floorTaken = () => ['recording', 'transcribing', 'recorded'].includes(voice.state) || !!playback || liveBusy();
   function jobStarted(id) {
     // A new job while an older answer still waits: the guest moved to a new request, the old answer is stale.
-    for (const j of jobsById.values()) if (j.id !== id && (j.state === 'ready' || j.state === 'running')) { j.state = 'dropped'; traceEvent('speech.drop', { id: j.id, why: 'superseded' }); }
+    // Several jobs can be alive at once: a new one no longer supersedes the others; each answer is told in turn.
     if (!jobsById.has(id)) jobsById.set(id, { id, turnAt: guestTurns, state: 'running', startedAt: performance.now() });
+    pumpSpeech();
+  }
+  // A finished job continued with a follow-up on its own conversation: its next answer is a new one to tell.
+  function jobResumed(id) {
+    claimedJobs.delete(id);
+    speech.items = speech.items.filter((x) => x.jobId !== id);
+    jobsById.set(id, { id, turnAt: guestTurns, state: 'running', startedAt: performance.now() });
     pumpSpeech();
   }
   function jobCancelled(id) {
@@ -2235,7 +2248,7 @@ function lookSignals(faces, video, matched) {
     recognizer.as = null;
     if (pendingChooser) pendingChooser(null);
     if (gate.busy || gate.resetting) stop('Scan ended.');
-    cancelConcierge(); voiceStop(); speech.items.length = 0; jobsById.clear(); pendingJob = null; ledger = null; localOnly = false; sessionFaceVerified = false; proposals.clear(); sessionModel = null; choseModel = false;
+    cancelConcierge(); voiceStop(); speech.items.length = 0; jobsById.clear(); pendingJob = null; liveJobs = []; ledger = null; localOnly = false; sessionFaceVerified = false; proposals.clear(); sessionModel = null; choseModel = false;
     voice.useHotelSpeech = false;
     emit('dev.sheet', null);
     startArrival();
