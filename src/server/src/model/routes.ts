@@ -549,11 +549,16 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
       // The three models behind the tiers, before anything waits on them: the flow names each step.
       emit({ t: "models", decision: cfg.decisionModel, live: cfg.answerModel, big: cfg.bigModel, turnId,
         ...(continues ? { joined: parts.length } : {}), ...(cutReply ? { interrupted: true } : {}) });
+      // The walk inside the hotel the page offered (its floor plan is open on "Take me there"): the page knows it, not the server.
+      const offer = isRecord(body.indoor) ? body.indoor : undefined;
+      const indoor = offer && typeof offer.place === "string" && /^[a-z0-9_-]{1,40}$/i.test(offer.place)
+        ? { place: offer.place, name: typeof offer.name === "string" && offer.name.trim() ? offer.name.trim().slice(0, 60) : offer.place } : undefined;
       const rideEntry = pendingRides.get(conversation);
       const pendingRide = rideEntry !== undefined && Date.now() - rideEntry.at < 10 * 60_000 ? rideEntry.offer : undefined;
       const timings = await runTurn(tierEndpoints(), {
         text, history, known, signal: ctrl.signal, duringReply, pageDelivers,
         ...(pendingRide ? { ride: pendingRide } : {}),
+        ...(indoor ? { indoor } : {}),
         ...(interrupted ? { interrupted } : {}),
         ...(segment ? { segment } : {}),
         ...(body.keyState === "none" || body.keyState === "printing" || body.keyState === "ready" ? { keyState: body.keyState } : {}),
