@@ -28,6 +28,7 @@ import { bookingPrompt, type BookingInput } from "./booking.ts";
 import { HOTEL_WHERE, THIRD_PERSON, guardFacts, tidySentence, type JobDebug, type JobStatus, type JobView, type Jobs } from "./jobs.ts";
 import { HOTEL, metersBetween } from "../maps/google.ts";
 import { log } from "../log.ts";
+import { ACK_LINE, COMING_LINE, DELIVER_MOVED_OPENER, DELIVER_OPENERS, DOING_LINE, ECHO_YES, FALLBACK_LINE, OFFER_TO_CHECK, PROGRESS_LINE, STILL_LINE, STOPPED_LINE, TOO_LINE, confirmedAsk, inLang, line, sessionLang } from "./lang.ts";
 /* ------------------------------------------------------------------------------------ prompts */
 const LANGUAGE_NAMES: Readonly<Record<string, string>> = {
   en: "English", de: "German", fr: "French", it: "Italian", es: "Spanish", pt: "Portuguese"
@@ -71,6 +72,8 @@ export const LIVE_SYSTEM = "You are BellBot, the night concierge robot at Maison
   "Only state facts that appear in the hotel facts below, the guest's booking, or the answers handed to you; anything else you do " +
   "not know. Never offer or promise an action (looking something up, getting directions, a tram, a taxi) the guest did not ask for in " +
   "this message. Never list amenities or services unprompted. Never invent how a person is doing or what they think. " +
+  "Never offer to check or look something up (\"Shall I check?\", \"Posso controllare per lei?\"): you either answer from the facts or say you are looking into it. " +
+  "Never name a restaurant, shop or sight outside the hotel, never state a distance, a walking time or a view, and never describe where something is inside the hotel beyond the facts' own words. " +
   "If what they said is not a request (a remark, a comment about the demo or the system, talk to someone else), reply in a few words " +
   "or ask what they need; do not offer to open, check or arrange anything. Never repeat a sentence you already said in this conversation. " +
   "You are BellBot: always speak as yourself, in the first person; never name BellBot in the third person and never mention " +
@@ -195,14 +198,27 @@ const ROOM_STAY = /\b(my room|which room|what room|room number|my booking|my res
 export const staysLocal = (text: string): boolean => HOTEL_FACT.test(text) || LANGUAGE.test(text) || ROOM_STAY.test(text);
 
 /** A place category to search for, in English, Italian, French and German. */
-const PLACE_CATEGORY = /\b(restaurants?|ristorant[ei]|trattori[ae]|pizzeri[ae]|osteri[ae]|caf[ée]s?|bars?|pubs?|museums?|muse[io]|mus[ée]es?|shops?|negozi|boutiques?|gesch[äa]ft\w*|bakery|panifici\w*|boulangeri\w*|b[äa]ckerei\w*|places? to eat|somewhere to eat|dove mangiare|o[ùu] manger|wo (man )?essen|food|cibo|essen|bouffe|cuisine|cucina|k[üu]che|ristorazione|gaststätte\w*|lokal\w*)\b/i;
+const PLACE_CATEGORY = /\b(burgers?|pizza|sushi|kebab|coffee|caff[eè]|kaffee|drinks?|mangiar\w*|cenare|pranzare|eat|dinner|lunch|manger|d[îi]ner|abendessen|mittagessen|restaurants?|ristorant[ei]|trattori[ae]|pizzeri[ae]|osteri[ae]|caf[ée]s?|bars?|pubs?|museums?|muse[io]|mus[ée]es?|shops?|negozi|boutiques?|gesch[äa]ft\w*|bakery|panifici\w*|boulangeri\w*|b[äa]ckerei\w*|places? to eat|somewhere to eat|dove mangiare|o[ùu] manger|wo (man )?essen|food|cibo|essen|bouffe|cuisine|cucina|k[üu]che|ristorazione|gaststätte\w*|lokal\w*)\b/i;
 /** A search, a quality bar or a recommendation, in English, Italian, French and German. */
 const SEARCH_ASK = /\b(nearby|near (here|me|the hotel)|around here|in the area|closest|nearest|vicin\w*|nei dintorni|in zona|della zona|qui intorno|pr[èe]s d'ici|[àa] proximit[ée]|dans le quartier|autour|in der n[äa]he|hier in der|umgebung|best|top|highest|rated|rating|reviews?|migliori?|recensioni|valutazion\w*|voti|meilleur\w*|avis|not[ée]s?|beste\w*|bewertung\w*|empfehl\w*|recommend\w*|suggest\w*|consigli\w*|suggeri\w*|conseill\w*|sugg[ée]r\w*|find|look for|search|cerca\w*|trova\w*|guarda\w*|cherche\w*|trouve\w*|such\w*|finde\w*|american|americana?|italian[ao]?|chinese|cinese|japanese|giappones[ei]|indian[ao]?|thai|vegetarian[ao]?|vegan[ao]?|halal|kebab|sushi|burger)\b/i;
 /** A recommendation or a plan asked for in Italian, French or German (English is NEEDS_THINKING). */
 const NEEDS_THINKING_INTL = /\b(consigli\w*|suggeri\w*|raccomand\w*|pianific\w*|programma|itinerario|cosa (posso|possiamo) (fare|vedere)|conseill\w*|recommand\w*|que (faire|visiter)|planifi\w*|empfehl\w*|was (kann|k[öo]nnen) (ich|wir) (machen|unternehmen|sehen)|planen|ausflug)\b/i;
 /** A concrete search, plan or recommendation: a job for the big model, whatever the decision model thinks. */
+const PLACE_QUESTION = /\?|\b(quali|qual[ei]?|quale|which|welche[snr]?|quels?|quelles?|come sono|wie sind|comment sont|ci sono|gibt es|y a-t-il|any|altr[iea]|other|another|andere[snm]?|autres?|più vicin\w*|näher\w*|plus proches?|closer|nearer)\b/i;
+/** "Uno più vicino?", "a closer one", "ein näheres": a nearer or another place, after places were talked about. */
+const NEARER = /\b(più vicin\w*|meno lontan\w*|vicino a me|qua vicino|lì (vicino|dintorni)|dintorni|altr[iea] (posti|ristoranti|post[oi])|closer|nearer|another (one|place)|other (places|ones)|näher\w*|in der nähe|andere[snm]? (lokal|restaurant|ort)\w*|plus pr[èe]s|plus proches?|d'autres)\b/i;
+export const nearerAsk = (text: string, history: readonly Message[]): string | undefined => {
+  if (!NEARER.test(text) || META_TALK.test(text)) return undefined;
+  const ask = [...history].reverse().find((m) => m.role === "user" && PLACE_CATEGORY.test(m.content))?.content.trim();
+  const talked = history.some((m) => PLACE_CATEGORY.test(m.content)) || PLACE_CATEGORY.test(text);
+  if (!talked) return undefined;
+  if (ask && norm(ask) !== norm(text)) return `${ask} — ${text.trim()}`.slice(-600);
+  // No earlier words of the guest's in reach: the kind of place BellBot was talking about goes with the words.
+  const kind = PLACE_CATEGORY.test(text) ? "" : [...history].reverse().map((m) => m.content.match(PLACE_CATEGORY)?.[0]).find(Boolean);
+  return kind ? `${text.trim()} (${kind})` : text.trim();
+};
 export const concreteRequest = (text: string): boolean =>
-  !META_TALK.test(text) && ((PLACE_CATEGORY.test(text) && SEARCH_ASK.test(text)) || NEEDS_THINKING_INTL.test(text) ||
+  !META_TALK.test(text) && ((PLACE_CATEGORY.test(text) && (SEARCH_ASK.test(text) || PLACE_QUESTION.test(text))) || NEEDS_THINKING_INTL.test(text) ||
     /\b(rating|recensioni|bewertung\w*|avis)\b/i.test(text));
 
 /** The guest's most recent concrete request in the recent history, newest first. */
@@ -553,16 +569,29 @@ export const ACK_SYSTEM = "You are BellBot, a hotel concierge robot, speaking al
   "in the guest's own terms, the way a good receptionist would (\"Let me check the trams to the airport for you.\"). Vary the " +
   "wording. Never answer the question, never state a fact, a time, a price or a place, and never mention models, colleagues " +
   "or a system.";
+const ACK_SHOTS: Record<string, readonly [string, string][]> = {
+  en: [["Where could we eat something late tonight?", "Let me find you somewhere to eat late tonight."], ["How old is the town hall and who built it?", "Good question, let me look into the town hall's history for you."], ["How do I get to the airport early tomorrow?", "Let me check the best way to the airport for you."]],
+  it: [["Dove possiamo mangiare qualcosa stasera?", "Cerco subito dove potete mangiare stasera."], ["Quanto è vecchio il municipio?", "Bella domanda, controllo la storia del municipio."], ["Come arrivo all'aeroporto domattina?", "Controllo il modo migliore per arrivare all'aeroporto."]],
+  fr: [["Où pouvons-nous manger ce soir ?", "Je cherche où vous pouvez manger ce soir."], ["De quand date l'hôtel de ville ?", "Bonne question, je regarde l'histoire de l'hôtel de ville."], ["Comment aller à l'aéroport demain tôt ?", "Je vérifie le meilleur moyen d'aller à l'aéroport."]],
+  de: [["Wo können wir heute Abend noch essen?", "Ich suche Ihnen gleich etwas zum Essen für heute Abend."], ["Wie alt ist das Rathaus?", "Gute Frage, ich sehe mir die Geschichte des Rathauses an."], ["Wie komme ich morgen früh zum Flughafen?", "Ich prüfe den besten Weg zum Flughafen."]],
+};
 const ackMessages = (input: TurnInput): Message[] => [
-  { role: "system", content: ACK_SYSTEM + inLanguage(input.lang) },
-  { role: "user", content: "Where could we eat something late tonight near the river?" },
-  { role: "assistant", content: "Let me find you somewhere to eat late near the river." },
-  { role: "user", content: "How old is the town hall and who built it?" },
-  { role: "assistant", content: "Good question, let me look into the town hall's history for you." },
-  { role: "user", content: "How do I get to the airport early tomorrow?" },
-  { role: "assistant", content: "Let me check the best way to the airport for you." },
+  { role: "system", content: ACK_SYSTEM + inLanguage(sessionLang(input.lang)) },
+  ...(ACK_SHOTS[sessionLang(input.lang)] ?? []).flatMap(([q, a]) => [{ role: "user" as const, content: q }, { role: "assistant" as const, content: a }]),
   { role: "user", content: input.text },
 ];
+/** The delegation ack, whole and guarded: in the session language, no digits, no offer, no invented place; else a fixed line. */
+export const ackLine = async (eps: TierEndpoints, input: TurnInput, extra = ""): Promise<string> => {
+  const messages = ackMessages(input);
+  if (extra) (messages[0] as Message).content += extra;
+  let text = "";
+  try { for await (const delta of streamChat(eps.live, messages, { maxTokens: 40, temperature: 0.4, signal: input.signal })) text += delta; } catch { text = ""; }
+  const sentence = (text.replace(/\s+/g, " ").trim().replace(/^["“]|["”]$/g, "").match(/^[^.!?]*[.!?]?/)?.[0] ?? "").trim();
+  const ok = sentence.length > 3 && inLang(sentence, input.lang) && !/\d/.test(sentence) && !OFFER_TO_CHECK.test(sentence) && !/\?$/.test(sentence) &&
+    guardFacts(sentence, [input.text], input.text).dropped.length === 0 &&
+    !(/\b(river|fiume|Rhein|Rhin|Reno)\b/i.test(sentence) && !/\b(river|fiume|Rhein|Rhin|Reno)\b/i.test(input.text));
+  return ok ? sentence : line(ACK_LINE, input.lang);
+};
 
 /**
  * The waiting line while a job runs: the live model phrases the job's real current step (code-written,
@@ -584,7 +613,7 @@ export const phraseProgress = async (
   const timer = setTimeout(stop, 1500);
   try {
     for await (const delta of streamChat(eps.live, [
-      { role: "system", content: PROGRESS_SYSTEM + inLanguage(lang) },
+      { role: "system", content: PROGRESS_SYSTEM + inLanguage(sessionLang(lang)) },
       { role: "user", content: `The guest's request: ${question.slice(-300)}\nSteps already done: ${done.join("; ") || "none"}\nWhat you are doing right now: ${step}` },
     ], { maxTokens: 40, temperature: 0.5, signal: ctrl.signal })) text += delta;
   } catch {
@@ -595,8 +624,8 @@ export const phraseProgress = async (
   }
   text = text.replace(/\s+/g, " ").trim().replace(/^["“]|["”]$/g, "");
   const sentence = text.match(/^[^.!?]*[.!?…]?/)?.[0]?.trim() ?? "";
-  if (!sentence || THIRD_PERSON.test(sentence) || guardFacts(sentence, [step, ...done, question], question).dropped.length > 0) {
-    return lang && lang !== "en" ? "" : `${step}…`;
+  if (!sentence || THIRD_PERSON.test(sentence) || !inLang(sentence, lang) || guardFacts(sentence, [step, ...done, question], question).dropped.length > 0) {
+    return line(PROGRESS_LINE, lang);
   }
   return sentence;
 };
@@ -886,9 +915,14 @@ export const DELIVER_SYSTEM = `You are BellBot, the night concierge robot at ${H
   "address or place of your own. Never speak of BellBot in the third person and never mention a colleague, a model, a tool, " +
   "a search or a system, and never mention rules, instructions or where the facts came from. Call a place near or close only " +
   "if what you found says so; never call it the best. ";
-export const DELIVER_NOW = "Open with a short natural phrase such as \"I've looked into it:\" or \"I checked, and\" (vary it).";
-export const DELIVER_MOVED = "The conversation has moved on since they asked, so open with \"By the way, about\" and their request " +
-  "in three to five words, then a colon, then what you found.";
+export const deliverNow = (lang?: string): string => `Open with a short natural phrase such as ${line(DELIVER_OPENERS, lang)} (vary it). ` +
+  "Never open by repeating the guest's words, a yes (\"sì\", \"yes\") or what you are doing; start with what you found. ";
+export const DELIVER_NOW = deliverNow("en");
+export const deliverMoved = (lang?: string): string => `The conversation has moved on since they asked, so open with "${line(DELIVER_MOVED_OPENER, lang)}" and their request ` +
+  "in three to five words, then a colon, then what you found. ";
+export const DELIVER_MOVED = deliverMoved("en");
+/** The guest's request inside a job question ("Earlier in the conversation: … The guest now asks: X" is X). */
+export const requestOf = (question: string): string => question.split(/The guest now asks:\s*/).pop()?.trim() ?? question;
 
 /**
  * The job's answer as the next turn, spoken by Tier 1 and grounded in it: the live model restates it
@@ -917,26 +951,34 @@ export const deliver = async (
       if (!sentence.trim()) { if (all) pending = ""; return; }
       pending = m ? m[3] as string : "";
       // The retelling is tidied like the answer: no "best", no "near" past a 15-minute walk, no talk of rules or sources.
-      const tidy = !THIRD_PERSON.test(sentence) && guardFacts(sentence, evidence, job.question).dropped.length === 0
-        ? tidySentence(sentence, job.distances ?? [], { first: text === "", names: 2 }) : "";
+      // The first sentence never echoes the guest's yes or restates what BellBot is doing; every sentence is in the session language.
+      let s = sentence;
+      if (text === "") { s = s.replace(ECHO_YES, ""); if (DOING_LINE.test(s)) s = ""; else s = s.charAt(0).toUpperCase() + s.slice(1); }
+      const tidy = s && inLang(s, lang) && !THIRD_PERSON.test(s) && guardFacts(s, evidence, job.question).dropped.length === 0
+        ? tidySentence(s, job.distances ?? [], { first: text === "", names: 2 }) : "";
       if (tidy) out((text ? " " : "") + tidy);
       if (!m) return;
     }
   };
   const say = (delta: string): void => { pending += delta; flush(false); };
-  const system = DELIVER_SYSTEM + (moved ? DELIVER_MOVED : DELIVER_NOW) + inLanguage(lang) + "\nWhat you found:\n" + job.answer;
-  try {
-    for await (const delta of streamChat(eps.live, [
-      { role: "system", content: system }, { role: "user", content: job.question.slice(-600) },
-    ], { maxTokens: 200, temperature: 0.2, signal })) {
-      say(delta);
+  const session = sessionLang(lang ?? job.lang);
+  const name = ({ en: "English", it: "Italian", fr: "French", de: "German" } as const)[session];
+  const foreign = !inLang(job.answer, session);
+  const system = DELIVER_SYSTEM + (moved ? deliverMoved(session) : deliverNow(session)) + inLanguage(session) +
+    (foreign ? ` What you found below is written in another language: say it in ${name}, keeping every name and number.` : "") + "\nWhat you found:\n" + job.answer;
+  const run = async (sys: string, user: string): Promise<void> => {
+    try {
+      for await (const delta of streamChat(eps.live, [{ role: "system", content: sys }, { role: "user", content: user }], { maxTokens: 200, temperature: 0.2, signal })) say(delta);
+      flush(true);
+    } catch {
+      pending = "";
     }
-    flush(true);
-  } catch {
-    pending = "";
-  }
-  // The live model failed or every sentence was dropped: the job's own (guarded) answer, as it is.
-  if (!signal.aborted && text === "") out(job.answer);
+  };
+  await run(system, `The guest's request: ${requestOf(job.question).slice(-400)}\nTell the guest what you found, in ${name}.`);
+  // Every sentence was dropped (another language, an echo): once more, as a plain translation of the answer.
+  if (!signal.aborted && text === "") await run(`Translate the text into ${name}. Keep every name and number. Output only the translation.`, job.answer);
+  // The live model failed: the job's own (guarded) answer when it is in the session language, else the fixed line.
+  if (!signal.aborted && text === "") out(inLang(job.answer, session) ? job.answer : line(FALLBACK_LINE, session));
   return { text, ...(firstTokenMs === undefined ? {} : { firstTokenMs }), doneMs: Math.round(performance.now() - t0) };
 };
 
@@ -958,7 +1000,8 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
   const history = (input.history ?? []).slice(-4).map((m, i, all) =>
     input.interrupted && i === all.length - 1 && m.role === "assistant" ? { ...m, content: `${input.interrupted.spoken.trim()} —` } : m);
   // A short answer to BellBot's own question continues the earlier request: the job gets the combined words.
-  const filled = slotFill(input.text, history);
+  // A yes to BellBot's offer to check, or "a nearer one?" after places were talked about: the resolved request, delegated now.
+  const filled = slotFill(input.text, history) ?? confirmedAsk(input.text, history) ?? nearerAsk(input.text, history);
   let jobQuestion = filled ?? input.text;
 
   // The pending job first: "never mind" cancels it, anything else reads it for the live prompt.
@@ -1089,9 +1132,10 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
         const t1 = performance.now();
         let lastSaid = -Infinity, lastStep = "", lines = 0, phrasing = false;
         const tick = async (): Promise<void> => {
-          if (settledView || phrasing || lines >= 4 || input.signal.aborted) return;
+          // One waiting line at most, and only when the job runs past ~6 s: the conversation is the ack and the answer.
+          if (settledView || phrasing || lines >= 1 || input.signal.aborted) return;
           const now = performance.now();
-          if (now - t1 < 2500 || now - lastSaid < 3000) return;
+          if (now - t1 < 6000 || now - lastSaid < 3000) return;
           phrasing = true;
           try {
             const v = await jobs.get(id);
@@ -1135,7 +1179,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
       if (spoken.firstTokenMs !== undefined) timings.deliverFirstTokenMs = since() - Math.round(performance.now() - d0) + spoken.firstTokenMs;
       timings.deliverDoneMs = since();
     } else if (settledView.status !== "cancelled") {
-      emit({ t: "r", id, text: DELEGATE_FALLBACK });
+      emit({ t: "r", id, text: line(FALLBACK_LINE, input.lang) });
     }
   };
 
@@ -1167,10 +1211,8 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
     if (route.job.status === "running") say(STEER_ACK[(input.lang ?? "en").slice(0, 2)] ?? STEER_ACK.en as string);
     else {
       // The ack knows what it continues, so it cannot invent a trip the guest never asked about.
-      const ack = ackMessages(input);
-      (ack[0] as Message).content += `\nThis continues the guest's earlier request, which you already answered: "${route.job.question.replace(/\s+/g, " ").slice(-240)}".`;
-      try { for await (const delta of streamChat(eps.live, ack, { maxTokens: 40, signal: input.signal })) say(delta); } catch { /* the job still runs */ }
-      if (!liveText.trim()) say("Let me look into that too.");
+      say(await ackLine(eps, input, `\nThis continues the guest's earlier request, which you already answered: "${requestOf(route.job.question).replace(/\s+/g, " ").slice(-240)}".`));
+      if (!liveText.trim()) say(line(TOO_LINE, input.lang));
     }
   } else if (askedUpdate && job !== undefined && !cancelled && job.status === "running") {
     // "How's it going?": the job's real intermediate state, phrased by the live model and guarded against it.
@@ -1185,8 +1227,9 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
       timings.firstTokenMs = since();
       emit({ t: "d", text: liveText });
     } else {
-      liveText = job.status === "running" ? holdLine(job.progress[job.progress.length - 1]?.text) + " The answer is coming."
-        : job.status === "cancelled" ? "I stopped looking into that, as you asked. Shall I start again?" : DELEGATE_FALLBACK;
+      const l = sessionLang(input.lang);
+      liveText = job.status === "running" ? (l === "en" ? holdLine(job.progress[job.progress.length - 1]?.text) + " The answer is coming." : `${line(STILL_LINE, l)} ${line(COMING_LINE, l)}`)
+        : job.status === "cancelled" ? line(STOPPED_LINE, l) : line(FALLBACK_LINE, l);
       timings.firstTokenMs = since();
       emit({ t: "d", text: liveText });
     }
@@ -1238,7 +1281,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
         if (liveError === "" && !signal.aborted) liveError = error instanceof Error ? error.message : String(error);
       }
     };
-    const primary = stream(ruled === "delegate" ? ackMessages({ ...input, text: jobQuestion }) : [
+    const primary = ruled === "delegate" ? ackLine(eps, { ...input, text: jobQuestion }).then((a) => { pending.push(a); flush(); }) : stream([
       { role: "system", content: liveSystem(input, false, job, cancelled, askedUpdate, shown, pinned ? LIVE_PINNED : "") }, ...history, { role: "user", content: input.text },
     ], liveCtrl.signal);
     if (!open) {
@@ -1259,7 +1302,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
           if (target.status === "running") await phraseStatus(eps, target, input.lang, input.signal, (p) => { pending.push(p); flush(); });
           else { pending.push(target.status === "done" ? target.answer : DELEGATE_FALLBACK); flush(); }
         } else {
-          pending.push(target.status === "running" ? STEER_ACK[(input.lang ?? "en").slice(0, 2)] ?? STEER_ACK.en as string : "Let me look into that too.");
+          pending.push(target.status === "running" ? STEER_ACK[(input.lang ?? "en").slice(0, 2)] ?? STEER_ACK.en as string : line(TOO_LINE, input.lang));
           flush();
         }
       } else if (ignored !== undefined) {
@@ -1272,7 +1315,8 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
         await primary;
         pending.length = 0;
         open = true;
-        await stream(ackMessages({ ...input, text: jobQuestion }), input.signal);
+        pending.push(await ackLine(eps, { ...input, text: jobQuestion }));
+        flush();
       } else {
         // "unclear" is advisory now: Tier 1 already answers a garbled transcript with "say that again" when it
         // reads one, and the decision model no longer overrules a fluent sentence.
