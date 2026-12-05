@@ -282,12 +282,12 @@
   const lookup = (ref) => stays().find((r) => r.reference === String(ref || '').trim().toUpperCase()) || null;
   const isDemoGuest = (r) => D.isDemo(r);
   /** Operator setup adds a demo guest under their real name (rules and store: js/demo-guests.js). */
-  const addDemoGuest = (args) => D.add(args, (ref) => DIRECTORY.some((r) => r.reference === ref));
-  function removeDemoGuest(reference) {
+  // One directory, on the server (operator.addDemoGuest there): this page only caches it (js/demo-guests.js).
+  const addDemoGuest = async (args) => (await D.serverCall('operator.addDemoGuest', args)).stay;
+  async function removeDemoGuest(reference) {
     const ref = String(reference || '').toUpperCase();
-    if (!D.find(ref)) fail('Only added demo guests can be removed.');
     if (ledger && ledger.stay.confirmationCode === ref) fail('End this guest’s session first.');
-    D.remove(ref); // also voids their demo ID
+    await D.serverCall('operator.removeDemoGuest', { reference: ref }); // also voids their demo ID
     saveRecord(ref, null); // forgets their face enrollment too
     saveAttempts(ref, null);
     ledgers.delete(ref);
@@ -2910,14 +2910,14 @@ function lookSignals(faces, video, matched) {
       pushGate();
       return { ...gate };
     },
-    'debug.guests': async () => Promise.all(stays().map(async (r) => {
+    'debug.guests': async () => { await D.sync(); return Promise.all(stays().map(async (r) => {
       const rec = record(r.reference);
       const a = await attempts(r.reference).catch(() => A.empty());
       return { reference: r.reference, guestName: r.guestName, room: r.room, enrolled: !!rec, hasFace: !!(rec && rec.embedding),
         blocked: blocked(a), qualityFailures: a.qualityFailures || 0, attemptText: guestText(a),
         inSession: !!(ledger && ledger.stay && ledger.stay.confirmationCode === r.reference),
         atGate: !!(gate.checkedInGuest && gate.checkedInGuest.bookingReference === r.reference) };
-    })),
+    })); },
     'debug.reverify': async ({ reference } = {}) => {
       const r = lookup(reference);
       if (!r) throw new Error(`No booking ${reference}.`);
@@ -2958,6 +2958,7 @@ function lookSignals(faces, video, matched) {
     'dev.recognizeAs': ({ reference }) => { recognizer.as = { ref: reference, looks: 3 }; },
     'face.preview': ({ rect }) => { camera.place(rect && Number.isFinite(rect.x) ? rect : null); },
     'arrival.lookup': async ({ reference }) => {
+      await D.sync();
       const found = lookup(reference);
       if (!found) fail('We couldn’t find that reference. Check your confirmation and try again.');
       if (await returning(found)) return { returning: true };
@@ -2966,10 +2967,11 @@ function lookSignals(faces, video, matched) {
       return { returning: false };
     },
     'arrival.startSelfie': () => startSelfie(),
-    'operator.demoGuests': () => demoGuestList(),
-    'operator.addDemoGuest': async (args) => { const st = addDemoGuest(args || {}); await issueDemoIDFor(st); return { reference: st.reference }; },
+    'operator.demoGuests': async () => { await D.sync(); return demoGuestList(); },
+    // Saved on the server: the check-in lookup in any tab or browser reads the same directory.
+    'operator.addDemoGuest': async (args) => { const st = await addDemoGuest(args || {}); await issueDemoIDFor(st); return { reference: st.reference, guestName: st.guestName }; },
     'operator.demoIDCard': ({ reference }) => demoIDCard(reference),
-    'operator.removeDemoGuest': ({ reference }) => { removeDemoGuest(reference); },
+    'operator.removeDemoGuest': async ({ reference }) => { await removeDemoGuest(reference); },
     'arrival.scanID': (args) => scanID(args),
     // Operator ID card test: one side, simulated read and assessment (the iPad uses Vision + local Apertus 8B).
     'idtest.scan': async (args) => {

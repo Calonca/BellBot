@@ -166,6 +166,16 @@ const IndexDoc = defineDoc<IndexValue>({
   checkpointWhen: () => false
 });
 
+/** The demo guest directory: the guests Add guest / Operator setup / the enroll page register (operator.addDemoGuest). */
+export type GuestsValue = { walkins: JsonObject[]; demoids: Record<string, string> };
+const GuestsDoc = defineDoc<GuestsValue>({
+  kind: "bellbot.guests",
+  version: 1,
+  scope: "session",
+  initial: () => ({ walkins: [], demoids: {} }),
+  checkpointWhen: () => false
+});
+
 /** One line of a stay's history. Append-only: this kind is only ever appended. */
 const LedgerEntry = defineEntry<LedgerValue>("bellbot.ledger");
 
@@ -296,6 +306,8 @@ export interface DurableState {
   status(): StoreStatus;
   /** The methods this store owns, keyed by bridge name. */
   call(method: Method, args: Record<string, unknown>): Promise<unknown>;
+  /** The demo guest directory (one document), read, or changed in one commit. */
+  guests(change?: (g: GuestsValue) => void): Promise<GuestsValue>;
   close(): Promise<void>;
 }
 
@@ -336,6 +348,19 @@ export class DurableStore implements DurableState {
 
   status(): StoreStatus {
     return { available: true, store: this.#path, piDurable: PI_DURABLE_VERSION, owns: [...OWNS] };
+  }
+
+  async guests(change?: (g: GuestsValue) => void): Promise<GuestsValue> {
+    return plain(await this.#session.commit(async (tx) => {
+      const doc = await tx.doc(GuestsDoc);
+      if (change) {
+        const next = plain({ walkins: doc.walkins, demoids: doc.demoids }) as GuestsValue;
+        change(next);
+        doc.walkins = next.walkins;
+        doc.demoids = next.demoids;
+      }
+      return plain({ walkins: doc.walkins, demoids: doc.demoids }) as GuestsValue;
+    }, this.#ctx));
   }
 
   async close(): Promise<void> {

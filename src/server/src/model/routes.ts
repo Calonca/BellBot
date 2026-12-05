@@ -30,6 +30,8 @@ import { HOTEL, MapsError, type Destination, type Maps, type TravelMode } from "
 import { TILE_ATTRIBUTION, loadTiles } from "../maps/tiles.ts";
 import { deliver, hollowAnswer, runTurn, type RideOffer, type SegmentSignals, type TierEndpoints, type TurnEvent } from "../agent/tiers.ts";
 import { validId, type TurnRecord } from "../durable/turns.ts";
+import { modelCheckinRef, type DirectoryEntry } from "../agent/checkin-ref.ts";
+import { GuestError, guestCalls } from "../operator/guests.ts";
 
 /** The guest-facing rejection, re-exported: it is the router's text wherever it is read. */
 export { SELECTION_ERROR } from "../agent/orchestrator.ts";
@@ -247,6 +249,46 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     jobs: orchestrator.jobs,
     bookRide,
   });
+
+  /** The demo guest directory (operator/guests.ts): Add guest, Operator setup and the enroll page call it; check-in reads it. */
+  const guestApi = guestCalls(store);
+  const guestsGet = async (): Promise<unknown> => ({ ok: true, ...(await guestApi["operator.demoGuests"]!({}) as object) });
+  const guestsChange = async (body: unknown): Promise<unknown> => {
+    const request = isRecord(body) ? body : {};
+    const method = String(request.method ?? "");
+    const handle = guestApi[method];
+    if (!handle) return { ok: false, error: "unknown method" };
+    try {
+      const result = await handle(isRecord(request.args) ? request.args : {}) as { walkins?: unknown[] };
+      trace("guests.change", { method, count: result.walkins?.length ?? 0 });
+      return { ok: true, ...result };
+    } catch (error) {
+      if (!(error instanceof GuestError)) log(`guests: ${error instanceof Error ? error.message : String(error)}`);
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  };
+  /**
+   * `/api/dev/checkin/reference`: check-in step 1, labelled by the decision model with the directory as state.
+   * A closed result ({kind: code|name|spelled|side|unclear, value}); the page looks it up deterministically.
+   */
+  const checkinReference = async (body: unknown): Promise<unknown> => {
+    const request = isRecord(body) ? body : {};
+    const text = String(request.text ?? "").trim().slice(0, 600);
+    const dir: DirectoryEntry[] = (Array.isArray(request.bookings) ? request.bookings : []).filter(isRecord)
+      .map((b) => ({ reference: String(b.reference ?? "").slice(0, 16), guestName: String(b.guestName ?? "").slice(0, 81) }))
+      .filter((b) => b.reference).slice(0, 60);
+    if (!text) return { ok: true, kind: "side", value: "", by: "empty" };
+    const started = Date.now();
+    try {
+      const ep = tierEndpoints().decision;
+      const r = await modelCheckinRef(ep, text, dir, AbortSignal.timeout(6000));
+      trace("checkin.reference", { kind: r.kind, ms: Date.now() - started, model: ep.model });
+      return { ok: true, ...r, by: "model", ms: Date.now() - started };
+    } catch (error) {
+      log(`checkin reference: ${error instanceof Error ? error.message : String(error)}`);
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  };
 
   /**
    * `/api/dev/answer`: one guest turn through the live tiers (agent/tiers.ts), as NDJSON, one event per
@@ -952,6 +994,9 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     { method: "POST", path: "/api/dev/classify", handle: classify },
     { method: "POST", path: "/api/dev/test", handle: testModel },
     { method: "POST", path: "/api/dev/answer", handle: answer },
+    { method: "GET", path: "/api/dev/guests", handle: guestsGet },
+    { method: "POST", path: "/api/dev/guests", handle: guestsChange },
+    { method: "POST", path: "/api/dev/checkin/reference", handle: checkinReference },
     { method: "GET", path: "/api/dev/job", handle: jobState },
     { method: "POST", path: "/api/dev/deliver", handle: deliverJob },
     { method: "POST", path: "/api/dev/turn/truncated", handle: truncated },
