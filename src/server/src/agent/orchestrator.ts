@@ -37,7 +37,7 @@ import {
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { KEERA_MODEL_IDS, LIVE_MODEL_ID, config, type Config } from "../config.ts";
-import { delegateExtension, delegateFactsExtension, openJobs, type JobDeps, type Jobs } from "./jobs.ts";
+import { delegateExtension, delegateFactsExtension, delegateResearchExtension, openJobs, type JobDeps, type Jobs } from "./jobs.ts";
 import { log } from "../log.ts";
 import { bookingPrompt, type BookingInput } from "./booking.ts";
 import { HOTEL, MapsError, placesForModel, routeForModel, type Maps, type Place, type Route, type TravelMode } from "../maps/google.ts";
@@ -671,6 +671,8 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
   const delegateFacts = delegateFactsExtension();
   registry.install(delegate);
   registry.install(delegateFacts);
+  const delegateResearch = delegateResearchExtension();
+  registry.install(delegateResearch);
 
   const listeners = new Map<string, Set<(delta: string) => void>>();
   /** Set for the duration of one `answer()` turn; read by the answer extension's section. */
@@ -698,6 +700,7 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
     fallback: { provider: BIG_PROVIDER_ID, modelId: cfg.bigFallbackModel },
     extension: delegate,
     factsExtension: delegateFacts,
+    researchExtension: delegateResearch,
     deps: jobDeps,
     ...(options.resumeJobs === false ? { resume: false } : {}),
   });
