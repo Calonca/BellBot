@@ -2571,9 +2571,17 @@
     [/pharmac|apothe|drug/i, 'briefcase-medical'], [/station|tram|bus|train/i, 'tram-front'],
     [/museum|gallery|church|cathedral|landmark|monument/i, 'landmark'], [/park|garden/i, 'tree-deciduous']];
   const mapIcon = (category) => (MAP_ICONS.find(([re]) => re.test(category)) || [null, 'map-pin'])[1];
-  const toStop = (p) => ({ id: p.id, placeId: p.id, live: true, name: p.name, category: p.category, cuisine: p.cuisine, icon: mapIcon(p.category),
-    location: p.location, meters: p.meters, minutes: Math.max(1, Math.round(p.meters / 75)), address: p.address,
-    openNow: p.openNow, mapsUri: p.mapsUri, directions: [] });
+  /* The curated city guide says what its places are (Löwenzorn: 'Swiss restaurant'); OpenStreetMap's tags can disagree
+     (its cuisine tag there is 'regional;asian'), so a guide place shows the guide's category and no OSM cuisine. */
+  const plain = (s) => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const guideStop = (name) => G.stops.find((s) => plain(s.name) === plain(name));
+  const toStop = (p) => {
+    const own = guideStop(p.name);
+    const category = own ? own.category : p.category;
+    return { id: p.id, placeId: p.id, live: true, name: p.name, category, cuisine: own ? undefined : p.cuisine, icon: mapIcon(category),
+      location: p.location, meters: p.meters, minutes: Math.max(1, Math.round(p.meters / 75)), address: p.address,
+      openNow: p.openNow, mapsUri: p.mapsUri, directions: [] };
+  };
   // The iPad loads this page from its bundle (file:), so it reaches the hosted server through the native
   // bridge (server.post, token in the Keychain); a browser served by the server calls it on its own origin.
   const viaNative = () => N.backend === 'native' && S.info.server === true;

@@ -46,11 +46,14 @@ import { HOTEL, placesForModel, type Maps, type Place } from "../maps/google.ts"
 /* ------------------------------------------------------------------------------------ prompt */
 /** Where the hotel is, said once: maps/google.ts HOTEL is the only source. */
 export const HOTEL_WHERE = `${HOTEL.name}, at ${HOTEL.site}, ${HOTEL.address}, in the Dreispitz quarter of Basel`;
+/** A cuisine or a dish is a fact like a price: the city guide's category first, OSM's cuisine only for a place the guide lacks. */
+export const CUISINE_RULE = "Say what a place serves (a cuisine or a dish such as fondue) only when the facts list it for that place: the " +
+  "city guide's category comes first, and a place does not serve a dish just because the guest asked for it. ";
 /** The guest hears BellBot say it: never "BellBot suggests". */
 const FIRST_PERSON = "Write it exactly as BellBot will say it aloud to the guest: first person (I, we) and \"you\" for the guest. Never write " +
   "\"BellBot\" or speak of BellBot in the third person, and never mention a model, a tool or a system. ";
 const JOB_RULES = "Answer in at most four short spoken sentences, plain text, no lists or markdown. " +
-  "Never say you booked, ordered or reserved anything: rides and bookings are offered separately by the kiosk.";
+  "Never say you booked, ordered or reserved anything: rides and bookings are offered separately by the kiosk. " + CUISINE_RULE;
 /** The default, for a thinking model that takes no tools: code gathered the facts before it runs. */
 export const JOB_SYSTEM_FACTS =
   `You are the planning mind behind BellBot, the night concierge robot at ${HOTEL_WHERE}. ` +
@@ -76,8 +79,8 @@ export const RESEARCH_PROMPT = (question: string, facts: string, lang: string): 
     `and one alternative. Then answer the guest in ${language}, in at most four short spoken sentences: the pick with one or ` +
     "two reasons, the alternative, and the walk. If none truly fits, say so honestly and offer the closest match.\n" +
     "Speak as BellBot in the first person, to the guest as you; never mention a model, a tool or a system. Name only places " +
-    "listed above and never state a rating, an opening hour, a time, a price or a phone number that is not listed. Plain " +
-    "text, no lists or markdown. Never say you booked, ordered or reserved anything.";
+    "listed above and never state a rating, an opening hour, a time, a price or a phone number that is not listed. " + CUISINE_RULE +
+    "Plain text, no lists or markdown. Never say you booked, ordered or reserved anything.";
 };
 /** The fallback (plain 70B), which looks the facts up itself through the tools. */
 export const JOB_SYSTEM_TOOLS = (facts: string): string =>
@@ -250,6 +253,12 @@ const NEAR_METERS = 8000;
 const within = <T>(work: Promise<T>, ms: number): Promise<T> => Promise.race([
   work, new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timeout")), ms)),
 ]);
+/** What a place is, as the facts may state it: the city guide's category for a guide place, else the map's category and cuisine. */
+export const placeKind = (place: { name: string; category: string; cuisine?: string }, guide: readonly Stop[]): string => {
+  const own = guide.find((s) => words(s.name) === words(place.name));
+  if (own) return own.category;
+  return place.cuisine ? `${place.category}, cuisine listed as ${place.cuisine.replace(/ · /g, ", ")}` : place.category;
+};
 const list = (names: string[]): string => names.length <= 1 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
 
 /**
@@ -270,6 +279,7 @@ export const gatherResearch = async (
   const label = `${cuisine ? cuisine[1] + " " : ""}${kind[1]}s`;
   const queries = [...(cuisine?.[2] ?? []), kind[1]];
   type Candidate = Place & { fits: boolean; walk?: string };
+  const guide = deps.webRoot ? loadGuide(deps.webRoot) : [];
   const found = new Map<string, Candidate>();
   for (const [i, query] of queries.entries()) {
     const fits = !cuisine || i < queries.length - 1;
@@ -317,7 +327,7 @@ export const gatherResearch = async (
   parts.push(`What the guest asked for: ${label}. Candidates from ${maps.source} near the hotel, the best match first` +
     ` (a rating appears only where ${maps.source} has one${rated ? "" : "; it has none for these, so do not mention ratings as known"}):\n` +
     top.map((c, i) => [
-      `${i + 1}. ${c.name} (${c.category})${cuisine ? (c.fits ? `, matches the ${cuisine[1]} search` : `, not listed as ${cuisine[1]}`) : ""}`,
+      `${i + 1}. ${c.name} (${placeKind(c, guide)})${cuisine ? (c.fits ? `, matches the ${cuisine[1]} search` : `, not listed as ${cuisine[1]}`) : ""}`,
       c.address || undefined,
       c.walk ? `walk from the hotel: ${c.walk}` : `${(c.meters / 1000).toFixed(1)} km from the hotel in a straight line`,
       c.openNow === undefined ? "opening hours unknown" : c.openNow ? "open now" : "closed now",
@@ -527,6 +537,21 @@ export const RECEPTION_LINE = "Whether it is open, and what is nearest, is worth
 const STATUS_CLAIM = /\b(?:is|are|'s|’s|stays?|remains?)\s+(?:now\s+|currently\s+|still\s+|usually\s+|always\s+)?(?:open|closed)\b|\bopen\s+(?:until|till|from|daily|every|today|tonight|now|late|on)\b|\bclosed\s+(?:on|today|tonight|now|for)\b|\bopen\s+24\b/i;
 /** "the nearest ATM is at …", "the closest pharmacy is …": a nearest-X claim. */
 const NEAREST_CLAIM = /\b(?:nearest|closest)\s+([\p{L}-]+)/iu;
+/** Dishes: claimed of a place in a sentence that says it serves, offers or is known for something. */
+const DISH = /\b(fondue|raclette|r[öo]sti|rösti|cheese|sushi|sashimi|ramen|pizzas?|pasta|risotto|burgers?|kebabs?|curry|curries|noodles|dumplings|steaks?|tapas|schnitzel|tacos?|dim sum|seafood|fish|sausages?|bratwurst|geschnetzeltes|älplermagronen|cordon bleu|crêpes?|crepes?|flammkuchen|tarte flambée)\b/giu;
+/** A cuisine said of a place: "Swiss food", "an Asian restaurant", "Italian cuisine". */
+const CUISINE_CLAIM = /\b(swiss|italian|french|german|asian|chinese|japanese|thai|indian|vietnamese|korean|mexican|turkish|lebanese|greek|spanish|american|regional|mediterranean|vegan|vegetarian|alsatian|traditional|local)\s+(?:food|cuisine|dishes|specialit(?:y|ies)|restaurants?|kitchen|menu|cooking|fare|meals?)\b/giu;
+const SERVES = /\b(serv(?:e|es|ed|ing)|offers?|offering|known for|famous for|speciali[sz]\w*|menu|dishes|cuisine|food|cooks?|makes?|try|get|have|enjoy|order|for|including|such as|like their)\b/i;
+const NEGATED = /\b(no|not|don['’]t|doesn['’]t|isn['’]t|aren['’]t|without|never|cannot|can['’]t)\b/i;
+export const MENU_LINE = "What a restaurant serves is worth checking with them before you go.";
+/** The dishes and cuisines a sentence claims of a place that no verified line lists (the guest's words do not count). */
+export const unsupportedFood = (sentence: string, lines: readonly string[]): string[] => {
+  if (NEGATED.test(sentence)) return [];
+  const claimed = [...sentence.matchAll(CUISINE_CLAIM)].map((m) => (m[1] as string).toLowerCase())
+    .concat(SERVES.test(sentence) ? [...sentence.matchAll(DISH)].map((m) => m[0].toLowerCase()) : []);
+  const facts = ` ${norm(lines.join(" "))} `;
+  return [...new Set(claimed)].filter((w) => !facts.includes(` ${norm(w).replace(/s$/, "")}`));
+};
 const HOTEL_NOUNS = ["gym", "breakfast", "reception", "lounge", "lift", "lifts", "wi-fi", "hotel", "check-in", "check-out"];
 
 /**
@@ -605,6 +630,7 @@ export const guardFacts = (answer: string, verified: readonly string[], question
   const places: string[] = [];
   let numbers = false;
   let claims0 = false;
+  let food = false;
   const lines = verified.flatMap((v) => v.split("\n")).filter((l) => l.trim());
   for (const piece of sentences) {
     const sentence = piece.trim();
@@ -616,6 +642,8 @@ export const guardFacts = (answer: string, verified: readonly string[], question
     const unknown = unknownPlaces(sentence, names, known);
     const claim = unverified.length === 0 && unsupportedClaim(sentence, lines);
     if (claim) { dropped.push(sentence); claims0 = true; continue; }
+    // A cuisine or a dish is a fact like a price: "they serve fondue" stands only when a verified line lists it.
+    if (unverified.length === 0 && unknown.length === 0 && unsupportedFood(sentence, lines).length > 0) { dropped.push(sentence); food = true; continue; }
     if (unverified.length > 0 || unknown.length > 0) {
       dropped.push(sentence);
       places.push(...unknown);
@@ -626,6 +654,10 @@ export const guardFacts = (answer: string, verified: readonly string[], question
   if (places.length > 0) text = (text ? text + " " : "") + PLACE_LINE;
   if (numbers) text = (text ? text + " " : "") + GUARD_LINE;
   else if (claims0) text = (text ? text + " " : "") + RECEPTION_LINE;
+  // Before a closing offer ("Would you like directions…?"), so the offer stays the last thing the guest hears.
+  if (food) text = kept.length > 0 && /\?$/.test(kept[kept.length - 1] as string) && text.endsWith(kept[kept.length - 1] as string)
+    ? text.slice(0, text.length - (kept[kept.length - 1] as string).length) + MENU_LINE + " " + kept[kept.length - 1]
+    : (text ? text + " " : "") + MENU_LINE;
   return { text: text || GUARD_LINE, dropped, places };
 };
 
