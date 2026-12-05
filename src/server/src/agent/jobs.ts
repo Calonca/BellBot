@@ -37,7 +37,7 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 type Settled = { status: "done"; answer?: unknown; detail?: unknown } | { status: "unanswered"; reason: string; detail?: unknown };
 import type { Context } from "@earendil-works/chord/context";
 import type { Config } from "../config.ts";
-import { log } from "../log.ts";
+import { log, trace } from "../log.ts";
 import { placesForModel, type Maps } from "../maps/google.ts";
 
 /* ------------------------------------------------------------------------------------ prompt */
@@ -494,8 +494,25 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
   deps.changed = (conversationId) => { void notify(conversationId); };
 
   const update = async (conversationId: number, change: (job: JobState) => void): Promise<void> => {
-    await harness.commit(async (tx) => change(await tx.doc(JobDoc, conversationId as never)), ctx);
+    const seen = await harness.commit(async (tx) => {
+      const job = await tx.doc(JobDoc, conversationId as never);
+      // Plain values only: the document is an overlay that is gone once the commit settles.
+      const last = (): string => { const p = job.progress[job.progress.length - 1]; return p ? `${p.at}\u0000${p.text}` : ""; };
+      const before = { status: job.status, last: last(), steers: job.steers.length };
+      change(job);
+      return { before, job: {
+        id: job.id, status: job.status, last: last(), steers: job.steers.length, lastSteer: String(job.steers[job.steers.length - 1] ?? ""),
+        answer: job.answer, reason: job.reason, model: job.model, ms: job.doneAt && job.startedAt ? job.doneAt - job.startedAt : undefined,
+      } };
+    }, ctx);
     void notify(conversationId);
+    // The trace: progress, steers and the end of a job, as they are committed.
+    const { before, job } = seen;
+    if (job.last && job.last !== before.last) trace("job.progress", { id: job.id, text: job.last.split("\u0000")[1] });
+    if (job.steers > before.steers) trace("job.steered", { id: job.id, text: job.lastSteer });
+    if (job.status !== before.status) {
+      trace("job." + job.status, { id: job.id, model: job.model, ms: job.ms, ...(job.reason ? { reason: job.reason } : {}), ...(job.status === "done" ? { answer: job.answer } : {}) });
+    }
   };
   const progress = async (conversationId: number, text: string): Promise<void> => {
     const t0 = performance.now();
@@ -621,6 +638,7 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
       }, ctx);
       ids.set(id, conversationId);
       timings.create.push(ms(t0));
+      trace("job.started", { id, model: big.modelId, factsFirst, question, admitMs: ms(t0) });
       void (async () => {
         if (factsFirst) {
           // Code looks the facts up before the model runs; they are the only facts it may state.
@@ -693,6 +711,7 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
       resumed += 1;
       const live = await harness.snapshot(LiveDoc, conversationId as never, ctx);
       log(`jobs: resuming ${id} (run ${live?.run === undefined ? "not running" : "pending"})`);
+      trace("job.resumed", { id, run: live?.run === undefined ? "not running" : "pending" });
       void track(id, conversationId);
     }
     timings.resume.push(ms(t0));

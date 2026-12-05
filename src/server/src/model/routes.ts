@@ -16,7 +16,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Config } from "../config.ts";
 import type { DurableState } from "../durable/store.ts";
-import { log } from "../log.ts";
+import { log, trace } from "../log.ts";
 import { applyCors, dispatch, refusedOrigin, turnRequestId, type CallTargets } from "../http/bridge.ts";
 import { json, type Route } from "../http/server.ts";
 import { webVersion, type WebRoots } from "../http/static.ts";
@@ -182,6 +182,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
    * the durable job's progress, a hold line after 8 s, and its answer spoken by Tier 1 (`r`). The page
    * may close the stream at any time (the guest spoke again): the live reply stops, the job does not.
    */
+  let turnSeq = 0;
   const answer = async (body: unknown, request: IncomingMessage, response: ServerResponse): Promise<void> => {
     if (!isRecord(body)) {
       json(response, { ok: false, error: "invalid request" }, 400);
@@ -210,13 +211,25 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     response.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-store", Connection: "close" });
     // Headers go out now: the page's first byte must not wait for the model.
     response.flushHeaders();
-    const emit = (event: TurnEvent): void => { if (!response.writableEnded) response.write(JSON.stringify(event) + "\n"); };
+    // Server trace, one journal line per tier event: the decision, each job step, the update reads.
+    // Token deltas are not traced one by one; the turn's live and spoken text close it.
+    const turn = `turn-${++turnSeq}`;
+    let liveText = "", spokenText = "";
+    trace("turn.start", { turn, text, ...(job ? { job } : {}), duringReply: body.duringReply === true, interrupted: interrupted !== undefined });
+    const emit = (event: TurnEvent): void => {
+      if (event.t === "d") liveText += event.text;
+      else if (event.t === "r") spokenText += event.text;
+      else trace(event.t === "decision" ? "tier2.decision" : event.t === "job" ? `tier3.${event.action}` : `turn.${event.t}`, { turn, ...event });
+      if (event.t === "live-done") trace("tier1.live", { turn, text: liveText });
+      if (!response.writableEnded) response.write(JSON.stringify(event) + "\n");
+    };
     try {
       const timings = await runTurn(tierEndpoints(), {
         text, history, known, signal: ctrl.signal, duringReply,
         ...(interrupted ? { interrupted } : {}),
         ...(lang ? { lang } : {}), ...(job ? { job } : {}), ...(reference ? { reference } : {}),
       }, emit);
+      trace("turn.done", { turn, ...timings, ...(spokenText ? { spoken: spokenText } : {}) });
       log(`answer: decision=${timings.decision?.decision}/${timings.decision?.by}@${timings.decision?.ms} first=${timings.firstTokenMs} clause=${timings.firstClauseMs}` +
         ` live=${timings.liveDoneMs}${timings.jobReadMs !== undefined ? ` jobRead=${timings.jobReadMs}` : ""}${timings.jobDoneMs !== undefined ? ` job=${timings.jobStatus}@${timings.jobDoneMs} spoken=${timings.deliverDoneMs}` : ""}`);
     } catch (error) {
