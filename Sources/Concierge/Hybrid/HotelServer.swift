@@ -12,7 +12,9 @@ struct HotelServer: Codable {
     let baseURL: URL
     let token: String
 
-    static let routes: Set<String> = ["/api/maps/places", "/api/maps/route", "/api/maps/tiles", "/api/dev/answer"]
+    // UNCOMPILED (added on a Linux host, no Xcode): "/api/dev/conversation/end" lets the page end the plain-text path's
+    // durable conversation at session end or departure, so the server deletes its turns. It returns JSON like the maps routes.
+    static let routes: Set<String> = ["/api/maps/places", "/api/maps/route", "/api/maps/tiles", "/api/dev/answer", "/api/dev/conversation/end"]
 
     private var isValid: Bool {
         baseURL.scheme?.lowercased() == "https" && baseURL.host?.isEmpty == false &&

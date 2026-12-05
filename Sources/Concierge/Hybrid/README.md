@@ -57,7 +57,23 @@ Contract: `src/web-app/BRIDGE.md`. The shared build page lets the operator selec
 - `face.begin` resolves when the scan ends; progress arrives as `gate.state`.
 - The document camera is presented full screen over the page and dismissed when it reads, fails or is cancelled.
 
+## Durable conversation on the plain-text path
+
+`HotelServer` posts the page's chat line to `/api/dev/answer` without `tiers`, and the server answers in plain text (`legacyAnswer` in `src/server/src/model/routes.ts`). The server records each exchange in its turn journal (`src/server/src/durable/turns.ts`), as it does for the browser's tiered turns.
+
+- **Body fields (both optional):**
+  - `turnId`: minted by the page, `[A-Za-z0-9._:-]{1,80}`. The same id again is the same turn. A finished turn is replayed from the record with `X-Bellbot-Turn-Replayed: 1`, and no model runs again.
+  - `conversation`: the page sends the id it keeps in `localStorage` (`bellbot.native.conversation`), and mints a new one after a session end or a departure.
+  - A caller without them still works. The server mints `srv-…` and uses the conversation `ipad`, which only the 24-hour sweep deletes.
+- **Response headers:** `X-Bellbot-Turn-Id` and `X-Bellbot-Conversation` name what was recorded. `HotelServer.post` does not read them yet.
+- **`POST /api/dev/conversation/end` `{conversation, reason}`:**
+  - The server deletes the conversation's turns, its journal and its finished jobs from SQLite. A second call answers `already: true`.
+  - The page calls it on `endSession` and on `kiosk.departure`. The route was added to `HotelServer.routes`, **uncompiled** (written on a Linux host without Xcode).
+- **What is stored:** only the chat line and the reply. Document images, extracted fields and face data never reach this path.
+- **Abandoned conversations:** deleted after 24 hours without a turn (`BELLBOT_TURNS_TTL_MS`).
+
 ## Not done yet
 
+- iPad restore after a relaunch: `GET /api/dev/transcript?conversation=` returns the folded turns, but `HotelServer.post` only POSTs to whitelisted routes, so the iPad cannot read it yet. A `server.get` for that one route, plus a refill of the chat in `openConcierge` (as the dev backend does), would close it.
 - On iPad, Operator setup shows the page's Demo guests section (`js/demo-guests.js`) and opens the native form for provisioning, credentials, model imports and the interface switch. The browser emulator uses the JavaScript operator methods.
 - Verify overlay alignment, camera capture, picker cancellation and scene transitions on a physical iPad.

@@ -78,7 +78,14 @@ type TurnsIndex = {
   purging?: Purge[];
   /** Job-answer cuts already recorded (`jobId:n`), so a repeated post is recorded once. */
   cuts?: string[];
+  /** Conversations already purged (keys only): a late write (a job answer, a stream finishing) never recreates one. */
+  ended?: string[];
 };
+
+/** A write to a conversation that has ended: nothing is recorded. */
+export class ConversationEnded extends Error {
+  constructor(key: string) { super(`conversation ${key} has ended`); this.name = "ConversationEnded"; }
+}
 
 const TurnDoc = defineDocFamily<TurnRecord, { turnId: string }>({
   kind: "bellbot.turn",
@@ -204,6 +211,7 @@ export class TurnJournal {
   }
 
   async #conversation(tx: Tx, index: TurnsIndex, key: string): Promise<KnownConversation> {
+    if (!index.conversations[key] && (index.ended ?? []).includes(key)) throw new ConversationEnded(key);
     if (!index.conversations[key]) {
       const created = await tx.createConversation({ ownership: { kind: "ownerless" } });
       index.conversations = { ...index.conversations, [key]: { id: created.id, seq: 0, at: new Date().toISOString(), turns: [], jobs: [] } };
@@ -244,6 +252,7 @@ export class TurnJournal {
     index.jobs = links;
     index.jobOrder = index.jobOrder.filter((j) => !jobSet.has(j));
     index.cuts = (index.cuts ?? []).filter((c) => !jobSet.has(c.split(":")[0] as string));
+    index.ended = [...(index.ended ?? []).filter((k) => k !== key), key].slice(-1000);
     const purge: Purge = { conversation: key, id: Number(known.id), turns, jobs, reason, at: new Date().toISOString() };
     index.purging = [...(index.purging ?? []), purge];
     return purge;
@@ -287,6 +296,8 @@ export class TurnJournal {
       const index = await tx.doc(TurnsIndexDoc);
       return this.#tombstone(tx, index, conversation, reason);
     }, this.#ctx);
+    // Test hook: crash between the purge record and the deletion, to show a restart finishes it.
+    if (purge && process.env.BELLBOT_TURNS_CRASH_AFTER_TOMBSTONE === "1") process.kill(process.pid, "SIGKILL");
     if (!purge) {
       await this.#drain();
       return { conversation, purged: false, already: true, turns: 0, jobs: 0, jobsKept: [], rows: {}, reason };
@@ -362,6 +373,7 @@ export class TurnJournal {
    * Open the turn under the page's id. The same id again answers the record it already has and writes
    * nothing: that is the dedupe a retry relies on. A turn that joins earlier ones supersedes them.
    */
+  /** Throws ConversationEnded for a conversation already purged: the turn runs, unrecorded. */
   async open(turnId: string, conversation: string, start: { text: string; said: string; joins?: readonly string[]; reference?: string }): Promise<OpenResult> {
     const result = await this.#session.commit(async (tx) => {
       const record = await tx.doc(TurnDoc, turnId, { turnId });
@@ -389,7 +401,7 @@ export class TurnJournal {
    * entry on that server turn (the guest's words are already there); otherwise it is an exchange of its own.
    */
   async page(pageId: string, conversation: string, item: { said: string; reply: string; kind: string; step?: string; value?: string; onTurn?: string }): Promise<boolean> {
-    return this.#session.commit(async (tx) => {
+    return this.#ended(this.#session.commit(async (tx) => {
       const record = await tx.doc(TurnDoc, pageId, { turnId: pageId });
       if (record.conversation) return false;
       const index = await tx.doc(TurnsIndexDoc);
@@ -407,7 +419,12 @@ export class TurnJournal {
       await this.#append(tx, index, conversation, "page.exchange", { turnId: pageId, seq: known.seq, said: clip(item.said), reply: clip(item.reply, 4000),
         kind: clip(item.kind, 20), step: clip(item.step, 20), value: clip(item.value, 200), startedAt: now });
       return true;
-    }, this.#ctx);
+    }, this.#ctx));
+  }
+
+  /** A write refused because its conversation ended reads as "not recorded", not as a failure. */
+  async #ended<T>(write: Promise<T>): Promise<T | false> {
+    try { return await write; } catch (error) { if (error instanceof ConversationEnded) return false; throw error; }
   }
 
   /** A map or route the server opened on the page, on the turn that opened it (or the job's turn). */
@@ -513,7 +530,7 @@ export class TurnJournal {
       const turnId = index.jobs[jobId] ?? "";
       const origin = turnId ? await tx.doc(TurnDoc, turnId, { turnId }) : undefined;
       const conversation = origin?.conversation || (validId(delivered.conversation) ? delivered.conversation : "");
-      if (!conversation) return false;
+      if (!conversation || (!index.conversations[conversation] && (index.ended ?? []).includes(conversation))) return false;
       await this.#append(tx, index, conversation, "job.answer", { jobId, turnId, status: clip(delivered.status, 20), text: clip(delivered.text, 4000) });
       return true;
     }, this.#ctx);

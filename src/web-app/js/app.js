@@ -1342,6 +1342,7 @@
   function kioskDeparture() {
     // The guest left: their conversation ends (the server deletes its turns), so the next person never restores it.
     if (N.backend === 'dev') call('conversation.end', { reason: 'departure' }).catch(() => {});
+    else endNativeConversation('departure');
     S.recognize.spokenInvite = '';
     clearGuestUI();
     S.gate = { loaded: true };
@@ -1931,7 +1932,7 @@
         checkIn: st?.checkIn || '', checkOut: st?.checkOut || '', nightlyRateCHF: st?.nightlyRateCHF || 0 } : undefined;
       const answer = N.backend === 'dev' ? call('concierge.answer', { text, history, booking }).catch((e) => ({ error: e }))
         // On the iPad the hosted server answers open questions, with its map tools.
-        : viaNative() && mapsLive() ? serverPost('/api/dev/answer', { text, history, booking }, 30000).catch((e) => ({ error: e })) : null;
+        : viaNative() && mapsLive() ? serverPost('/api/dev/answer', { text, history, booking, turnId: mintTurnId(), conversation: nativeConversation() }, 30000).catch((e) => ({ error: e })) : null;
       const action = await call('concierge.route', { text, history, model: S.models && S.models.selected });
       if (token !== c.token) return;
       const indoor = indoorTarget(action, text);
@@ -2621,6 +2622,22 @@
   // The iPad loads this page from its bundle (file:), so it reaches the hosted server through the native
   // bridge (server.post, token in the Keychain); a browser served by the server calls it on its own origin.
   const viaNative = () => N.backend === 'native' && S.info.server === true;
+  // The iPad's plain-text path (HotelServer -> /api/dev/answer without tiers): the server records each exchange under
+  // this conversation id. A session end or a departure ends it, and the server deletes its turns (durable/turns.ts).
+  const NATIVE_CONVO = 'bellbot.native.conversation';
+  const SAFE_ID = /^[A-Za-z0-9._:-]{1,80}$/;
+  const mintTurnId = (p = 't') => p + '-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+  function nativeConversation() {
+    let id = '';
+    try { id = localStorage.getItem(NATIVE_CONVO) || ''; } catch (e) { /* no storage */ }
+    if (!SAFE_ID.test(id)) { id = mintTurnId('n'); try { localStorage.setItem(NATIVE_CONVO, id); } catch (e) { /* no storage */ } }
+    return id;
+  }
+  function endNativeConversation(reason) {
+    let id = '';
+    try { id = localStorage.getItem(NATIVE_CONVO) || ''; localStorage.removeItem(NATIVE_CONVO); } catch (e) { /* no storage */ }
+    if (id && viaNative()) serverPost('/api/dev/conversation/end', { conversation: id, reason }).catch(() => {});
+  }
   async function serverPost(path, body, timeout = 12000) {
     const data = viaNative() ? await call('server.post', { path, body })
       : await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
@@ -3451,6 +3468,7 @@
   function endSession(close = S.session?.sampleChat) {
     const leaving = S.session?.guest?.bookingReference;
     call('session.end').catch(() => {});
+    if (N.backend === 'native') endNativeConversation('session.end');
     clearGuestUI();
     S.gate = { loaded: true };
     if (leaving) S.recognize.greeted[leaving] = Date.now();
