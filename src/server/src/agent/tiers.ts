@@ -1121,6 +1121,8 @@ const refersBack = (text: string, answer: string): boolean => {
  */
 /** Hotel services the facts sheet does not list, in the four languages: the answer is "I'll check with reception", never a yes or no. */
 const UNKNOWN_AMENITY = /\b(pool|swimming|piscin[ae]|schwimmbad|hallenbad|spa|sauna|wellness|massag\w*|parking|parkplatz|garage|parcheggio|laundry|w[äa]scherei|lavanderia|blanchisserie|room service|zimmerservice|servizio in camera|service en chambre|minibar|pets?|dogs?|hunde?|cani|chiens?|shuttle|navetta|navette|safe|tresor|cassaforte|coffre)\b/i;
+const HOW_TO_SAY = /\b(how (do you|do i|to) say|what is .{1,30} called|wie sagt man|wie hei(ss|ß)t|come si dice|comment (dit-on|on dit|se dit))\b/i;
+const LANG_NAMED = /\b(in (english|german|french|italian|inglese|tedesco|francese|italiano|englisch|deutsch|franz[öo]sisch|italienisch|anglais|allemand|fran[çc]ais|italien)|auf (englisch|deutsch|franz[öo]sisch|italienisch)|en (anglais|allemand|fran[çc]ais|italien))\b/i;
 const unknownAmenity = (text: string): boolean => UNKNOWN_AMENITY.test(text);
 export const LONG_WALK_METERS = 1600;
 export const longWalk = (places: readonly ShownPlace[] = []): boolean =>
@@ -1159,6 +1161,8 @@ const liveSystem = (input: TurnInput, delegated: boolean, job: JobView | undefin
       : `\nYou already answered this guest earlier question "${job.question.slice(-200)}" and it was spoken to them. Do not repeat it: answer only what they just said.`;
   } else if (job !== undefined) system += `\nYour earlier work for this guest: ${jobLine(job)}.`;
   if (delegated) system += LIVE_DELEGATED;
+  if (HOW_TO_SAY.test(input.text) && !LANG_NAMED.test(input.text)) system += "\nThe guest asks how a word is said and names no language: give the word in the other languages you speak " +
+    "(English, German, French, Italian), one short sentence, never the same word back as the answer.";
   if (unknownAmenity(input.text)) system += "\nThe guest asks about a hotel service the facts above do not mention: you do not know whether the hotel has it, " +
     "neither yes nor no. Say in one short sentence that you will check with reception, in the guest's language.";
   return system + extra + inLanguage(input.lang);
