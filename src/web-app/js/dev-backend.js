@@ -866,7 +866,11 @@
   // Full duplex: the reply playing now (its sentences and how many were heard), and the last one the
   // guest cut off. A backchannel during a reply is no turn; a real interruption sends what was heard.
   let replying = null, lastReply = null, cutByGuest = false;
-  const BACKCHANNEL = /^\s*(m+h?m+|hm+|uh[- ]?huh|mhm|yeah|yes|yep|yup|ja|oui|si|ok(ay)?|right|sure|i see|cool|great|nice|alright|all right|got it|aha|ah|oh|wow|really|good)[\s.!?,]*$/i;
+  const BACKCHANNEL = /^\s*(m+h?m+|h+m+|uh[- ]?huh|mhm|yeah|yes|yep|yup|ja|oui|si|ok(ay)?|right|sure|i see|cool|great|nice|alright|all right|got it|aha|ah|oh|wow|really|good)[\s.!?,]*$/i;
+  // Pure filler ("Mm-hmm.", "Mhm", "Hm.", "Uh-huh") is never a turn, whether or not a reply is playing:
+  // it only says the guest is listening, and answered it becomes the previous reply said again (#138).
+  // The bare acknowledgements above are a backchannel only while a reply is still playing.
+  const FILLER = /^\s*(m+|mhm+|mm+[- ]hmm+|h+h*m*|uh[- ]?huh|ah+|aha)[\s.!?,…]*$/i;
   const replyActive = () => !!replying;
   let pendingJob = null;          // the job still working for this guest; sent with every turn
   const knownAnswers = [];        // what Tier 3 already told the guest: Tier 1 states it as fact
@@ -1196,26 +1200,115 @@
      short linear ramp; a duck is a ramp too, never an instant gain jump. */
   let ctx = null;
   const CLIP_RAMP = 0.01; // 10 ms: long enough to kill the click, short enough to be inaudible
+  // ?audiodebug=1 (or localStorage bellbot-dev.audiodebug = '1'): trace every clip and keep what was played.
+  const AUDIODEBUG = new URLSearchParams(location.search).has('audiodebug')
+    || (() => { try { return store.get('audiodebug', false) === true; } catch (e) { return false; } })();
+  let clipSeq = 0, lastClipEnd = 0, ctxState = '';
   function audioContext() {
-    if (!ctx) ctx = new (window.AudioContext || window.webkitAudioContext)();
+    if (!ctx) {
+      ctx = new (window.AudioContext || window.webkitAudioContext)();
+      // One line for the device: the rate the clips are decoded to decides how they are resampled.
+      traceEvent('audio.ctx', { rate: ctx.sampleRate, base: ctx.baseLatency, out: ctx.outputLatency, state: ctx.state });
+      ctxState = ctx.state;
+      ctx.onstatechange = () => { traceEvent('audio.ctx', { state: ctx.state, rate: ctx.sampleRate }); ctxState = ctx.state; };
+    }
     if (ctx.state === 'suspended') ctx.resume().catch(() => {});
     return ctx;
+  }
+  /* Dev capture: a ScriptProcessor tap on the reply's gain nodes collects what was actually played (up to
+     10 s per reply) and POSTs it, plus the first raw /api/tts WAV of that reply, to /api/dev/audio, which
+     writes .build-voice/audio-debug/<turn>.played.wav and <turn>.raw.wav (git-ignored). */
+  const tap = { node: null, chunks: [], samples: 0, recording: false, turn: 0, raw: null };
+  function tapNode() {
+    if (!AUDIODEBUG) return null;
+    const ac = audioContext();
+    if (tap.node) return tap.node;
+    const proc = ac.createScriptProcessor(4096, 1, 1);
+    proc.onaudioprocess = (e) => {
+      if (!tap.recording) return;
+      const d = e.inputBuffer.getChannelData(0);
+      if (tap.samples >= ac.sampleRate * 10) return;
+      tap.chunks.push(new Float32Array(d));
+      tap.samples += d.length;
+    };
+    const sink = ac.createGain();
+    sink.gain.value = 0; // keeps the processor pulled, adds no sound
+    proc.connect(sink); sink.connect(ac.destination);
+    tap.node = proc;
+    return proc;
+  }
+  function wavFromFloats(chunks, rate) {
+    const n = chunks.reduce((s, c) => s + c.length, 0);
+    const pcm = new Uint8Array(44 + n * 2), dv = new DataView(pcm.buffer);
+    const str = (o, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(o + i, s.charCodeAt(i)); };
+    str(0, 'RIFF'); dv.setUint32(4, 36 + n * 2, true); str(8, 'WAVEfmt ');
+    dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+    dv.setUint32(24, rate, true); dv.setUint32(28, rate * 2, true); dv.setUint16(32, 2, true);
+    dv.setUint16(34, 16, true); str(36, 'data'); dv.setUint32(40, n * 2, true);
+    let o = 44;
+    for (const c of chunks) for (let i = 0; i < c.length; i++, o += 2) dv.setInt16(o, Math.max(-1, Math.min(1, c[i])) * 32767, true);
+    return pcm;
+  }
+  const postAudio = (name, body) => fetch('/api/dev/audio?name=' + encodeURIComponent(name), { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body }).catch(() => {});
+  function tapStart() {
+    if (!AUDIODEBUG) return;
+    tap.chunks = []; tap.samples = 0; tap.recording = true; tap.turn = ++clipSeq; tap.raw = null;
+  }
+  function tapFlush() {
+    if (!AUDIODEBUG || !tap.recording) return;
+    tap.recording = false;
+    const rate = ctx ? ctx.sampleRate : 0;
+    const turn = tap.turn;
+    if (tap.chunks.length && tap.samples > 0) void postAudio(`turn-${turn}.played.wav`, wavFromFloats(tap.chunks, rate));
+    if (tap.raw) void postAudio(`turn-${turn}.raw.wav`, tap.raw);
+    traceEvent('audio.capture', { turn, ms: Math.round(1000 * tap.samples / (rate || 1)), raw: !!tap.raw });
+    tap.chunks = []; tap.samples = 0;
+  }
+  // What a decoded clip looks like on its own: head and tail peaks, DC offset, clipping (all in one pass).
+  function clipStats(buffer) {
+    const d = buffer.getChannelData(0);
+    const win = Math.min(d.length, Math.round(buffer.sampleRate * 0.01));
+    let headPeak = 0, headRms = 0, headDc = 0, tailPeak = 0, peak = 0, clipped = 0;
+    for (let i = 0; i < win; i++) { const v = d[i]; headPeak = Math.max(headPeak, Math.abs(v)); headRms += v * v; headDc += v; if (Math.abs(v) >= 1) clipped++; }
+    for (let i = Math.max(0, d.length - win); i < d.length; i++) tailPeak = Math.max(tailPeak, Math.abs(d[i]));
+    for (let i = 0; i < d.length; i++) { const a = Math.abs(d[i]); if (a > peak) peak = a; if (a >= 0.99) clipped++; }
+    const r3 = (x) => Math.round(x * 1000) / 1000;
+    return { headPeak: r3(headPeak), headRms: r3(Math.sqrt(headRms / Math.max(1, win))), headDc: r3(headDc / Math.max(1, win)),
+      tailPeak: r3(tailPeak), peak: r3(peak), clipped };
   }
   // A clip is decoded once: a reply's sentences are played once, and the URL is revoked after.
   function decodeClip(url) {
     const ac = audioContext();
-    return fetch(url).then((r) => r.arrayBuffer()).then((b) => new Promise((res, rej) => ac.decodeAudioData(b, res, rej)));
+    const t0 = performance.now();
+    return fetch(url).then((r) => r.arrayBuffer()).then((b) => new Promise((res, rej) => ac.decodeAudioData(b, (buffer) => {
+      // The source rate is in the WAV's own fmt chunk: kokoro writes 24000, the context runs at 44100/48000.
+      const dv = new DataView(b);
+      const srcRate = b.byteLength > 28 ? dv.getUint32(24, true) : 0;
+      if (AUDIODEBUG && !tap.raw) tap.raw = b;
+      res({ buffer, srcRate, bytes: b.byteLength, decodeMs: Math.round(performance.now() - t0) });
+    }, rej)));
   }
   // One decoded clip on its own gain, so its start, its end and a duck are all linear ramps.
-  function clipPlayer(buffer, { onEnded, onError } = {}) {
+  function clipPlayer(decoded, { onEnded, onError } = {}) {
     const ac = audioContext();
+    const buffer = decoded.buffer || decoded;
     const src = ac.createBufferSource();
     src.buffer = buffer;
     const gain = ac.createGain();
     src.connect(gain).connect(ac.destination);
+    const tapOut = tapNode();
+    if (tapOut) gain.connect(tapOut);
     gain.gain.setValueAtTime(0.0001, ac.currentTime);
+    const id = ++clipSeq;
+    const stat = clipStats(buffer);
+    // One compact line per clip: what the buffer holds (rate, head/tail, DC, clipping) and what it cost.
+    traceEvent('audio.clip', { id, turn: tap.turn, srcRate: decoded.srcRate || buffer.sampleRate, ctxRate: ac.sampleRate,
+      resampled: (decoded.srcRate || 0) !== ac.sampleRate, ms: Math.round(buffer.duration * 1000),
+      decodeMs: decoded.decodeMs, headPeak: stat.headPeak, headRms: stat.headRms, dc: stat.headDc,
+      tailPeak: stat.tailPeak, peak: stat.peak, clipped: stat.clipped });
+    const gainTo = (to, rampMs, reason) => { if (AUDIODEBUG || reason === 'duck' || reason === 'unduck') traceEvent('audio.gain', { id, to, rampMs, reason, from: Math.round((gain.gain.value || 0) * 1000) / 1000 }); };
     const clip = {
-      started: false, stopped: false, muted: false, t0: 0, dur: buffer.duration || 0, gain,
+      id, started: false, stopped: false, muted: false, t0: 0, dur: buffer.duration || 0, gain, readyAt: performance.now(),
       // The tail ramp, re-applied after a duck cancelled whatever was scheduled.
       scheduleTail() {
         const at = clip.t0 + clip.dur;
@@ -1228,9 +1321,18 @@
         clip.started = true;
         const t = ac.currentTime;
         clip.t0 = t;
+        const gapMs = lastClipEnd ? Math.round((t - lastClipEnd) * 1000) : null;
+        const lateMs = Math.round(performance.now() - clip.readyAt);
+        lastClipEnd = t + clip.dur;
+        traceEvent('audio.play', { id, turn: tap.turn, lateMs, gapMs, gain: 1, at: Math.round(t * 1000) / 1000,
+          sinceNow: Math.round((t - ac.currentTime) * 1000) });
+        if (lateMs > 5) traceEvent('audio.glitch', { kind: 'late-start', id, lateMs });
+        if (gapMs !== null && gapMs < -5) traceEvent('audio.glitch', { kind: 'overlap', id, gapMs });
+        if (ctxState !== ac.state) { traceEvent('audio.glitch', { kind: 'ctx-state', id, state: ac.state }); ctxState = ac.state; }
         gain.gain.cancelScheduledValues(t);
         gain.gain.setValueAtTime(0.0001, t);
         gain.gain.linearRampToValueAtTime(1, t + CLIP_RAMP);
+        gainTo(1, Math.round(CLIP_RAMP * 1000), 'fade-in');
         clip.scheduleTail();
         src.onended = () => { if (!clip.stopped) { clip.stopped = true; onEnded && onEnded(); } };
         src.start(t);
@@ -1238,6 +1340,7 @@
       },
       duck() {
         const t = ac.currentTime;
+        gainTo(0.0001, Math.round(CLIP_RAMP * 1.5 * 1000), 'duck');
         gain.gain.cancelScheduledValues(t);
         gain.gain.setValueAtTime(Math.max(0.0001, gain.gain.value || 1), t);
         gain.gain.linearRampToValueAtTime(0.0001, t + CLIP_RAMP * 1.5);
@@ -1245,6 +1348,7 @@
       unduck() {
         if (clip.stopped) return;
         const t = ac.currentTime;
+        gainTo(1, Math.round(CLIP_RAMP * 1.5 * 1000), 'unduck');
         gain.gain.cancelScheduledValues(t);
         gain.gain.setValueAtTime(Math.max(0.0001, gain.gain.value || 0.0001), t);
         gain.gain.linearRampToValueAtTime(1, t + CLIP_RAMP * 1.5);
@@ -1254,6 +1358,7 @@
       stop() {
         if (clip.stopped) return;
         const t = ac.currentTime;
+        gainTo(0.0001, Math.round(CLIP_RAMP * 1000), 'stop');
         try {
           gain.gain.cancelScheduledValues(t);
           gain.gain.setValueAtTime(Math.max(0.0001, gain.gain.value || 1), t);
@@ -1669,6 +1774,7 @@
   // A voice that takes sentences as they arrive: each is rendered at once and played in order.
   function streamSpeaker() {
     stopPlayback();
+    tapStart();
     const current = voiceAttempt;
     setVoice('preparingSpeech');
     const kokoro = serverVoice(guestLang);
@@ -1693,6 +1799,7 @@
         emit('reply.truncated', { spoken: lastReply.spoken, unsaid: lastReply.unsaid });
       }
       cutByGuest = false;
+      tapFlush();
       urls.forEach((u) => URL.revokeObjectURL(u));
       if (playback && playback.id === current) playback = null;
       // The reply is over: back to idle first, so restVoice re-arms the normal listening (standby), not
@@ -1712,9 +1819,9 @@
       if (closed || current !== voiceAttempt) { if (url) URL.revokeObjectURL(url); return; }
       if (!url) return next();
       urls.push(url);
-      const buffer = await decodeClip(url).catch(() => null);
-      if (!buffer || closed || current !== voiceAttempt) return next();
-      audio = clipPlayer(buffer, { onEnded: next, onError: next });
+      const decoded = await decodeClip(url).catch(() => null);
+      if (!decoded || closed || current !== voiceAttempt) return next();
+      audio = clipPlayer(decoded, { onEnded: next, onError: next });
       if (heldByDuck(audio)) return;
       started();
       audio.start();
@@ -1740,11 +1847,12 @@
       return out;
     }, []).map((x) => x.trim()).filter(Boolean);
     const render = renderTts;
+    tapStart();
     let first = serverVoice(guestLang) && sentences.length ? await render(sentences[0]) : null;
     if (current !== voiceAttempt) { if (first) URL.revokeObjectURL(first); return; }
     await new Promise((resolve, reject) => {
       const urls = [];
-      const finish = (err) => { traceEvent('audio.end', { error: err ? String(err.message || err) : '' }); if (playback && playback.id === current) playback = null; urls.forEach((u) => u && URL.revokeObjectURL(u)); if (current === voiceAttempt) { if (voice.state === 'speaking' || voice.state === 'preparingSpeech') setVoice('idle'); restVoice(); } err ? reject(err) : resolve(); };
+      const finish = (err) => { tapFlush(); traceEvent('audio.end', { error: err ? String(err.message || err) : '' }); if (playback && playback.id === current) playback = null; urls.forEach((u) => u && URL.revokeObjectURL(u)); if (current === voiceAttempt) { if (voice.state === 'speaking' || voice.state === 'preparingSpeech') setVoice('idle'); restVoice(); } err ? reject(err) : resolve(); };
       if (first) {
         let audio = null, stopped = false;
         playback = { id: current, clip: () => audio, stop: () => { stopped = true; if (audio) audio.stop(); finish(); } };
@@ -1754,10 +1862,10 @@
           if (!url) return i + 1 < sentences.length ? playAt(i + 1, render(sentences[i + 1])) : finish();
           urls.push(url);
           const next = i + 1 < sentences.length ? render(sentences[i + 1]) : null;
-          const buffer = await decodeClip(url).catch(() => null);
-          if (!buffer) return finish(new Error('The reply could not be played. Its text is available in the chat.'));
+          const decoded = await decodeClip(url).catch(() => null);
+          if (!decoded) return finish(new Error('The reply could not be played. Its text is available in the chat.'));
           if (stopped || current !== voiceAttempt) return;
-          audio = clipPlayer(buffer, {
+          audio = clipPlayer(decoded, {
             onEnded: () => (next ? playAt(i + 1, next) : finish()),
             onError: () => finish(new Error('The reply could not be played. Its text is available in the chat.')),
           });
@@ -2378,7 +2486,7 @@ function lookSignals(faces, video, matched) {
     'concierge.cancel': () => { dropAnswer(); cancelConcierge(); },
     'concierge.answer': (args) => conciergeAnswer(args),
     // "mhm" while BellBot talks: the guest is listening. app.js makes no turn of it.
-    'concierge.isBackchannel': ({ text }) => replyActive() && BACKCHANNEL.test(String(text || '')),
+    'concierge.isBackchannel': ({ text }) => FILLER.test(String(text || '')) || (replyActive() && BACKCHANNEL.test(String(text || ''))),
     'concierge.speakAnswer': () => speakAnswer(),
     'concierge.dropAnswer': () => dropAnswer(),
     'voice.status': async () => { await ready; return voiceStatus(); },
