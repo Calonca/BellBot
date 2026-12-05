@@ -1281,13 +1281,17 @@
   function decodeClip(url) {
     const ac = audioContext();
     const t0 = performance.now();
-    return fetch(url).then((r) => r.arrayBuffer()).then((b) => new Promise((res, rej) => ac.decodeAudioData(b, (buffer) => {
+    return fetch(url).then((r) => r.arrayBuffer()).then((b) => {
+      // Read everything from the bytes BEFORE decoding: decodeAudioData detaches (empties) the ArrayBuffer,
+      // and a DataView on it afterwards throws, which left the reply stuck in "preparing voice".
       // The source rate is in the WAV's own fmt chunk: kokoro writes 24000, the context runs at 44100/48000.
-      const dv = new DataView(b);
-      const srcRate = b.byteLength > 28 ? dv.getUint32(24, true) : 0;
-      if (AUDIODEBUG && !tap.raw) tap.raw = b;
-      res({ buffer, srcRate, bytes: b.byteLength, decodeMs: Math.round(performance.now() - t0) });
-    }, rej)));
+      const bytes = b.byteLength;
+      const srcRate = bytes > 28 ? new DataView(b).getUint32(24, true) : 0;
+      if (AUDIODEBUG && !tap.raw) tap.raw = b.slice(0);
+      return new Promise((res, rej) => ac.decodeAudioData(b, (buffer) => {
+        res({ buffer, srcRate, bytes, decodeMs: Math.round(performance.now() - t0) });
+      }, rej));
+    });
   }
   // One decoded clip on its own gain, so its start, its end and a duck are all linear ramps.
   function clipPlayer(decoded, { onEnded, onError } = {}) {
