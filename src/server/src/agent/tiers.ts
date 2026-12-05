@@ -102,7 +102,7 @@ export const DECISION_SYSTEM = "You triage one speech segment heard by a hotel c
   "\"Put it first time.\" is unclear; \"plan our evening, dinner then a museum, and explain why\" is delegate; concrete requests in any language are delegate, even when phrased casually: \"puoi guardarmi i ristoranti vicini con il rating più alto di cucina americana\" is delegate, \"mi consigli un bar carino qui intorno?\" is delegate, \"vous pouvez me trouver les meilleurs restaurants près d'ici ?\" is delegate, \"je cherche un musée pour demain\" is delegate, \"gibt es ein gutes Restaurant in der Nähe?\" is delegate; a short answer to BellBot's own question (BellBot asked \"Che tipo di cucina cerchi?\", the guest says \"americana\") continues that request and is delegate, never side; \"[segment faces=2 facing=no] yeah people have Revolut so they can just use it\" is side, because not one word is for BellBot; developers talking about the system are side: \"We ship this\", \"So maybe it's not built yet\", \"which I guess we are solving\", \"in the backlog so\", \"Better than the crackling for sure\", \"the latency is still too high\" are all side; \"Yes, you should use the tool, you should delegate the thinking in this case\" is none, never delegate, because it asks nothing about Basel or the hotel.\n" +
   "value = the place, category or destination for map, navigate, nearby and ride; empty otherwise. Reply with JSON only.";
 
-export const DECISIONS = ["none", "delegate", "unclear", "side", "noise", "map", "navigate", "nearby", "ride", "stay", "followup", "status"] as const;
+export const DECISIONS = ["none", "delegate", "unclear", "side", "noise", "map", "navigate", "nearby", "ride", "stay", "checkin", "followup", "status"] as const;
 /**
  * The open jobs, numbered for the decision model: with them it can route a segment to a job (a follow-up that
  * goes into that job's conversation, or a status question about it) instead of a new job or a live answer.
@@ -207,6 +207,26 @@ export const promiseQuestion = (text: string, history: readonly Message[]): stri
   if (concreteRequest(text)) return text;
   const ask = lastConcreteAsk(history);
   return ask === undefined ? text : `${ask.trim()} ${text.trim()}`.slice(-600);
+};
+
+/**
+ * "I'd like to check in", "vorrei fare il check-in", "je voudrais m'enregistrer", "ich möchte einchecken": the guest
+ * wants to start the check-in. A question about check-in ("what time is check-in?") is not this.
+ */
+const CHECKIN_INTENT = new RegExp([
+  String.raw`\b(i'?d like to|i would like to|i want to|i wanna|i need to|can i|could i|may i|let'?s|let me|help me|i'?m here to|i am here to|want to|like to)\s+(\w+\s+){0,2}check[- ]?in\b`,
+  String.raw`\bcheck (me|us) in\b`, String.raw`^\s*(check[- ]?in|start (the )?check[- ]?in)(,? please)?[.!]?\s*$`,
+  String.raw`\b(vorrei|voglio|devo|posso|vorremmo|vogliamo|dobbiamo|possiamo)\s+(\w+\s+){0,2}(check[- ]?in|registrar(mi|ci))\b`, String.raw`\bfare il check[- ]?in\b`,
+  String.raw`\b(je voudrais|je veux|je dois|je peux|nous voudrions|on voudrait|j'aimerais|puis-je)\s+(\w+\s+){0,2}(m'enregistrer|nous enregistrer|enregistrer|check[- ]?in)\b`, String.raw`\bm'enregistrer\b`, String.raw`\bfaire (le|mon) check[- ]?in\b`,
+  String.raw`\beinchecken\b`, String.raw`\b(ich m[öo]chte|ich will|wir m[öo]chten|kann ich)\s+(\w+\s+){0,2}(check[- ]?in|anmelden)\b`,
+].join("|"), "i");
+export const checkinIntent = (text: string): boolean => CHECKIN_INTENT.test(text) && !/\b(what time|when|wann|quando|a che ora|quand|à quelle heure|until|bis)\b/i.test(text);
+/** The check-in's first line: fixed copy (the page drives every step from here, by rules, with no model). */
+export const CHECKIN_LINE: Record<string, string> = {
+  en: "Of course, let's check you in. What's your booking code? For example M L 2 0 4 8. You can also tell me your name.",
+  it: "Certo, facciamo il check-in. Qual è il suo codice di prenotazione? Per esempio M L 2 0 4 8. Può anche dirmi il suo nome.",
+  fr: "Bien sûr, faisons votre enregistrement. Quel est votre code de réservation ? Par exemple M L 2 0 4 8. Vous pouvez aussi me dire votre nom.",
+  de: "Gerne, checken wir Sie ein. Wie lautet Ihr Buchungscode? Zum Beispiel M L 2 0 4 8. Sie können mir auch Ihren Namen sagen.",
 };
 
 /** Zero-latency first pass over the chat bucket. `undefined` means: ask the decision model. */
@@ -593,12 +613,14 @@ export type TurnEvent =
   /** Said to someone else, or not speech: no reply, no job, no line in the chat. */
   | { t: "ignored"; reason: "side" | "noise"; ms: number }
   | { t: "decision"; decision: Decision; value: string; by: Decided["by"]; ms: number; beforeFirstToken: boolean }
+  /** The guest asked to check in: the page moves into its check-in steps (rules and page state only). */
+  | { t: "checkin"; lang: string; by: Decided["by"]; ms: number }
   | { t: "live-done"; ms: number }
   // Which models this turn runs, so the page can name them: the decision, the live reply, the big job.
   | { t: "models"; decision: string; live: string; big: string }
   | { t: "job"; id: string; action: "started" | "steered" | "resumed" | "cancelled" | "read"; status: JobStatus; ms: number; readMs?: number }
   /** Where this segment went: a live answer, a new job, or an existing job (follow-up, status, cancel), by rule or model. */
-  | { t: "route"; target: "live" | "new" | "followup" | "status" | "cancel" | "side" | "noise"; job?: string; action?: string; by: string; ms: number }
+  | { t: "route"; target: "live" | "new" | "followup" | "status" | "cancel" | "side" | "noise" | "checkin"; job?: string; action?: string; by: string; ms: number }
   | { t: "progress"; id: string; text: string; ms: number; say?: string }
   | { t: "hold"; id: string; text: string; ms: number }
   | { t: "r"; id: string; text: string }
@@ -916,7 +938,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
   // Tier 2, the zero-latency half: a rule known before Tier 1 starts shapes its first clause. A rule never
   // delegates while the addressee is in doubt (two faces, none turned to the kiosk): two people talking to each
   // other must not start a 70B job on one phrase, so the model decides inside the window instead.
-  const ruledByRule: Decision | undefined = shown ? shown.kind : cancelled || askedUpdate || followUp ? "none" : filled !== undefined ? "delegate" : ruleDecision(input.text);
+  const ruledByRule: Decision | undefined = shown ? shown.kind : checkinIntent(input.text) ? "checkin" : cancelled || askedUpdate || followUp ? "none" : filled !== undefined ? "delegate" : ruleDecision(input.text);
   // A filler or a half sentence is no message yet ("and um", "that's the"): noise, so nothing is said.
   const early = shown || cancelled || askedUpdate || followUp ? undefined : triageEarly(input.text, input.segment);
   const ruled = early !== undefined ? undefined : ruledByRule === "delegate" && addresseeInDoubt(input.segment) ? undefined : ruledByRule;
@@ -937,6 +959,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
     if ((d.decision === "map" || d.decision === "navigate" || d.decision === "nearby") && d.value) {
       emit({ t: "show", kind: d.decision, value: d.value, places: shown && shown.value === d.value ? shown.places : [], by: d.by, ms: since() });
     }
+    if (d.decision === "checkin") emit({ t: "checkin", lang: (input.lang ?? "en").slice(0, 2), by: d.by, ms: since() });
     if (d.decision === "side" || d.decision === "noise") { ignored = d.decision; releaseIgnored(); emit({ t: "route", target: d.decision, by: d.by, ms: since() }); }
     else if (d.decision === "delegate") following = delegate();
     else if (d.decision === "followup" && d.job && !route) {
@@ -947,7 +970,8 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
     } else if (d.decision === "status" && d.job && !route) {
       const target = views.find((v) => v.id === d.job);
       if (target) { route = { kind: "status", job: target, by: "model" }; emit({ t: "route", target: "status", job: target.id, by: "model", ms: since() }); }
-    } else if (!route) emit({ t: "route", target: "live", by: d.by, ms: since() });
+    } else if (d.decision === "checkin") emit({ t: "route", target: "checkin", by: d.by, ms: since() });
+    else if (!route) emit({ t: "route", target: "live", by: d.by, ms: since() });
   };
 
   /** A follow-up into an existing job: steered while it runs, resumed on its own conversation once it answered. */
@@ -1074,7 +1098,13 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
     if (timings.firstClauseMs === undefined && CLAUSE_END.test(liveText)) timings.firstClauseMs = since();
     emit({ t: "d", text: piece });
   };
-  if (followUp && route) {
+  if (ruled === "checkin") {
+    // The check-in starts with fixed copy, never the live model: the steps after it run on the page.
+    liveText = CHECKIN_LINE[(input.lang ?? "en").slice(0, 2)] ?? (CHECKIN_LINE.en as string);
+    timings.firstTokenMs = since();
+    timings.firstClauseMs = timings.firstTokenMs;
+    emit({ t: "d", text: liveText });
+  } else if (followUp && route) {
     // The words go into the job's own conversation; Tier 1 only acknowledges (a steer) or says what it will check (a resume).
     following = intoJob(route.job);
     if (route.job.status === "running") say(STEER_ACK[(input.lang ?? "en").slice(0, 2)] ?? STEER_ACK.en as string);

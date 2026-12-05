@@ -14,7 +14,7 @@
 
   const NODES = ['mic', 'stt', 't2', 't1', 't3', 'tts', 'spk'];
   const EDGES = ['mic>stt', 'stt>t2', 't2>t1', 't1>t3', 't3>t1', 't1>tts', 'tts>spk', 'spk>mic'];
-  const DECISIONS = ['none', 'unclear', 'delegate', 'side', 'noise', 'map', 'navigate', 'nearby', 'ride', 'stay'];
+  const DECISIONS = ['none', 'unclear', 'delegate', 'side', 'noise', 'map', 'navigate', 'nearby', 'ride', 'stay', 'checkin'];
   const LABEL = { mic: 'Mic &middot; VAD', stt: 'STT', t2: 'Decision', t1: 'Live reply', t3: 'Thinking', tts: 'TTS', spk: 'Speaker' };
   const ROLE = {
     mic: 'Microphone and voice activity detection: when the guest spoke, how long, and the words as they were heard.',
@@ -34,7 +34,7 @@
     '<span class="vf-ms">&#8212;</span><span class="vf-line">&#8212;</span></div>';
   const EDGE = (id, vertical) => '<span class="vf-edge' + (vertical ? ' vf-v' : '') + '" data-edge="' + id + '" tabindex="0" role="button">' +
     '<b class="vf-bubble"></b><i></i><s></s></span>';
-  host.innerHTML = '<div class="vf-top"><h3 class="vf-title">Voice flow</h3><span class="vf-decision" data-decision>&#8212;</span></div>' +
+  host.innerHTML = '<div class="vf-top"><h3 class="vf-title">Voice flow</h3><span class="vf-decision" data-decision>&#8212;</span><span class="vf-decision vf-checkin" data-checkin hidden></span></div>' +
     '<p class="vf-models" data-models>live &#8212; &middot; decision &#8212; &middot; big &#8212;</p>' +
     '<div class="vf-body">' +
       '<div class="vf-grid">' +
@@ -67,6 +67,8 @@
   const decisionEl = host.querySelector('[data-decision]');
   const modelsEl = host.querySelector('[data-models]');
   const chipsEl = host.querySelector('[data-chips]');
+  const checkinEl = host.querySelector('[data-checkin]');
+  let checkin = null;   // the check-in route: { step, name } while the guest talks through it
   const chatEl = host.querySelector('[data-chat]');
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
@@ -203,6 +205,34 @@
           text: p.ok === false ? (gone ? 'turn cancelled' : words.slice(0, 70) || 'transcription failed') : words.slice(0, 70) });
         edgeDone('mic>stt', p.ms);
         if (words && !gone) { say('guest', words); if (cur) cur.guest = words; }
+        return;
+      }
+      // The check-in route: the server's rule moved the page into check-in; then each step is the page's rules,
+      // with fixed copy, and no model sees the guest's words or anything read from the ID.
+      case 'concierge.checkin': checkin = { step: 1, name: 'booking code' }; chosen = 'checkin'; dirty(); return;
+      case 'checkin.enter': checkin = checkin || { step: 1, name: 'booking code' }; dirty(); return;
+      case 'checkin.step': checkin = { step: Number(p.step) || 0, name: String(p.name || p.key || '') }; dirty(); return;
+      case 'checkin.leave': checkin = null; say('checkin', 'check-in cancelled'); return;
+      case 'checkin.done': checkin = null; say('checkin', 'check-in done: the stay is open'); return;
+      case 'checkin.turn': {
+        const t = cur && !cur.decWhat ? cur : begin();
+        t.busy = true;
+        t.dec = 0;
+        t.decBy = 'rules (page)';
+        t.decWhat = 'checkin';
+        t.decValue = String(p.action || '') + (p.step ? ' · step ' + p.step : '');
+        t.decModel = 'page';
+        chosen = 'checkin';
+        node('t2', { state: 'done', ms: 0, text: 'checkin · ' + (p.action || '') + ' · rules', full: 'Check-in step ' + (p.step || '?') + ' (' + (p.key || '') + '): ' + (p.action || '') + ', by the page’s rules. No model sees these words.' });
+        node('t3', { state: 'skipped', ms: null, why: 'check-in steps run on the page', text: 'not taken · checkin' });
+        if (p.action === 'side') { const last = chat[chat.length - 1]; if (last && last.who === 'guest') last.ignored = true; say('side', 'not for the check-in, not answered'); }
+        return;
+      }
+      case 'checkin.say': {
+        const t = cur || begin();
+        t.reply = String(p.text || '');
+        node('t1', { state: 'done', ms: 0, text: 'fixed copy · ' + String(p.text || '').slice(0, 80), full: 'Fixed check-in copy (' + (p.key || '') + '), not the live model: ' + String(p.text || '') });
+        say('checkin', p.text);
         return;
       }
       case 'call.concierge.route': edgeOn('stt>t2'); node('t2', { state: 'active' }); return;
@@ -465,6 +495,8 @@
     const last = busy.filter((t) => t.decWhat).slice(-1)[0] || busy.slice(-1)[0];
     const dec = last && last.decWhat ? last.decWhat + (last.decBy ? ' \u00b7 ' + last.decBy : '') : '\u2014';
     setText(decisionEl, 'Decision: ' + dec);
+    checkinEl.hidden = !checkin;
+    setText(checkinEl, checkin ? 'Route: checkin · step ' + checkin.step + ' of 4' + (checkin.name ? ' · ' + checkin.name : '') : '');
     decisionEl.dataset.what = last && last.decWhat || '';
     for (const b of chipsEl.children) b.dataset.on = String(b.dataset.branch === chosen);
     drawChat();
@@ -479,7 +511,7 @@
     if (sig === lastChat) return;
     lastChat = sig;
     chatEl.innerHTML = chat.length ? chat.map((c) => '<li class="vf-msg" data-who="' + c.who + (c.ignored ? ' ignored' : '') + '">' +
-      '<span class="vf-who">' + (c.who === 'guest' ? 'Guest' : c.who === 'live' ? 'Live reply' : c.who === 'thinking' ? 'Thinking' : c.who === 'side' ? 'Side talk' : 'Noise') +
+      '<span class="vf-who">' + (c.who === 'guest' ? 'Guest' : c.who === 'live' ? 'Live reply' : c.who === 'thinking' ? 'Thinking' : c.who === 'side' ? 'Side talk' : c.who === 'checkin' ? 'Check-in (fixed copy)' : 'Noise') +
       (c.joined ? ' <i class="vf-flag">joined:' + c.joined + '</i>' : '') + (c.interrupted ? ' <i class="vf-flag">interrupted</i>' : '') + '</span>' +
       '<span class="vf-said">' + esc(c.text.slice(0, 300)) + '</span></li>').join('')
       : '<li class="vf-msg vf-empty">Nothing yet: the guest\u2019s line and the reply land here.</li>';
@@ -508,7 +540,9 @@
         .map((f) => '<i class="vf-flag">' + f + '</i>').join(' ');
       const guest = (quote(t.guest, 90) || '\u2014') + (flags ? ' ' + flags : '');
       const ignored = t.decWhat === 'side' || t.decWhat === 'noise';
-      const live = t.reply
+      const live = t.decWhat === 'checkin' && t.decModel === 'page'
+        ? (t.reply ? 'not called &mdash; fixed check-in copy &middot; ' + quote(t.reply, 120) : 'not called &mdash; nothing said back')
+        : t.reply
         ? mono(models.live) + ' <span class="' + slow(t.live) + '">first token ' + fmt(t.live) + '</span> &middot; ' + quote(t.reply, 120)
         : ignored ? mono(models.live) + ' not called &mdash; the turn was ' + esc(t.decWhat)
         : mono(models.live) + ' waiting for the first token &hellip;';
@@ -548,6 +582,7 @@
     edges = blankEdges();
     models = { decision: '', live: '', big: '' };
     chosen = '';
+    checkin = null;
     chat = [];
     turns = [];
     cur = null;
