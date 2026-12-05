@@ -255,7 +255,7 @@ const CHECKIN_INTENT = new RegExp([
   // Short forms heard live: "I check in." (triaged as noise before #177's rule saw it), "checking in", "here for check-in".
   String.raw`^\s*(so,? |ok(ay)?,? |hi,? |hello,? )?(i|we) check[- ]?in\b`, String.raw`^\s*(i'?m |we'?re )?checking in\b`, String.raw`\b(here|came) (for|to) (the |a )?check[- ]?in\b`,
   String.raw`\b(vorrei|voglio|devo|posso|vorremmo|vogliamo|dobbiamo|possiamo)\s+(\w+\s+){0,2}(check[- ]?in|registrar(mi|ci))\b`, String.raw`\bfare il check[- ]?in\b`,
-  String.raw`\b(je voudrais|je veux|je dois|je peux|nous voudrions|on voudrait|j'aimerais|puis-je)\s+(\w+\s+){0,2}(m'enregistrer|nous enregistrer|enregistrer|check[- ]?in)\b`, String.raw`\bm'enregistrer\b`, String.raw`\bfaire (le|mon) check[- ]?in\b`,
+  String.raw`\b(je voudrais|je veux|je dois|je peux|nous voudrions|on voudrait|j'aimerais|puis-je)\s+(\w+\s+){0,2}(m'enregistrer|nous enregistrer|enregistrer|check[- ]?in)\b`, String.raw`\bm'enregistrer\b`, String.raw`\bfaire (le|mon) check[- ]?in\b`, String.raw`\b(faire|commencer) (l'|mon )?enregistrement\b`,
   String.raw`\beinchecken\b`, String.raw`\b(ich m[öo]chte|ich will|wir m[öo]chten|kann ich)\s+(\w+\s+){0,2}(check[- ]?in|anmelden)\b`,
 ].join("|"), "i");
 export const checkinIntent = (text: string): boolean => CHECKIN_INTENT.test(text) && !/\b(what time|when|wann|quando|a che ora|quand|à quelle heure|until|bis)\b/i.test(text);
