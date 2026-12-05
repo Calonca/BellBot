@@ -35,6 +35,7 @@
   const EDGE = (id, vertical) => '<span class="vf-edge' + (vertical ? ' vf-v' : '') + '" data-edge="' + id + '" tabindex="0" role="button">' +
     '<b class="vf-bubble"></b><i></i><s></s></span>';
   host.innerHTML = '<div class="vf-top"><h3 class="vf-title">Voice flow</h3><span class="vf-decision" data-decision>&#8212;</span></div>' +
+    '<p class="vf-models" data-models>live &#8212; &middot; decision &#8212; &middot; big &#8212;</p>' +
     '<div class="vf-body">' +
       '<div class="vf-grid">' +
         NODE('mic') + NODE('stt') + NODE('t2') + NODE('t1') + NODE('t3') + NODE('tts') + NODE('spk') +
@@ -64,6 +65,7 @@
   const turnEl = host.querySelector('.vf-turns');
   const detailEl = host.querySelector('[data-detail]');
   const decisionEl = host.querySelector('[data-decision]');
+  const modelsEl = host.querySelector('[data-models]');
   const chipsEl = host.querySelector('[data-chips]');
   const chatEl = host.querySelector('[data-chat]');
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -114,8 +116,9 @@
   }
   function begin() {
     cur = { n: ++seq, guest: '', spokeAt: null, guestDone: false, ended: false, busy: false, answerAt: null,
-      stt: null, dec: null, decBy: '', decWhat: '', live: null, job: null, jobStatus: '', jobAt: null, tts: null, ttsAt: null,
-      ttsDone: false, barge: '' };
+      stt: null, dec: null, decBy: '', decWhat: '', decValue: '', decModel: '', live: null, reply: '',
+      job: null, jobId: '', jobStatus: '', jobProgress: '', jobAt: null, tts: null, ttsAt: null,
+      joined: 0, interrupted: false, ttsDone: false, barge: '' };
     turns.push(cur);
     while (turns.length > 5) turns.shift();
     dirty();
@@ -134,7 +137,20 @@
     p = p || {};
     if (typeof at !== 'number') at = 0;
     switch (name) {
-      case 'concierge.models': models = { decision: shortModel(p.decision), live: shortModel(p.live), big: shortModel(p.big) }; dirty(); return;
+      case 'concierge.models': {
+        // The three configured ids, whole: the header names them and each turn's line repeats its own.
+        models = { decision: String(p.decision || ''), live: String(p.live || ''), big: String(p.big || '') };
+        const t = owner();
+        if (p.joined) t.joined = Number(p.joined) || 1;
+        if (p.interrupted) t.interrupted = true;
+        const last = chat[chat.length - 1];
+        if (last && last.who === 'guest') {
+          if (p.joined) last.joined = Number(p.joined) || 1;
+          if (p.interrupted) last.interrupted = true;
+        }
+        dirty();
+        return;
+      }
       case 'voice.state': {
         const s = p.state;
         if (s === 'recording') {
@@ -186,7 +202,7 @@
         node('stt', { state: p.ok === false && !gone ? 'error' : 'done', ms: cur.stt, full: words,
           text: p.ok === false ? (gone ? 'turn cancelled' : words.slice(0, 70) || 'transcription failed') : words.slice(0, 70) });
         edgeDone('mic>stt', p.ms);
-        if (words && !gone) say('guest', words);
+        if (words && !gone) { say('guest', words); if (cur) cur.guest = words; }
         return;
       }
       case 'call.concierge.route': edgeOn('stt>t2'); node('t2', { state: 'active' }); return;
@@ -201,6 +217,8 @@
         t.dec = p.ms == null ? null : Math.round(p.ms);
         t.decBy = String(p.by || '');
         t.decWhat = String(p.decision || '');
+        t.decValue = String(p.value || '');
+        t.decModel = models.decision;
         const what = [p.decision, p.value].filter(Boolean).join(' ');
         // The decision is the switch: its edge carries the word, and only the branch it chose lights up.
         chosen = String(p.decision || '');
@@ -209,7 +227,7 @@
         edgeDone('stt>t2', p.ms);
         edgeOn('t2>t1', what);
         if (p.decision !== 'delegate') {
-          node('t3', { state: 'skipped', why: 'the decision was ' + what, text: 'not taken \u00b7 ' + (p.decision || 'none') });
+          node('t3', { state: 'skipped', ms: null, why: 'the decision was ' + what, text: 'not taken \u00b7 ' + (p.decision || 'none') });
           if (p.decision === 'side' || p.decision === 'noise') {
             const last = chat[chat.length - 1];
             if (last && last.who === 'guest') last.ignored = true;
@@ -232,11 +250,14 @@
         t.busy = true;
         t.live = p.ms == null ? null : Math.round(p.ms);
         const words = String(p.text || '');
+        t.reply = words;
         node('t1', { state: 'active', ms: t.live, text: words.slice(0, 90), full: words });
         edgeDone('t2>t1', p.ms);
         return;
       }
       case 'concierge.text': {
+        const t = owner();
+        t.reply = String(p.text || '');
         node('t1', { state: 'done', text: String(p.text || '').slice(0, 90), full: String(p.text || '') });
         if (String(p.text || '').trim().length > 2) say('live', p.text);
         return;
@@ -270,7 +291,8 @@
         const t = owner();
         const st = String(p.status || '');
         t.busy = true;
-        t.jobStatus = st;
+        t.jobStatus = st || String(p.action || '');
+        t.jobId = String(p.id || t.jobId);
         t.jobAt = t.jobAt || at;
         const id = String(p.id || '').slice(0, 8);
         if ((st === 'running' || st === 'started') && p.action !== 'read') {
@@ -287,15 +309,25 @@
       }
       case 'concierge.next': {
         const text = String(p.text || '');
-        if (p.progress) { node('t3', { state: 'active', text: text.slice(0, 90), full: text }); return; }
+        if (p.progress) { owner().jobProgress = text; owner().jobStatus = 'running'; node('t3', { state: 'active', text: text.slice(0, 90), full: text }); return; }
         const t = owner();
         t.busy = true;
         if (t.jobAt && t.job == null) t.job = Math.round(at - t.jobAt);
         t.jobStatus = 'done';
+        t.jobProgress = text;
         node('t3', { state: 'done', ms: t.job, text: text.slice(0, 90), full: text });
         node('t1', { state: 'done', text: text.slice(0, 90), full: text });
         edgeFlash('t3>t1', 'answer');
         say('thinking', text);
+        return;
+      }
+      case 'speech.ready': {
+        // A finished job, before its answer is read: the flow view's BIG line closes with its total ms.
+        const t = owner();
+        t.busy = true;
+        t.jobId = String(p.id || t.jobId);
+        t.jobStatus = String(p.status || 'done');
+        if (p.ms != null) t.job = Math.round(p.ms);
         return;
       }
       case 'call.concierge.speakAnswer': speakTurn = voiceOwner(); node('tts', { state: 'active' }); edgeOn('t1>tts'); return;
@@ -403,7 +435,7 @@
       setText(d.ms, fmt(n.ms));
       setText(d.line, n.text || '\u2014');
       const grade = id === 't2' ? models.decision : id === 't1' ? models.live : id === 't3' ? models.big : '';
-      setText(d.model, grade);
+      setText(d.model, shortModel(grade));
       if (d.el.title !== ROLE[id]) d.el.title = ROLE[id];
     }
     for (const id of EDGES) {
@@ -413,6 +445,7 @@
       setText(d.ms, e.on ? (e.note || '\u2026') : (e.ms != null ? fmt(e.ms) + (e.note && id === 't2>t1' ? ' ' + e.note : '') : fmt(e.ms)));
       setText(d.bubble, carried(id));
     }
+    setText(modelsEl, 'live ' + (models.live || '\u2014') + ' \u00b7 decision ' + (models.decision || '\u2014') + ' \u00b7 big ' + (models.big || '\u2014'));
     const busy = turns.filter((t) => t.busy);
     const last = busy.filter((t) => t.decWhat).slice(-1)[0] || busy.slice(-1)[0];
     const dec = last && last.decWhat ? last.decWhat + (last.decBy ? ' \u00b7 ' + last.decBy : '') : '\u2014';
@@ -427,11 +460,12 @@
   // coming back to the bottom resumes the stick.
   let chatStuck = true;
   function drawChat() {
-    const sig = chat.map((c) => c.who + ':' + c.text + (c.ignored ? '!' : '')).join('\n');
+    const sig = chat.map((c) => c.who + ':' + c.text + (c.ignored ? '!' : '') + (c.joined ? '+' + c.joined : '') + (c.interrupted ? '~' : '')).join('\n');
     if (sig === lastChat) return;
     lastChat = sig;
     chatEl.innerHTML = chat.length ? chat.map((c) => '<li class="vf-msg" data-who="' + c.who + (c.ignored ? ' ignored' : '') + '">' +
-      '<span class="vf-who">' + (c.who === 'guest' ? 'Guest' : c.who === 'live' ? 'Live reply' : c.who === 'thinking' ? 'Thinking' : c.who === 'side' ? 'Side talk' : 'Noise') + '</span>' +
+      '<span class="vf-who">' + (c.who === 'guest' ? 'Guest' : c.who === 'live' ? 'Live reply' : c.who === 'thinking' ? 'Thinking' : c.who === 'side' ? 'Side talk' : 'Noise') +
+      (c.joined ? ' <i class="vf-flag">joined:' + c.joined + '</i>' : '') + (c.interrupted ? ' <i class="vf-flag">interrupted</i>' : '') + '</span>' +
       '<span class="vf-said">' + esc(c.text.slice(0, 300)) + '</span></li>').join('')
       : '<li class="vf-msg vf-empty">Nothing yet: the guest\u2019s line and the reply land here.</li>';
     if (chatStuck) chatEl.scrollTop = chatEl.scrollHeight;
@@ -440,20 +474,43 @@
     // 12 px of slack: a fractional scrollTop on a scaled display must not unstick the panel.
     chatStuck = chatEl.scrollHeight - chatEl.scrollTop - chatEl.clientHeight <= 12;
   });
+  // Short labelled text per turn: which model did what, how long it took, and what it said. The same
+  // names the server's journal uses (tier1.live, tier2.decision, the big job), without a new vocabulary.
+  const mono = (id) => '<code>' + esc(id || '\u2014') + '</code>';
+  const quote = (s, n) => {
+    const t = String(s || '').replace(/\s+/g, ' ').trim();
+    return t ? '\u201c' + esc(t.length > n ? t.slice(0, n - 1) + '\u2026' : t) + '\u201d' : '';
+  };
+  const fact = (tag, html) => '<p class="vf-fact"><span class="vf-tag">' + tag + '</span><span class="vf-val">' + html + '</span></p>';
   function drawTurns() {
-    const rows = turns.filter((t) => t.busy).slice(-5);
-    const sig = rows.map((t) => [t.n, t.stt, t.dec, t.live, t.job, t.jobStatus, t.tts, t.barge].join('|')).join(';');
+    const rows = turns.filter((t) => t.busy).slice(-4);
+    const sig = JSON.stringify([models, rows.map((t) => [t.n, t.guest, t.joined, t.interrupted, t.reply, t.live, t.dec,
+      t.decWhat, t.decValue, t.decBy, t.decModel, t.jobId, t.jobStatus, t.jobProgress, t.job])]);
     if (sig === lastTurns) return;
     lastTurns = sig;
-    turnEl.innerHTML = '<li class="vf-turn vf-head"><span>#</span><span>STT</span><span>decide</span><span>live</span>' +
-      '<span>job</span><span>TTS</span><span>barge</span></li>' + rows.map((t) => '<li class="vf-turn">' +
-      '<span>' + t.n + '</span>' +
-      '<span class="' + slow(t.stt) + '">' + fmt(t.stt) + '</span>' +
-      '<span class="' + slow(t.dec) + '">' + fmt(t.dec) + (t.decWhat ? ' ' + esc(t.decWhat) : '') + '</span>' +
-      '<span class="' + slow(t.live) + '">' + fmt(t.live) + '</span>' +
-      '<span class="' + slow(t.job) + '">' + (t.job == null && !t.jobStatus ? '\u2014' : fmt(t.job) + (t.jobStatus ? ' ' + esc(t.jobStatus) : '')) + '</span>' +
-      '<span class="' + slow(t.tts) + '">' + fmt(t.tts) + '</span>' +
-      '<span>' + (t.barge ? 'barge-in' : '\u2014') + '</span></li>').join('');
+    turnEl.innerHTML = rows.map((t) => {
+      const flags = [t.joined ? 'joined:' + t.joined : '', t.interrupted ? 'interrupted' : ''].filter(Boolean)
+        .map((f) => '<i class="vf-flag">' + f + '</i>').join(' ');
+      const guest = (quote(t.guest, 90) || '\u2014') + (flags ? ' ' + flags : '');
+      const ignored = t.decWhat === 'side' || t.decWhat === 'noise';
+      const live = t.reply
+        ? mono(models.live) + ' <span class="' + slow(t.live) + '">first token ' + fmt(t.live) + '</span> &middot; ' + quote(t.reply, 120)
+        : ignored ? mono(models.live) + ' not called &mdash; the turn was ' + esc(t.decWhat)
+        : mono(models.live) + ' waiting for the first token &hellip;';
+      const dec = t.decWhat
+        ? mono(t.decModel || models.decision) + ' ' + esc(t.decWhat) + (t.decValue && t.decValue !== t.decWhat ? ' ' + esc(t.decValue) : '') +
+          ' &middot; by ' + esc(t.decBy || '?') + ' &middot; <span class="' + slow(t.dec) + '">' + fmt(t.dec) + '</span>'
+        : mono(models.decision) + ' not decided yet';
+      const big = t.jobId || t.jobStatus
+        ? mono(models.big) + ' job ' + esc(t.jobId || '?') + ' &middot; ' + esc(t.jobStatus || 'running') +
+          (t.jobProgress ? ' &middot; ' + quote(t.jobProgress, 60) : '') +
+          ' &middot; <span class="' + slow(t.job) + '">' + fmt(t.job) + '</span>'
+        : t.decWhat === 'delegate' ? mono(models.big) + ' delegated &mdash; job not started yet'
+        : mono(models.big) + ' not called &mdash; decision: ' + esc(t.decWhat || 'none');
+      return '<li class="vf-turn">' +
+        '<p class="vf-fact vf-guest"><span class="vf-tag">#' + t.n + ' guest</span><span class="vf-val">' + guest + '</span></p>' +
+        fact('live', live) + fact('decision', dec) + fact('big', big) + '</li>';
+    }).join('');
   }
 
   /* ------------------------------------------------------------ ring buffer and lifecycle */

@@ -279,7 +279,8 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     const turn = `turn-${++turnSeq}`;
     let liveText = "", spokenText = "";
     trace("turn.start", { turn, text, ...(job ? { job } : {}), ...(jobs.length ? { jobs } : {}), duringReply: body.duringReply === true, interrupted: cutReply !== undefined, ...(continues ? { joined: parts.length, said } : {}), ...(segment ? { segment } : {}) });
-    const emit = (event: TurnEvent): void => {
+    // `joined`/`interrupted` ride the first event so the page's flow view can label the guest's turn.
+    const emit = (event: TurnEvent & { joined?: number; interrupted?: boolean }): void => {
       if (event.t === "d") liveText += event.text;
       else if (event.t === "r") spokenText += event.text;
       else trace(event.t === "decision" ? "tier2.decision" : event.t === "job" ? `tier3.${event.action}` : event.t === "route" ? "tier2.route" : `turn.${event.t}`, { turn, ...event });
@@ -289,7 +290,8 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     };
     try {
       // The three models behind the tiers, before anything waits on them: the flow names each step.
-      emit({ t: "models", decision: cfg.decisionModel, live: cfg.answerModel, big: cfg.bigModel });
+      emit({ t: "models", decision: cfg.decisionModel, live: cfg.answerModel, big: cfg.bigModel,
+        ...(continues ? { joined: parts.length } : {}), ...(cutReply ? { interrupted: true } : {}) });
       const timings = await runTurn(tierEndpoints(), {
         text, history, known, signal: ctrl.signal, duringReply, pageDelivers,
         ...(interrupted ? { interrupted } : {}),
