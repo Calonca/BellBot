@@ -349,6 +349,7 @@ class KokoroTTS:
         self.proc = None
         self.lock = threading.Lock()
         self.available = self._usable()
+        self.state, self.warm_ms = "loading", None  # "loading" until warm() has rendered once
 
     def _usable(self):
         return bool(self.py and self.model and self.voices and os.path.exists(self.py)
@@ -402,8 +403,11 @@ class KokoroTTS:
         try:
             t0 = time.perf_counter()
             self.synth("Welcome to the hotel.", "en")
-            print("  Kokoro: warm (%.1f s)" % (time.perf_counter() - t0), flush=True)
+            self.warm_ms = round((time.perf_counter() - t0) * 1000)
+            self.state = "warm"
+            print("  Kokoro: warm (%.1f s)" % (self.warm_ms / 1000), flush=True)
         except Exception as e:
+            self.state = "failed"
             print("  Kokoro: warm-up failed — %s" % e, flush=True)
 
     def close(self):
@@ -473,6 +477,15 @@ class SpeechTTS:
     def warm(self):
         if self.kokoro.available:
             self.kokoro.warm()
+
+    # Readiness for /api/ready: Kokoro's warm-up (Piper loads on its first German sentence).
+    @property
+    def state(self):
+        return self.kokoro.state if self.kokoro.available else ("warm" if self.piper.available else "off")
+
+    @property
+    def warm_ms(self):
+        return self.kokoro.warm_ms if self.kokoro.available else None
 
     def close(self):
         self.kokoro.close()
@@ -761,6 +774,12 @@ class Handler(SimpleHTTPRequestHandler):
         return self.rfile.read(n)
 
     def do_GET(self):
+        if self.path == "/api/ready":
+            # Readiness per speech model: "loading" until its warm-up ran once, then "warm" (or "failed"/"off").
+            t = self.twin
+            sp = {"preparing": "loading", "ready": "warm"}.get(t.speech.state, "failed")  # Parakeet loads warm
+            return self._json({"stt": sp, "sttWarmMs": getattr(t.speech, "warm_ms", None),
+                               "tts": t.tts.state if t.tts.available else "off", "ttsWarmMs": t.tts.warm_ms})
         if self.path == "/api/config":
             t = self.twin
             return self._json({
@@ -925,6 +944,12 @@ def main():
     # guest prompt. Nothing waits for it, and a failed warm-up leaves /api/tts working.
     if twin.tts.available:
         threading.Thread(target=twin.tts.warm, name="kokoro-warm", daemon=True).start()
+    # The page's Silero VAD (and face models) live in src/web-app/face-models/, git-ignored: without them
+    # the microphone falls back to a loudness gate. Fetched once, pinned, in the background.
+    def face_models():
+        failure = voice_setup.ensure_face_models()
+        print("  Browser models: %s" % ("ready" if failure is None else "not fetched — " + failure), flush=True)
+    threading.Thread(target=face_models, name="face-models", daemon=True).start()
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     print("BellBot web twin on http://%s:%d/" % (args.host if args.host != "0.0.0.0" else "localhost", args.port))

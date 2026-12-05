@@ -6,8 +6,16 @@ enum HelblingSpecimen {
                       birth: String, expiry: String, now: Date = Date()) throws -> PassportMRZ {
         let marker = watermark.uppercased().components(separatedBy: CharacterSet.letters.inverted)
             .filter { !$0.isEmpty }.joined(separator: " ")
-        guard marker == "NO REAL ID SPECIMEN" else { throw PassportMRZ.ReadError.specimenRequired }
-        guard number.range(of: #"^TST[0-9]{6}$"#, options: .regularExpression) != nil,
+        // OCR misreads 1/I, 0/O and 5/S on the red stamp; accept the SPECIMEN word anywhere in it.
+        let stamp = String(watermark.uppercased().filter { !$0.isWhitespace }.map { c -> Character in
+            switch c { case "1", "|", "L": return "I"; case "0": return "O"; case "5": return "S"; default: return c }
+        })
+        guard marker.contains("SPECIMEN") || stamp.contains("SPECIMEN") || stamp.contains("SPECIMFN") else {
+            throw PassportMRZ.ReadError.specimenRequired
+        }
+        // Mock cards carry any 6–12 letters and digits (the generator's own are TST and six digits).
+        let number = number.uppercased().filter { $0.isLetter || $0.isNumber }
+        guard number.range(of: #"^[A-Z0-9]{6,12}$"#, options: .regularExpression) != nil,
               [surname, givenName].allSatisfy({ value in
                   value.range(of: #"^\p{L}+(?:[ ’'-]\p{L}+)*$"#, options: .regularExpression) != nil
               }) else { throw PassportMRZ.ReadError.unreadable }

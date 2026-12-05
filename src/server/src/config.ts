@@ -50,8 +50,22 @@ export type Config = {
   readonly routeJsonForm: boolean;
   /** Model used by `/api/dev/route` when the request names none (`DEV_ROUTE_MODEL`). */
   readonly routeModel: string;
-  /** Model used by `/api/dev/answer` (dev_server.py's ANSWER_MODEL). */
+  /** Model used by `/api/dev/answer` (dev_server.py's ANSWER_MODEL): the Tier 1 live model. */
   readonly answerModel: string;
+
+  /* ---- the live tiers (docs/voice-architecture.md, "The four tiers") ---- */
+  /** Tier 1, on the model endpoint above: Keera's 8B with a key, the local Mini without. */
+  readonly liveModel: string;
+  /** Tier 2's JSON-schema call, same endpoint (`BELLBOT_DECISION_MODEL`). */
+  readonly decisionModel: string;
+  /** Tier 3, the big model: its own OpenAI-compatible endpoint, key and model. */
+  readonly bigBaseUrl: string;
+  readonly bigApiKey: string;
+  readonly bigModel: string;
+  /** Used when `bigModel` fails with a model error. */
+  readonly bigFallbackModel: string;
+  /** A delegation that has not answered within this is stopped and the fixed fallback line is spoken. */
+  readonly bigBudgetMs: number;
 
   /* ---- optional services, proxied until they are ported ---- */
   readonly ttsUrl: string | undefined;
@@ -167,8 +181,30 @@ export const config: Config = {
   routeJsonForm: env("DEV_ROUTE_JSON") === "1" || (localStart && env("DEV_ROUTE_JSON") === undefined),
   routeModel: env("DEV_ROUTE_MODEL") ?? "route-model",
   get answerModel(): string {
-    return env("BELLBOT_ANSWER_MODEL") ?? (keeraMode ? "apertus-v1-5-70b" : LIVE_MODEL_ID);
+    return env("BELLBOT_ANSWER_MODEL") ?? config.liveModel;
   },
+  get liveModel(): string {
+    return env("BELLBOT_LIVE_MODEL") ?? (keeraMode ? "apertus-v1-5-8b" : LIVE_MODEL_ID);
+  },
+  get decisionModel(): string {
+    return env("BELLBOT_DECISION_MODEL") ?? config.liveModel;
+  },
+  get bigBaseUrl(): string {
+    const named = env("BELLBOT_BIG_LLM_URL");
+    if (named !== undefined) return named.replace(/\/+$/, "");
+    if (explicitBase !== undefined) return explicitBase;
+    return keeraMode ? KEERA_BASE : liveUrl;
+  },
+  get bigApiKey(): string {
+    return env("BELLBOT_BIG_API_KEY") ?? modelApiKey;
+  },
+  get bigModel(): string {
+    return env("BELLBOT_BIG_MODEL") ?? (keeraMode || env("BELLBOT_BIG_LLM_URL") !== undefined ? "apertus-v1-5-70b-thinking" : LIVE_MODEL_ID);
+  },
+  get bigFallbackModel(): string {
+    return env("BELLBOT_BIG_FALLBACK_MODEL") ?? (keeraMode || env("BELLBOT_BIG_LLM_URL") !== undefined ? "apertus-v1-5-70b" : LIVE_MODEL_ID);
+  },
+  bigBudgetMs: number("BELLBOT_BIG_BUDGET_MS", 45_000),
 
   // BELLBOT_SPEECH_URL names the speech server (src/web-twin/server.py: Kokoro, Piper, Parakeet) once;
   // BELLBOT_TTS_URL / BELLBOT_STT_URL still point either service somewhere else.

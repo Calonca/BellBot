@@ -1,0 +1,135 @@
+/**
+ * The guest's booking as the answer model sees it. The page sends what it knows (reference, name,
+ * room, dates, rate); every missing detail is generated deterministically from the reference, so the
+ * same booking always reads the same: room type, breakfast, view, bed, guests, extras. Upsell offers
+ * ride along so the concierge can invite the guest to a spa, a longer stay or a late checkout.
+ */
+import { defineTool } from "@earendil-works/pi-durable";
+
+export type BookingInput = {
+  reference?: string;
+  guestName?: string;
+  roomName?: string;
+  checkIn?: string;
+  checkOut?: string;
+  nightlyRateCHF?: number;
+};
+
+export type Booking = {
+  reference: string;
+  guestName: string;
+  roomType: string;
+  roomNumber: string;
+  bed: string;
+  view: string;
+  guests: number;
+  checkIn: string;
+  checkOut: string;
+  nights: number;
+  nightlyRateCHF: number;
+  breakfastIncluded: boolean;
+  rateType: string;
+  extras: string[];
+  totalCHF: number;
+};
+
+export type Offer = { id: string; title: string; priceCHF: number; pitch: string };
+
+const ROOM_TYPES = [
+  { type: "Classic Double", rate: 189 },
+  { type: "Superior Queen", rate: 229 },
+  { type: "Deluxe King", rate: 279 },
+  { type: "Junior Suite", rate: 389 },
+] as const;
+const BEDS = ["queen bed", "king bed", "two single beds"] as const;
+const VIEWS = ["courtyard view", "city view", "Rhine-side view"] as const;
+const RATE_TYPES = ["Flexible rate", "Advance saver (non-refundable)", "Member rate"] as const;
+const EXTRAS = ["welcome drink at the bar", "late checkout until 12:00", "parking", "airport transfer"] as const;
+
+/** FNV-1a: a small stable hash, so the same reference always generates the same booking. */
+const hash = (text: string): number => {
+  let h = 0x811c9dc5;
+  for (const char of text) h = Math.imul(h ^ (char.codePointAt(0) ?? 0), 0x01000193) >>> 0;
+  return h;
+};
+
+const pick = <T>(list: readonly T[], seed: number, salt: number): T => list[(seed >>> salt) % list.length]!;
+
+const DAY = 86_400_000;
+const isoDay = (t: number): string => new Date(t).toISOString().slice(0, 10);
+const startOfToday = (): number => { const d = new Date(); d.setHours(0, 0, 0, 0); return d.getTime(); };
+
+export const bookingFor = (input: BookingInput = {}): Booking => {
+  const reference = (input.reference ?? "").trim() || "ML-2048";
+  const seed = hash(reference);
+  const room = ROOM_TYPES.find((r) => input.roomName && input.roomName.toLowerCase().includes(r.type.split(" ")[1]!.toLowerCase()))
+    ?? pick(ROOM_TYPES, seed, 0);
+  const checkInT = Date.parse(input.checkIn ?? "") || startOfToday() - (seed % 2) * DAY;
+  const checkOutT = Date.parse(input.checkOut ?? "") || checkInT + (2 + (seed % 3)) * DAY;
+  const nights = Math.max(1, Math.round((checkOutT - checkInT) / DAY));
+  const nightlyRateCHF = input.nightlyRateCHF && input.nightlyRateCHF > 0 ? input.nightlyRateCHF : room.rate;
+  const breakfastIncluded = ((seed >>> 7) & 1) === 1;
+  const extras = EXTRAS.filter((_, i) => ((seed >>> (11 + i)) & 3) === 0);
+  return {
+    reference,
+    guestName: (input.guestName ?? "").trim() || "Guest",
+    roomType: input.roomName?.trim() || room.type,
+    roomNumber: String(210 + (seed % 6)),
+    bed: room.type === "Classic Double" ? "queen bed" : pick(BEDS, seed, 3),
+    view: pick(VIEWS, seed, 5),
+    guests: 1 + ((seed >>> 9) & 1),
+    checkIn: isoDay(checkInT),
+    checkOut: isoDay(checkOutT),
+    nights,
+    nightlyRateCHF,
+    breakfastIncluded,
+    rateType: pick(RATE_TYPES, seed, 13),
+    extras,
+    totalCHF: nights * nightlyRateCHF,
+  };
+};
+
+/** What the concierge may offer this booking: only what it doesn't already have. */
+export const offersFor = (booking: Booking): Offer[] => {
+  const upgrade = ROOM_TYPES[ROOM_TYPES.findIndex((r) => booking.roomType.includes(r.type)) + 1];
+  return [
+    { id: "spa", title: "Rhine Spa evening pass", priceCHF: 45, pitch: "sauna, steam bath and a 25-minute massage, slots tonight from 18:00" },
+    { id: "extend", title: "Stay one more night", priceCHF: Math.round(booking.nightlyRateCHF * 0.85), pitch: `15% off tonight's rate for an extra night, checkout ${isoDay(Date.parse(booking.checkOut) + DAY)}` },
+    ...(booking.breakfastIncluded ? [] : [{ id: "breakfast", title: "Add breakfast", priceCHF: 24, pitch: "buffet breakfast 06:30-10:30, per person per day" }]),
+    ...(booking.extras.some((e) => e.startsWith("late checkout")) ? [] : [{ id: "lateCheckout", title: "Late checkout until 14:00", priceCHF: 35, pitch: "keep the room three extra hours on departure day" }]),
+    { id: "earlyCheckout", title: "Early checkout", priceCHF: 0, pitch: "leaving sooner is free on the flexible rate; reception refunds unused nights" },
+    ...(upgrade ? [{ id: "upgrade", title: `Upgrade to ${upgrade.type}`, priceCHF: upgrade.rate - booking.nightlyRateCHF, pitch: "per night, subject to availability today" }] : []),
+  ];
+};
+
+export const bookingForModel = (booking: Booking): string => {
+  const lines = [
+    `Booking ${booking.reference} for ${booking.guestName}, ${booking.guests} guest${booking.guests > 1 ? "s" : ""}.`,
+    `Room ${booking.roomNumber}: ${booking.roomType}, ${booking.bed}, ${booking.view}.`,
+    `Check-in ${booking.checkIn}, check-out ${booking.checkOut} (${booking.nights} night${booking.nights > 1 ? "s" : ""}).`,
+    `${booking.rateType}, CHF ${booking.nightlyRateCHF} per night, total CHF ${booking.totalCHF}.`,
+    `Breakfast ${booking.breakfastIncluded ? "included" : "not included"}.`,
+    `Extras: ${booking.extras.length > 0 ? booking.extras.join(", ") : "none"}.`,
+    "Offers you may suggest (pick at most one that fits the question):",
+    ...offersFor(booking).map((o) => `- ${o.title}: ${o.priceCHF > 0 ? `CHF ${o.priceCHF}` : "free"}, ${o.pitch}.`),
+  ];
+  return lines.join("\n");
+};
+
+export const UPSELL_INSTRUCTION = "For any question about the guest's own stay, room, breakfast, checkout, dates or price, first call " +
+  "get_booking and answer only from it. You are also a warm salesperson: when it fits naturally, end with one short " +
+  "invitation to one offer from get_booking (a spa evening, staying a night longer, adding breakfast, a late or early " +
+  "checkout, a room upgrade), with its price. Never push more than one offer per reply, never pretend it is booked; " +
+  "say reception or the screen can add it.";
+
+export const UPSELL_LIVE = "Answer questions about their stay, room, breakfast, dates or price from this booking. When it fits naturally, " +
+  "end with one short invitation to one of the offers, with its price (a spa evening, a night longer, breakfast, late or early checkout, an upgrade). " +
+  "Never more than one offer, never claim it is booked: reception or the stay screen can add it.";
+
+export const bookingTool = (booking: () => BookingInput | undefined) => defineTool({
+  name: "get_booking",
+  description: "The guest's current hotel booking: room type and number, bed, view, dates, nights, rate, breakfast, extras, and upsell offers available to them.",
+  parameters: { type: "object", properties: {}, required: [], additionalProperties: false },
+  replay: "safe",
+  execute: async () => ({ output: [{ type: "text" as const, text: bookingForModel(bookingFor(booking())) }] }),
+});

@@ -37,8 +37,10 @@ import {
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { KEERA_MODEL_IDS, LIVE_MODEL_ID, config, type Config } from "../config.ts";
+import { delegateExtension, delegateFactsExtension, openJobs, type JobDeps, type Jobs } from "./jobs.ts";
 import { log } from "../log.ts";
-import { HOTEL, MapsError, placesForModel, routeForModel, type Maps, type TravelMode } from "../maps/google.ts";
+import { UPSELL_INSTRUCTION, bookingTool, type BookingInput } from "./booking.ts";
+import { HOTEL, MapsError, placesForModel, routeForModel, type Maps, type Place, type Route, type TravelMode } from "../maps/google.ts";
 
 /* -------------------------------------------------------------------------------------- router */
 /* WayfinderRouter, verbatim from src/web-app/dev_server.py and WayfinderTools.swift. */
@@ -251,7 +253,7 @@ export const HOTEL_FACTS = `${HOTEL.name} (demo hotel), at ${HOTEL.site}, ${HOTE
 - Lifts on the right of the lobby; rooms 210-215 and the gym are along the corridor past the lifts.
 - Gym: open 24 hours with the room key. Lounge with seating by the night window.
 - Check-in from 15:00, check-out until 11:00. Wi-Fi: network "MaisonDuRhin-Guest", no password, sign-in page.
-- Trams 10 and 11 stop nearby (Dreispitz); for exact times and routes use the area tools.`;
+- For anything outside the hotel (places, routes, trams, opening hours) use the area tools.`;
 
 export const ANSWER_SYSTEM = "You are BellBot, the night concierge robot at Maison du Rhin in Basel. Answer the guest in their " +
   "language in at most three short spoken sentences, plain text, no lists or markdown. Use only these " +
@@ -268,14 +270,15 @@ const LANGUAGE_NAMES: Readonly<Record<string, string>> = {
 };
 
 /** Added when the area tools are offered: Google Maps answers questions about the neighbourhood. */
-export const AREA_INSTRUCTION = "For questions about places, restaurants, shops, pharmacies, opening hours, sights, " +
-  "or how to get somewhere outside the hotel, call search_places or get_directions first and answer only from " +
+export const AREA_INSTRUCTION = "You do not know routes, tram lines, travel times, distances or opening hours yourself. " +
+  "For any question about places, restaurants, shops, pharmacies, sights or how to get somewhere outside the hotel, " +
+  "first call search_places or get_directions (mode transit for trams, buses and trains) and answer only from " +
   "their results. Give the name, how far it is and one useful detail; never read out addresses in full, links " +
   "or ratings counts. If a tool fails, say you couldn't check the map and offer to ask reception.";
 
 export const answerSystemFor = (lang: string | undefined, area = false): string => {
   const name = lang === undefined ? undefined : LANGUAGE_NAMES[lang];
-  const base = area ? `${ANSWER_SYSTEM}\n${AREA_INSTRUCTION}` : ANSWER_SYSTEM;
+  const base = `${area ? `${ANSWER_SYSTEM}\n${AREA_INSTRUCTION}` : ANSWER_SYSTEM}\n${UPSELL_INSTRUCTION}`;
   return name === undefined ? base : base + "\nThe guest speaks " + name + ": answer in " + name + ".";
 };
 
@@ -294,7 +297,16 @@ const mapsFailure = (tool: string, error: unknown) => {
  * Read-only area tools over the hosted Google Maps Platform. They book nothing and write nothing, so
  * a restart may rerun them (`replay: "safe"`): the worst case is a second identical lookup.
  */
-export const areaTools = (maps: Maps) => [
+/**
+ * What the area tools found during one answer, for the page to show as tappable suggestions under the
+ * reply. Only filled when the guest asked about the area (a tool ran), so ordinary answers carry none.
+ */
+export type AreaSuggestions = {
+  places?: Pick<Place, "id" | "name" | "category" | "address" | "location" | "meters" | "openNow" | "mapsUri">[];
+  route?: Route;
+};
+
+export const areaTools = (maps: Maps, found: (finding: AreaSuggestions) => void = () => {}) => [
   defineTool({
     name: "search_places",
     description: "Search Google Maps for places near the hotel: a category (pharmacy, cafe, vegan restaurant, ATM) or a named place. Returns names, distance from the hotel, opening status and today's hours.",
@@ -310,7 +322,12 @@ export const areaTools = (maps: Maps) => [
     replay: "safe",
     execute: async (args: { query: string; open_now?: boolean }) => {
       try {
-        return toolText(placesForModel(await maps.searchPlaces(args.query, { openNow: args.open_now === true, max: 5, detail: true })));
+        // The nearest three, the same for the model's reply and the cards under it, so they agree.
+        const places = (await maps.searchPlaces(args.query, { openNow: args.open_now === true, max: 6, detail: true }))
+          .sort((a, b) => a.meters - b.meters).slice(0, 3);
+        found({ places: places.map(({ id, name, category, address, location, meters, openNow, mapsUri }) =>
+          ({ id, name, category, address, location, meters, ...(openNow === undefined ? {} : { openNow }), ...(mapsUri ? { mapsUri } : {}) })) });
+        return toolText(placesForModel(places));
       } catch (error) {
         return mapsFailure("search_places", error);
       }
@@ -331,7 +348,9 @@ export const areaTools = (maps: Maps) => [
     replay: "safe",
     execute: async (args: { destination: string; mode?: TravelMode }) => {
       try {
-        return toolText(routeForModel(await maps.directions({ query: args.destination }, { mode: args.mode ?? "walk" })));
+        const route = await maps.directions({ query: args.destination }, { mode: args.mode ?? "walk" });
+        found({ route });
+        return toolText(routeForModel(route));
       } catch (error) {
         return mapsFailure("get_directions", error);
       }
@@ -339,15 +358,15 @@ export const areaTools = (maps: Maps) => [
   }),
 ];
 
-const answerExtension = (language: () => string | undefined, maps: Maps | undefined): Extension => defineExtension({
+const answerExtension = (language: () => string | undefined, maps: Maps | undefined, found: (finding: AreaSuggestions) => void, booking: () => BookingInput | undefined): Extension => defineExtension({
   name: "concierge-answer",
   sections: [{ key: "concierge-answer", tag: false, render: () => answerSystemFor(language(), maps?.configured === true) }],
-  tools: maps?.configured ? areaTools(maps) : [],
+  tools: [bookingTool(booking), ...(maps?.configured ? areaTools(maps, found) : [])],
   // A tool call needs more room than a three-sentence reply; thinking models need room to think.
   hooks: [payloadHook((model, payload) => ({
     ...payload,
     temperature: 0.3,
-    max_tokens: model.id.toLowerCase().includes("thinking") ? 2048 : maps?.configured ? 400 : 160,
+    max_tokens: model.id.toLowerCase().includes("thinking") ? 2048 : 400,
   }))],
 });
 
@@ -384,6 +403,8 @@ export type TurnOptions = {
 };
 
 export type Orchestrator = {
+  /** Tier 3: durable delegations to the big model, one conversation each (agent/jobs.ts). */
+  readonly jobs: Jobs;
   /** `concierge.route`: one durable turn that chooses a tool and answers with its action. */
   route(text: string, options?: TurnOptions): Promise<ConciergeAction>;
   /** `concierge.classify`: the stay-intent label, or null for the in-band `unknown` label. */
@@ -391,7 +412,14 @@ export type Orchestrator = {
   /** `concierge.answer`: a streamed free-form reply, chunk by chunk as the model writes it. */
   answer(
     text: string,
-    options: Omit<TurnOptions, "reference"> & { onChunk: (delta: string) => void; lang?: string }
+    options: Omit<TurnOptions, "reference"> & {
+      onChunk: (delta: string) => void;
+      lang?: string;
+      /** The guest's booking as the page knows it; missing details are generated from the reference. */
+      booking?: BookingInput;
+      /** Places and routes the area tools found, once the reply is complete; not called when none ran. */
+      onSuggestions?: (suggestions: AreaSuggestions) => void;
+    }
   ): Promise<void>;
   /**
    * The Harness's own Session, over the storage this orchestrator was opened on. The durable store
@@ -403,6 +431,8 @@ export type Orchestrator = {
 };
 
 export type OrchestratorOptions = {
+  /** Re-acquire the jobs a previous process left running (default true). */
+  resumeJobs?: boolean;
   /** Test or host-supplied pi-ai collection. Production defaults to endpointModels(cfg). */
   models?: unknown;
   routeJsonForm?: boolean;
@@ -415,14 +445,16 @@ export type OrchestratorOptions = {
 };
 
 const PROVIDER_ID = "bellbot-openai";
+/** Tier 3's provider: `config.bigBaseUrl` with `config.bigApiKey`. */
+export const BIG_PROVIDER_ID = "bellbot-big";
 
-const endpointModel = (cfg: Config, id: string): Model<"openai-completions"> => ({
+const endpointModel = (cfg: Config, id: string, provider = PROVIDER_ID, base: () => string = () => cfg.modelBaseUrl): Model<"openai-completions"> => ({
   id,
   name: id,
   api: "openai-completions",
-  provider: PROVIDER_ID,
+  provider,
   // Read per request: the operator's saved key moves the endpoint to Keera without a restart.
-  get baseUrl(): string { return cfg.modelBaseUrl; },
+  get baseUrl(): string { return base(); },
   reasoning: id.toLowerCase().includes("thinking"),
   input: ["text"],
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -463,8 +495,28 @@ export const endpointModels = (cfg: Config = config): Models => {
     models: ids.map((id) => endpointModel(cfg, id)),
     api: openAICompletionsApi(),
   });
+  // Tier 3 has its own endpoint, key and model (config.big*): a separate provider, so a delegation
+  // can run on another gateway than the live model.
+  const big = createProvider({
+    id: BIG_PROVIDER_ID,
+    name: "BellBot big model (Tier 3)",
+    baseUrl: cfg.bigBaseUrl,
+    auth: {
+      apiKey: {
+        name: "BELLBOT_BIG_API_KEY",
+        resolve: async () => ({
+          auth: { apiKey: cfg.bigApiKey || "bellbot-keyless-local" },
+          source: cfg.bigApiKey ? "BELLBOT_BIG_API_KEY or LLM_API_KEY" : "keyless endpoint (placeholder)",
+        }),
+      },
+    },
+    models: [...new Set([cfg.bigModel, cfg.bigFallbackModel, ...KEERA_MODEL_IDS, LIVE_MODEL_ID])]
+      .map((id) => endpointModel(cfg, id, BIG_PROVIDER_ID, () => cfg.bigBaseUrl)),
+    api: openAICompletionsApi(),
+  });
   const models = createModels();
   models.setProvider(provider);
+  models.setProvider(big);
   return models;
 };
 
@@ -599,11 +651,20 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
   const routeSchema = options.routeSchema ?? cfg.routeSchema;
   const router = conciergeExtension({ routeJsonForm, routeSchema });
   const classifier = classifyExtension();
-  const answerer = answerExtension(() => answerLanguage, options.maps);
+  /** Set for the duration of one `answer()` turn: the tools report what they found here. */
+  let answerFound: ((finding: AreaSuggestions) => void) | undefined;
+  let answerBooking: BookingInput | undefined;
+  const answerer = answerExtension(() => answerLanguage, options.maps, (finding) => answerFound?.(finding), () => answerBooking);
   const registry = createRegistry();
   registry.install(router);
   registry.install(classifier);
   registry.install(answerer);
+  // Tier 3: one conversation per delegation, on this Harness (agent/jobs.ts).
+  const jobDeps: JobDeps = { facts: HOTEL_FACTS, webRoot: cfg.webRoot, changed: () => {}, ...(options.maps ? { maps: options.maps } : {}) };
+  const delegate = delegateExtension(jobDeps);
+  const delegateFacts = delegateFactsExtension();
+  registry.install(delegate);
+  registry.install(delegateFacts);
 
   const listeners = new Map<string, Set<(delta: string) => void>>();
   /** Set for the duration of one `answer()` turn; read by the answer extension's section. */
@@ -623,6 +684,17 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
   const harness = await Harness.open(storage, { models, registry }, BACKGROUND_CONTEXT);
   harness.resume();
   const ctx = BACKGROUND_CONTEXT;
+  const jobs = await openJobs({
+    harness: harness as never,
+    ctx,
+    cfg,
+    big: { provider: BIG_PROVIDER_ID, modelId: cfg.bigModel },
+    fallback: { provider: BIG_PROVIDER_ID, modelId: cfg.bigFallbackModel },
+    extension: delegate,
+    factsExtension: delegateFacts,
+    deps: jobDeps,
+    ...(options.resumeJobs === false ? { resume: false } : {}),
+  });
 
   const modelRef = (modelId: string | undefined): ModelRef => {
     if (modelId !== undefined) {
@@ -719,6 +791,7 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
 
   return {
     session: harness,
+    jobs,
     route: async (text, routeOptions = {}) => {
       assertOpen();
       const input = text.trim();
@@ -784,6 +857,22 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
       // Two-letter code only, as the page sends it; anything else leaves the prompt as it was.
       const lang = typeof answerOptions.lang === "string" ? answerOptions.lang.replace(/[^a-z]/g, "").slice(0, 2) : undefined;
       answerLanguage = lang === "" ? undefined : lang;
+      answerBooking = answerOptions.booking;
+      // Collected per turn (answers are serialized); the latest search and route win.
+      const suggestions: AreaSuggestions = {};
+      // A tool round ends one model message and the next begins without a space ("…check.Yes"): add one.
+      let boundary = false;
+      let last = "";
+      answerFound = (finding) => {
+        Object.assign(suggestions, finding);
+        boundary = true;
+      };
+      const onChunk = (delta: string): void => {
+        const text = boundary && last !== "" && !/\s$/.test(last) && !/^\s/.test(delta) ? " " + delta : delta;
+        boundary = false;
+        if (text !== "") last = text;
+        answerOptions.onChunk(text);
+      };
       try {
         await singleTurn("u.answer", answerer, model, async (conversation) => {
           // The provider identity is how the tap knows which answer's deltas these are; it survives a reset.
@@ -791,19 +880,22 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
           const sessionId = provider?.sessionId;
           if (sessionId === undefined) throw new Error("the concierge conversation has no provider session");
           const bucket = listeners.get(sessionId) ?? new Set<(delta: string) => void>();
-          bucket.add(answerOptions.onChunk);
+          bucket.add(onChunk);
           listeners.set(sessionId, bucket);
           try {
             const settled = await submit(conversation, input, answerOptions.requestId);
             if (settled.status !== "done") throw new Error("Keera couldn’t answer right now.");
           } finally {
-            bucket.delete(answerOptions.onChunk);
+            bucket.delete(onChunk);
             if (bucket.size === 0) listeners.delete(sessionId);
           }
-        }, options.maps?.configured ? ANSWER_MAX_TURNS : 1);
+        }, ANSWER_MAX_TURNS);
+        if (suggestions.places !== undefined || suggestions.route !== undefined) answerOptions.onSuggestions?.(suggestions);
       } finally {
-        // The next answer must not inherit this one's language.
+        // The next answer must not inherit this one's language or its findings.
         answerLanguage = undefined;
+        answerBooking = undefined;
+        answerFound = undefined;
       }
     },
 

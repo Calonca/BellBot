@@ -13,23 +13,27 @@
  * `/api/tts`, `/api/stt` pass through to the services named in config, so the page keeps one origin.
  * `/api/dev/call` and `/durable/*` answer the bridge table this process owns.
  */
+import type { BookingInput } from "../agent/booking.ts";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Config } from "../config.ts";
 import type { DurableState } from "../durable/store.ts";
-import { log } from "../log.ts";
+import { log, trace } from "../log.ts";
 import { applyCors, dispatch, refusedOrigin, turnRequestId, type CallTargets } from "../http/bridge.ts";
 import { json, type Route } from "../http/server.ts";
 import { webVersion, type WebRoots } from "../http/static.ts";
 import { GatewayError, MODEL_ID, type Gateway, type RawReply } from "../model/gateway.ts";
 import type { LocalLlm } from "./local-llm.ts";
 import { SelectionError, type Orchestrator } from "../agent/orchestrator.ts";
-import { HOTEL, MapsError, type Destination, type Maps, type TravelMode } from "../maps/google.ts";
+import { HOTEL, MapsError, type Destination, type LatLng, type Maps, type TravelMode } from "../maps/google.ts";
+import { deliver, runTurn, type TierEndpoints, type TurnEvent } from "../agent/tiers.ts";
 
 /** The guest-facing rejection, re-exported: it is the router's text wherever it is read. */
 export { SELECTION_ERROR } from "../agent/orchestrator.ts";
 
 const INVALID_RESPONSE = "Keera returned an invalid response.";
 const ANSWER_FAILED = "Keera couldn’t answer right now.";
+/** Separates the spoken reply from its trailing suggestions JSON in the `/api/dev/answer` stream. */
+export const ANSWER_SUGGESTIONS = "\u001e";
 export const TEST_PROMPT = "In which Swiss city is Basel SBB station? Answer with the city name.";
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -168,14 +172,21 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     }
   };
 
+  /** The tiers' endpoints, read per request: a key saved in Operator setup moves them at once. */
+  const tierEndpoints = (): TierEndpoints => ({
+    live: { baseUrl: cfg.modelBaseUrl, apiKey: cfg.modelApiKey, model: cfg.answerModel },
+    decision: { baseUrl: cfg.modelBaseUrl, apiKey: cfg.modelApiKey, model: cfg.decisionModel },
+    jobs: orchestrator.jobs,
+  });
+
   /**
-   * `/api/dev/answer`: the reply as it is written. The page reads the body as one text stream and
-   * appends each piece (js/dev-backend.js `conciergeAnswer`), so the framing is dev_server.py's —
-   * plain UTF-8 text, flushed per delta, `Connection: close` — and not `data:` event lines, which
-   * the page would show to the guest verbatim. Headers wait for the first piece, so a turn that
-   * fails before writing can still answer 502 as the Python route did.
+   * `/api/dev/answer`: one guest turn through the live tiers (agent/tiers.ts), as NDJSON, one event per
+   * line, flushed as it happens: Tier 1's deltas (`d`), Tier 2's decision, and when the turn delegates,
+   * the durable job's progress, a hold line after 8 s, and its answer spoken by Tier 1 (`r`). The page
+   * may close the stream at any time (the guest spoke again): the live reply stops, the job does not.
    */
-  const answer = async (body: unknown, _request: IncomingMessage, response: ServerResponse): Promise<void> => {
+  let turnSeq = 0;
+  const answer = async (body: unknown, request: IncomingMessage, response: ServerResponse): Promise<void> => {
     if (!isRecord(body)) {
       json(response, { ok: false, error: "invalid request" }, 400);
       return;
@@ -185,25 +196,73 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
       json(response, { ok: false, error: "Enter a request." }, 400);
       return;
     }
-    // The guest's language, as Whisper heard it: the model answers in it even if the words came out mixed.
-    const lang = typeof body.lang === "string" ? body.lang : undefined;
-    // The answer conversation is one turn by design: history is accepted on the wire and not sent.
+    const lang = typeof body.lang === "string" ? body.lang.replace(/[^a-z]/g, "").slice(0, 2) || undefined : undefined;
+    // Plain-text callers (the iPad's HotelServer, which reads the body as one string) keep the
+    // one-shot answer with main's Google Maps area tools. The browser page asks for the tiers.
+    const booking = isRecord(body.booking) ? body.booking as BookingInput : undefined;
+    if (body.tiers !== true) return legacyAnswer(text, lang, response, booking);
+    const history = (Array.isArray(body.history) ? body.history : []).filter(isRecord).slice(-4).map((h) => ({
+      role: h.guest ? "user" as const : "assistant" as const, content: String(h.text ?? "").slice(0, 600),
+    })).filter((h) => h.content);
+    const known = (Array.isArray(body.known) ? body.known : []).map((k) => String(k).slice(0, 600)).slice(-3);
+    const job = typeof body.job === "string" && body.job ? body.job.slice(0, 80) : undefined;
+    const reference = typeof body.reference === "string" && body.reference ? body.reference.slice(0, 40) : undefined;
+    const duringReply = body.duringReply === true;
+    const cut = isRecord(body.interrupted) ? body.interrupted : undefined;
+    const interrupted = cut ? { spoken: String(cut.spoken ?? "").slice(0, 1200), unsaid: String(cut.unsaid ?? "").slice(0, 1200) } : undefined;
+    const ctrl = new AbortController();
+    response.on("close", () => { if (!response.writableFinished) ctrl.abort(); });
+    response.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-store", Connection: "close" });
+    // Headers go out now: the page's first byte must not wait for the model.
+    response.flushHeaders();
+    // Server trace, one journal line per tier event: the decision, each job step, the update reads.
+    // Token deltas are not traced one by one; the turn's live and spoken text close it.
+    const turn = `turn-${++turnSeq}`;
+    let liveText = "", spokenText = "";
+    trace("turn.start", { turn, text, ...(job ? { job } : {}), duringReply: body.duringReply === true, interrupted: interrupted !== undefined });
+    const emit = (event: TurnEvent): void => {
+      if (event.t === "d") liveText += event.text;
+      else if (event.t === "r") spokenText += event.text;
+      else trace(event.t === "decision" ? "tier2.decision" : event.t === "job" ? `tier3.${event.action}` : `turn.${event.t}`, { turn, ...event });
+      if (event.t === "live-done") trace("tier1.live", { turn, text: liveText });
+      if (!response.writableEnded) response.write(JSON.stringify(event) + "\n");
+    };
+    try {
+      const timings = await runTurn(tierEndpoints(), {
+        text, history, known, signal: ctrl.signal, duringReply,
+        ...(interrupted ? { interrupted } : {}),
+        ...(lang ? { lang } : {}), ...(job ? { job } : {}), ...(reference ? { reference } : {}), ...(booking ? { booking } : {}),
+      }, emit);
+      trace("turn.done", { turn, ...timings, ...(spokenText ? { spoken: spokenText } : {}) });
+      log(`answer: decision=${timings.decision?.decision}/${timings.decision?.by}@${timings.decision?.ms} first=${timings.firstTokenMs} clause=${timings.firstClauseMs}` +
+        ` live=${timings.liveDoneMs}${timings.jobReadMs !== undefined ? ` jobRead=${timings.jobReadMs}` : ""}${timings.jobDoneMs !== undefined ? ` job=${timings.jobStatus}@${timings.jobDoneMs} spoken=${timings.deliverDoneMs}` : ""}`);
+    } catch (error) {
+      log("answer:", error instanceof Error ? error.message : String(error));
+    }
+    response.end();
+  };
+
+  /** The one-shot plain-text answer (orchestrator.answer), as main had it, for callers that read plain text. */
+  const legacyAnswer = async (text: string, lang: string | undefined, response: ServerResponse, booking?: BookingInput): Promise<void> => {
     let streaming = false;
     const startStream = (): void => {
       if (streaming) return;
       streaming = true;
-      response.writeHead(200, {
-        "Content-Type": "text/plain; charset=utf-8",
-        "Cache-Control": "no-store",
-        Connection: "close"
-      });
+      response.writeHead(200, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", Connection: "close" });
     };
     try {
       await orchestrator.answer(text, {
         lang,
+        ...(booking ? { booking } : {}),
         onChunk: (delta) => {
           startStream();
           response.write(delta);
+        },
+        // After the reply, one ASCII record separator and the suggestions as JSON. The page cuts the
+        // stream at the separator, so this part is never shown or read aloud (js/app.js, splitAnswer).
+        onSuggestions: (suggestions) => {
+          startStream();
+          response.write(ANSWER_SUGGESTIONS + JSON.stringify(suggestions));
         },
       });
     } catch (error) {
@@ -214,6 +273,31 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
       log("answer stream:", error instanceof Error ? error.message : String(error));
     }
     startStream();
+    response.end();
+  };
+
+  /** `/api/dev/job?id=`: a pending job's state, for a page whose turn stream closed before it finished. */
+  const jobState = async (_body: unknown, request: IncomingMessage): Promise<unknown> => {
+    const id = new URL(request.url ?? "/", "http://localhost").searchParams.get("id") ?? "";
+    const view = id ? await orchestrator.jobs.get(id.slice(0, 80)) : undefined;
+    if (!view) return { ok: false, error: "unknown job" };
+    return { ok: true, job: { id: view.id, status: view.status, progress: view.progress.map((p) => p.text), answer: view.status === "done" ? view.answer : "" } };
+  };
+
+  /** `/api/dev/deliver`: a finished job spoken by Tier 1 as the next turn (NDJSON `r` events). */
+  const deliverJob = async (body: unknown, _request: IncomingMessage, response: ServerResponse): Promise<void> => {
+    const request = isRecord(body) ? body : {};
+    const view = typeof request.id === "string" ? await orchestrator.jobs.get(request.id.slice(0, 80)) : undefined;
+    if (!view || view.status !== "done") {
+      json(response, { ok: false, error: "no finished job" }, 404);
+      return;
+    }
+    const ctrl = new AbortController();
+    response.on("close", () => { if (!response.writableFinished) ctrl.abort(); });
+    response.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-store", Connection: "close" });
+    response.flushHeaders();
+    const lang = typeof request.lang === "string" ? request.lang.replace(/[^a-z]/g, "").slice(0, 2) || undefined : undefined;
+    await deliver(tierEndpoints(), view, lang, ctrl.signal, (event) => { if (!response.writableEnded) response.write(JSON.stringify(event) + "\n"); });
     response.end();
   };
 
@@ -254,9 +338,24 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     };
   };
 
+  // The twin's per-model readiness (GET /api/ready next to /api/stt): "loading" until each speech model has
+  // been warmed once. An older twin without the route reads as unknown, and the page treats unknown as warm.
+  const speechReady = async (): Promise<Record<string, unknown>> => {
+    const base = cfg.sttUrl ?? cfg.ttsUrl;
+    if (base === undefined) return {};
+    try {
+      const r = await fetch(new URL("/api/ready", base), { signal: AbortSignal.timeout(400) });
+      if (!r.ok) return {};
+      const j = (await r.json()) as { stt?: string; tts?: string; sttWarmMs?: number; ttsWarmMs?: number };
+      return { sttWarm: j.stt, ttsWarm: j.tts, sttWarmMs: j.sttWarmMs, ttsWarmMs: j.ttsWarmMs };
+    } catch {
+      return {};
+    }
+  };
   const status = async (): Promise<unknown> => {
     const state = localLlm.state();
     return {
+      ...(await speechReady()),
       // "preparing" is a string on purpose, exactly like tts/stt: only true means ready.
       llm: state === "preparing" ? "preparing" : state !== "failed",
       llmDetail: state === "failed" ? localLlm.detail() : state === "preparing" ? localLlm.detail() : "",
@@ -352,6 +451,23 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     }
   };
 
+  // The map picture for the page: a Static Maps PNG fetched with the server key, as a data URL, so the
+  // iPad's page needs neither a browser key nor the Maps JavaScript SDK.
+  const mapsStatic = async (body: unknown, _request: IncomingMessage, response: ServerResponse) => {
+    const b = isRecord(body) ? body : {};
+    try {
+      const png = await maps.staticMap({
+        places: Array.isArray(b.places) ? b.places as LatLng[] : [],
+        ...(Number.isInteger(b.selected) ? { selected: b.selected as number } : {}),
+        ...(typeof b.encodedPath === "string" ? { encodedPath: b.encodedPath } : {}),
+        width: Number(b.width), height: Number(b.height),
+      });
+      return { ok: true, image: `data:image/png;base64,${Buffer.from(png).toString("base64")}` };
+    } catch (error) {
+      json(response, { ok: false, error: error instanceof MapsError ? error.message : "Google Maps is unavailable." }, 502);
+    }
+  };
+
   return [
     {
       method: "GET",
@@ -360,13 +476,27 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     },
     { method: "POST", path: "/api/maps/places", handle: mapsPlaces },
     { method: "POST", path: "/api/maps/route", handle: mapsRoute },
+    { method: "POST", path: "/api/maps/static", handle: mapsStatic },
     { method: "GET", path: "/api/dev/status", handle: status },
     { method: "GET", path: "/api/dev/version", handle: async () => ({ version: await webVersion(roots) }) },
+    {
+      method: "POST",
+      path: "/api/dev/trace",
+      // The page's voice trace, batched: state changes, partials, endpoints, barge-in marks, errors.
+      // One journal line per event so a live session can be read back from the server log.
+      handle: (input: unknown) => {
+        const events = Array.isArray((input as { events?: unknown })?.events) ? (input as { events: unknown[] }).events : [];
+        for (const e of events.slice(0, 200)) console.log("trace " + JSON.stringify(e).slice(0, 1200));
+        return { ok: true };
+      },
+    },
     { method: "GET", path: "/api/dev/models", handle: models },
     { method: "POST", path: "/api/dev/route", handle: route },
     { method: "POST", path: "/api/dev/classify", handle: classify },
     { method: "POST", path: "/api/dev/test", handle: testModel },
     { method: "POST", path: "/api/dev/answer", handle: answer },
+    { method: "GET", path: "/api/dev/job", handle: jobState },
+    { method: "POST", path: "/api/dev/deliver", handle: deliverJob },
     { method: "POST", path: "/api/tts", handle: tts },
     { method: "POST", path: "/api/stt", handle: stt, binary: true },
     ...bridgeRoutes(store, orchestrator)
