@@ -74,6 +74,10 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     /// stay.* and keys refuse because there is no store. "I'd like to check in" moves the page into voice check-in.
     private var visitorSession = false
     private var hasSession: Bool { store != nil || visitorSession }
+    /// The last session.opened payload, re-sent with restored: true when the page reloads mid-session.
+    private var openedPayload: [String: Any]?
+    /// Room keys issued per booking this run (newest first): the last valid one is invalidated by the next.
+    private var issuedKeys = [String: [(keyId: String, room: String, reason: String, issuedAt: Date, valid: Bool)]]()
     private var disposableDirectory: URL?
     var localOnly: Bool { disposableDirectory != nil }
     private var proposals = [String: ReservationProposal]()
@@ -496,6 +500,30 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             try openVisitor()
             return nil
         case "session.end": endSession(); return nil
+        // A reload in the middle of a session (the stay or visitor chat is still open here): the page reopens it.
+        case "conversation.restorable":
+            guard hasSession, openedPayload != nil else { return NSNull() }
+            return ["id": "native", "visitor": visitorSession, "reference": sessionGuest?.bookingReference ?? ""]
+        case "session.restore":
+            guard hasSession, var payload = openedPayload else { return false }
+            if store != nil, let snap = try? snapshot() { payload["snapshot"] = snap }
+            payload["restored"] = true
+            emit("session.opened", payload)
+            return true
+        // The bookings the voice check-in can find by name (and Operator setup lists).
+        case "operator.demoGuests":
+            return try AppGuestDirectory.load().all.map { r -> [String: Any] in
+                ["reference": r.reference, "guestName": r.guestName, "room": r.room, "nights": r.nights, "language": "en",
+                 "demo": AppGuestDirectory.demoStays[r.reference] != nil, "enrolled": false]
+            }
+        case "keys.issue": return try issueKey(args)
+        // The ready bar: speech recognition and the Mini model ship in the app; the guest voice downloads; the
+        // microphone needs permission.
+        case "ready.status":
+            let permission = AVAudioApplication.shared.recordPermission
+            return ["speech": true, "voice": VoiceBenchWorker.hasInstalledGuestVoice, "audio": true, "model": true,
+                    "mic": permission == .granted,
+                    "micError": permission == .denied ? "The microphone is off for BellBot. Turn it on in Settings." : ""]
         case "stay.snapshot": return try snapshot()
         case "stay.propose": return try propose(args)
         case "stay.confirm":
@@ -694,8 +722,9 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         proposals.removeAll()
         choseModel = false
         selection = BellBotModel.localDefault
-        emit("session.opened", ["snapshot": NSNull(), "guest": NSNull(), "visitor": true, "localOnly": false,
-                                "sampleChat": false] as [String: Any])
+        let payload: [String: Any] = ["snapshot": NSNull(), "guest": NSNull(), "visitor": true, "localOnly": false, "sampleChat": false]
+        openedPayload = payload
+        emit("session.opened", payload)
     }
 
     private func beginSession(_ opened: ReservationStore, booking: GuestReservation, sampleChat: Bool = false) throws {
@@ -707,9 +736,11 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         // A new visit starts from the default model, declared once in DefaultModels.
         choseModel = false
         selection = BellBotModel.localDefault
-        emit("session.opened", ["snapshot": try snapshot(), "sampleChat": sampleChat, "localOnly": localOnly,
-                                "demoGuest": !localOnly && AppGuestDirectory.demoStays[booking.reference] != nil,
-                                "guest": ["guestName": booking.guestName, "bookingReference": booking.reference]] as [String: Any])
+        let payload: [String: Any] = ["snapshot": try snapshot(), "sampleChat": sampleChat, "localOnly": localOnly,
+                                      "demoGuest": !localOnly && AppGuestDirectory.demoStays[booking.reference] != nil,
+                                      "guest": ["guestName": booking.guestName, "bookingReference": booking.reference]]
+        openedPayload = payload
+        emit("session.opened", payload)
     }
 
     // Same checks and ledger location as the native guest session, so both UIs share one stay file.
@@ -748,6 +779,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         store = nil
         sessionGuest = nil
         visitorSession = false
+        openedPayload = nil
         if let disposableDirectory {
             try? FileManager.default.removeItem(at: disposableDirectory)
             self.disposableDirectory = nil
@@ -826,6 +858,29 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         let fractional = ISO8601DateFormatter()
         fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return fractional.date(from: text)
+    }
+
+    /// A new room key for the open stay (the stay opens only after a face match): at most three an hour, and the
+    /// previous valid key stops working.
+    private func issueKey(_ args: [String: Any]) throws -> [String: Any] {
+        let reference = string(args["reference"]).trimmingCharacters(in: .whitespaces).uppercased()
+        guard store != nil, let guest = sessionGuest, guest.bookingReference.uppercased() == reference else {
+            throw HybridFailure("Open your stay first.")
+        }
+        let reason = string(args["reason"])
+        guard ["checkIn", "lost", "notWorking"].contains(reason) else { throw HybridFailure("Choose why you need a new key.") }
+        let room = string(args["room"]).isEmpty ? ((try? snapshot()["stay"] as? [String: Any])?["roomName"] as? String ?? "") : string(args["room"])
+        var list = issuedKeys[reference] ?? []
+        let now = Date()
+        if list.filter({ now.timeIntervalSince($0.issuedAt) < 3600 }).count >= 3 {
+            throw HybridFailure("I’ve already printed three keys for this stay in the last hour. Please call the hotel on +41 61 000 00 00 for another one.")
+        }
+        let previous = list.first(where: { $0.valid })?.keyId
+        list = list.map { (keyId: $0.keyId, room: $0.room, reason: $0.reason, issuedAt: $0.issuedAt, valid: false) }
+        let keyId = "K-" + String(UUID().uuidString.prefix(6))
+        list.insert((keyId: keyId, room: room, reason: reason, issuedAt: now, valid: true), at: 0)
+        issuedKeys[reference] = list
+        return ["keyId": keyId, "room": room, "issuedAt": Self.isoFormatter.string(from: now), "invalidated": previous ?? NSNull()]
     }
 
     private func snapshot() throws -> [String: Any] {

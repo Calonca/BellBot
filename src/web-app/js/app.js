@@ -348,7 +348,7 @@
   const traceUi = (name, payload) => { try { window.bellbotTrace && window.bellbotTrace(name, payload); } catch (e) { /* no dev trace */ } };
   // In the browser the gates always exist: the bar shows from the first paint (all pending), not only
   // after the first status poll. On the iPad no gate events arrive, so the page keeps its old line.
-  const readyKnown = () => N.backend === 'dev';
+  const readyKnown = () => N.backend === 'dev' || N.backend === 'native';
   const readyNow = () => !readyKnown() || S.ready.ready;
   function applyGate(key, done, opts) {
     const o = opts || {};
@@ -453,7 +453,7 @@
     const r = S.ready;
     for (const k of READY_ORDER) Object.assign(r.gates[k], { done: false, at: null, failed: '', note: '' });
     Object.assign(r, { ready: false, allTraced: false, known: true, t0: performance.now() });
-    if (N.backend === 'dev') {
+    if (N.backend === 'dev' || N.backend === 'native') {
       call('ready.status').then((g) => { applyReadyStatus(g); render(); })
         .catch((e) => { applyGate('model', false, { fail: errorText(e) }); render(); });
     }
@@ -1024,7 +1024,21 @@
   }
   setInterval(renderHud, 200);
 
+  // The iPad keeps the open session across a page reload, but the chat lives here: kept per tab, read back on a
+  // restored session.opened (the browser backend keeps it on the server instead).
+  const NATIVE_LINES = 'bellbot.native.lines';
+  function saveNativeLines() {
+    if (N.backend !== 'native' || !S.chat) return;
+    try { sessionStorage.setItem(NATIVE_LINES, JSON.stringify(S.chat.lines.filter((l) => l.text).slice(-40)
+      .map((l) => ({ guest: !!l.guest, text: String(l.text), aside: !!l.aside, spoken: !!l.spoken })))); } catch (e) { /* no storage */ }
+  }
+  function nativeLines() {
+    try { const lines = JSON.parse(sessionStorage.getItem(NATIVE_LINES) || '[]'); return { lines: Array.isArray(lines) ? lines : [] }; }
+    catch (e) { return null; }
+  }
+  function dropNativeLines() { try { sessionStorage.removeItem(NATIVE_LINES); } catch (e) { /* no storage */ } }
   function render() {
+    saveNativeLines();
     const active = document.activeElement;
     const focusId = active && active.id;
     const sel = focusId && 'selectionStart' in active ? [active.selectionStart, active.selectionEnd] : null;
@@ -2509,7 +2523,16 @@
   let lineSeq = 0;
   const line = (guest, text, action) => ({ id: ++lineSeq, guest, text, action: action || null });
   // A reply the page made itself goes to the conversation's record too (browser backend; the iPad's server records its own path).
-  function recordPage(args) { if (N.backend === 'dev') call('concierge.record', args).catch(() => {}); }
+  // The transcript is what the guest heard and saw: a reply the page made itself is recorded on the server. Check-in
+  // records carry the step and fixed copy only. On the iPad it goes through server.post when the server is reachable.
+  let recordChain = Promise.resolve();
+  function recordPage(args) {
+    if (N.backend === 'dev') { call('concierge.record', args).catch(() => {}); return; }
+    if (!viaNative() || !mapsLive()) return;
+    const { kind, said = '', reply = '', step = '', value = '' } = args || {};
+    const body = { id: mintTurnId('p'), conversation: nativeConversation(), kind, said: String(said || ''), reply: String(reply || ''), step: String(step || ''), value: String(value || '') };
+    recordChain = recordChain.then(() => serverPost('/api/dev/turn/page', body)).catch(() => {});
+  }
   const newReplies = (c, from) => c.lines.slice(from).filter((l) => !l.guest && l.text).map((l) => l.text).join(' ');
 
   /* On the iPad no server sees the visitor's words first, so the page applies the server's check-in rule itself
@@ -2536,10 +2559,17 @@
     enterVoiceCheckIn({ lang, by: 'rules' });
     if (readAloud !== false && c.readVoiceReplies) play(first);
   }
+  // The browser backend's backchannel rule (dev-backend.js BACKCHANNEL / FILLER), for the iPad: pure filler is never a
+  // turn; a bare "yeah", "ok", "right" is listening only while BellBot is still talking.
+  const BACKCHANNEL = /^\s*(m+h?m+|h+m+|uh[- ]?huh|mhm|yeah|yes|yep|yup|ja|oui|si|ok(ay)?|right|sure|i see|cool|great|nice|alright|all right|got it|aha|ah|oh|wow|really|good)[\s.!?,]*$/i;
+  const FILLER = /^\s*(m+|mhm+|mm+[- ]hmm+|h+h*m*|uh[- ]?huh|ah+|aha)[\s.!?,…]*$/i;
+  const localBackchannel = (text) => !vci && (FILLER.test(String(text || ''))
+    || (!!S.chat && (S.chat.audio || !!S.chat.playback || S.chat.voice.state === 'speaking') && BACKCHANNEL.test(String(text || ''))));
   async function submit(text, readAloud, restoreDraft, spoken = false) {
     // Full duplex: "mhm", "yeah", "ok" heard while BellBot talks is listening, not a turn. No line, no
     // answer, no decision, no job steer; the reply carries on (the voice layer only ducked it).
     if (spoken && N.backend === 'dev' && await call('concierge.isBackchannel', { text }).catch(() => false)) return;
+    if (spoken && N.backend !== 'dev' && localBackchannel(text)) return;
     chatActiveAt = Date.now();
     const c = S.chat;
     if (!canSubmit()) return;
@@ -4106,6 +4136,8 @@
   /* ------------------------------------------------------------ session */
   const localOnly = () => S.info.localOnly || S.session?.localOnly;
   async function openConcierge(payload) {
+    // Read before anything renders: a render saves the (new, empty) chat over the stored lines.
+    const nativePast = N.backend !== 'native' ? null : payload && payload.restored ? nativeLines() : (dropNativeLines(), null);
     if (!S.tabletOpen) { call('session.end').catch(() => {}); return; }
     if (vci) vtrace('checkin.done', { step: 4 });
     vci = null;
@@ -4137,7 +4169,7 @@
     // The browser backend keeps the conversation on the server (its turn journal): after a reload the chat comes back
     // as it was, and the jobs it started keep working.
     const [models, voice, past] = await Promise.all([call('models.list').catch(() => null), call('voice.status').catch(() => null),
-      N.backend === 'dev' ? call('concierge.transcript').catch(() => null) : null]);
+      N.backend === 'dev' ? call('concierge.transcript').catch(() => null) : nativePast]);
     if (S.session !== payload) return;
     if (past && Array.isArray(past.lines) && past.lines.length) {
       S.chat.lines = past.lines.map((l) => ({ ...line(!!l.guest, String(l.text || '')), aside: !!l.aside, spoken: !!l.spoken,
@@ -4356,7 +4388,14 @@
     render();
   });
   // A warm reload can answer /api/dev/status before these listeners exist: ask once, now.
-  if (N.backend === 'dev') call('ready.status').then((g) => { if (applyReadyStatus(g)) render(); }).catch(() => {});
+  if (N.backend === 'dev' || N.backend === 'native') call('ready.status').then((g) => { if (applyReadyStatus(g)) render(); }).catch(() => {});
+  // The iPad has no warm-up events: its gates are read again when the guest voice finishes downloading or the
+  // microphone changes (permission is asked on the first voice.start).
+  if (N.backend === 'native') {
+    const reread = () => { if (!S.ready.ready) call('ready.status').then((g) => { if (applyReadyStatus(g)) render(); }).catch(() => {}); };
+    N.on('models.downloads', reread);
+    N.on('voice.state', reread);
+  }
   N.on('models.downloads', (d) => { S.downloads = d || { models: [] }; syncDownloads(); });
   N.on('operator.import', (p) => {
     if (!S.setup) return;
@@ -4739,7 +4778,7 @@
     try { Object.assign(S.info, await call('app.info')); } catch (e) { /* defaults */ }
     if (S.info.openTablet && !S.tabletOpen) openTablet();
     // Reloaded mid-conversation: reopen the same session, and openConcierge restores the conversation from the server.
-    if (N.backend === 'dev' && !S.session) {
+    if ((N.backend === 'dev' || N.backend === 'native') && !S.session) {
       const past = await call('conversation.restorable').catch(() => null);
       if (past && !S.session) { if (!S.tabletOpen) openTablet(); await call('session.restore').catch(() => {}); }
     }
