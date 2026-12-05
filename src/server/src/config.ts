@@ -1,5 +1,5 @@
 /** Everything the server reads from the environment, in one place. */
-import { readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -54,35 +54,24 @@ const number = (name: string, fallback: number): number => {
 // fileURLToPath, not .pathname: a checkout under a folder with a space would otherwise serve 404s.
 const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
 
-/** The git-ignored `.env` the operator's saved key lives in (LLM_ENV_FILE, as the twin reads it). */
-const envFile = env("LLM_ENV_FILE") ?? env("BELLBOT_ENV_FILE") ?? path.join(repoRoot, ".env");
-
 /**
- * One variable from that file, read at start so a saved key survives a restart. The process
- * environment wins: LLM_API_KEY=... on the command line is the operator overriding the file.
+ * The git-ignored `.env` at the repository root: the deployment file the operator's script writes
+ * (LLM_API_KEY, LLM_BASE_URL) and the live units load through `EnvironmentFile=`. A plain
+ * `node src/server/src/index.ts` reads it here, with Node's own parser (`KEY=value` lines,
+ * `#` comments, optional quotes), so the file the operator writes is the file this process reads.
+ *
+ * Process environment wins: `loadEnvFile` never overwrites a variable that is already set, so
+ * `LLM_API_KEY=... node ...` stays the override.
  */
-const envFileValue = (name: string): string | undefined => {
-  try {
-    for (const line of readFileSync(envFile, "utf8").split("\n")) {
-      const trimmed = line.trim();
-      if (trimmed === "" || trimmed.startsWith("#") || !trimmed.includes("=")) continue;
-      const at = trimmed.indexOf("=");
-      if (trimmed.slice(0, at).replace(/^export\s+/, "").trim() !== name) continue;
-      const value = trimmed.slice(at + 1).trim().replace(/^["']|["']$/g, "");
-      if (value !== "") return value;
-    }
-  } catch {
-    // No file: the environment is the only source.
-  }
-  return undefined;
-};
+const envFile = env("LLM_ENV_FILE") ?? env("BELLBOT_ENV_FILE") ?? path.join(repoRoot, ".env");
+if (existsSync(envFile)) process.loadEnvFile(envFile);
 
 /**
  * The key is mutable on purpose (Operator setup, in a browser) and read through a getter, so the
  * gateway and the orchestrator read the same value this process has *now*, not the one it started
  * with. Nothing logs it and no route returns it.
  */
-let modelApiKey = env("LLM_API_KEY") ?? envFileValue("LLM_API_KEY") ?? "";
+let modelApiKey = env("LLM_API_KEY") ?? "";
 
 /** Swap the running key. Called by /api/operator/keera-key after the .env is written. */
 export const setModelApiKey = (value: string): void => {

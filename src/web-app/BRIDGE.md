@@ -184,7 +184,7 @@ AttemptRecord = {
 | `operator.chooseIssuerKey` | `{ staged: bool }` | `{ message }` | `SignedIssuerSetupSection.authorize` logic (picker or staged key, device-owner auth) |
 | `operator.importEightB` | – | – (progress as `operator.import`) | Document picker + `LocalEightBWeights.shared.install(from:)` |
 | `operator.cancelImport` | – | – | Cancel the import task |
-| `operator.saveKeeraKey` | `{ key }` | `{ message }` | Device-owner auth, `KeeraKeyStore.save`. The key is never sent back. Browser: `POST /api/operator/keera-key` on the page's origin; the dev server writes it to the git-ignored `.env` (0600) and uses it from the next request, no restart. 1–1024 bytes, no whitespace, loopback only. |
+| `operator.saveKeeraKey` | `{ key }` | `{ message }` | Device-owner auth, `KeeraKeyStore.save`. The key is never sent back. Browser: `POST /api/operator/keera-key` on the page's origin; the dev server writes the one `LLM_API_KEY=` line into the git-ignored repo-root `.env` (0600, other lines kept), keeps the rest of that file as it found it, and uses the new key from the next request, no restart. The server loads that same `.env` at start (`process.loadEnvFile`; process environment wins). 1–1024 bytes, no whitespace, loopback only. |
 | `operator.removeKeeraKey` | – | `{ message }` | Device-owner auth, `KeeraKeyStore.remove`. Browser: `POST /api/operator/keera-key {remove:true}` drops the line from that `.env`. |
 | `operator.saveSpeech` | `{ address, token }` | `{ message }` | Device-owner auth, `HotelSpeechService.save()` |
 | `operator.setWebUI` | `{ on }` | – | Writes the `BellBotWebUI` user default; `false` returns to the native SwiftUI root |
