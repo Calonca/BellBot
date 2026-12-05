@@ -10,6 +10,22 @@
   if (!N || N.backend !== 'dev') return;
   const A = window.BellBotAttempts; // the three-strike rules, shared with the native app: BRIDGE.md
   let emit = () => {};
+  // Live trace to the server log (POST /api/dev/trace), batched every 500 ms. voice.level is sampled once a second.
+  const traceQueue = []; let traceLevelAt = 0; const traceT0 = performance.now();
+  function traceEvent(name, payload) {
+    const t = Math.round(performance.now() - traceT0);
+    if (name === 'voice.level') { if (t - traceLevelAt < 1000) return; traceLevelAt = t; }
+    traceQueue.push({ t, name, payload });
+  }
+  window.bellbotTrace = traceEvent;
+  setInterval(() => {
+    if (!traceQueue.length) return;
+    const events = traceQueue.splice(0, traceQueue.length);
+    fetch('/api/dev/trace', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ events }), keepalive: true }).catch(() => {});
+  }, 500);
+  window.addEventListener('error', (e) => traceEvent('page.error', { message: String(e.message), at: e.filename + ':' + e.lineno }));
+  window.addEventListener('unhandledrejection', (e) => traceEvent('page.rejection', { message: String(e.reason && e.reason.message || e.reason) }));
+  for (const level of ['warn', 'error']) { const orig = console[level].bind(console); console[level] = (...a) => { traceEvent('console.' + level, { text: a.map(String).join(' ').slice(0, 300) }); orig(...a); }; }
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const fail = (msg) => { throw new Error(msg); };
@@ -983,6 +999,7 @@
     if (!r || r !== rec || !r.spoke || r.busy || voice.state !== 'recording' || !r.capture || r.capture.samples() === r.sent) return;
     r.busy = true;
     r.sent = r.capture.samples();
+    traceEvent("stt.partial.send", { samples: r.sent });
     try {
       const res = await transcribeSwiss(r.capture.wav(r.from));
       const words = res.ok ? heardWords(res, r) : '';
@@ -1192,9 +1209,14 @@
   // default. Anything else Whisper thinks it heard is transcribed again in the guest's current language.
   const SWISS_LANGS = new Set(['de', 'fr', 'it', 'en']);
   async function transcribeSwiss(wav) {
+    const t0 = performance.now();
     const res = await (await fetch('/api/stt', { method: 'POST', body: wav })).json();
+    const seg = (x) => (Array.isArray(x.segments) ? x.segments.map((g) => [+(g.noSpeechProb || 0).toFixed(2), +(g.avgLogprob || 0).toFixed(2)]) : []);
+    traceEvent('stt.result', { ms: Math.round(performance.now() - t0), bytes: wav.size || wav.byteLength, ok: res.ok, lang: res.language, text: res.text, seg: seg(res) });
     if (!res.ok || !res.language || SWISS_LANGS.has(res.language)) return res;
-    return (await fetch('/api/stt?lang=' + guestLang, { method: 'POST', body: wav })).json();
+    const again = await (await fetch('/api/stt?lang=' + guestLang, { method: 'POST', body: wav })).json();
+    traceEvent('stt.result.relang', { ms: Math.round(performance.now() - t0), lang: guestLang, text: again.text, seg: seg(again) });
+    return again;
   }
   const KOKORO_LANGS = new Set(['en', 'fr', 'it']);
   const BCP47 = { en: 'en-US', de: 'de-CH', fr: 'fr-CH', it: 'it-CH', es: 'es-ES', pt: 'pt-PT' };
@@ -1926,11 +1948,21 @@
   };
 
   N.useDevBackend({
-    attach(fn) { emit = fn; },
+    attach(fn) { emit = (name, payload) => { traceEvent(name, payload); return fn(name, payload); }; },
     async call(method, args) {
       const fn = Object.prototype.hasOwnProperty.call(methods, method) ? methods[method] : null;
       if (!fn) throw new Error(`Unknown method ${method}.`);
-      return fn(args || {});
+      const quiet = /^(voice\.status|face\.|camera\.|durable\.|app\.status)/.test(method);
+      const t0 = performance.now();
+      if (!quiet) traceEvent('call.' + method, args && JSON.stringify(args).length < 400 ? args : { size: JSON.stringify(args || {}).length });
+      try {
+        const out = await fn(args || {});
+        if (!quiet) traceEvent('done.' + method, { ms: Math.round(performance.now() - t0), out: out && JSON.stringify(out).slice(0, 300) });
+        return out;
+      } catch (e) {
+        if (!quiet) traceEvent('fail.' + method, { ms: Math.round(performance.now() - t0), error: String(e && e.message || e) });
+        throw e;
+      }
     },
   });
   document.addEventListener('visibilitychange', () => {
