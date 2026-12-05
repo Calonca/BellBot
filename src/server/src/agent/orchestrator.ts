@@ -38,6 +38,7 @@ import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completio
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { KEERA_MODEL_IDS, LIVE_MODEL_ID, config, type Config } from "../config.ts";
 import { log } from "../log.ts";
+import { UPSELL_INSTRUCTION, bookingTool, type BookingInput } from "./booking.ts";
 import { HOTEL, MapsError, placesForModel, routeForModel, type Maps, type Place, type Route, type TravelMode } from "../maps/google.ts";
 
 /* -------------------------------------------------------------------------------------- router */
@@ -275,7 +276,7 @@ export const AREA_INSTRUCTION = "You do not know routes, tram lines, travel time
 
 export const answerSystemFor = (lang: string | undefined, area = false): string => {
   const name = lang === undefined ? undefined : LANGUAGE_NAMES[lang];
-  const base = area ? `${ANSWER_SYSTEM}\n${AREA_INSTRUCTION}` : ANSWER_SYSTEM;
+  const base = `${area ? `${ANSWER_SYSTEM}\n${AREA_INSTRUCTION}` : ANSWER_SYSTEM}\n${UPSELL_INSTRUCTION}`;
   return name === undefined ? base : base + "\nThe guest speaks " + name + ": answer in " + name + ".";
 };
 
@@ -355,15 +356,15 @@ export const areaTools = (maps: Maps, found: (finding: AreaSuggestions) => void 
   }),
 ];
 
-const answerExtension = (language: () => string | undefined, maps: Maps | undefined, found: (finding: AreaSuggestions) => void): Extension => defineExtension({
+const answerExtension = (language: () => string | undefined, maps: Maps | undefined, found: (finding: AreaSuggestions) => void, booking: () => BookingInput | undefined): Extension => defineExtension({
   name: "concierge-answer",
   sections: [{ key: "concierge-answer", tag: false, render: () => answerSystemFor(language(), maps?.configured === true) }],
-  tools: maps?.configured ? areaTools(maps, found) : [],
+  tools: [bookingTool(booking), ...(maps?.configured ? areaTools(maps, found) : [])],
   // A tool call needs more room than a three-sentence reply; thinking models need room to think.
   hooks: [payloadHook((model, payload) => ({
     ...payload,
     temperature: 0.3,
-    max_tokens: model.id.toLowerCase().includes("thinking") ? 2048 : maps?.configured ? 400 : 160,
+    max_tokens: model.id.toLowerCase().includes("thinking") ? 2048 : 400,
   }))],
 });
 
@@ -410,6 +411,8 @@ export type Orchestrator = {
     options: Omit<TurnOptions, "reference"> & {
       onChunk: (delta: string) => void;
       lang?: string;
+      /** The guest's booking as the page knows it; missing details are generated from the reference. */
+      booking?: BookingInput;
       /** Places and routes the area tools found, once the reply is complete; not called when none ran. */
       onSuggestions?: (suggestions: AreaSuggestions) => void;
     }
@@ -622,7 +625,8 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
   const classifier = classifyExtension();
   /** Set for the duration of one `answer()` turn: the tools report what they found here. */
   let answerFound: ((finding: AreaSuggestions) => void) | undefined;
-  const answerer = answerExtension(() => answerLanguage, options.maps, (finding) => answerFound?.(finding));
+  let answerBooking: BookingInput | undefined;
+  const answerer = answerExtension(() => answerLanguage, options.maps, (finding) => answerFound?.(finding), () => answerBooking);
   const registry = createRegistry();
   registry.install(router);
   registry.install(classifier);
@@ -807,6 +811,7 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
       // Two-letter code only, as the page sends it; anything else leaves the prompt as it was.
       const lang = typeof answerOptions.lang === "string" ? answerOptions.lang.replace(/[^a-z]/g, "").slice(0, 2) : undefined;
       answerLanguage = lang === "" ? undefined : lang;
+      answerBooking = answerOptions.booking;
       // Collected per turn (answers are serialized); the latest search and route win.
       const suggestions: AreaSuggestions = {};
       // A tool round ends one model message and the next begins without a space ("…check.Yes"): add one.
@@ -838,11 +843,12 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
             bucket.delete(onChunk);
             if (bucket.size === 0) listeners.delete(sessionId);
           }
-        }, options.maps?.configured ? ANSWER_MAX_TURNS : 1);
+        }, ANSWER_MAX_TURNS);
         if (suggestions.places !== undefined || suggestions.route !== undefined) answerOptions.onSuggestions?.(suggestions);
       } finally {
         // The next answer must not inherit this one's language or its findings.
         answerLanguage = undefined;
+        answerBooking = undefined;
         answerFound = undefined;
       }
     },

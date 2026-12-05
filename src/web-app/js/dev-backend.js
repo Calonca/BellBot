@@ -797,7 +797,7 @@
   /* ------------------------------------------------------------ free-form answers, streamed */
   // Apertus's answer arrives in pieces; complete sentences are queued for the voice as soon as they end.
   let answerRun = null;
-  async function conciergeAnswer({ text, history }) {
+  async function conciergeAnswer({ text, history, booking }) {
     if (ctl.offline || localOnly) fail(OFFLINE);
     await ready;
     if (server.llm !== true) await serverStatus();
@@ -808,7 +808,7 @@
     const run = { text: '', sentences: [], spoken: 0, speaker: null, done: false, ctrl };
     answerRun = run;
     try {
-      const r = await fetch('/api/dev/answer', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text, history: (history || []).slice(-6), lang: guestLang }), signal: ctrl.signal });
+      const r = await fetch('/api/dev/answer', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text, history: (history || []).slice(-6), lang: guestLang, booking }), signal: ctrl.signal });
       if (!r.ok || !r.body) { const j = await r.json().catch(() => ({})); fail(j.error || 'Keera couldn’t answer right now.'); }
       const reader = r.body.getReader();
       const dec = new TextDecoder();

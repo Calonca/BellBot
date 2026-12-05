@@ -1432,9 +1432,13 @@
     try {
       // Apertus writes a free answer (streamed) while it also picks an action; open questions get the answer.
       // The iPad's router supplies its final reply. The browser backend also streams a separate answer.
-      const answer = N.backend === 'dev' ? call('concierge.answer', { text, history }).catch((e) => ({ error: e }))
+      // The booking the page knows; the server fills in room type, breakfast and extras when they're missing.
+      const st = S.session?.snapshot?.stay, ref = S.session?.guest?.bookingReference || st?.confirmationCode || S.reference;
+      const booking = st || ref ? { reference: ref || '', guestName: st?.guestName || S.session?.guest?.guestName || '', roomName: st?.roomName || '',
+        checkIn: st?.checkIn || '', checkOut: st?.checkOut || '', nightlyRateCHF: st?.nightlyRateCHF || 0 } : undefined;
+      const answer = N.backend === 'dev' ? call('concierge.answer', { text, history, booking }).catch((e) => ({ error: e }))
         // On the iPad the hosted server answers open questions, with its Google Maps tools.
-        : viaNative() && mapsLive() ? serverPost('/api/dev/answer', { text, history }, 30000).catch((e) => ({ error: e })) : null;
+        : viaNative() && mapsLive() ? serverPost('/api/dev/answer', { text, history, booking }, 30000).catch((e) => ({ error: e })) : null;
       const action = await call('concierge.route', { text, history, model: S.models && S.models.selected });
       if (token !== c.token) return;
       const indoor = indoorTarget(action, text);

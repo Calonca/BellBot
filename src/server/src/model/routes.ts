@@ -13,6 +13,7 @@
  * `/api/tts`, `/api/stt` pass through to the services named in config, so the page keeps one origin.
  * `/api/dev/call` and `/durable/*` answer the bridge table this process owns.
  */
+import type { BookingInput } from "../agent/booking.ts";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Config } from "../config.ts";
 import type { DurableState } from "../durable/store.ts";
@@ -203,6 +204,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     try {
       await orchestrator.answer(text, {
         lang,
+        ...(isRecord(body.booking) ? { booking: body.booking as BookingInput } : {}),
         onChunk: (delta) => {
           startStream();
           response.write(delta);
