@@ -327,7 +327,7 @@ export const answerPlaces = (answer: string, candidates: readonly MapPlace[]): M
 const RESEARCH = /\b(vicin\w*|dintorni|nearby|closer|nearest|closest|n[äa]her\w*|n[äa]he|proche\w*|restaurants?|ristoranti|mangiare|manger|find|search|look(?:ing)? for|compare|best|top|highest|rated|ratings?|reviews?|plan|itinerary|recommend\w*|suggest\w*|which (?:one|should|is better)|options|alternatives|research|trov\w*|cerc\w*|confront\w*|miglior\w*|consigl\w*|raccomand\w*|pianific\w*|quale (?:scegliere|mi)|finde\w*|suche[nt]?|vergleich\w*|beste\w*|empfehl\w*|trouve\w*|cherche\w*|compar\w*|meilleur\w*|recommand\w*|conseill\w*)\b/i;
 /** The decision model may hint; code decides too: a hint of research wins, a hint of quick only stands when the words agree. */
 export const classifyJob = (question: string, hint?: JobDepth): JobDepth =>
-  hint === "research" || (hint !== "quick" && RESEARCH.test(question)) ? "research" : "quick";
+  hint === "research" || (hint !== "quick" && (RESEARCH.test(question) || KINDS.some(([re]) => re.test(question)) || CUISINES.some(([re]) => re.test(question)))) ? "research" : "quick";
 
 /** A cuisine the guest names, in their words: its English label and the map searches it takes. */
 const CUISINES: [RegExp, string, string[]][] = [
@@ -350,6 +350,15 @@ const KINDS: [RegExp, string, RegExp][] = [
   [/\b(parks?|parc\w*|parchi|giardin\w*|gardens?)\b/i, "park", /park|garden/i],
 ];
 export const RESEARCH_TOP = 3;
+/** The map searches for a question in any language: its cuisine's searches, then its kind of place, then "restaurant". */
+export const mapQueries = (question: string): string[] => {
+  const cuisine = CUISINES.find(([re]) => re.test(question));
+  const kind = KINDS.find(([re]) => re.test(question)) ?? (cuisine ? KINDS[0] : undefined);
+  const said = cuisine?.[2].find((q) => new RegExp(`\\b${q}`, "i").test(question));
+  const out = [...(said ? [said] : cuisine?.[2].slice(0, 1) ?? []), kind?.[1] ?? "restaurant"];
+  if (!out.includes("restaurant") && kind?.[1] !== "museum" && kind?.[1] !== "park") out.push("restaurant");
+  return [...new Set(out)].slice(0, 3);
+};
 /** Candidates farther than this are not "near the hotel" (the city centre is about 3 km away). */
 const NEAR_METERS = 8000;
 const within = <T>(work: Promise<T>, ms: number): Promise<T> => Promise.race([
@@ -535,10 +544,17 @@ export const gatherFacts = async (
   if (deps.maps?.configured) {
     await step(STATUS_FOR.maps as string);
     try {
-      const results = await tool("map search", question.slice(0, 120), () => Promise.race([
-        (deps.maps as Maps).searchPlaces(question.slice(0, 120), { max: 5, detail: true }),
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("maps timeout")), 4000)),
-      ]), (r) => namesOf(r));
+      // The map gets a keyword, never the guest's sentence ("Where can I get a burger…" found 0 places): the dish or
+      // cuisine first, then the broader kind of place when that finds nothing.
+      const queries = mapQueries(question);
+      let results: Awaited<ReturnType<Maps["searchPlaces"]>> = [];
+      for (const query of queries) {
+        results = await tool("map search", query, () => Promise.race([
+          (deps.maps as Maps).searchPlaces(query, { max: 5, detail: true }),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error("maps timeout")), 4000)),
+        ]), (r) => namesOf(r));
+        if (results.length > 0) break;
+      }
       live.push(...results.map((p) => p.name));
       distances.push(...results.map((p) => ({ name: p.name.replace(/\s*\|.*$/, ""), meters: p.meters })));
       mapped.push(...results.map(toMapPlace));
