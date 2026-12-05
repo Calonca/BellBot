@@ -775,6 +775,7 @@
         render, (id) => { sheet.selection = id; render(); }, srv?.status === 'ready' ? srv.data.path : null);
     } else window.BellBotMaps.close();
     if (layer.querySelector('#planCanvas')) drawPlan();
+    syncGoogleMap(layer);
     const guide = tablet.content.querySelector('[data-guide-key]');
     const cameraPrompt = layer.querySelector('.scan-camera .scan-prompt h2');
     if (cameraPrompt) {
@@ -1339,7 +1340,7 @@
           ${reply.action ? `<button data-act="openReplyAction" id="guestReplyAction">${esc(buttonTitle(reply.action))}${icon('arrow-up-right')}</button>` : ''}
           ${isPlayback() ? '' : `<button data-act="readReply" aria-label="Read aloud" id="guestReadAloud" ${canSubmit() ? '' : 'disabled'}>${icon('volume-2')}</button>`}
           <button data-act="dismissReply" aria-label="Dismiss reply">${icon('x')}</button>
-        </div></div>`;
+        </div></div>${placeCards(reply)}`;
     }
     const suggestion = (title, ic, id, kind, value) => `<button class="suggestion capsule" data-act="suggest" data-text="${esc(title)}" data-kind="${kind}" data-value="${esc(value)}" id="${id}">
       <span class="lead">${icon(ic)}</span>${esc(title)}${icon('arrow-up-right', 'trail')}</button>`;
@@ -1449,7 +1450,9 @@
         const res = await answer;
         c.streamLine = null;
         if (token !== c.token) return;
-        ln.text = res.error || !res.text ? (action.value || ln.text || 'I’m here. Ask me for directions, a ride, or your stay.') : res.text;
+        const split = res.error ? { text: '', suggestions: null } : splitAnswer(res);
+        ln.text = split.text || action.value || ln.text || 'I’m here. Ask me for directions, a ride, or your stay.';
+        ln.suggestions = split.suggestions;
         if ((res.error || N.backend === 'native') && readAloud) play(ln.text);
       } else {
         if (answer) call('concierge.dropAnswer').catch(() => {});
@@ -2013,11 +2016,301 @@
   }
   const MODE_WORD = { walk: 'Walk', transit: 'By tram and train', drive: 'Drive', bicycle: 'Cycle' };
 
+  /* Google Maps suggestions under an answer. The server appends them to the reply after U+001E only when
+     the guest asked about the area (a Maps tool ran); a tap opens the Places sheet already filled, so it
+     costs no second Google call. */
+  function splitAnswer(res) {
+    const raw = String(res?.text || '');
+    const cut = raw.indexOf('\u001e');
+    if (cut < 0) return { text: raw.trim(), suggestions: res?.suggestions || null };
+    let suggestions = null;
+    try { suggestions = JSON.parse(raw.slice(cut + 1)); } catch (e) { /* plain answer */ }
+    return { text: raw.slice(0, cut).trim(), suggestions };
+  }
+  const distanceLabel = (m) => (m < 1000 ? `${Math.max(10, Math.round(m / 10) * 10)} m` : `${(m / 1000).toFixed(1)} km`);
+  const metersFromHotel = (p) => {
+    const rad = (d) => d * Math.PI / 180, o = G.origin;
+    const h = Math.sin(rad(p.lat - o.lat) / 2) ** 2 + Math.cos(rad(o.lat)) * Math.cos(rad(p.lat)) * Math.sin(rad(p.lng - o.lng) / 2) ** 2;
+    return Math.round(2 * 6371000 * Math.asin(Math.sqrt(h)));
+  };
+  function placeCards(l) {
+    const s = l.suggestions;
+    if (!s || (!s.places?.length && !s.route)) return '';
+    const card = (attrs, ic, title, meta, go) => `<button class="place-card capsule" data-act="placeSuggestion" data-line="${l.id}" ${attrs}>
+      <span class="lead">${icon(ic)}</span><span class="body"><b>${esc(title)}</b><span>${esc(meta)}</span></span><span class="go">${esc(go)}${icon('arrow-up-right')}</span></button>`;
+    const r = s.route;
+    const route = r ? card('data-route="1"', r.mode === 'transit' ? 'tram-front' : 'footprints', r.destination.name,
+      `${MODE_WORD[r.mode] || 'Walk'} · ${r.duration} · ${r.distance}`, 'Route') : '';
+    const places = (s.places || []).map((p) => card(`data-id="${esc(p.id)}"`, mapIcon(p.category), p.name,
+      [distanceLabel(p.meters), p.openNow === undefined ? p.category : p.openNow ? 'Open now' : 'Closed now'].join(' · '), 'Map')).join('');
+    return `<div class="place-cards" role="list" aria-label="Places from Google Maps">${route}${places}</div>`;
+  }
+  function openPlaceSuggestion(el) {
+    const l = S.chat.lines.find((x) => x.id === +el.dataset.line);
+    const s = l?.suggestions;
+    if (!s) return;
+    if (el.dataset.route && s.route) {
+      const r = s.route, d = r.destination;
+      const stop = { ...toStop({ id: d.id || 'route', name: d.name, category: MODE_WORD[r.mode] || 'Destination', location: d.location,
+        meters: metersFromHotel(d.location), address: d.address, mapsUri: r.mapsUri }), placeId: d.id || undefined };
+      S.chat.map = { action: { kind: 'navigate', value: d.name, mode: r.mode }, places: { status: 'ready', stops: [stop] },
+        selection: stop.id, walking: true, routes: { [`${stop.id}|${r.mode}`]: { status: 'ready', data: r } },
+        said: l.text, saidRoute: `${stop.id}|${r.mode}` };
+    } else {
+      const stops = (s.places || []).map(toStop);
+      S.chat.map = { action: { kind: 'nearby', value: stops[0]?.category || '' }, places: { status: 'ready', stops },
+        selection: el.dataset.id, walking: false, said: l.text };
+    }
+    render();
+  }
+
+  /* ------------------------------------------------------------ Google Maps style sheet (live results) */
+  /* Laid out like Google Maps on an iPad: a side panel (search pill, numbered results, then a route with
+     mode tabs, the travel time, a step timeline, Start and a QR code for the guest's phone) beside the map.
+     The map is a Static Maps picture the server renders with its own key (no browser key, no Maps SDK on the
+     iPad); until it arrives, or when it cannot, a drawn map of the same pins and route stands in. */
+  const GM_MODES = [['walk', 'footprints', 'Walk'], ['transit', 'tram-front', 'Transit'], ['drive', 'car', 'Drive'], ['bicycle', 'bike', 'Cycle']];
+  const GM_TURNS = [[/UTURN/, 'undo-2'], [/ROUNDABOUT/, 'rotate-cw'], [/MERGE/, 'merge'], [/SLIGHT_LEFT|FORK_LEFT|RAMP_LEFT/, 'arrow-up-left'],
+    [/SLIGHT_RIGHT|FORK_RIGHT|RAMP_RIGHT/, 'arrow-up-right'], [/LEFT/, 'corner-up-left'], [/RIGHT/, 'corner-up-right'], [/DEPART/, 'navigation']];
+  const turnIcon = (maneuver) => (GM_TURNS.find(([re]) => re.test(maneuver || '')) || [null, 'arrow-up'])[1];
+  const vehicleIcon = (vehicle) => (/bus/i.test(vehicle) ? 'bus' : /tram|street/i.test(vehicle) ? 'tram-front' : /train|rail|s-bahn|metro|subway/i.test(vehicle) ? 'train-front' : 'tram-front');
+  const minutesText = (seconds) => {
+    const min = Math.max(1, Math.round(seconds / 60));
+    return min < 60 ? `${min} min` : `${Math.floor(min / 60)} hr${min % 60 ? ` ${min % 60} min` : ''}`;
+  };
+  const routeTime = (r) => (r.seconds ? minutesText(r.seconds) : String(r.duration || '').replace(/\bmins\b/, 'min'));
+  const clockAt = (seconds) => new Date(Date.now() + seconds * 1000).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+  /** "HH:MM" moved by `seconds` (wraps past midnight). */
+  const shiftClock = (hhmm, seconds) => {
+    const [h, m] = hhmm.split(':').map(Number);
+    const t = ((h * 60 + m + Math.round(seconds / 60)) % 1440 + 1440) % 1440;
+    return `${String(Math.floor(t / 60)).padStart(2, '0')}:${String(t % 60).padStart(2, '0')}`;
+  };
+  /** When to leave and when you arrive. Transit follows the timetable: leave in time for the first ride,
+      arrive after the last ride and the walk after it; other modes leave now. */
+  function routeClock(r) {
+    const rides = r.steps.map((s, i) => [s, i]).filter(([s]) => s.transit?.departs && s.transit?.arrives);
+    const clock = /^\d{1,2}:\d{2}$/;
+    if (rides.length && clock.test(rides[0][0].transit.departs) && clock.test(rides[rides.length - 1][0].transit.arrives)) {
+      const walk = (list) => list.reduce((sum, s) => sum + (s.seconds || 0), 0);
+      const [first, firstAt] = rides[0], [last, lastAt] = rides[rides.length - 1];
+      return { leave: shiftClock(first.transit.departs, -walk(r.steps.slice(0, firstAt))),
+        arrive: shiftClock(last.transit.arrives, walk(r.steps.slice(lastAt + 1))) };
+    }
+    return r.seconds ? { leave: clockAt(0), arrive: clockAt(r.seconds) } : {};
+  }
+  const lineBadge = (t) => `<span class="gm-line" style="${t.color ? `background:${esc(t.color)};color:${esc(t.textColor || '#fff')}` : ''}">${icon(vehicleIcon(t.vehicle))}${esc(t.line || t.vehicle)}</span>`;
+  // A short link (no origin: the phone starts wherever the guest is) so it fits the QR encoder's 213 bytes.
+  function phoneLink(stop, mode) {
+    const u = new URL('https://www.google.com/maps/dir/');
+    u.search = new URLSearchParams({ api: '1', destination: stop.name.slice(0, 40),
+      ...(stop.placeId ? { destination_place_id: stop.placeId } : {}),
+      travelmode: { walk: 'walking', transit: 'transit', drive: 'driving', bicycle: 'bicycling' }[mode] }).toString();
+    return u.href;
+  }
+  function phoneQR(stop, mode) {
+    try { return window.BellBotQR.svg(phoneLink(stop, mode), 112).replace('aria-label="Demo ID code"', 'aria-label="QR code for this route in Google Maps"'); }
+    catch (e) { return ''; }
+  }
+
+  function gmRouteSteps(r, stop) {
+    const ends = (cls, ic, name, time) => `<li class="gm-stop ${cls}"><span class="gm-rail">${icon(ic)}</span><b>${esc(name)}</b>${time ? `<span class="gm-time-r">${esc(time)}</span>` : ''}</li>`;
+    const rows = r.steps.map((s) => {
+      const t = s.transit;
+      if (t) {
+        const style = `--line:${esc(t.color || '#1A73E8')}`;
+        return `<li class="gm-stop" style="${style}"><span class="gm-rail dot"></span><b>${esc(t.from || 'Board')}</b>${t.departs ? `<span class="gm-time-r">${esc(t.departs)}</span>` : ''}</li>
+          <li class="gm-ride" style="${style}"><span class="gm-rail line"></span><div>${lineBadge(t)}${t.headsign ? `<span class="gm-sub">towards ${esc(t.headsign)}</span>` : ''}
+            <span class="gm-sub">${[t.stops ? `${t.stops} stop${t.stops === 1 ? '' : 's'}` : '', (s.duration || '').replace(/\bmins\b/, 'min')].filter(Boolean).map(esc).join(' · ')}</span></div></li>
+          <li class="gm-stop" style="${style}"><span class="gm-rail dot"></span><b>${esc(t.to || 'Get off')}</b>${t.arrives ? `<span class="gm-time-r">${esc(t.arrives)}</span>` : ''}</li>`;
+      }
+      if (r.mode === 'transit' && s.mode === 'walk') {
+        return `<li class="gm-walk"><span class="gm-rail dots"></span><div>${icon('footprints')}<span>Walk${s.duration ? ` · about ${esc(s.duration.replace(/\bmins\b/, 'min'))}` : ''}${s.distance ? ` (${esc(s.distance)})` : ''}</span></div></li>`;
+      }
+      return `<li class="gm-turn"><span class="gm-rail">${icon(turnIcon(s.maneuver))}</span><div><span>${esc(s.instruction)}</span>${s.distance ? `<span class="gm-sub">${esc(s.distance)}</span>` : ''}</div></li>`;
+    }).join('');
+    const when = routeClock(r);
+    return `<ol class="gm-steps ${r.mode}" aria-label="Steps">${ends('origin', 'circle-dot', G.hotelName, r.mode === 'transit' ? when.leave : '')}${rows}${ends('dest', 'map-pin', stop.name, when.arrive)}</ol>`;
+  }
+
+  /** What BellBot would say about a route: the line it reads aloud and shows in its bubble. */
+  function spokenRoute(r, stop) {
+    const when = routeClock(r);
+    const rides = r.steps.filter((s) => s.transit);
+    let how;
+    if (rides.length) {
+      how = rides.map((s, i) => {
+        const t = s.transit;
+        return `${i ? 'then change to' : `Take ${t.vehicle.toLowerCase()}`} ${i ? `${t.vehicle.toLowerCase()} ` : ''}${t.line}${t.from ? ` from ${t.from}` : ''}${t.departs ? ` at ${t.departs}` : ''}${t.to ? ` and get off at ${t.to}` : ''}${t.stops ? `, ${t.stops} stop${t.stops === 1 ? '' : 's'}` : ''}`;
+      }).join(', ') + '.';
+    } else {
+      how = `${{ walk: 'It is a walk', drive: 'It is a drive', bicycle: 'It is a ride by bike', transit: 'It is a walk' }[r.mode] || 'It is'} of ${r.distance}.`;
+    }
+    return `${stop.name} is about ${routeTime(r)} away. ${how}${when.arrive ? ` You will be there around ${when.arrive}.` : ''}`;
+  }
+  const saidBubble = (text) => `<div class="gm-said"><span class="gm-bell">${icon('bell')}</span><div><span class="gm-who">BellBot</span><p>${esc(text)}</p>
+      <button class="gm-read" data-act="gmRead">${icon('volume-2')}Read aloud</button></div></div>`;
+  const PRIVACY = `<p class="gm-privacy">${icon('map')}Places and routes from Google Maps. Only your search goes to Google, never your name or booking.</p>`;
+  const sheetHead = (back, title) => `<div class="sheet-head">${back ? `<button class="btn btn-plain left" data-act="gmBack">${icon('chevron-left')}Results</button>` : '<span></span>'}
+      <span class="sheet-title">${esc(title)}</span><button class="btn btn-plain right" data-act="closeMap" style="font-weight:600">Done</button></div>`;
+
+  function gmRoutePanel(m, stop) {
+    const mode = mapMode(m);
+    const st = routeState(m, stop);
+    const r = st.status === 'ready' ? st.data : null;
+    const known = (k) => m.routes?.[`${stop.id}|${k}`]?.data;
+    const tabs = GM_MODES.map(([k, ic, word]) => {
+      const d = known(k);
+      return `<button class="chip ${k === mode ? 'on' : ''}" data-act="gmMode" data-mode="${k}" aria-pressed="${k === mode}">${icon(ic)}${word}${d ? ` · ${esc(routeTime(d))}` : ''}</button>`;
+    }).join('');
+    const rides = r?.mode === 'transit' ? r.steps.map((s) => (s.transit ? lineBadge(s.transit) : `<span class="gm-walk-chip">${icon('footprints')}</span>`)).join(`<span class="gm-chev">${icon('chevron-right')}</span>`) : '';
+    let body;
+    if (r) {
+      const when = routeClock(r);
+      const qr = phoneQR(stop, mode);
+      // BellBot's own answer when the guest asked for this very route; otherwise its spoken summary.
+      m.speech = m.said && m.saidRoute === `${stop.id}|${mode}` ? m.said : spokenRoute(r, stop);
+      body = `<div class="gm-summary"><p><b class="gm-big">${esc(routeTime(r))}</b><span class="gm-dist">${esc(r.distance)}</span></p>
+          ${when.arrive ? `<span class="gm-sub">${r.mode === 'transit' && when.leave ? `Leave ${esc(when.leave)} · ` : ''}Arrive around ${esc(when.arrive)}</span>` : ''}
+          ${rides ? `<div class="gm-rides">${rides}</div>` : ''}</div>
+        ${saidBubble(m.speech)}
+        <div class="gm-actions"><a class="gm-btn primary" href="${esc(r.mapsUri)}" target="_blank" rel="noopener noreferrer">${icon('navigation')}Start in Google Maps</a></div>
+        ${qr ? `<div class="gm-phone">${qr}<div><b>Take these directions with you</b><span class="gm-sub">Point your phone camera here. The route opens in Google Maps on your phone.</span></div></div>` : ''}
+        <p class="gm-section">Step by step</p>
+        ${gmRouteSteps(r, stop)}
+        ${mode === 'walk' ? '<p class="gm-note">Google’s walking directions are in beta and may miss sidewalks or footpaths.</p>' : ''}
+        ${(r.warnings || []).map((w) => `<p class="gm-note">${esc(w)}</p>`).join('')}`;
+    } else if (st.status === 'failed') {
+      m.speech = '';
+      body = `${saidBubble(`I couldn’t find a ${MODE_WORD[mode]?.toLowerCase() || ''} route to ${stop.name} just now. ${st.error || ''} Reception can help too.`.replace(/\s+/g, ' '))}`;
+    } else {
+      m.speech = '';
+      body = `<div class="gm-skel" aria-label="BellBot is finding a route"><i></i><i></i><i></i></div>`;
+    }
+    return `${sheetHead(true, 'Directions')}
+      <div class="gm-scroll" data-keep-scroll="gm-route" aria-live="polite">
+        <h1 class="large-title gm-title">${esc(stop.name)}</h1>
+        <p class="gm-from">${icon('bed-double')}From ${esc(G.hotelName)}${stop.address ? ` · ${esc(stop.address.split(',')[0])}` : ''}</p>
+        <div class="gm-modes" role="group" aria-label="Travel mode">${tabs}</div>
+        ${body}${PRIVACY}</div>`;
+  }
+
+  function gmListPanel(m, matches, selected) {
+    const loading = m.places?.status === 'loading';
+    const query = (m.action.value || '').trim();
+    const rows = loading ? '<div class="gm-skel" aria-label="BellBot is searching"><i></i><i></i><i></i></div>' : matches.map((s, i) => {
+      const on = selected && s.id === selected.id;
+      const open = s.openNow === undefined ? '' : s.openNow ? '<span class="gm-open">Open now</span>' : '<span class="gm-closed">Closed now</span>';
+      return `<div class="gm-row ${on ? 'on' : ''}" role="button" tabindex="0" data-act="pickStop" data-id="${esc(s.id)}" aria-current="${on}">
+        <span class="gm-lead">${icon(s.icon)}<i>${i + 1}</i></span>
+        <div class="gm-row-body"><b>${esc(s.name)}</b><span class="gm-sub">${esc(distanceLabel(s.meters))} from the hotel${open ? ' · ' : ''}${open}</span>
+          <span class="gm-sub">${esc([s.category, s.address?.split(',')[0]].filter(Boolean).join(' · '))}</span>
+          ${on ? `<div class="gm-actions"><button class="gm-btn primary" data-act="gmDirections" data-id="${esc(s.id)}">${icon('signpost')}Directions</button>
+            ${s.mapsUri ? `<a class="gm-btn" href="${esc(s.mapsUri)}" target="_blank" rel="noopener noreferrer">${icon('arrow-up-right')}Google Maps</a>` : ''}</div>` : ''}</div>
+        ${on ? '' : `<button class="gm-go" data-act="gmDirections" data-id="${esc(s.id)}" aria-label="Directions to ${esc(s.name)}">${icon('signpost')}</button>`}</div>`;
+    }).join('') || saidBubble(m.places?.error || `I couldn’t find ${query || 'anything'} near the hotel on Google Maps. Reception may know more.`);
+    m.speech = m.said || '';
+    return `${sheetHead(false, 'Around the hotel')}
+      <div class="gm-scroll" data-keep-scroll="gm-list">
+        <h1 class="large-title gm-title">${esc(query ? query[0].toUpperCase() + query.slice(1) : 'Nearby')}</h1>
+        <p class="gm-from">${icon('bed-double')}${loading ? 'Searching near the hotel…' : `${matches.length} place${matches.length === 1 ? '' : 's'} near ${esc(G.hotelName)}, closest first`}</p>
+        ${m.said && !loading ? saidBubble(m.said) : ''}
+        <div class="gm-list">${rows}</div>${PRIVACY}</div>`;
+  }
+
+  function gmapsSheet(m, found, picked) {
+    // While Google searches, the bundled guide's matches are not shown: the list waits for the real results.
+    const matches = m.places?.status === 'loading' ? [] : found;
+    const selected = matches.length ? picked : undefined;
+    const routing = !!selected?.live && (m.walking || m.action.kind === 'navigate');
+    const st = routing ? routeState(m, selected) : null;
+    const r = st?.status === 'ready' ? st.data : null;
+    // What the map shows; the post-render hook turns it into a picture (or the drawn stand-in).
+    m.view = routing
+      ? { places: [selected.location], selected: 0, path: r?.path || [], encodedPath: r?.encodedPath || '' }
+      : { places: matches.map((s) => s.location), selected: Math.max(0, matches.indexOf(selected)), path: [], encodedPath: '' };
+    const viewKey = JSON.stringify([m.view.places, m.view.selected, m.view.encodedPath]);
+    const cached = m.lastImage?.view === viewKey ? m.lastImage.src : '';
+    return `<div class="overlay"><div class="sheet tall gm" role="dialog" aria-label="Google Maps"><div class="gm-body">
+      <section class="gm-panel">${routing ? gmRoutePanel(m, selected) : gmListPanel(m, matches, selected)}</section>
+      <div class="gm-map" id="gmMap" data-view="${esc(viewKey)}"><canvas aria-hidden="true"></canvas>
+        <img alt="Google map${routing ? ` of the route to ${esc(selected.name)}` : ' of the results'}" ${cached ? `src="${cached}"` : 'hidden'}>
+        <span class="gm-attrib">${cached ? 'Map data ©Google' : ''}</span></div>
+    </div></div></div>`;
+  }
+
+  /** After render: draw the stand-in, then show the Static Maps picture for this view (fetched once per view and size). */
+  function syncGoogleMap(layer) {
+    const el = layer.querySelector('#gmMap');
+    const m = S.chat?.map;
+    if (!el || !m?.view) return;
+    const v = m.view;
+    drawGmCanvas(el.querySelector('canvas'), v);
+    if (v.places.length === 0 && !v.encodedPath) return;
+    const k = 640 / Math.max(el.clientWidth, el.clientHeight, 1);
+    const width = Math.round(el.clientWidth * k), height = Math.round(el.clientHeight * k);
+    const key = `${el.dataset.view}|${width}x${height}`;
+    m.images ||= {};
+    const show = (src) => {
+      m.lastImage = { view: el.dataset.view, src };
+      const now = document.getElementById('gmMap');
+      if (!now || now.dataset.view !== el.dataset.view) return;
+      const img = now.querySelector('img');
+      if (img.getAttribute('src') !== src) img.src = src;
+      img.hidden = false;
+      now.querySelector('.gm-attrib').textContent = 'Map data ©Google';
+    };
+    const hit = m.images[key];
+    if (hit) { if (hit.src) show(hit.src); return; }
+    const entry = m.images[key] = { status: 'loading' };
+    serverPost('/api/maps/static', { places: v.places, selected: v.selected, encodedPath: v.encodedPath || undefined, width, height }, 15000)
+      .then((d) => { entry.src = d.image; if (S.chat?.map === m) show(d.image); })
+      .catch(() => { entry.status = 'failed'; });
+  }
+
+  /** The stand-in map: the same pins and route on a plain Google-coloured ground, fitted to the box. */
+  function drawGmCanvas(canvas, v) {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = canvas.clientWidth, h = canvas.clientHeight;
+    if (!w || !h) return;
+    canvas.width = w * dpr; canvas.height = h * dpr;
+    const ctx = canvas.getContext('2d');
+    ctx.scale(dpr, dpr);
+    ctx.fillStyle = '#EFEDE6'; ctx.fillRect(0, 0, w, h);
+    const pts = [G.origin, ...v.places, ...v.path];
+    const kx = Math.cos(G.origin.lat * Math.PI / 180);
+    const xs = pts.map((p) => p.lng * kx), ys = pts.map((p) => p.lat);
+    const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+    const span = Math.max((x1 - x0) / w, (y1 - y0) / h, 0.004 / Math.min(w, h)) * 1.3;
+    const pr = (p) => [w / 2 + (p.lng * kx - (x0 + x1) / 2) / span, h / 2 - (p.lat - (y0 + y1) / 2) / span];
+    ctx.strokeStyle = '#E4E1D8'; ctx.lineWidth = 1;
+    for (let x = 0; x < w; x += 48) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke(); }
+    for (let y = 0; y < h; y += 48) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }
+    if (v.path.length > 1) {
+      const line = (color, width) => { ctx.beginPath(); v.path.forEach((p, i) => ctx[i ? 'lineTo' : 'moveTo'](...pr(p)));
+        ctx.strokeStyle = color; ctx.lineWidth = width; ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.stroke(); };
+      line('#fff', 10); line('#1F6F5C', 6);
+    }
+    const [hx, hy] = pr(G.origin);
+    ctx.fillStyle = 'rgba(143,245,230,.45)'; ctx.beginPath(); ctx.arc(hx, hy, 20, 0, 7); ctx.fill();
+    ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(hx, hy, 11, 0, 7); ctx.fill();
+    ctx.fillStyle = '#1A3029'; ctx.beginPath(); ctx.arc(hx, hy, 8.5, 0, 7); ctx.fill();
+    ctx.fillStyle = '#fff'; ctx.font = '700 10px Inter, sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText('H', hx, hy + .5);
+    v.places.forEach((p, i) => {
+      const [x, y] = pr(p), big = i === v.selected ? 1.25 : 1;
+      ctx.fillStyle = i === v.selected ? '#1A4A3B' : '#2F8F7A';
+      ctx.beginPath(); ctx.arc(x, y - 16 * big, 11 * big, Math.PI * 0.85, Math.PI * 2.15); ctx.lineTo(x, y); ctx.closePath(); ctx.fill();
+      ctx.fillStyle = '#fff'; ctx.font = `600 ${Math.round(11 * big)}px Inter, sans-serif`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(String(i + 1), x, y - 16 * big);
+    });
+  }
+
   function mapSheet() {
     const m = S.chat.map;
     const query = m.action.value || '';
     const matches = mapMatches(m);
     const selected = matches.find((s) => s.id === m.selection) || matches[0];
+    if (m.places?.status === 'loading' || selected?.live) return gmapsSheet(m, matches, selected);
     const showsRoute = m.action.kind === 'navigate' || m.walking;
     const mode = mapMode(m);
     const srv = showsRoute && selected?.live ? routeState(m, selected) : null;
@@ -2069,12 +2362,14 @@
     }).join('');
     const hotelPin = `<span class="pin hotel" style="left:${G.hotel.x}%;top:${G.hotel.y}%" aria-label="Your hotel, ${G.hotelName}, at ${G.originName}"><span>${icon('bed-double')}</span></span>`;
     const plan = `<div class="plan"><canvas id="planCanvas" data-route="${showsRoute && selected ? esc(selected.id) : ''}"></canvas>${pins}${hotelPin}</div>`;
-    const mapLabel = live ? 'Google Maps' : online && (!m.live || m.live.status === 'loading') ? 'Loading Google Maps…' : 'Offline city guide';
+    const liveStops = !!matches[0]?.live;
+    const mapLabel = live ? 'Google Maps' : online && (!m.live || m.live.status === 'loading') ? 'Loading Google Maps…'
+      : liveStops ? 'Results from Google Maps' : 'Offline city guide';
     return `<div class="overlay"><div class="sheet tall" role="dialog" aria-label="Places" style="color:var(--label)">
       <div class="sheet-head"><span></span><span class="sheet-title">Places</span><button class="btn btn-plain right" data-act="closeMap" style="font-weight:600">Done</button></div>
       <div class="sheet-body" data-keep-scroll="map"><div style="display:flex;flex-direction:column;gap:14px">
         <h1 class="large-title">${matches[0]?.live ? 'Around the hotel' : 'Central Basel'}</h1>
-        <div class="caption secondary" style="display:flex;justify-content:space-between"><span style="display:inline-flex;gap:6px;align-items:center">${icon('map')}${mapLabel}</span>${live ? '' : '<span>Schematic · North up</span>'}</div>
+        <div class="caption secondary" style="display:flex;justify-content:space-between"><span style="display:inline-flex;gap:6px;align-items:center">${icon('map')}${mapLabel}</span>${live || liveStops ? '' : '<span>Schematic · North up</span>'}</div>
         <div ${online ? 'id="googleMapSlot"' : ''}>${live || matches[0]?.live ? '' : plan}</div>
         ${details}</div></div></div></div>`;
   }
@@ -2760,6 +3055,7 @@
       case 'indoorClose': cancelAnimationFrame(simulated); c.indoor = null; return render();
       case 'indoorBack': c.indoor = null; sceneCall('goTo', 'dock'); return render();
       case 'pickStop': c.map.selection = el.dataset.id; return render();
+      case 'placeSuggestion': return openPlaceSuggestion(el);
       case 'googleRoute':
         return call('maps.openRoute', { id: el.dataset.id }).catch((e) => {
           if (S.chat !== c) return;
@@ -2767,6 +3063,10 @@
           render();
         });
       case 'walk': c.map.walking = true; return render();
+      case 'gmDirections': c.map.selection = el.dataset.id; c.map.walking = true; return render();
+      case 'gmMode': c.map.action = { ...c.map.action, mode: el.dataset.mode }; return render();
+      case 'gmRead': if (isPlayback()) return cancelChat(); return c.map.speech ? play(c.map.speech) : undefined;
+      case 'gmBack': c.map.walking = false; c.map.action = { ...c.map.action, kind: 'nearby' }; return render();
       // dashboard + reservation sheet
       case 'ask': return ask();
       case 'dashCancel': S.dash.token++; S.dash.thinking = false; call('concierge.cancel').catch(() => {}); return render();

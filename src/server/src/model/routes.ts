@@ -23,13 +23,15 @@ import { webVersion, type WebRoots } from "../http/static.ts";
 import { GatewayError, MODEL_ID, type Gateway, type RawReply } from "../model/gateway.ts";
 import type { LocalLlm } from "./local-llm.ts";
 import { SelectionError, type Orchestrator } from "../agent/orchestrator.ts";
-import { HOTEL, MapsError, type Destination, type Maps, type TravelMode } from "../maps/google.ts";
+import { HOTEL, MapsError, type Destination, type LatLng, type Maps, type TravelMode } from "../maps/google.ts";
 
 /** The guest-facing rejection, re-exported: it is the router's text wherever it is read. */
 export { SELECTION_ERROR } from "../agent/orchestrator.ts";
 
 const INVALID_RESPONSE = "Keera returned an invalid response.";
 const ANSWER_FAILED = "Keera couldn’t answer right now.";
+/** Separates the spoken reply from its trailing suggestions JSON in the `/api/dev/answer` stream. */
+export const ANSWER_SUGGESTIONS = "\u001e";
 export const TEST_PROMPT = "In which Swiss city is Basel SBB station? Answer with the city name.";
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -205,6 +207,12 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
           startStream();
           response.write(delta);
         },
+        // After the reply, one ASCII record separator and the suggestions as JSON. The page cuts the
+        // stream at the separator, so this part is never shown or read aloud (js/app.js, splitAnswer).
+        onSuggestions: (suggestions) => {
+          startStream();
+          response.write(ANSWER_SUGGESTIONS + JSON.stringify(suggestions));
+        },
       });
     } catch (error) {
       if (!streaming) {
@@ -322,6 +330,23 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     }
   };
 
+  // The map picture for the page: a Static Maps PNG fetched with the server key, as a data URL, so the
+  // iPad's page needs neither a browser key nor the Maps JavaScript SDK.
+  const mapsStatic = async (body: unknown, _request: IncomingMessage, response: ServerResponse) => {
+    const b = isRecord(body) ? body : {};
+    try {
+      const png = await maps.staticMap({
+        places: Array.isArray(b.places) ? b.places as LatLng[] : [],
+        ...(Number.isInteger(b.selected) ? { selected: b.selected as number } : {}),
+        ...(typeof b.encodedPath === "string" ? { encodedPath: b.encodedPath } : {}),
+        width: Number(b.width), height: Number(b.height),
+      });
+      return { ok: true, image: `data:image/png;base64,${Buffer.from(png).toString("base64")}` };
+    } catch (error) {
+      json(response, { ok: false, error: error instanceof MapsError ? error.message : "Google Maps is unavailable." }, 502);
+    }
+  };
+
   return [
     {
       method: "GET",
@@ -330,6 +355,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     },
     { method: "POST", path: "/api/maps/places", handle: mapsPlaces },
     { method: "POST", path: "/api/maps/route", handle: mapsRoute },
+    { method: "POST", path: "/api/maps/static", handle: mapsStatic },
     { method: "GET", path: "/api/dev/status", handle: status },
     { method: "GET", path: "/api/dev/version", handle: async () => ({ version: await webVersion(roots) }) },
     { method: "GET", path: "/api/dev/models", handle: models },

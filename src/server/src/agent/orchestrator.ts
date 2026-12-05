@@ -38,7 +38,7 @@ import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completio
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { KEERA_MODEL_IDS, LIVE_MODEL_ID, config, type Config } from "../config.ts";
 import { log } from "../log.ts";
-import { HOTEL, MapsError, placesForModel, routeForModel, type Maps, type TravelMode } from "../maps/google.ts";
+import { HOTEL, MapsError, placesForModel, routeForModel, type Maps, type Place, type Route, type TravelMode } from "../maps/google.ts";
 
 /* -------------------------------------------------------------------------------------- router */
 /* WayfinderRouter, verbatim from src/web-app/dev_server.py and WayfinderTools.swift. */
@@ -250,7 +250,7 @@ export const HOTEL_FACTS = `${HOTEL.name} (demo hotel), at ${HOTEL.site}, ${HOTE
 - Lifts on the right of the lobby; rooms 210-215 and the gym are along the corridor past the lifts.
 - Gym: open 24 hours with the room key. Lounge with seating by the night window.
 - Check-in from 15:00, check-out until 11:00. Wi-Fi: network "MaisonDuRhin-Guest", no password, sign-in page.
-- Trams 10 and 11 stop nearby (Dreispitz); for exact times and routes use the area tools.`;
+- For anything outside the hotel (places, routes, trams, opening hours) use the area tools.`;
 
 export const ANSWER_SYSTEM = "You are BellBot, the night concierge robot at Maison du Rhin in Basel. Answer the guest in their " +
   "language in at most three short spoken sentences, plain text, no lists or markdown. Use only these " +
@@ -267,8 +267,9 @@ const LANGUAGE_NAMES: Readonly<Record<string, string>> = {
 };
 
 /** Added when the area tools are offered: Google Maps answers questions about the neighbourhood. */
-export const AREA_INSTRUCTION = "For questions about places, restaurants, shops, pharmacies, opening hours, sights, " +
-  "or how to get somewhere outside the hotel, call search_places or get_directions first and answer only from " +
+export const AREA_INSTRUCTION = "You do not know routes, tram lines, travel times, distances or opening hours yourself. " +
+  "For any question about places, restaurants, shops, pharmacies, sights or how to get somewhere outside the hotel, " +
+  "first call search_places or get_directions (mode transit for trams, buses and trains) and answer only from " +
   "their results. Give the name, how far it is and one useful detail; never read out addresses in full, links " +
   "or ratings counts. If a tool fails, say you couldn't check the map and offer to ask reception.";
 
@@ -293,7 +294,16 @@ const mapsFailure = (tool: string, error: unknown) => {
  * Read-only area tools over the hosted Google Maps Platform. They book nothing and write nothing, so
  * a restart may rerun them (`replay: "safe"`): the worst case is a second identical lookup.
  */
-export const areaTools = (maps: Maps) => [
+/**
+ * What the area tools found during one answer, for the page to show as tappable suggestions under the
+ * reply. Only filled when the guest asked about the area (a tool ran), so ordinary answers carry none.
+ */
+export type AreaSuggestions = {
+  places?: Pick<Place, "id" | "name" | "category" | "address" | "location" | "meters" | "openNow" | "mapsUri">[];
+  route?: Route;
+};
+
+export const areaTools = (maps: Maps, found: (finding: AreaSuggestions) => void = () => {}) => [
   defineTool({
     name: "search_places",
     description: "Search Google Maps for places near the hotel: a category (pharmacy, cafe, vegan restaurant, ATM) or a named place. Returns names, distance from the hotel, opening status and today's hours.",
@@ -309,7 +319,12 @@ export const areaTools = (maps: Maps) => [
     replay: "safe",
     execute: async (args: { query: string; open_now?: boolean }) => {
       try {
-        return toolText(placesForModel(await maps.searchPlaces(args.query, { openNow: args.open_now === true, max: 5, detail: true })));
+        // The nearest three, the same for the model's reply and the cards under it, so they agree.
+        const places = (await maps.searchPlaces(args.query, { openNow: args.open_now === true, max: 6, detail: true }))
+          .sort((a, b) => a.meters - b.meters).slice(0, 3);
+        found({ places: places.map(({ id, name, category, address, location, meters, openNow, mapsUri }) =>
+          ({ id, name, category, address, location, meters, ...(openNow === undefined ? {} : { openNow }), ...(mapsUri ? { mapsUri } : {}) })) });
+        return toolText(placesForModel(places));
       } catch (error) {
         return mapsFailure("search_places", error);
       }
@@ -330,7 +345,9 @@ export const areaTools = (maps: Maps) => [
     replay: "safe",
     execute: async (args: { destination: string; mode?: TravelMode }) => {
       try {
-        return toolText(routeForModel(await maps.directions({ query: args.destination }, { mode: args.mode ?? "walk" })));
+        const route = await maps.directions({ query: args.destination }, { mode: args.mode ?? "walk" });
+        found({ route });
+        return toolText(routeForModel(route));
       } catch (error) {
         return mapsFailure("get_directions", error);
       }
@@ -338,10 +355,10 @@ export const areaTools = (maps: Maps) => [
   }),
 ];
 
-const answerExtension = (language: () => string | undefined, maps: Maps | undefined): Extension => defineExtension({
+const answerExtension = (language: () => string | undefined, maps: Maps | undefined, found: (finding: AreaSuggestions) => void): Extension => defineExtension({
   name: "concierge-answer",
   sections: [{ key: "concierge-answer", tag: false, render: () => answerSystemFor(language(), maps?.configured === true) }],
-  tools: maps?.configured ? areaTools(maps) : [],
+  tools: maps?.configured ? areaTools(maps, found) : [],
   // A tool call needs more room than a three-sentence reply; thinking models need room to think.
   hooks: [payloadHook((model, payload) => ({
     ...payload,
@@ -390,7 +407,12 @@ export type Orchestrator = {
   /** `concierge.answer`: a streamed free-form reply, chunk by chunk as the model writes it. */
   answer(
     text: string,
-    options: Omit<TurnOptions, "reference"> & { onChunk: (delta: string) => void; lang?: string }
+    options: Omit<TurnOptions, "reference"> & {
+      onChunk: (delta: string) => void;
+      lang?: string;
+      /** Places and routes the area tools found, once the reply is complete; not called when none ran. */
+      onSuggestions?: (suggestions: AreaSuggestions) => void;
+    }
   ): Promise<void>;
   /**
    * The Harness's own Session, over the storage this orchestrator was opened on. The durable store
@@ -598,7 +620,9 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
   const routeSchema = options.routeSchema ?? cfg.routeSchema;
   const router = conciergeExtension({ routeJsonForm, routeSchema });
   const classifier = classifyExtension();
-  const answerer = answerExtension(() => answerLanguage, options.maps);
+  /** Set for the duration of one `answer()` turn: the tools report what they found here. */
+  let answerFound: ((finding: AreaSuggestions) => void) | undefined;
+  const answerer = answerExtension(() => answerLanguage, options.maps, (finding) => answerFound?.(finding));
   const registry = createRegistry();
   registry.install(router);
   registry.install(classifier);
@@ -783,6 +807,21 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
       // Two-letter code only, as the page sends it; anything else leaves the prompt as it was.
       const lang = typeof answerOptions.lang === "string" ? answerOptions.lang.replace(/[^a-z]/g, "").slice(0, 2) : undefined;
       answerLanguage = lang === "" ? undefined : lang;
+      // Collected per turn (answers are serialized); the latest search and route win.
+      const suggestions: AreaSuggestions = {};
+      // A tool round ends one model message and the next begins without a space ("…check.Yes"): add one.
+      let boundary = false;
+      let last = "";
+      answerFound = (finding) => {
+        Object.assign(suggestions, finding);
+        boundary = true;
+      };
+      const onChunk = (delta: string): void => {
+        const text = boundary && last !== "" && !/\s$/.test(last) && !/^\s/.test(delta) ? " " + delta : delta;
+        boundary = false;
+        if (text !== "") last = text;
+        answerOptions.onChunk(text);
+      };
       try {
         await singleTurn("u.answer", answerer, model, async (conversation) => {
           // The provider identity is how the tap knows which answer's deltas these are; it survives a reset.
@@ -790,19 +829,21 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
           const sessionId = provider?.sessionId;
           if (sessionId === undefined) throw new Error("the concierge conversation has no provider session");
           const bucket = listeners.get(sessionId) ?? new Set<(delta: string) => void>();
-          bucket.add(answerOptions.onChunk);
+          bucket.add(onChunk);
           listeners.set(sessionId, bucket);
           try {
             const settled = await submit(conversation, input, answerOptions.requestId);
             if (settled.status !== "done") throw new Error("Keera couldn’t answer right now.");
           } finally {
-            bucket.delete(answerOptions.onChunk);
+            bucket.delete(onChunk);
             if (bucket.size === 0) listeners.delete(sessionId);
           }
         }, options.maps?.configured ? ANSWER_MAX_TURNS : 1);
+        if (suggestions.places !== undefined || suggestions.route !== undefined) answerOptions.onSuggestions?.(suggestions);
       } finally {
-        // The next answer must not inherit this one's language.
+        // The next answer must not inherit this one's language or its findings.
         answerLanguage = undefined;
+        answerFound = undefined;
       }
     },
 

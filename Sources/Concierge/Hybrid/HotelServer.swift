@@ -3,7 +3,7 @@ import Security
 
 /// The hosted BellBot server (`src/server`, on the Daytona sandbox): live Google Maps places and routes, and the
 /// concierge answer with its area tools. The page reaches it only through `server.post`, so the token stays in the
-/// Keychain, the page's CSP stays `connect-src 'self'`, and only the three whitelisted routes can be called.
+/// Keychain, the page's CSP stays `connect-src 'self'`, and only the whitelisted routes can be called.
 ///
 /// Configured like the speech service: `BELLBOT_SERVER_BOOTSTRAP` (`{"baseURL","token"}`) at launch, saved to the
 /// Keychain, then unset. Privacy: only the guest's chat line or place query goes there; never document images,
@@ -12,7 +12,7 @@ struct HotelServer: Codable {
     let baseURL: URL
     let token: String
 
-    static let routes: Set<String> = ["/api/maps/places", "/api/maps/route", "/api/dev/answer"]
+    static let routes: Set<String> = ["/api/maps/places", "/api/maps/route", "/api/maps/static", "/api/dev/answer"]
 
     private var isValid: Bool {
         baseURL.scheme?.lowercased() == "https" && baseURL.host?.isEmpty == false &&

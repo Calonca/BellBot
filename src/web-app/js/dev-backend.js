@@ -813,10 +813,15 @@
       const reader = r.body.getReader();
       const dec = new TextDecoder();
       let pending = '';
+      // After the reply the server may send U+001E and the Google Maps suggestions as JSON: never shown or spoken.
+      let trailer = null;
       for (;;) {
         const { value, done } = await reader.read();
         if (done) break;
-        const piece = dec.decode(value, { stream: true });
+        let piece = dec.decode(value, { stream: true });
+        if (trailer !== null) { trailer += piece; continue; }
+        const cut = piece.indexOf('\u001e');
+        if (cut >= 0) { trailer = piece.slice(cut + 1); piece = piece.slice(0, cut); }
         run.text += piece;
         pending += piece;
         if (answerRun === run) emit('concierge.delta', { text: run.text });
@@ -827,7 +832,9 @@
       if (pending.trim()) run.sentences.push(pending.trim());
       run.done = true;
       feedAnswer(run);
-      return { text: run.text.trim() };
+      let suggestions = null;
+      try { suggestions = trailer ? JSON.parse(trailer) : null; } catch (e) { /* a reply without cards */ }
+      return { text: run.text.trim(), suggestions };
     } catch (e) {
       run.done = true;
       if (run.speaker) run.speaker.end();
