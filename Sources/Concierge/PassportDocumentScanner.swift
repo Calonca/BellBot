@@ -124,8 +124,8 @@ enum SpecimenPassportOCR {
         }
     }
     private static let fields = [
-        Field("watermark", 0.025, 0.904, 0.342, 0.968, 0.50), Field("surname", 0.37, 0.495, 0.77, 0.56, 0.46),
-        Field("givenName", 0.37, 0.623, 0.77, 0.685, 0.46), Field("number", 0.755, 0.12, 0.96, 0.182, 0.47),
+        Field("watermark", 0.02, 0.9, 0.36, 0.972, 0.50), Field("surname", 0.37, 0.495, 0.77, 0.56, 0.46),
+        Field("givenName", 0.37, 0.623, 0.77, 0.685, 0.46), Field("number", 0.745, 0.115, 0.985, 0.185, 0.47),
         Field("birth", 0.37, 0.898, 0.66, 0.97, 0.48), Field("expiry", 0.685, 0.898, 0.94, 0.97, 0.59)
     ]
 
