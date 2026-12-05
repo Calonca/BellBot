@@ -124,6 +124,7 @@ export async function runLatency({ playwright, executablePath, origin, args }) {
     wavs[text] = Buffer.from(await r.arrayBuffer()).toString('base64');
   }
 
+  page.on('console', (m) => { if (/vad|rror/i.test(m.text())) console.log('  console: ' + m.text().slice(0, 200)); });
   await page.goto(origin + '/web-app/?tablet=1&view=2d', { waitUntil: 'networkidle' });
   await page.waitForTimeout(1500);
   for (const text of lines) await page.evaluate(([n, b]) => window.__mic.load(n, b), [text, wavs[text]]);
@@ -153,16 +154,17 @@ export async function runLatency({ playwright, executablePath, origin, args }) {
   const rows = [];
   for (let i = 0; i < turns; i++) {
     const text = TURNS[i % TURNS.length];
-    await waitState(listening, 30000);
+    // A turn starts only from rest (standby): never over BellBot's previous reply, which would be a barge-in.
+    await waitState((s) => s === 'standby', 45000);
     await page.waitForTimeout(600);
-    const { end } = await page.evaluate((n) => window.__mic.say(n), text);
-    // The turn is over when BellBot has spoken and is listening again (or 60 s passed).
-    const t0 = Date.now();
+    const { end, onset } = await page.evaluate((n) => window.__mic.say(n), text);
+    // The turn is over when BellBot has spoken after the guest's line and rests in standby again (or 45 s passed).
+    const t0 = Date.now(), lineMs = end - onset;
     let spoke = false;
-    while (Date.now() - t0 < 30000) {
+    while (Date.now() - t0 < 45000) {
       const s = await state();
-      if (s === 'speaking' || s === 'preparingSpeech') spoke = true;
-      if (spoke && listening(s) && Date.now() - t0 > 1500) break;
+      if (Date.now() - t0 > lineMs && (s === 'speaking' || s === 'preparingSpeech')) spoke = true;
+      if (spoke && s === 'standby') break;
       await page.waitForTimeout(100);
     }
     const { ev, marks } = await events();
@@ -173,6 +175,16 @@ export async function runLatency({ playwright, executablePath, origin, args }) {
       return e ? e.t : NaN;
     };
     const endpoint = after('endpoint', end - 2000);
+    if (!Number.isFinite(endpoint)) {
+      const seen = ev.filter((x) => x.t >= end - 4000 && x.name !== 'delta').map((x) => (x.t - end).toFixed(0) + ':' + x.name + (x.d && x.d.state ? '=' + x.d.state : ''));
+      console.log('  no endpoint for "' + text + '"; events around speech end: ' + seen.slice(0, 30).join(' '));
+      const d1 = await page.evaluate(() => window.bellbotVoiceDebug && window.bellbotVoiceDebug());
+      await page.waitForTimeout(500);
+      const d2 = await page.evaluate(() => window.bellbotVoiceDebug && window.bellbotVoiceDebug());
+      console.log('  voice debug: ' + JSON.stringify(d1) + ' then ' + JSON.stringify(d2));
+      const tr = await page.evaluate((e) => (window.bellbotVadTrace || []).filter((f) => f[0] >= e - 600), end);
+      console.log('  vad frames [t-end, prob%, state, spoke, quiet, live]: ' + tr.filter((_, k) => k % 3 === 0).map((f) => [f[0] - Math.round(end), ...f.slice(1)].join('/')).join(' '));
+    }
     const firstAudio = after('audio-start', endpoint);
     let sttFinal = marks.find((m) => m.name === 'bb:stt-final' && m.t >= endpoint - 2000)?.t;
     if (!Number.isFinite(sttFinal)) {

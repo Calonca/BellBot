@@ -1099,6 +1099,7 @@
   function voiceStop() {
     voiceAttempt++;
     if (rec?.cancelTranscript) rec.cancelTranscript();
+    ducked = null;
     if (rec) { if (rec.meter) rec.meter(); clearInterval(rec.partials); rec.capture && rec.capture.stop(); rec.stream && rec.stream.getTracks().forEach((t) => t.stop()); clearTimeout(rec.timer); rec = null; }
     if (playback) { playback.stop(); playback = null; }
     try { speechSynthesis.cancel(); } catch (e) { /* none */ }
@@ -1108,10 +1109,36 @@
   // thinks and speaks (echo cancellation keeps BellBot's own voice out), so the guest can interrupt.
   function stopPlayback() {
     voiceAttempt++;
+    ducked = null;
     if (playback) { playback.stop(); playback = null; }
     try { speechSynthesis.cancel(); } catch (e) { /* none */ }
   }
   const micAlive = () => rec && !rec.typed && rec.stream && rec.stream.active && rec.capture;
+  window.bellbotVoiceDebug = () => ({ state: voice.state, rec: !!rec, active: !!(rec && rec.stream && rec.stream.active), samples: rec && rec.capture ? rec.capture.samples() : -1, spoke: !!(rec && rec.spoke), playback: !!playback, ducked: !!ducked, attempt: voiceAttempt });
+  // Barge-in in two steps: the reply goes silent on the first voiced frames (about 64 ms of speech),
+  // and only 250 ms of speech makes it an interruption. A cough or a breath un-ducks it where it was.
+  let ducked = null;
+  const mark = (name, detail) => { try { performance.mark('bb:' + name, { detail }); } catch (e) { /* old WebKit */ } };
+  function duckPlayback() {
+    if (ducked || !playback) return;
+    const a = playback.audio ? playback.audio() : null;
+    ducked = { audio: null, synth: false };
+    if (a && !a.paused) { a.pause(); ducked.audio = a; }
+    else { try { if (speechSynthesis.speaking) { speechSynthesis.pause(); ducked.synth = true; } } catch (e) { /* none */ } }
+    mark('barge-stop');
+  }
+  function unduckPlayback() {
+    if (!ducked) return;
+    const d = ducked;
+    ducked = null;
+    if (d.audio && playback && playback.audio && playback.audio() === d.audio) {
+      d.audio.play().then(() => { if (voice.state === 'preparingSpeech') setVoice('speaking'); }).catch(() => {});
+    }
+    if (d.synth) try { speechSynthesis.resume(); } catch (e) { /* none */ }
+    mark('barge-undo');
+  }
+  // A clip that is ready while the reply is ducked waits for the un-duck instead of starting.
+  const heldByDuck = (a) => { if (!ducked) return false; ducked.audio = a; return true; };
   // The screen always listens: once the guest has touched the page the microphone stays armed, and
   // after a reply it rests in standby instead of going dark. There is no Talk button to press.
   let armed = false;
@@ -1134,6 +1161,7 @@
     rec.from = 0;      // transcribe the pre-roll, so the first words of the interruption are kept
     rec.spoke = true;
     rec.speechMs = 250;
+    mark('barge-confirm');
     setVoice('recording');
     emit('voice.bargein', { from: was });
   }
@@ -1240,17 +1268,38 @@
         }
       } else if (!spoke) run = 0;
       else if (!off) { quiet = 0; r.speechMs += ms; }
-      else if ((quiet += ms) > 400 && attempt === voiceAttempt && voice.state === 'recording') {
-        // End of speech: 400 ms of quiet ends the turn; speech that returns inside the grace window
-        // keeps the same turn, as it does on the iPad.
+      else if ((quiet += ms) > 250 && r === rec && r.stream === stream && voice.state === 'recording') {
+        // End of speech: 250 ms of quiet ends the turn; speech that returns inside the grace window
+        // keeps the same turn, as it does on the iPad. The stream outlives a turn (full duplex), so the
+        // live microphone is recognised by identity: the attempt counter moves with every reply.
         spoke = false;
         run = 0;
         endedAt = now;
+        mark('endpoint');
         emit('voice.endpoint', {});
       }
     };
+    // Barge-in on Silero frames: duck after 2 voiced frames, confirm after 250 ms, un-duck after 200 ms quiet.
+    let voicedMs = 0, unvoicedMs = 0;
+    const bargeFrame = (prob) => {
+      const live = r === rec && r.stream === stream;
+      if (!live || !['idle', 'preparingSpeech', 'speaking'].includes(voice.state)) { voicedMs = 0; unvoicedMs = 0; return; }
+      if (prob > 0.5) {
+        voicedMs += 32;
+        unvoicedMs = 0;
+        if (voicedMs >= 64) duckPlayback();
+        if (voicedMs >= 250) { voicedMs = 0; bargeIn(); seenState = 'recording'; spoke = true; quietSince = performance.now(); loudSince = 0; }
+      } else if ((unvoicedMs += 32) >= 200) { voicedMs = 0; unduckPlayback(); }
+    };
     r.capture = window.BellBotVAD.capture(stream, ({ prob, end }) => {
-      if (r.vad && prob !== null) gate(prob > 0.5, prob < 0.35, 32, end);
+      if (r.vad && prob !== null) {
+        bargeFrame(prob);
+        gate(prob > 0.5, prob < 0.35, 32, end);
+        // The last 300 frames, for the latency harness and the iPad web inspector.
+        const tr = window.bellbotVadTrace || (window.bellbotVadTrace = []);
+        tr.push([Math.round(performance.now()), Math.round(prob * 100), voice.state, spoke ? 1 : 0, quiet, r === rec ? 1 : 0]);
+        if (tr.length > 300) tr.shift();
+      }
     });
     const timer = setInterval(() => {
       an.getFloatTimeDomainData(buf);
@@ -1276,10 +1325,14 @@
       // cough or what echo cancellation leaves of BellBot's own voice does not cut it off. While nobody
       // speaks the buffer keeps only the last 3 s: the pre-roll the interruption keeps its first words in.
       if (live && ['idle', 'preparingSpeech', 'speaking'].includes(voice.state)) {
+        // Without Silero, loudness ducks on its first loud tick and confirms at 250 ms; Silero's frames do both otherwise.
         if (level > 0.5) {
           loudSince = loudSince || now;
-          if (now - loudSince > 250) { bargeIn(); seenState = 'recording'; spoke = true; quietSince = now; loudSince = 0; }
+          lastLoud = now;
+          if (!r.vad) duckPlayback();
+          if (!r.vad && now - loudSince > 250) { bargeIn(); seenState = 'recording'; spoke = true; quietSince = now; loudSince = 0; }
         } else {
+          if (!r.vad && now - lastLoud > 200) unduckPlayback();
           loudSince = 0;
           if (r.capture.trim) r.capture.trim(3 * 16000); // ≤3 s of pre-roll
         }
@@ -1296,9 +1349,10 @@
           r.spoke = true;
           if (voice.state === 'standby') setVoice('recording'); // the guest took the turn back
           if (endedAt && now - endedAt < 1600) { endedAt = 0; emit('voice.resumed', {}); }
-        } else if (spoke && level < 0.2 && now - quietSince > 400 && live && voice.state === 'recording') {
+        } else if (spoke && level < 0.2 && now - quietSince > 250 && live && voice.state === 'recording') {
           spoke = false;
           endedAt = now;
+          mark('endpoint');
           emit('voice.endpoint', {});
         }
       }
@@ -1319,7 +1373,7 @@
         else if (voice.state === 'standby' && now - quietSince > 60000) { quietSince = now - 5001; freshRecorder(r); }
       }
     }, 50);
-    let quietSince = performance.now(), seenState = voice.state, loudSince = 0;
+    let quietSince = performance.now(), seenState = voice.state, loudSince = 0, lastLoud = 0;
     return () => { clearInterval(timer); r.capture.stop(); ac.close().catch(() => {}); };
   }
   async function voiceFinish() {
@@ -1367,6 +1421,7 @@
       } else {
         let res;
         try { res = await transcribeSwiss(turnWav); } catch (e) { res = { ok: false }; }
+        mark('stt-final', { text: res && res.text });
         // The guest's language, as Whisper heard it: the answer and BellBot's voice follow it.
         if (res && res.ok && SWISS_LANGS.has(res.language) && spokenText(res.text)) guestLang = res.language;
         if (current !== voiceAttempt) fail('Cancelled.');
@@ -1455,7 +1510,7 @@
       if (current === voiceAttempt) restVoice();
       resolveFinished();
     };
-    playback = { id: current, stop: () => { ended = true; queue.length = 0; if (audio) audio.pause(); try { speechSynthesis.cancel(); } catch (e) { /* none */ } close(); } };
+    playback = { id: current, audio: () => audio, stop: () => { ended = true; queue.length = 0; if (audio) audio.pause(); try { speechSynthesis.cancel(); } catch (e) { /* none */ } close(); } };
     const started = () => { if (current === voiceAttempt && voice.state !== 'speaking') setVoice('speaking'); };
     const next = async () => {
       if (closed || current !== voiceAttempt) return;
@@ -1476,6 +1531,7 @@
       urls.push(url);
       audio = new Audio(url);
       audio.onended = next; audio.onerror = next;
+      if (heldByDuck(audio)) return;
       audio.play().then(started).catch(next);
     };
     return {
@@ -1507,7 +1563,7 @@
       const finish = (err) => { if (playback && playback.id === current) playback = null; urls.forEach((u) => u && URL.revokeObjectURL(u)); if (current === voiceAttempt) restVoice(); err ? reject(err) : resolve(); };
       if (first) {
         let audio = null, stopped = false;
-        playback = { id: current, stop: () => { stopped = true; if (audio) audio.pause(); finish(); } };
+        playback = { id: current, audio: () => audio, stop: () => { stopped = true; if (audio) audio.pause(); finish(); } };
         const playAt = async (i, urlP) => {
           const url = await urlP;
           if (stopped || current !== voiceAttempt) return;
@@ -1517,6 +1573,7 @@
           audio = new Audio(url);
           audio.onended = () => (next ? playAt(i + 1, next) : finish());
           audio.onerror = () => finish(new Error('The reply could not be played. Its text is available in the chat.'));
+          if (heldByDuck(audio)) return;
           audio.play().then(() => { if (current === voiceAttempt && voice.state !== 'speaking') setVoice('speaking'); })
             .catch(() => finish(new Error('The reply could not be played. Its text is available in the chat.')));
         };
