@@ -33,8 +33,16 @@ The iPad app's screens as a web page: develop in any browser, run on the iPad in
 - <http://127.0.0.1:8791/web-app/> is the full demo: the 3D lobby, BellBot's live screen and voice.
   The 3D/2D switch (bottom left: "Third person view" / "Robot screen") is always there. URL flags are
   optional overrides: `?view=2d` or `?view=3d` picks the first view (default 3D; the iPad and reduced
-  motion start in 2D), `?tablet=1` hides the yellow dev buttons (the menu's "Toggle browser preview
-  tools" brings them back), `?audiodebug=1` traces every clip and keeps what was played.
+  motion start in 2D), `?tablet=1` hides the yellow dev buttons except Add guest, which is always
+  there (the menu's "Toggle browser preview tools" brings the rest back), `?audiodebug=1` traces every
+  clip and keeps what was played.
+- <http://127.0.0.1:8791/web-app/enroll.html> is the operator's enrollment page, for a phone or laptop
+  at the event: it starts no model, microphone, camera or 3D scene. It lists the guests (name, booking
+  code, nights, face enrolled), adds one (name required; an empty code becomes ML-xxxx) and removes
+  one, through the same `operator.demoGuests` / `addDemoGuest` / `removeDemoGuest` methods as Add guest
+  and Operator setup, so the guest is in the server's directory for every tab and for voice check-in.
+  After adding, it shows the code big ("your code is ML-4821, or just say your name") and the guest's
+  demo ID card (QR) for the ID step.
 - **Talk** asks for the real microphone, as on the iPad: the browser's permission prompt appears and the level meter follows the live input. A refused permission is reported, never replaced by a silent mock.
 - **Nobody touches the kiosk to start the microphone.** The camera look that already runs every 400 ms
   (face.recognize, YuNet keypoints) *is* the gesture: a face turned to the screen opens the visitor chat

@@ -44,4 +44,4 @@
   .scan-actions:has(.scan-samples) { grid-template-columns: 1fr 1fr; gap: 12px; }
   .scan-samples { position: relative; font-size: 11px; justify-self: end; }
 }
-body:has(.scan-camera) :is(#devControls, .dev-badge) { display: none; }
+body:has(.scan-camera) :is(#devControls, .dev-badge:not(#addGuestButton, .guest-form-add)) { display: none; }
