@@ -181,8 +181,16 @@ struct WayfinderRouter {
             // Thinking models wrap the object in reasoning and code fences; take the one JSON object out.
             let visible = Self.strippingReasoning(content)
             if let obj = Self.jsonObject(in: visible), Set(obj.keys) == ["name", "arguments"], let name = obj["name"] as? String,
-               let fields = obj["arguments"] as? [String: Any], let picked = try? action(name, fields: fields) {
-                return picked
+               let fields = obj["arguments"] as? [String: Any] {
+                if let picked = try? action(name, fields: fields) { return picked }
+                // An invented tool ("tools", "answer", …) with a sentence as its value: the model is answering,
+                // not choosing. Say the sentence rather than failing the turn.
+                if Tool(rawValue: name) == nil, let value = fields["value"] as? String {
+                    let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !text.isEmpty, !text.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) {
+                        return .reply(String(text.prefix(600)))
+                    }
+                }
             }
             // No tool in the reply: small talk. Answer with the model's own words rather than an error.
             guard !visible.isEmpty, !visible.contains("{") else { throw Failure.selection }
