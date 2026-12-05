@@ -779,7 +779,8 @@ def decide_lang(text, lid, hint, engine):
     words = re.findall(r"[a-zßà-ÿœ']+", text.lower().replace("’", "'"))
     n = len(words)
     guess = guess_lang(text)
-    if engine == "parakeet-swiss" and not guess:
+    defaulted = engine == "parakeet-swiss" and not guess
+    if defaulted:
         guess = "de"  # the Swiss model writes Standard German: no clear words means German (#185)
     loan = bool(words) and all(w.strip("'") in LOANWORDS for w in words)
     if not lid:
@@ -796,7 +797,9 @@ def decide_lang(text, lid, hint, engine):
             return lang, p, True, "short:voice"
         return guess or (lang if p >= LID_SHORT and lang != "en" else hint) or lang, p, False, "short:unsure"
     if outside:
-        return (guess or hint or lang), p, agree and n >= 4, "outside:" + str(lid.get("top"))
+        # The German default is no evidence: "Welcome back, it's sad." on the Swiss model with a voice that is barely
+        # any hotel language (top ur, mass 0.11) was reported sure German (demo 2026-12-05 13:24).
+        return (guess or hint or lang), p, agree and n >= 4 and not defaulted, "outside:" + str(lid.get("top"))
     if guess and guess != lang:
         # Voice and words disagree (Whisper tiny heard real French callers as English at p 0.97): neither switches.
         return (hint if hint in (guess, lang) else guess), p, False, "disagree"

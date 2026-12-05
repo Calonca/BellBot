@@ -1067,7 +1067,8 @@
     // The segment carries what the kiosk already knows for free: the last camera look, the time since BellBot
     // last spoke, how loud the room was. The server triages "was this said to me?" with them (agent/tiers.ts).
     const segment = segmentSignals();
-    const body = { tiers: true, text, history: (history || []).slice(-6), lang: guestLang, known: knownAnswers.slice(-3), duringReply: replyActive(), ...(booking ? { booking, reference: booking.reference } : {}), ...(keyState ? { keyState } : {}),
+    // A switch the speech recognition proposed goes with its old language: the server's decision model confirms or keeps it.
+    const body = { tiers: true, text, history: (history || []).slice(-6), lang: guestLang, ...(switched && switched.to === guestLang ? { langFrom: switched.from } : {}), known: knownAnswers.slice(-3), duringReply: replyActive(), ...(booking ? { booking, reference: booking.reference } : {}), ...(keyState ? { keyState } : {}),
       ...(indoor && indoor.place ? { indoor: { place: String(indoor.place), name: String(indoor.name || indoor.place) } } : {}),
       ...(screen && screen.kind ? { screen: { kind: String(screen.kind), value: String(screen.value || ''), waiting: !!screen.waiting } } : {}),
       ...(segment ? { segment } : {}), ...(interrupted ? { interrupted } : {}), ...(interruptedTurnId ? { interruptedTurnId } : {}), ...(pendingJob ? { job: pendingJob } : {}), ...(liveJobs.length ? { jobs: liveJobs.slice() } : {}), pageDelivers: true,
@@ -1132,6 +1133,10 @@
             }
             if (run.spoken > 0 || run.sentences.length) stopPlayback();
             emit('concierge.ignored', { reason: e.reason });
+          } else if (e.t === 'lang') {
+            // The decision model read the proposed switch: an unclear fragment or a filler keeps the guest's language.
+            if (e.lang && e.lang !== guestLang) guestLang = e.lang;
+            traceEvent('voice.language', { from: e.heard, to: e.lang, confirmed: e.lang === e.heard, by: e.by, turnId });
           } else if (e.t === 'key') {
             // The decision model labelled a room-key turn (get, lost, broken): the page acts on it and the guest's state.
             run.key = e.value || 'get';

@@ -568,7 +568,8 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
         ...(interrupted ? { interrupted } : {}),
         ...(segment ? { segment } : {}),
         ...(body.keyState === "none" || body.keyState === "printing" || body.keyState === "ready" ? { keyState: body.keyState } : {}),
-        ...(lang ? { lang } : {}), ...(job ? { job } : {}), ...(jobs.length ? { jobs } : {}), ...(reference ? { reference } : {}), ...(booking ? { booking } : {}),
+        ...(lang ? { lang } : {}), ...(lang && turnLang(body.langFrom) ? { langFrom: turnLang(body.langFrom) } : {}), ...(continues ? { said } : {}),
+        ...(job ? { job } : {}), ...(jobs.length ? { jobs } : {}), ...(reference ? { reference } : {}), ...(booking ? { booking } : {}),
       }, emit);
       trace("turn.done", { turn: turnId, ...timings, ...(spokenText ? { spoken: spokenText } : {}) });
       log(`answer: decision=${timings.decision?.decision}/${timings.decision?.by}@${timings.decision?.ms}${timings.ignored ? ` ignored=${timings.ignored}` : ""} first=${timings.firstTokenMs} clause=${timings.firstClauseMs}` +
