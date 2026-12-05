@@ -29,7 +29,7 @@ import { statePrompt, transition, type ScreenState, type Stage, type StateKind }
 import { HOTEL_WHERE, LABEL_DUMP, META_LEAK, THIRD_PERSON, accentTest, guardFacts, nothingNearClaim, tidySentence, type Distance, type JobDebug, type JobStatus, type JobView, type Jobs } from "./jobs.ts";
 import { HOTEL, metersBetween } from "../maps/google.ts";
 import { log, trace } from "../log.ts";
-import { ACK_LINE, COMING_LINE, DELIVER_MOVED_OPENER, DELIVER_OPENERS, DOING_LINE, ECHO_YES, FALLBACK_LINE, OFFER_TO_CHECK, PROGRESS_LINE, STILL_LINE, STOPPED_LINE, TOO_LINE, confirmedAsk, deaccent, detectLang, inLang, isConfirm, line, sessionLang, type Lang } from "./lang.ts";
+import { ACK_LINE, COMING_LINE, DELIVER_MOVED_OPENER, DELIVER_OPENERS, DOING_LINE, ECHO_YES, FALLBACK_LINE, OFFER_TO_CHECK, PROGRESS_LINE, STILL_LINE, STOPPED_LINE, TOO_LINE, confirmedAsk, deaccent, detectLang, inLang, isConfirm, line, LANGS, sessionLang, type Lang } from "./lang.ts";
 /* ------------------------------------------------------------------------------------ prompts */
 const LANGUAGE_NAMES: Readonly<Record<string, string>> = {
   en: "English", de: "German", fr: "French", it: "Italian", es: "Spanish", pt: "Portuguese"
@@ -54,7 +54,9 @@ export const inLanguage = (heard: string | undefined): string => {
   return `\nLANGUAGE: the guest is speaking ${name} now. Write your whole reply in ${name} only, even when earlier turns of this ` +
     `conversation were in another language; never mix languages and never translate the guest's words into another language.` + speaks +
     (lang === "de" ? " Write Standard German (Hochdeutsch) spelling only, even when the guest's words are Swiss German: \"Wo isch dr Bahnhof?\" is answered \"Der Bahnhof ...\", never \"Dr Bahnhof ...\"." +
-      " Write every word in full, never an abbreviation (\"Telefonnummer\", never \"Anrufnr\"). Articles: it is \"die Bar\", never \"der Bar\"." : "") +
+      " Write every word in full, never an abbreviation (\"Telefonnummer\", never \"Anrufnr\"). Articles: it is \"die Bar\", never \"der Bar\"." +
+      " Speak like a friendly Swiss hotel receptionist, with Sie: short, natural sentences. Say \"Gern geschehen\" only when the guest thanked you; a remark like" +
+      " \"Nice.\" or \"Gut.\" gets \"Freut mich.\" or a short question what they need. Check your grammar: \"ein verlängerter Aufenthalt\", \"eine weitere Nacht\"." : "") +
     (lang && SAY_AGAIN_IN[lang] ? ` Only for broken words that cannot be read, say ${JSON.stringify(SAY_AGAIN_IN[lang])}; when the guest stopped mid-sentence, ask how it goes on instead.` : "");
 };
 
@@ -115,7 +117,7 @@ export const BIG_SYSTEM = `You are the planning mind behind BellBot, the night c
 
 export const DECISION_SYSTEM = "You triage one speech segment heard by a hotel concierge robot at its kiosk. Answer the first question first: was this said TO BellBot?\n" +
   "side = people talking to each other, a phone call, a TV, or talk about BellBot in the third person. The bracketed line before the words carries the kiosk's cheap signals, and facing=no or sinceBotMs in the thousands is a strong side prior. A segment said to someone else is never answered.\n" +
-  "noise = an empty or near-empty transcript, a cough, or the robot's own echo.\n" +
+  "noise = an empty or near-empty transcript, a cough, the robot's own echo, or a lone filler that asks nothing and answers nothing BellBot asked (\"Um\", \"more things\", \"back in.\", \"Nice.\", \"Cool.\").\n" +
   "Only a segment addressed to BellBot takes one of the route classes:\n" +
   "A question about this conversation is always none, never unclear and never delegate: the guest asks what was just " +
   "said, whether BellBot heard or remembers it, or asks it to repeat itself, and the live reply answers from what it was given.\n" +
@@ -129,7 +131,10 @@ export const DECISION_SYSTEM = "You triage one speech segment heard by a hotel c
   "A question about this conversation is always none, never unclear and never delegate: the guest asks what was just said, whether BellBot " +
   "heard or remembers it, or asks it to repeat itself, and the live reply answers from what it was given.\n" +
   "map = show a named place on a map. navigate = walking directions to a named place. nearby = search a category near " +
-  "the hotel (cafes, pharmacies). ride = a car or taxi to a destination. stay = the guest's reservation, room or checkout date.\n" +
+  "the hotel (cafes, pharmacies). ride = a car or taxi to a destination. stay = the guest's reservation, dates, price or checkout.\n" +
+  "room = the guest, talking to BellBot, asks which room they have, their room number, or where their own room is or how to find it, in any language " +
+  "(\"Welches Zimmer habe ich?\", \"Zimmer, ich finde es nicht.\", \"Where is my room?\", \"Qual è la mia camera?\"), also when other words come before it in the same segment. " +
+  "A room question is room, never followup and never delegate, whatever research is open. The key itself is key.\n" +
   "unclear = said to BellBot, but the words are a broken speech transcript: a garbled run of words or a fragment of a sentence " +
   "(\"Put it first time.\", \"And the of the\"). A fluent sentence is never unclear, however odd its subject. Never delegate these.\n" +
   "Worked examples: \"can you hear me?\" is none; \"What did I say in the last message?\" is none; \"Could you say that again?\" is none; " +
@@ -139,9 +144,13 @@ export const DECISION_SYSTEM = "You triage one speech segment heard by a hotel c
   "Speech recognition mangles the German word Zimmerschlüssel: \"Wo finde ich die Simmer Schluss?\" is key get, \"Schlussserl.\" alone is key get, \"Wo finde ich den Zimmerschlüssel?\" is key get (where to get it, not lost), \"I need the keys to the room.\" is key get, \"Where do I get my key?\" is key get, \"Dove prendo la chiave?\" is key get, \"Où est ma clé ?\" is key get, " +
   "\"Ich habe meinen Zimmerschlüssel verloren.\" is key lost, \"I lost my room key\" is key lost, \"Ich finde meinen Schlüssel nicht mehr\" is key lost, \"I can't find my key card\" is key lost, \"Non trovo più la chiave\" is key lost, \"My key doesn't open the door\" is key broken, \"La carte ne marche pas\" is key broken. " +
   "A hotel question that only mentions the key (\"is the gym open with the room key?\") is none.\n" +
-  "value = the place, category or destination for map, navigate, nearby and ride; empty otherwise. Reply with JSON only.";
+  "value = the place, category or destination for map, navigate, nearby and ride; empty otherwise.\n" +
+  "lang = the language BellBot replies in: en, de, fr or it. The guest state names the conversation language so far; keep it unless this segment is a " +
+  "full, clear sentence said to BellBot in another language. A filler, a backchannel, a fragment, a broken or unclear segment, loanwords (\"Nice.\", \"Okay\", \"Hello\"), " +
+  "a name and side talk keep the conversation language: in a German conversation \"But it set me told me like where\" keeps de, \"Nice.\" in an English conversation keeps en, " +
+  "and \"Bonjour, vous parlez français ?\" in an English conversation is fr. Reply with JSON only.";
 
-export const DECISIONS = ["none", "delegate", "unclear", "side", "noise", "map", "navigate", "nearby", "ride", "stay", "checkin", "followup", "status", "key", "walk"] as const;
+export const DECISIONS = ["none", "delegate", "unclear", "side", "noise", "map", "navigate", "nearby", "ride", "stay", "room", "checkin", "followup", "status", "key", "walk"] as const;
 /** The key decision's closed value: the model labels, the page acts on the label and the guest's state. */
 export const KEY_VALUES = ["get", "lost", "broken"] as const;
 /** The guest's state, as facts for the decision model (checked in, room, key). */
@@ -151,10 +160,11 @@ export const screenOf = (input: { screen?: ScreenState; ride?: RideOffer; indoor
 /** The guest's stage, for which states are reachable from here. */
 export const stageOf = (input: { booking?: BookingInput; reference?: string; keyState?: string; indoor?: IndoorOffer; ride?: RideOffer }): Stage =>
   ({ checkedIn: Boolean(input.booking?.reference || input.reference), ...(input.keyState ? { keyState: input.keyState } : {}), indoorOffer: input.indoor !== undefined, rideOffer: input.ride !== undefined });
-export const decisionState = (input: { booking?: BookingInput; reference?: string; keyState?: string; indoor?: IndoorOffer; ride?: RideOffer; screen?: ScreenState }): string => {
+export const decisionState = (input: { booking?: BookingInput; reference?: string; keyState?: string; indoor?: IndoorOffer; ride?: RideOffer; screen?: ScreenState; lang?: string; langFrom?: string }): string => {
   const room = input.booking?.roomNumber ? String(input.booking.roomNumber) : "";
   const inStay = Boolean(input.booking?.reference || input.reference);
-  return `\nGuest state: ${inStay ? `checked in${room ? `, room ${room}` : ""}` : "not checked in"}; room key ${input.keyState === "ready" ? "printed, waiting at reception" : input.keyState === "printing" ? "printing at reception" : "not printed yet"}.` +
+  const convo = sessionLang(input.langFrom ?? input.lang);
+  return `\nGuest state: ${inStay ? `checked in${room ? `, room ${room}` : ""}` : "not checked in"}; room key ${input.keyState === "ready" ? "printed, waiting at reception" : input.keyState === "printing" ? "printing at reception" : "not printed yet"}; conversation language so far: ${convo}.` +
     (input.indoor ? `\nBellBot has just offered to walk the guest to ${input.indoor.name} inside the hotel (the way is on the screen) and is waiting for their answer: ` +
       "walk = the guest, talking to BellBot, accepts that offer in any language (\"yes\", \"let's go\", \"take me there\", \"lead the way\", \"show me\", \"andiamo\", \"gehen wir\", \"allons-y\"). " +
       "A no or \"not now\" is none. Never walk without this offer open." : "") +
@@ -204,11 +214,13 @@ export const hollowAnswer = (answer: string): boolean => {
 export const SAY_AGAIN = "Sorry, could you say that again?";
 /** How long Tier 1's first words wait for the decision model when no rule decided. */
 export const DECISION_WINDOW_MS = 300;
+/** The longest a language switch or a rule resume waits for the decision model before Tier 1 (median ~200 ms, max seen 1.2 s). */
+export const PRE_DECISION_MS = 1500;
 export type Decision = (typeof DECISIONS)[number];
 export const DECISION_SCHEMA = {
   type: "object",
-  properties: { decision: { type: "string", enum: [...DECISIONS] }, value: { type: "string", maxLength: 60 }, job: { type: "string", maxLength: 4 }, key: { type: "string", enum: ["", ...KEY_VALUES] }, screen: { type: "string", enum: ["", "same", "other"] } },
-  required: ["decision", "value", "job", "key", "screen"],
+  properties: { decision: { type: "string", enum: [...DECISIONS] }, value: { type: "string", maxLength: 60 }, job: { type: "string", maxLength: 4 }, key: { type: "string", enum: ["", ...KEY_VALUES] }, screen: { type: "string", enum: ["", "same", "other"] }, lang: { type: "string", enum: ["en", "de", "fr", "it"] } },
+  required: ["decision", "value", "job", "key", "screen", "lang"],
   additionalProperties: false,
 } as const;
 
@@ -217,7 +229,31 @@ export const DECISION_SCHEMA = {
 export const DELEGATE_FALLBACK = "I couldn't put a good answer together just now. Reception can help you with that.";
 
 /* ---------------------------------------------------------------------------- tier 2 rules */
-export type Decided = { decision: Decision; value: string; by: "rules" | "model" | "live" | "live-promise" | "fallback"; ms: number; job?: string; screen?: "same" | "other" };
+export type Decided = { decision: Decision; value: string; by: "rules" | "model" | "live" | "live-promise" | "fallback"; ms: number; job?: string; screen?: "same" | "other"; lang?: string };
+/**
+ * The guest asked which room they have or where it is (the decision model's room label): code-written from the booking and the
+ * hotel facts, never the live model, which invented floors, views and corridors ("im Flur neben den Aufzügen, mit Blick auf den Rhein").
+ */
+export const roomLine = (booking: BookingInput | undefined, reference: string | undefined, lang: string | undefined): string => {
+  const l = sessionLang(lang);
+  const n = booking?.roomNumber ? String(booking.roomNumber).trim() : "";
+  if (!n) {
+    return ({
+      en: booking?.reference || reference ? "I can't see your room number on this screen yet. Reception can tell you." : "I can't see a booking on this screen yet. Tap Check in, and I'll tell you your room.",
+      de: booking?.reference || reference ? "Ich sehe Ihre Zimmernummer hier noch nicht. Die Rezeption sagt sie Ihnen gerne." : "Ich sehe hier noch keine Buchung. Tippen Sie auf Einchecken, dann sage ich Ihnen Ihr Zimmer.",
+      fr: booking?.reference || reference ? "Je ne vois pas encore votre numéro de chambre ici. La réception peut vous le donner." : "Je ne vois pas encore de réservation ici. Touchez Check-in et je vous dirai votre chambre.",
+      it: booking?.reference || reference ? "Non vedo ancora il numero della sua camera qui. La reception può dirglielo." : "Non vedo ancora una prenotazione qui. Tocchi Check-in e le dirò la sua camera.",
+    } as const)[l];
+  }
+  // HOTEL_FACTS: lifts on the right of the lobby, rooms 210-215 along the corridor past the lifts. Nothing else is known.
+  const known = /^21[0-5]$/.test(n);
+  return ({
+    en: `You have room ${n}.` + (known ? " Take the corridor past the lifts, on the right of the lobby; your room is along it." : " Reception can show you the way."),
+    de: `Sie haben Zimmer ${n}.` + (known ? " Gehen Sie rechts in der Lobby an den Liften vorbei den Gang entlang, dort liegt Ihr Zimmer." : " Die Rezeption zeigt Ihnen gerne den Weg."),
+    fr: `Vous avez la chambre ${n}.` + (known ? " Prenez le couloir après les ascenseurs, à droite du hall ; votre chambre s'y trouve." : " La réception peut vous montrer le chemin."),
+    it: `Lei ha la camera ${n}.` + (known ? " Prenda il corridoio dopo gli ascensori, a destra della hall: la sua camera è lì." : " La reception può indicarle la strada."),
+  } as const)[l];
+};
 
 const HOTEL_FACT = /\b(breakfast|wi-?fi|wireless|internet|password|check-?in|check-?out|checkout|gym|lift|elevator|reception|lounge|room \d{3}|towel|luggage|parking|pool|spa|sauna|laundry|minibar|pillow|where are you|address|surname)\b/i;
 /** The hotel's own bar, definite ("the bar", "die Bar", "il bar", "le bar" — never "a bar" or "un bar carino", which are a search). */
@@ -813,7 +849,7 @@ export const mapAsk = (text: string, history: readonly Message[], views: readonl
   return undefined;
 };
 /** Tier 2's one call: `{decision, value}` under a JSON schema, temperature 0, a handful of tokens. */
-export const modelDecision = async (ep: Endpoint, text: string, segment?: SegmentSignals, signal?: AbortSignal, jobs: readonly JobView[] = [], state = ""): Promise<{ decision: Decision; value: string; job?: string; screen?: "same" | "other" }> => {
+export const modelDecision = async (ep: Endpoint, text: string, segment?: SegmentSignals, signal?: AbortSignal, jobs: readonly JobView[] = [], state = ""): Promise<{ decision: Decision; value: string; job?: string; screen?: "same" | "other"; lang?: string }> => {
   const response = await fetch(`${ep.baseUrl}/chat/completions`, {
     method: "POST",
     headers: headers(ep),
@@ -828,20 +864,21 @@ export const modelDecision = async (ep: Endpoint, text: string, segment?: Segmen
   });
   if (!response.ok) throw new Error(`decision endpoint answered ${response.status}`);
   const body = await response.json() as { choices?: { message?: { content?: string } }[] };
-  const parsed = JSON.parse(body.choices?.[0]?.message?.content ?? "{}") as { decision?: unknown; value?: unknown; job?: unknown; key?: unknown; screen?: unknown };
+  const parsed = JSON.parse(body.choices?.[0]?.message?.content ?? "{}") as { decision?: unknown; value?: unknown; job?: unknown; key?: unknown; screen?: unknown; lang?: unknown };
   const screen: { screen?: "same" | "other" } = parsed.screen === "same" || parsed.screen === "other" ? { screen: parsed.screen } : {};
   if (!DECISIONS.includes(parsed.decision as Decision)) throw new Error("decision outside the schema");
   let decision = parsed.decision as Decision;
+  const lang = typeof parsed.lang === "string" && (LANGS as readonly string[]).includes(parsed.lang) ? { lang: parsed.lang } : {};
   // A job route names a job the guest really has; anything else is a plain live answer.
   const target = jobs[Number(String(parsed.job ?? "").trim()) - 1] ?? (jobs.length === 1 ? jobs[0] : undefined);
   if ((decision === "followup" || decision === "status") && target === undefined) decision = "none";
   if (decision === "key") {
     const v = typeof parsed.key === "string" && parsed.key ? parsed.key : typeof parsed.value === "string" ? parsed.value.trim().toLowerCase() : "";
-    return { decision, value: (KEY_VALUES as readonly string[]).includes(v) ? v : "get", ...screen };
+    return { decision, value: (KEY_VALUES as readonly string[]).includes(v) ? v : "get", ...screen, ...lang };
   }
   return {
     decision, value: typeof parsed.value === "string" ? parsed.value.trim().slice(0, 60) : "",
-    ...((decision === "followup" || decision === "status") && target ? { job: target.id } : {}), ...screen,
+    ...((decision === "followup" || decision === "status") && target ? { job: target.id } : {}), ...screen, ...lang,
   };
 };
 
@@ -935,6 +972,8 @@ export type TurnInput = {
   text: string;
   history?: readonly Message[];
   lang?: string;
+  /** The session language before this turn, when the page's speech recognition proposes a switch to `lang`: the decision model confirms it. */
+  langFrom?: string;
   /** The booking this guest is on, for the job's read-only booking tool. */
   reference?: string;
   /** What the page knows of the guest's booking; missing details are generated from the reference. */
@@ -971,6 +1010,7 @@ export type TurnInput = {
 export type TurnEvent =
   | { t: "d"; text: string }
   | { t: "backchannel" }
+  | { t: "lang"; lang: Lang; from: Lang; heard: Lang; by: "model" | "fallback"; ms: number }
   /** Said to someone else, or not speech: no reply, no job, no line in the chat. */
   | { t: "ignored"; reason: "side" | "noise"; ms: number }
   | { t: "decision"; decision: Decision; value: string; by: Decided["by"]; ms: number; beforeFirstToken: boolean }
@@ -999,6 +1039,8 @@ export type TurnEvent =
 
 export type TurnTimings = {
   decision?: Decided;
+  /** How long the turn waited for the decision model before Tier 1 (a language switch or a rule resume to confirm). */
+  preDecisionMs?: number;
   /** The segment was triaged as not addressed (or not speech): nothing was said and no job was started. */
   ignored?: "side" | "noise";
   decisionBeforeFirstToken?: boolean;
@@ -1600,6 +1642,39 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
   // Zero-latency routing to an existing job: a status question, a follow-up into it, or "never mind".
   let route = shown ? undefined : asked && "resume" in asked ? { kind: "followup" as const, job: asked.resume, by: "rules" as const } : routeJob(input.text, views);
   job = route?.job ?? views.find((v) => v.id === input.job) ?? [...views].reverse().find((v) => v.status === "running") ?? views[views.length - 1];
+  // Two things the rules cannot take back wait for the decision model before any word: a language switch the page's speech
+  // recognition proposes (one unclear English fragment flipped a German guest's reply to English), and a rule resuming a
+  // finished job (a German room question joined to side talk resumed an unrelated job). The model labels, the code decides.
+  const switching = input.langFrom !== undefined && sessionLang(input.langFrom) !== sessionLang(input.lang);
+  const ruleResume = route?.kind === "followup" && route.by === "rules" && route.job.status !== "running";
+  let pre: Decided | undefined;
+  if (switching || ruleResume) {
+    const p0 = performance.now();
+    const ctrl = new AbortController();
+    const stop = (): void => ctrl.abort();
+    input.signal.addEventListener("abort", stop, { once: true });
+    const timer = setTimeout(stop, PRE_DECISION_MS);
+    try {
+      const d = await modelDecision(eps.decision, input.text, input.segment, ctrl.signal, views, decisionState(input));
+      pre = { ...d, by: "model", ms: since() };
+    } catch { /* no verdict: the established language stays, the rule's route stands */ } finally {
+      clearTimeout(timer);
+      input.signal.removeEventListener("abort", stop);
+    }
+    timings.preDecisionMs = Math.round(performance.now() - p0);
+  }
+  if (switching) {
+    const heard = sessionLang(input.lang), from = sessionLang(input.langFrom);
+    // The switch stands only when the model replies in the language heard and the segment is a real message to BellBot.
+    const keep = pre === undefined || pre.lang !== heard || pre.decision === "side" || pre.decision === "noise" || pre.decision === "unclear";
+    const lang = keep ? from : heard;
+    emit({ t: "lang", lang, from, heard, by: pre ? "model" : "fallback", ms: since() });
+    input = { ...input, lang };
+  }
+  if (route?.kind === "followup" && pre && (pre.decision === "room" || pre.decision === "side" || pre.decision === "noise")) {
+    route = undefined;
+    job = views.find((v) => v.id === input.job) ?? [...views].reverse().find((v) => v.status === "running") ?? views[views.length - 1];
+  }
   if (route?.kind === "cancel" && eps.jobs) {
     cancelled = await eps.jobs.cancel(route.job.id);
     if (cancelled) emit({ t: "job", id: route.job.id, action: "cancelled", status: "cancelled", ms: since() });
@@ -1620,8 +1695,13 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
   // A filler or a half sentence is no message yet ("and um", "that's the"): noise, so nothing is said.
   // "I check in." is three words that end in "in": never a half sentence when it is the check-in intent.
   // A short answer to BellBot's own question is never noise or side, and neither is a bare name.
-  const early = shown || cancelled || askedUpdate || followUp || ruledByRule === "checkin" || ruledByRule === "ride" || answering || yesNo || nameOnly !== undefined ? undefined : triageEarly(input.text, input.segment);
-  const ruled = early !== undefined ? undefined : ruledByRule === "delegate" && addresseeInDoubt(input.segment) ? undefined : ruledByRule;
+  let early = shown || cancelled || askedUpdate || followUp || ruledByRule === "checkin" || ruledByRule === "ride" || answering || yesNo || nameOnly !== undefined ? undefined : triageEarly(input.text, input.segment);
+  let ruled = early !== undefined ? undefined : ruledByRule === "delegate" && addresseeInDoubt(input.segment) ? undefined : ruledByRule;
+  // The model already read this segment (above): its side, noise or room label beats a zero-latency rule ("Nice." is not small talk to answer).
+  if (pre && (pre.decision === "side" || pre.decision === "noise" || pre.decision === "room") && !shown && !cancelled && !askedUpdate && ruledByRule !== "checkin" && ruledByRule !== "ride") {
+    early = undefined;
+    ruled = undefined;
+  }
   const pinned = !cancelled && !askedUpdate && !followUp && ruledByRule !== "delegate" && staysLocal(input.text);
   let decided: Decided | undefined;
   let following: Promise<void> | undefined;
@@ -1779,7 +1859,8 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
   if (ruled !== undefined) announce({ decision: ruled, value: shown?.value ?? (ruled === "ride" && ride !== undefined && ride !== "clarify" ? ride.destination : ""), by: "rules", ms: since() });
 
   // Tier 2, the model half: beside Tier 1, never in front of it.
-  const decision = ruled !== undefined || early !== undefined ? Promise.resolve() : modelDecision(eps.decision, input.text, input.segment, input.signal, views, decisionState(input))
+  if (pre && ruled === undefined && early === undefined) announce({ ...pre, ...(pre.decision === "delegate" && META_TALK.test(input.text) ? { decision: "none" as const } : {}) });
+  const decision = ruled !== undefined || early !== undefined || pre ? Promise.resolve() : modelDecision(eps.decision, input.text, input.segment, input.signal, views, decisionState(input))
     .then((d) => announce({ ...d, ...(d.decision === "delegate" && META_TALK.test(input.text) ? { decision: "none" as const } : {}), by: "model", ms: since() }))
     .catch(() => { /* advisory: Tier 1 has answered either way */ });
 
@@ -1819,6 +1900,12 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
   } else if (ruled === "none" && nameOnly !== undefined && !answering) {
     // A bare name with no question pending: a short greeting by name in the session language, never silence.
     liveText = NAME_GREETING[sessionLang(input.lang)](nameOnly);
+    timings.firstTokenMs = since();
+    timings.firstClauseMs = timings.firstTokenMs;
+    emit({ t: "d", text: liveText });
+  } else if (decided?.decision === "room") {
+    // Which room, where it is: from the booking and the hotel facts, by code.
+    liveText = roomLine(input.booking, input.reference, input.lang);
     timings.firstTokenMs = since();
     timings.firstClauseMs = timings.firstTokenMs;
     emit({ t: "d", text: liveText });
@@ -1927,7 +2014,8 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
       await Promise.race([decision, ignoredAt, new Promise<void>((resolve) => { timer = setTimeout(resolve, eps.decisionWindowMs ?? DECISION_WINDOW_MS); })]);
       clearTimeout(timer);
       timings.decisionWindowMs = since();
-      const shaped = decided?.decision;
+      // Read again after the wait: the model may have labelled it meanwhile (TS narrowed it on the room branch above).
+      const shaped = (decided as Decided | undefined)?.decision;
       if (route?.by === "model" && (shaped === "status" || shaped === "followup")) {
         // The model routed it to a job inside the window: Tier 1's own words give way to the job's state or an ack.
         liveCtrl.abort();
@@ -1949,6 +2037,14 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
         pending.length = 0;
         open = true;
         pending.push(WALK_GO[sessionLang(input.lang)]);
+        flush();
+      } else if (shaped === "room") {
+        // The guest asked for their room: the booking's room number and the facts' way there, never Tier 1's own directions.
+        liveCtrl.abort();
+        await primary;
+        pending.length = 0;
+        open = true;
+        pending.push(roomLine(input.booking, input.reference, input.lang));
         flush();
       } else if (shaped === "key") {
         // The room key is the page's: it acts on the label and the guest's state, in the session language. Not a word of Tier 1.
