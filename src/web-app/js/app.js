@@ -4372,12 +4372,11 @@
     // On the check-in screen only a recognized guest who has not started a booking or a scan is greeted.
     if (S.screen === 'gate' && (!known || S.gate?.busy || S.arrival?.reservation || S.arrivalPending)) return;
     if (!known) return onUnknown();
-    // A recognized guest signs in with a tap: the microphone stops (and the native session that arms it on
-    // presence ends), so nothing they say opens a chat over the Sign back in sign.
-    const hadSession = !!S.session;
+    // A recognized guest signs in with a tap: the microphone stops, so nothing they say opens a chat over the
+    // Sign back in sign. The iPad already ended the old session and loaded their enrollment: no session.end here
+    // (it reloads the gate and forgets them, which sent Sign back in to the check-in page).
     clearGuestUI();
     call('voice.stop').catch(() => {});
-    if (hadSession) call('session.end').catch(() => {});
     clearTimeout(helloGoneTimer); helloGoneTimer = 0;
     if (N.backend === 'native') setView('2d', true);
     avatarReact('arrive');
