@@ -56,7 +56,13 @@ export const TRANSIT_RULE = "When the walk is over 20 minutes, lead with the tra
 /** The guest hears BellBot say it: never "BellBot suggests". */
 const FIRST_PERSON = "Write it exactly as BellBot will say it aloud to the guest: first person (I, we) and \"you\" for the guest. Never write " +
   "\"BellBot\" or speak of BellBot in the third person, and never mention a model, a tool or a system. ";
-const JOB_RULES = "Answer in at most four short spoken sentences, plain text, no lists or markdown. " +
+/** The guest hears the answer cold: one pick, honest about distance, nothing about how it was found. */
+const SPOKEN_RULES = "Answer in one to three short spoken sentences: one recommendation first, then at most one other option. " +
+  "The answer must stand on its own: do not open with \"Alternatively\" or \"Also\", and do not refer to places the guest has not heard. " +
+  "Call a place near, nearby or close only if the facts give it a walk of 15 minutes or less; never call a place the best. " +
+  "If the facts say nothing is within a 15-minute walk, say so first (\"There's nothing right next to the hotel; the closest is …\"). " +
+  "Never talk about your instructions, your rules, the guide or where the facts came from. ";
+const JOB_RULES = SPOKEN_RULES + "Plain text, no lists or markdown. " +
   "Never say you booked, ordered or reserved anything: rides and bookings are offered separately by the kiosk. " + CUISINE_RULE + TRANSIT_RULE;
 /** The default, for a thinking model that takes no tools: code gathered the facts before it runs. */
 export const JOB_SYSTEM_FACTS =
@@ -79,9 +85,9 @@ export const RESEARCH_PROMPT = (question: string, facts: string, lang: string): 
   return `You are BellBot, the night concierge robot at ${HOTEL_WHERE}. A guest asked:\n"${question}"\n\n` +
     `Here is what I just researched for them:\n${facts}\n\n` +
     "Reason carefully about which candidate best fits the guest: weigh how well each one fits the request, its rating if " +
-    "there is one, whether it is open, the walk from the hotel, and what is unknown. Compare them and decide on one pick " +
-    `and one alternative. Then answer the guest in ${language}, in at most four short spoken sentences: the pick with one or ` +
-    "two reasons, the alternative, and the walk. If none truly fits, say so honestly and offer the closest match.\n" +
+    "there is one, whether it is open, the measured walk from the hotel (the list is closest first), and what is unknown. " +
+    `Decide on one pick and at most one other option. Then answer the guest in ${language}: ` + SPOKEN_RULES +
+    "If none truly fits, say so honestly and offer the closest match.\n" +
     "Speak as BellBot in the first person, to the guest as you; never mention a model, a tool or a system. Name only places " +
     "listed above and never state a rating, an opening hour, a time, a price or a phone number that is not listed. " + CUISINE_RULE + TRANSIT_RULE +
     "Plain text, no lists or markdown. Never say you booked, ordered or reserved anything.";
@@ -132,6 +138,10 @@ export type JobState = {
   places?: MapPlace[];
   /** Characters of inline reasoning in the answer that counted. */
   reasoningChars?: number;
+  /** Measured walks from the hotel to the gathered places: "near" and "best" in the answer are checked against them. */
+  distances?: Distance[];
+  /** Set when no gathered place is within a 15-minute walk: the code-written line about the closest one. */
+  nearNone?: string;
   /** Time this round has actually run, journaled every few seconds: a dead server does not spend the budget. */
   spentMs?: number;
   /** When the budget runs out, rebased on every (re)start of tracking: now + budget - spentMs. */
@@ -363,7 +373,7 @@ const list = (names: string[]): string => names.length <= 1 ? names.join("") : `
  */
 export const gatherResearch = async (
   deps: JobDeps, question: string, reference: string, step: (text: string) => Promise<void>, tool: ToolSink = noSink,
-): Promise<{ text: string; places: string[]; top: string[]; mapped: MapPlace[] } | undefined> => {
+): Promise<{ text: string; places: string[]; top: string[]; mapped: MapPlace[]; distances: Distance[]; nearNone?: string } | undefined> => {
   const cuisine = CUISINES.find(([re]) => re.test(question));
   const kind = KINDS.find(([re]) => re.test(question)) ?? (cuisine ? KINDS[0] : undefined);
   const maps = deps.maps;
@@ -374,7 +384,7 @@ export const gatherResearch = async (
   parts.push("The hotel:\n" + deps.facts);
   const label = `${cuisine ? cuisine[1] + " " : ""}${kind[1]}s`;
   const queries = [...(cuisine?.[2] ?? []), kind[1]];
-  type Candidate = Place & { fits: boolean; walk?: string; transit?: string };
+  type Candidate = Place & { fits: boolean; walk?: string; transit?: string; walkSeconds?: number; walkMeters?: number };
   const guide = deps.webRoot ? loadGuide(deps.webRoot) : [];
   const found = new Map<string, Candidate>();
   for (const [i, query] of queries.entries()) {
@@ -419,12 +429,25 @@ export const gatherResearch = async (
     try {
       const route = await tool("walking route", `hotel \u2192 ${c.name}`, () => within(maps.directions({ placeId: c.id, name: c.name }, { mode: "walk" }), 8000), (r) => `${r.distance} \u00b7 ${r.duration}`);
       c.walk = `${route.duration} on foot (${route.distance})`;
+      c.walkSeconds = route.seconds;
+      c.walkMeters = metersOf(route.distance);
       c.transit = (await transitFact(maps, { placeId: c.id, name: c.name }, route))?.trim();
     } catch { /* no route: the straight-line distance stays */ }
   }
   const walks = top.filter((c) => c.walk).map((c) => `${c.name} ${c.walk?.replace(/ on foot.*/, "")}`);
   if (walks.length) await step(`Walking times from the hotel: ${list(walks)}`);
-  parts.push(`What the guest asked for: ${label}. Candidates from ${maps.source} near the hotel, the best match first` +
+  // Code ranks by the measured walk: the model's "near" and its pick follow distances, not its impression.
+  const dist = (c: Candidate): Distance => ({ name: c.name, meters: c.walkMeters ?? c.meters, ...(c.walkSeconds ? { seconds: c.walkSeconds } : {}) });
+  top.sort((a, b) => Number(b.fits) - Number(a.fits) || walkSecondsOf(dist(a)) - walkSecondsOf(dist(b)));
+  const pool = top.some((c) => c.fits) ? top.filter((c) => c.fits) : top;
+  const close = pool.filter((c) => !isFar(dist(c)));
+  const closest = pool[0] as Candidate;
+  const nearNone = close.length ? undefined : closestLine(closest.name, dist(closest), closest.transit);
+  const ranking = close.length
+    ? `Within a 15-minute walk of the hotel: ${list(close.map((c) => `${c.name} (${c.walk ?? distanceWords(dist(c).meters)})`))}. Only these may be called near or close.`
+    : `Nothing within a 15-minute walk of the hotel. The closest is ${closest.name}: ${closest.walk ?? `${distanceWords(dist(closest).meters)} in a straight line`}${transitShort(closest.transit) ? `, or ${transitShort(closest.transit)}` : ""}. ` +
+      "Say plainly that there is nothing right next to the hotel, and call none of these near, nearby or close.";
+  parts.push(`What the guest asked for: ${label}. ${ranking}\nCandidates from ${maps.source}, closest first` +
     ` (a rating appears only where ${maps.source} has one${rated ? "" : "; it has none for these, so do not mention ratings as known"}):\n` +
     top.map((c, i) => [
       `${i + 1}. ${c.name} (${placeKind(c, guide)})${cuisine ? (c.fits ? `, matches the ${cuisine[1]} search` : `, not listed as ${cuisine[1]}`) : ""}`,
@@ -444,7 +467,8 @@ export const gatherResearch = async (
       parts.push("The guest's booking could not be read.");
     }
   }
-  return { text: parts.join("\n\n"), places: ranked.map((c) => c.name), top: top.map((c) => c.name), mapped: ranked.slice(0, 8).map(toMapPlace) };
+  return { text: parts.join("\n\n"), places: ranked.map((c) => c.name), top: top.map((c) => c.name), mapped: ranked.slice(0, 8).map(toMapPlace),
+    distances: [...top.map(dist), ...ranked.slice(top.length, 8).map((c) => ({ name: c.name, meters: c.meters }))], ...(nearNone ? { nearNone } : {}) };
 };
 
 /** Words the guide is searched by: its names, categories and aliases, plus a few planning words. */
@@ -458,8 +482,9 @@ const PLANNING = /\b(plan|evening|day|afternoon|morning|itinerary|things to do|w
 export const gatherFacts = async (
   guide: readonly Stop[], deps: JobDeps, question: string, reference: string,
   step: (text: string) => Promise<void>, tool: ToolSink = noSink,
-): Promise<{ text: string; places: string[]; mapped: MapPlace[] }> => {
+): Promise<{ text: string; places: string[]; mapped: MapPlace[]; distances: Distance[] }> => {
   const parts: string[] = [];
+  const distances: Distance[] = [];
   await step(STATUS_FOR.hotel_facts as string);
   await tool("hotel facts", "", async () => deps.facts, (f) => `${f.split("\n").filter(Boolean).length} facts`);
   parts.push("The hotel:\n" + deps.facts);
@@ -481,6 +506,7 @@ export const gatherFacts = async (
       try {
         const route = await tool("walking route", `hotel \u2192 ${s.name}`, () => within((deps.maps as Maps).directions({ query: `${s.name}, Basel` }, { mode: "walk" }), 8000), (r) => `${r.distance} \u00b7 ${r.duration}`);
         routes.push(`- ${s.name}: ${route.duration} on foot (${route.distance}) from the hotel. ${route.steps.slice(0, 4).map((x) => x.instruction).join(". ")}`);
+        distances.push({ name: s.name, meters: metersOf(route.distance) ?? 0, ...(route.seconds ? { seconds: route.seconds } : {}) });
         const transit = await transitFact(deps.maps, { query: `${s.name}, Basel` }, route);
         if (transit) routes.push(transit);
         mapped.push({ name: s.name, lat: route.destination.location.lat, lng: route.destination.location.lng, placeId: route.destination.id });
@@ -500,6 +526,7 @@ export const gatherFacts = async (
         new Promise<never>((_, reject) => setTimeout(() => reject(new Error("maps timeout")), 4000)),
       ]), (r) => namesOf(r));
       live.push(...results.map((p) => p.name));
+      distances.push(...results.map((p) => ({ name: p.name.replace(/\s*\|.*$/, ""), meters: p.meters })));
       mapped.push(...results.map(toMapPlace));
       if (results[0]) await step(`Checked the live map: ${results.length} places, first ${results[0].name}`);
       parts.push(`Live places from ${deps.maps.source} near the hotel (names, distance, opening status as ${deps.maps.source} reports it):\n` + placesForModel(results));
@@ -515,7 +542,7 @@ export const gatherFacts = async (
       parts.push("The guest's booking could not be read.");
     }
   }
-  return { text: parts.join("\n\n"), places: [...found.map((s) => s.name), ...live], mapped };
+  return { text: parts.join("\n\n"), places: [...found.map((s) => s.name), ...live], mapped, distances };
 };
 
 export const delegateExtension = (deps: JobDeps): Extension => {
@@ -760,7 +787,7 @@ export const guardFacts = (answer: string, verified: readonly string[], question
     } else kept.push(sentence);
   }
   let text = kept.join(" ");
-  if (places.length > 0) text = (text ? text + " " : "") + PLACE_LINE;
+  // An unknown place is dropped silently: a disclaimer about the guide is the machinery talking, not an answer.
   if (numbers) text = (text ? text + " " : "") + GUARD_LINE;
   else if (claims0) text = (text ? text + " " : "") + RECEPTION_LINE;
   // Before a closing offer ("Would you like directions…?"), so the offer stays the last thing the guest hears.
@@ -768,6 +795,112 @@ export const guardFacts = (answer: string, verified: readonly string[], question
     ? text.slice(0, text.length - (kept[kept.length - 1] as string).length) + MENU_LINE + " " + kept[kept.length - 1]
     : (text ? text + " " : "") + MENU_LINE;
   return { text: text || GUARD_LINE, dropped, places };
+};
+
+/* ------------------------------------------------------------ grounded, guest-facing answer (post-pass) */
+/** A measured walk (or a straight-line distance) from the hotel to a gathered place. */
+export type Distance = { name: string; meters: number; seconds?: number };
+/** Over a 15-minute walk a place is not "near" the hotel. */
+export const NEAR_WALK_SECONDS = 15 * 60;
+/** Seconds on foot: the measured walk, else the straight line at about 4.8 km/h. */
+export const walkSecondsOf = (d: Distance): number => d.seconds ?? Math.round(d.meters * 0.75);
+export const isFar = (d: Distance): boolean => walkSecondsOf(d) > NEAR_WALK_SECONDS;
+/** "2.7 km" or "650 m" as metres. */
+export const metersOf = (s: string | undefined): number | undefined => {
+  const m = s?.match(/([\d.,]+)\s*(km|m)\b/);
+  if (!m) return undefined;
+  const v = parseFloat((m[1] as string).replace(",", "."));
+  return Number.isFinite(v) ? Math.round(m[2] === "km" ? v * 1000 : v) : undefined;
+};
+export const distanceWords = (m: number): string => m < 1000 ? `${Math.round(m / 10) * 10} m` : `${(m / 1000).toFixed(1)} km`;
+/** "about 19 min by tram or bus" out of transitFact's line. */
+export const transitShort = (t: string | undefined): string | undefined => {
+  const m = t?.match(/about (.+?) from the hotel by tram or bus/);
+  return m ? `about ${m[1]} by tram or bus` : undefined;
+};
+/** The honest line when nothing is within a 15-minute walk: code writes it from the measured ranking. */
+export const closestLine = (name: string, d: Distance, transit?: string): string =>
+  `There's nothing right next to the hotel; the closest I found is ${name}, ${distanceWords(d.meters)} away` +
+  `${d.seconds ? `, about ${Math.round(d.seconds / 60)} minutes on foot` : ""}${transitShort(transit) ? ` or ${transitShort(transit)}` : ""}.`;
+/** A sentence about the answer's own rules or sources: the guest never hears the machinery. */
+const META = /\b(I only (?:suggest|recommend|name|mention|use|list)|only (?:suggest|recommend|name) places|according to (?:my|the) (?:instructions|rules|facts|data|list|information)|(?:my|the) (?:instructions|rules|guidelines)|as instructed|the facts (?:I have|given|provided|say|list|show)|from the facts|based on the (?:facts|information|data) (?:I have|given|provided)|listed above|in the list|I (?:was|have been|am) (?:told|asked|instructed)|I (?:cannot|can['’]t|am not able to) (?:browse|search|verify|check))\b/i;
+const GUIDE_DISCLAIMER = /\s*,?\s*\b(?:from|in|of|on) the hotel['’]s own (?:city )?guide\b,?/gi;
+const FILLER = /\s*,?\s*\bas (?:expected|requested|you asked|listed|mentioned)\b,?/gi;
+const OPENING = /^(?:Alternatively|Also|Additionally|However|Otherwise|Instead|Besides|Moreover|Furthermore|Plus|Still|Anyway|And|But|Or|So|In addition|On the other hand|As an alternative|That said)\b[,:]?\s+/i;
+const BOTH = /\b(both (?:places|options|restaurants|spots|cafes|bars|of them|are|serve|offer)|either (?:place|one|option|of them)|the other (?:one|place|option|restaurant)|these two|the two (?:places|options|restaurants)|neither)\b/i;
+const NEAR = /\s*\b(?:right |just |very )?(?:near(?:by)?(?: the hotel| here| us| you)?|close by|close to (?:the hotel|here|us|you)|next to the hotel|around the corner|within (?:easy |a short )?walking distance|a short walk(?: away| from the hotel)?|steps from the hotel)(?![\p{L}])/giu;
+const NEGATION = /\b(no|nothing|none|not|isn['’]t|aren['’]t|nowhere|neither)\b/i;
+const HAS_DISTANCE = /\d+(?:[.,]\d+)?\s*(?:km|m|min|mins|minutes?|kilomet\w*|met(?:er|re)s?)\b/i;
+const namedIn = (sentence: string, distances: readonly Distance[]): Distance[] => {
+  const s = ` ${norm(sentence)} `;
+  const seen = new Set<string>();
+  return distances.filter((d) => {
+    const n = norm(d.name);
+    if (n.length < 3 || seen.has(n) || !s.includes(` ${n} `)) return false;
+    seen.add(n);
+    return true;
+  });
+};
+/**
+ * One sentence made guest-facing, or "" to drop it: no talk of rules or sources, no leading "Alternatively" on the
+ * first sentence, no "both places" the guest never heard, no unsupported "best", and no "near" for a place over a
+ * 15-minute walk (it becomes the measured distance).
+ */
+export const tidySentence = (sentence: string, distances: readonly Distance[], opts: { first?: boolean; names?: number } = {}): string => {
+  let s = sentence.trim();
+  if (!s) return "";
+  const named = namedIn(s, distances);
+  if (META.test(s)) return "";
+  if (GUIDE_DISCLAIMER.test(s)) { GUIDE_DISCLAIMER.lastIndex = 0; if (named.length === 0) return ""; s = s.replace(GUIDE_DISCLAIMER, ""); }
+  GUIDE_DISCLAIMER.lastIndex = 0;
+  s = s.replace(FILLER, "");
+  if (BOTH.test(s) && Math.max(named.length, opts.names ?? 0) < 2) return "";
+  if (opts.first) {
+    // "I've looked into it: Alternatively, …": the discourse word after an opening phrase goes too.
+    const lead = s.match(/^([^:]{0,40}:\s*)(.*)$/);
+    if (lead && OPENING.test(lead[2] as string)) s = (lead[1] as string) + (lead[2] as string).replace(OPENING, "");
+    else s = s.replace(OPENING, "");
+    // "If you prefer to stay closer…, the gym…": a condition that compares with something the guest never heard.
+    s = s.replace(/^(?:If you(?:['’]d| would)? (?:prefer|rather|want something|like something)[^,]{0,80},\s*)/i, "");
+    s = s.replace(/^(\p{Ll})/u, (c) => c.toUpperCase()).replace(/(:\s*)(\p{Ll})/u, (_m, a: string, c: string) => a + c);
+  }
+  // Superlatives the facts cannot back: "the best" is an opinion, the ranking is by distance.
+  s = s.replace(/\b(?:the )?(?:very )?(?:best|finest|greatest)(?![- ]rated)\b/gi, (m) => /^the/i.test(m) ? (m[0] === "T" ? "A good" : "a good") : (m[0] === "B" || m[0] === "F" || m[0] === "G" ? "Good" : "good"))
+    .replace(/\b(my|our) top (pick|choice|recommendation)\b/gi, "$1 $2").replace(/\b(your|a) good bet\b/gi, "a good choice");
+  // "near" follows the measured distance.
+  const far = named.find(isFar) ?? (named.length === 0 && distances.length > 0 && distances.every(isFar)
+    ? [...distances].sort((a, b) => walkSecondsOf(a) - walkSecondsOf(b))[0] : undefined);
+  if (far && !NEGATION.test(s)) {
+    const numbered = HAS_DISTANCE.test(s);
+    let once = false;
+    s = s.replace(NEAR, () => { if (numbered || once) return ""; once = true; return ` ${distanceWords(far.meters)} from the hotel`; });
+  }
+  s = s.replace(/\s+([,.!?;:])/g, "$1").replace(/,\s*([.!?])/g, "$1").replace(/,\s*,/g, ",").replace(/\s{2,}/g, " ").trim();
+  if (!/[.!?]$/.test(s)) s += ".";
+  return /\p{L}/u.test(s) ? s : "";
+};
+const FIXED_LINES = new Set<string>();
+/** The whole answer after the fact guard: tidied, one to three sentences, honest when nothing is near. */
+export const tidyAnswer = (text: string, distances: readonly Distance[], nearNone?: string): string => {
+  if (FIXED_LINES.size === 0) [GUARD_LINE, RECEPTION_LINE, MENU_LINE, PLACE_LINE].forEach((l) => FIXED_LINES.add(l));
+  const sentences = (text.replace(/\s+/g, " ").trim().replace(/\b(St|Dr|Mr|Mrs|Ms|ca|approx)\.\s/g, "$1\u2024 ").replace(/(\d)[.](\d)/g, "$1\u2024$2")
+    .match(/[^.!?]+[.!?]*/g) ?? []).map((x) => x.replace(/\u2024/g, ".").trim()).filter(Boolean);
+  const names = namedIn(text, distances).length;
+  const kept: string[] = [];
+  const fixed: string[] = [];
+  for (const sentence of sentences) {
+    if (FIXED_LINES.has(sentence)) { if (sentence !== PLACE_LINE && !fixed.includes(sentence)) fixed.push(sentence); continue; }
+    const s = tidySentence(sentence, distances, { first: kept.length === 0, names });
+    if (s) kept.push(s);
+  }
+  if (nearNone && !kept.some((s) => NEGATION.test(s) && /\b(near|close|next to|around|walk|nearby)\b/i.test(s))) {
+    if (kept.length === 0) kept.push(nearNone);
+    else kept.unshift("There's nothing right next to the hotel.");
+  }
+  // A fixed caveat follows an answer it is about: the menu line only after a place that serves food.
+  const said = kept.slice(0, 3);
+  const caveat = said.length ? fixed.filter((l) => l !== MENU_LINE || /\b(restaurant|caf[eé]|diner|bar|bistro|food|burger|eat|dinner|lunch)\b/i.test(said.join(" "))).slice(0, 1) : fixed.slice(0, 1);
+  return [...said, ...caveat].join(" ") || text;
 };
 
 /** A thinking model writes its reasoning inline: <|inner_prefix|> … <|inner_suffix|> answer. Keep the answer. */
@@ -1229,7 +1362,9 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
           const said = message?.role === "assistant" ? message : undefined;
           const { answer: raw, reasoningChars: inline } = stripReasoning(answerText(said));
           const reasoningChars = (said ? thinkingChars(said) : 0) || inline;
-          const guarded = guardFacts(firstPerson(spoken(raw)), now.verified, now.question, guideNames);
+          const checked = guardFacts(firstPerson(spoken(raw)), now.verified, now.question, guideNames);
+          const guarded = { ...checked, text: tidyAnswer(checked.text, now.distances ?? [], now.nearNone) };
+          if (guarded.text !== checked.text) log(`jobs: ${id} tidied: ${JSON.stringify(checked.text).slice(0, 300)} -> ${JSON.stringify(guarded.text).slice(0, 300)}`);
           log(`jobs: ${id} answered by ${now.model} (reasoning ${reasoningChars} chars, ${raw.length} chars answer, ${guarded.dropped.length} dropped${guarded.places.length ? `, unknown places ${JSON.stringify(guarded.places)}` : ""})`);
           if (guarded.dropped.length > 0) log(`jobs: ${id} dropped: ${JSON.stringify(guarded.dropped).slice(0, 400)}`);
           clearTimeout(thinking);
@@ -1311,7 +1446,11 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
           const researched = researching ? await gatherResearch(deps, start.question, start.reference ?? "", step, toolSink(id, writer(conversationId))) : undefined;
           const facts = researched ?? await gatherFacts(guide, deps, question, start.reference ?? "", step, toolSink(id, writer(conversationId)));
           compare = researched?.top ?? [];
-          await update(conversationId, (j) => { j.verified.push(facts.text); j.candidates = [...(j.candidates ?? []), ...facts.mapped].slice(-24); });
+          await update(conversationId, (j) => {
+            j.verified.push(facts.text); j.candidates = [...(j.candidates ?? []), ...facts.mapped].slice(-24);
+            j.distances = [...(j.distances ?? []), ...facts.distances].slice(-24);
+            if (researched?.nearNone) j.nearNone = researched.nearNone;
+          });
         }
         // Each progress line is committed when its step runs: the facts above, the model from here.
         await progress(conversationId, researching ? (compare.length > 1 ? `Comparing ${list(compare)} to pick the best one for you` : "Weighing what I found to pick the best for you") : "Putting the answer together");
@@ -1370,7 +1509,7 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
         let content = `The guest follows up on your answer: ${follow}\nAnswer the follow-up, keeping what you already told them in mind.`;
         if (factsFirst) {
           const facts = await gatherFacts(guide, deps, follow, job.reference, (line) => progress(conversationId, line), toolSink(id, writer(conversationId)));
-          await update(conversationId, (j) => { j.verified.push(facts.text); j.candidates = [...(j.candidates ?? []), ...facts.mapped].slice(-24); });
+          await update(conversationId, (j) => { j.verified.push(facts.text); j.candidates = [...(j.candidates ?? []), ...facts.mapped].slice(-24); j.distances = [...(j.distances ?? []), ...facts.distances].slice(-24); });
           content = `More facts you may state (the only new ones):\n${facts.text}\n\n${content}`;
         }
         await progress(conversationId, "Putting the follow-up answer together");

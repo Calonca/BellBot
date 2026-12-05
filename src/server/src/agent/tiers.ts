@@ -25,7 +25,7 @@
  */
 import { HOTEL_FACTS } from "./orchestrator.ts";
 import { bookingPrompt, type BookingInput } from "./booking.ts";
-import { HOTEL_WHERE, THIRD_PERSON, guardFacts, type JobDebug, type JobStatus, type JobView, type Jobs } from "./jobs.ts";
+import { HOTEL_WHERE, THIRD_PERSON, guardFacts, tidySentence, type JobDebug, type JobStatus, type JobView, type Jobs } from "./jobs.ts";
 import { HOTEL, metersBetween } from "../maps/google.ts";
 import { log } from "../log.ts";
 /* ------------------------------------------------------------------------------------ prompts */
@@ -884,7 +884,8 @@ export const DELIVER_SYSTEM = `You are BellBot, the night concierge robot at ${H
   "You looked into the guest's request yourself, and below is what you found. Tell the guest, in the first person, as your own " +
   "research. Plain spoken text, at most four short sentences. Keep every fact exactly as given and add no fact, time, price, " +
   "address or place of your own. Never speak of BellBot in the third person and never mention a colleague, a model, a tool, " +
-  "a search or a system. ";
+  "a search or a system, and never mention rules, instructions or where the facts came from. Call a place near or close only " +
+  "if what you found says so; never call it the best. ";
 export const DELIVER_NOW = "Open with a short natural phrase such as \"I've looked into it:\" or \"I checked, and\" (vary it).";
 export const DELIVER_MOVED = "The conversation has moved on since they asked, so open with \"By the way, about\" and their request " +
   "in three to five words, then a colon, then what you found.";
@@ -915,7 +916,10 @@ export const deliver = async (
       const sentence = m ? m[1] as string : all ? pending : "";
       if (!sentence.trim()) { if (all) pending = ""; return; }
       pending = m ? m[3] as string : "";
-      if (!THIRD_PERSON.test(sentence) && guardFacts(sentence, evidence, job.question).dropped.length === 0) out((text ? " " : "") + sentence.trim());
+      // The retelling is tidied like the answer: no "best", no "near" past a 15-minute walk, no talk of rules or sources.
+      const tidy = !THIRD_PERSON.test(sentence) && guardFacts(sentence, evidence, job.question).dropped.length === 0
+        ? tidySentence(sentence, job.distances ?? [], { first: text === "", names: 2 }) : "";
+      if (tidy) out((text ? " " : "") + tidy);
       if (!m) return;
     }
   };
