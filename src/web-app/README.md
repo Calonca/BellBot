@@ -72,6 +72,8 @@ BELLBOT_BROWSER=/usr/bin/helium-browser PLAYWRIGHT_MODULE=/path/to/playwright \
 
 Exit code 0 means the phase's expectations held; `--json` prints the whole report.
 
+The synthetic drivers replay a guest without a microphone fixture: `scripts/synth-drive.mjs` posts scripted turns to `/api/dev/answer` and records the decision, timings and reply verbatim (`--out report.json`), `scripts/synth-stt-probe.mjs` posts speech synthesized by the web twin to `/api/stt` (heard text, language, engine, ms), and `scripts/synth-screens.mjs` photographs the ready lobby headlessly at 1180x820 and 1366x1024 into `--out <dir>`.
+
 ## Enable on the iPad
 
 - Select **Build with web UI** on the shared iPad build server to install **BellBot Web** alongside **BellBot**. To try the web interface inside the native app, enable **Operator setup → Use web UI**. Xcode launches also accept `-BellBotWebUI YES`.
