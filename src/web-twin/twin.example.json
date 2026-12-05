@@ -4,6 +4,8 @@
   "KOKORO_PYTHON": "~/path/to/venv-with-kokoro-onnx/bin/python",
   "KOKORO_MODEL": "~/path/to/kokoro-v1.0.int8.onnx",
   "KOKORO_VOICES": "~/path/to/voices-v1.0.bin",
+  "PIPER_MODEL": "optional; default Models/piper/de_DE-thorsten-medium.onnx (scripts/get-face-models.sh)",
+  "PIPER_PYTHON": "optional; default KOKORO_PYTHON (needs onnxruntime, numpy, phonemizer, espeakng_loader)",
   "WHISPER_SERVER": "~/path/to/whisper.cpp/build/bin/whisper-server",
   "WHISPER_MODEL": "~/path/to/ggml-large-v3-turbo-q5_0.bin"
 }

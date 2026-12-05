@@ -1,10 +1,11 @@
-/* Spoken guidance for the check-in screen. Call prompt with fixed, guest-independent copy. */
+/* Spoken guidance for the check-in screen. Call prompt with fixed, guest-independent copy.
+   Open voices only: the iPad speaks it with its Kokoro voice (arrival.speakPrompt); a browser asks the dev
+   server's /api/tts (Kokoro). Without either the prompt stays on screen, never the system's closed voice. */
 (() => {
   'use strict';
   const bridge = window.bellbotNative;
   const native = bridge?.backend === 'native';
-  const synthesis = native ? null : window.speechSynthesis;
-  let localVoice = null;
+  let audio = null;
   let available = false;
   let muted = !native;
   let active = true;
@@ -20,7 +21,7 @@
     if (!playback) return;
     playback = null;
     if (native) bridge.call('arrival.stopPrompt').catch(() => {});
-    else synthesis.cancel();
+    else if (audio) { audio.pause(); audio = null; }
   }
 
   function stop() {
@@ -33,7 +34,7 @@
   function play() {
     if (!available || muted || !active || attempted || !promptText || document.hidden) return;
     attempted = true;
-    const current = native ? {} : new SpeechSynthesisUtterance(promptText);
+    const current = {};
     playback = current;
     const failed = () => {
       if (playback !== current) return;
@@ -49,11 +50,19 @@
         if (activation !== startingActivation) play();
       }).catch(failed);
     } else {
-      current.voice = localVoice;
-      current.lang = localVoice.lang;
-      current.onend = () => { if (playback === current) playback = null; };
-      current.onerror = failed;
-      try { synthesis.speak(current); } catch { failed(); }
+      fetch('/api/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: promptText, lang: 'en' }) })
+        .then(r => (r.ok ? r.blob() : Promise.reject(new Error('no voice'))))
+        .then(blob => {
+          if (playback !== current) return;
+          const url = URL.createObjectURL(blob);
+          const a = new Audio(url);
+          audio = a;
+          const done = () => { URL.revokeObjectURL(url); if (audio === a) audio = null; if (playback === current) playback = null; };
+          a.onended = done;
+          a.onerror = () => { done(); failed(); };
+          return a.play().catch(() => { done(); failed(); });
+        })
+        .catch(failed);
     }
   }
 
@@ -78,8 +87,9 @@
   }
 
   function refreshVoices() {
-    localVoice = synthesis?.getVoices().find(voice => voice.localService && /^en(?:[-_]|$)/i.test(voice.lang));
-    setAvailable(Boolean(localVoice && window.SpeechSynthesisUtterance));
+    fetch('/api/dev/status').then(r => r.json())
+      .then(s => setAvailable(Boolean(s.tts && (s.ttsLangs || ['en']).includes('en') && window.Audio)))
+      .catch(() => setAvailable(false));
   }
 
   window.CheckInVoice = {
@@ -109,10 +119,12 @@
       if (active) { activation++; play(); }
       else { cancel(); attempted = false; }
     });
-    bridge.call('arrival.promptAvailable').then(value => setAvailable(value === true)).catch(() => {});
+    const askAvailable = () => bridge.call('arrival.promptAvailable').then(value => setAvailable(value === true)).catch(() => {});
+    askAvailable();
+    // The open guest voice may still be downloading: ask again as its progress arrives.
+    bridge.on('models.downloads', () => { if (!available) askAvailable(); });
   } else {
     refreshVoices();
-    synthesis?.addEventListener('voiceschanged', refreshVoices);
   }
   window.addEventListener('pagehide', stop);
   document.addEventListener('visibilitychange', () => {

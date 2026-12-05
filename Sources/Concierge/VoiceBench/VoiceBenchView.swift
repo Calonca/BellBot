@@ -6,7 +6,7 @@ struct VoiceBenchView: View {
     @ObservedObject private var downloader = ModelDownloader.shared
     @StateObject private var player = VoiceBenchPlayer()
     @State private var worker = VoiceBenchWorker()
-    @State private var selectedID = VoiceModelID.system
+    @State private var selectedID = VoiceModelCatalog.guestDefault.id
     @State private var compute = VoiceCompute.cpu
     @State private var language = VoiceLanguage.en
     @State private var voiceKey = ""
@@ -65,7 +65,7 @@ struct VoiceBenchView: View {
     private var modelSection: some View {
         Section {
             Picker("Model", selection: $selectedID) {
-                ForEach(VoiceModelCatalog.all) { Text($0.name).tag($0.id) }
+                ForEach(VoiceModelCatalog.choices) { Text($0.name).tag($0.id) }
             }
             .disabled(busy != nil)
             Text(spec.summary).font(.footnote).foregroundStyle(.secondary)

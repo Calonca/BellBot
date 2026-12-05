@@ -827,7 +827,6 @@
     if (rec?.cancelTranscript) rec.cancelTranscript();
     if (rec) { if (rec.meter) rec.meter(); clearInterval(rec.partials); rec.capture && rec.capture.stop(); rec.stream && rec.stream.getTracks().forEach((t) => t.stop()); clearTimeout(rec.timer); rec = null; }
     if (playback) { playback.stop(); playback = null; }
-    try { speechSynthesis.cancel(); } catch (e) { /* none */ }
     if (voice.state !== 'idle') setVoice('idle');
   }
   async function voiceStart() {
@@ -1026,8 +1025,8 @@
       setTimeout(() => input.focus(), 0);
     });
   }
-  // Languages heard and spoken: Whisper detects the guest's language; Kokoro has voices for these, and any
-  // other language (German, for one) is spoken by the browser's own voice for it.
+  // Languages heard and spoken: Whisper detects the guest's language; the dev server speaks the languages it
+  // lists in ttsLangs, all with open voices (Kokoro; Piper for German). Without one the reply stays text only.
   let guestLang = 'en';
   // Only Switzerland's languages (German, French, Italian; Romansh isn't in Whisper) plus English, the hotel's
   // default. Anything else Whisper thinks it heard is transcribed again in the guest's current language.
@@ -1037,8 +1036,12 @@
     if (!res.ok || !res.language || SWISS_LANGS.has(res.language)) return res;
     return (await fetch('/api/stt?lang=' + guestLang, { method: 'POST', body: wav })).json();
   }
-  const KOKORO_LANGS = new Set(['en', 'fr', 'it']);
-  const BCP47 = { en: 'en-US', de: 'de-CH', fr: 'fr-CH', it: 'it-CH', es: 'es-ES', pt: 'pt-PT' };
+  const serverVoice = (lang) => !!server.tts && !localOnly && (server.ttsLangs || ['en', 'fr', 'it']).includes(lang);
+  // No open voice for the reply (no server TTS, or not for this language): the text is already in the chat,
+  // so nothing is spoken; the first time, one quiet note says why. Never the browser's own (closed) voice.
+  let textOnlyNoted = false;
+  const textOnlyNote = () => (textOnlyNoted ? null
+    : (textOnlyNoted = true, Object.assign(new Error('Voice is off: no open voice is available for this language. The reply is in the chat.'), { textOnly: true })));
   const renderTts = (sentence) => fetch('/api/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: sentence, lang: guestLang }) })
     .then((r) => (r.ok ? r.blob() : null)).then((b) => (b ? URL.createObjectURL(b) : null)).catch(() => null);
   // A voice that takes sentences as they arrive: each is rendered at once and played in order.
@@ -1046,7 +1049,12 @@
     voiceStop();
     const current = voiceAttempt;
     setVoice('preparingSpeech');
-    const kokoro = server.tts && !localOnly && KOKORO_LANGS.has(guestLang);
+    const kokoro = serverVoice(guestLang);
+    if (!kokoro) {
+      const note = textOnlyNote();
+      setVoice('idle');
+      return { finished: note ? Promise.reject(note) : Promise.resolve(), push() {}, end() {} };
+    }
     const queue = [], urls = [];
     let ended = false, playing = false, audio = null, closed = false, resolveFinished;
     const finished = new Promise((r) => { resolveFinished = r; });
@@ -1058,20 +1066,13 @@
       if (current === voiceAttempt) setVoice('idle');
       resolveFinished();
     };
-    playback = { id: current, stop: () => { ended = true; queue.length = 0; if (audio) audio.pause(); try { speechSynthesis.cancel(); } catch (e) { /* none */ } close(); } };
+    playback = { id: current, stop: () => { ended = true; queue.length = 0; if (audio) audio.pause(); close(); } };
     const started = () => { if (current === voiceAttempt && voice.state !== 'speaking') setVoice('speaking'); };
     const next = async () => {
       if (closed || current !== voiceAttempt) return;
       if (!queue.length) { playing = false; if (ended) close(); return; }
       playing = true;
-      const item = queue.shift();
-      if (!kokoro) {
-        const u = new SpeechSynthesisUtterance(item);
-        u.lang = BCP47[guestLang] || guestLang;
-        u.onstart = started; u.onend = next; u.onerror = next;
-        return speechSynthesis.speak(u);
-      }
-      const url = await item;
+      const url = await queue.shift();
       if (closed || current !== voiceAttempt) { if (url) URL.revokeObjectURL(url); return; }
       if (!url) return next();
       urls.push(url);
@@ -1081,7 +1082,7 @@
     };
     return {
       finished,
-      push(sentence) { queue.push(kokoro ? renderTts(sentence) : sentence); if (!playing) next(); },
+      push(sentence) { queue.push(renderTts(sentence)); if (!playing) next(); },
       end() { ended = true; if (!playing) close(); },
     };
   }
@@ -1101,7 +1102,7 @@
     }, []).map((x) => x.trim()).filter(Boolean);
     const render = (sentence) => fetch('/api/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: sentence, lang: guestLang }) })
       .then((r) => (r.ok ? r.blob() : null)).then((b) => (b ? URL.createObjectURL(b) : null)).catch(() => null);
-    let first = server.tts && !localOnly && KOKORO_LANGS.has(guestLang) && sentences.length ? await render(sentences[0]) : null;
+    let first = serverVoice(guestLang) && sentences.length ? await render(sentences[0]) : null;
     if (current !== voiceAttempt) { if (first) URL.revokeObjectURL(first); return; }
     await new Promise((resolve, reject) => {
       const urls = [];
@@ -1122,21 +1123,7 @@
             .catch(() => finish(new Error('The reply could not be played. Its text is available in the chat.')));
         };
         playAt(0, Promise.resolve(first));
-      } else if (window.speechSynthesis) {
-        const u = new SpeechSynthesisUtterance(text);
-        if (localOnly) {
-          const localVoice = speechSynthesis.getVoices().find((v) => v.localService && /^en\b/i.test(v.lang));
-          if (!localVoice) return finish(new Error('No local English voice is installed. Read the reply in the chat.'));
-          u.voice = localVoice;
-        }
-        u.lang = BCP47[guestLang] || guestLang;
-        playback = { id: current, stop: () => finish() };
-        u.onstart = () => { if (current === voiceAttempt) setVoice('speaking'); };
-        u.onend = () => finish();
-        u.onerror = () => finish();
-        speechSynthesis.speak(u);
-        setTimeout(() => { if (voice.state === 'preparingSpeech' && current === voiceAttempt) finish(); }, 4000); // headless: no voices
-      } else finish(new Error('No system voice is installed for English.'));
+      } else finish(textOnlyNote()); // no open voice: text only
     });
   }
 
@@ -1446,7 +1433,7 @@
       box.querySelector('#dcArrivalHint').textContent = !kioskWatching ? 'Arrival detection paused.' : !enrolled ? 'Check in and enroll a demo guest to simulate recognition.' : '';
       const d = durableBackend();
       const where = d.state === 'up' ? `node · pi-durable ${d.piDurable} · ${d.store}` : d.state === 'probing' ? 'probing…' : `local — ${d.url} unreachable`;
-      box.querySelector('#dcStatus').textContent = `Server: Apertus ${server.llm ? 'on' : 'off (no key)'} · Kokoro ${server.tts ? 'on' : 'off'} · whisper ${server.stt ? 'on' : 'off'}\ndurable: ${where}`;
+      box.querySelector('#dcStatus').textContent = `Server: Apertus ${server.llm ? 'on' : 'off (no key)'} · voices ${server.tts ? (server.ttsLangs || []).join('/') || 'on' : 'off'} · whisper ${server.stt ? 'on' : 'off'}\ndurable: ${where}`;
       box.querySelector('#dcStatus').style.whiteSpace = 'pre-wrap';
     };
     refreshPanel = status;
@@ -1508,7 +1495,7 @@
       await ready;
       if (visit !== visitEpoch) return;
       const html = `<div class="overlay"><div class="dev-sheet" role="dialog" aria-label="Voice models"><h3>Voice models (dev)</h3>
-        <p>Kokoro on the dev server: ${server.tts ? 'ready' : 'not configured'}. whisper: ${server.stt ? 'ready' : 'not configured'}. Browser voice: ${'speechSynthesis' in window ? 'available' : 'none'}.</p>
+        <p>Open voices on the dev server (Kokoro, Piper for German): ${server.tts ? (server.ttsLangs || []).join(', ') || 'ready' : 'not configured'}. whisper: ${server.stt ? 'ready' : 'not configured'}. Without a voice, replies are text only.</p>
         <p>Speech detection: ${(await window.BellBotVAD.load()) ? 'Silero VAD in the browser.' : 'Silero VAD model missing (run scripts/get-face-models.sh), so a loudness gate decides; noise may pass it.'}</p>
         <p>The iPad's voice bench (Chatterbox, system voices) is native only.</p><button class="cancel" data-act="dev:close">Close</button></div></div>`;
       return emit('dev.sheet', html);

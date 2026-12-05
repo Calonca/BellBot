@@ -88,6 +88,14 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             if followed { self.emit("models.state", self.models()) }
         }
         scanner.objectWillChange.sink { [weak self] _ in self?.scheduleGateState() }.store(in: &observers)
+        // The guest voice's download is part of models.downloads ("voice downloading"). @Published sends
+        // before the change, so the row is read on the next main-queue turn.
+        ModelDownloader.shared.$states.receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.emit("models.downloads", self.defaultModelDownloads())
+            }
+            .store(in: &observers)
         scanner.load()
     }
 
@@ -258,9 +266,12 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             while scanner.busy { try? await Task.sleep(for: .milliseconds(200)) }
             return nil
         case "face.cancel": scanner.stop("Scan cancelled. Access stays locked."); return nil
-        case "arrival.promptAvailable": return VoiceBenchWorker.hasInstalledGuestVoice || (try? OfflineSpeech.utterance(for: "Welcome.")) != nil
+        // Open voices only: the prompt is spoken by the Kokoro guest voice once it has downloaded, never by
+        // the system voice. Until then it stays on screen; the page asks again on each models.downloads.
+        case "arrival.promptAvailable": return VoiceBenchWorker.hasInstalledGuestVoice
         case "arrival.speakPrompt":
-            guard store == nil, !scanner.busy, UIApplication.shared.applicationState == .active else { return false }
+            guard store == nil, !scanner.busy, UIApplication.shared.applicationState == .active,
+                  VoiceBenchWorker.hasInstalledGuestVoice else { return false }
             stopArrivalPrompt()
             try await arrivalSpeech.speak(string(args["text"]))
             return true
@@ -731,7 +742,40 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             }
             return row
         }
-        return ["models": rows]
+        return ["models": rows + [guestVoiceDownload()]]
+    }
+
+    /// BellBot's open voice (Kokoro), after the default models: the page shows "Preparing BellBot voice"
+    /// with its progress while replies are text only.
+    private func guestVoiceDownload() -> [String: Any] {
+        let spec = VoiceModelCatalog.guestDefault
+        var row: [String: Any] = ["id": spec.id.rawValue, "title": "BellBot voice", "short": "Voice",
+                                  "detail": spec.name, "repo": spec.files.first?.repo ?? "", "total": spec.totalBytes]
+        if VoiceBenchWorker.hasInstalledGuestVoice {
+            row["state"] = "ready"
+            row["done"] = spec.totalBytes
+            return row
+        }
+        switch ModelDownloader.shared.state(of: spec) {
+        case .ready:
+            row["state"] = "ready"
+            row["done"] = spec.totalBytes
+        case .missing(let left):
+            row["state"] = "waiting"
+            row["done"] = max(0, spec.totalBytes - left)
+        case .downloading(let done, let total, _):
+            row["state"] = "downloading"
+            row["done"] = done
+            row["total"] = total
+        case .verifying:
+            row["state"] = "verifying"
+            row["done"] = spec.totalBytes
+        case .failed(let message):
+            row["state"] = "failed"
+            row["message"] = message
+            row["done"] = 0
+        }
+        return row
     }
 
     private func runInference<T: Sendable>(_ work: @escaping @MainActor () async throws -> T) async throws -> T {
