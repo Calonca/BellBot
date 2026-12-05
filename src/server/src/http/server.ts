@@ -88,7 +88,7 @@ export const start = async <Ctx>(
         let parsed: unknown;
         if (method === "POST") {
           if (route.binary) {
-            parsed = await rawBody(request);
+            parsed = await rawBody(request, 4 << 20); // up to ~2 min of 16 kHz speech
           } else {
             const raw = await body(request);
             try {
