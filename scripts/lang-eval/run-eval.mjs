@@ -1,0 +1,132 @@
+#!/usr/bin/env node
+// Language-ID evaluation: replays every clip of the lang-eval set through a twin's /api/stt once per session
+// language (en/it/fr/de), applies the page's own session-language decision (taken from dev-backend.js), and prints
+// per-language confusion matrices, transcript WER and latency.
+//
+//   node scripts/lang-eval/run-eval.mjs --stt http://127.0.0.1:8815 [--set .build-voice/lang-eval] [--page
+//     src/web-app/js/dev-backend.js] [--json out.json] [--only short|long] [--sessions en,it,fr,de]
+//
+// "STT lang" is what /api/stt answered as the turn's language. "Reply lang" is the session language after the turn,
+// which is the language the page asks the answer in. The target: a turn's own language when the turn is clear, the
+// session's when the turn is only loanwords ("Hello?", "Merci"), which every guest says in any language.
+import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { join, resolve, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const args = Object.fromEntries(process.argv.slice(2).reduce((a, x, i, all) => (x.startsWith('--') ? [...a, [x.slice(2), all[i + 1] && !all[i + 1].startsWith('--') ? all[i + 1] : true]] : a), []));
+const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const LANGS = ['en', 'it', 'fr', 'de'];
+const LOANWORDS = new Set('hello hi hey okay ok yes yeah no merci ciao sorry bye super perfect pardon bravo danke hallo salut si oui ja nein mhm hm mm'.split(' '));
+
+export function defaultSet() {
+  for (const p of [process.env.LANG_EVAL_DIR, join(repo, '.build-voice', 'lang-eval'), join(repo, '..', 'BellBot', '.build-voice', 'lang-eval')]) if (p && existsSync(join(p, 'manifest.jsonl'))) return p;
+  return '';
+}
+
+// The page's language decision, from dev-backend.js itself: guessLang and, when present, sessionLangAfter.
+export function pageDecision(pagePath) {
+  const src = readFileSync(pagePath, 'utf8');
+  const block = (start, end) => { const i = src.indexOf(start); if (i < 0) return ''; const j = src.indexOf(end, i); return src.slice(i, j + end.length); };
+  const words = block('const LANG_WORDS = {', '\n  };');
+  const sets = block('const LANG_SETS = (', '})();');
+  const accent = block('const LANG_ACCENT =', ';');
+  const guess = block('function guessLang(text) {', "? best : '';\n  }");
+  const after = block('/* lang-decision:start */', '/* lang-decision:end */');
+  // eslint-disable-next-line no-new-func
+  const make = new Function(`${words}\n${sets}\n${accent}\n${guess}\nconst SWISS_LANGS = new Set(['de','fr','it','en']);\nconst spokenText = (t) => String(t || '').replace(/\\[[^\\]]*\\]|\\([^)]*\\)/g, ' ').trim();\n${after}\nreturn { guessLang, spokenText, after: typeof sessionLangAfter === 'function' ? sessionLangAfter : null };`);
+  const { guessLang, spokenText, after: fn } = make();
+  if (fn) return { kind: 'page', decide: (res, session, turns) => fn(res, session, turns) };
+  // Before #196: the words decide, then the twin's language; a switch needs 3 words, or 2 clear words.
+  return {
+    kind: 'legacy', decide: (res, session, turns) => {
+      const heard = res && res.ok ? guessLang(spokenText(res.text)) : '';
+      const lang = heard || (res && ['de', 'fr', 'it', 'en'].includes(res.language) ? res.language : '');
+      const n = spokenText(res && res.text).split(/\s+/).filter(Boolean).length;
+      if (lang && n && lang !== session) { const sure = n >= 3 || (heard && n >= 2) || turns === 0; return sure ? lang : session; }
+      return session;
+    },
+  };
+}
+
+const norm = (t) => String(t || '').toLowerCase().replace(/[’']/g, "'").replace(/[^a-zà-ÿßœ0-9' ]+/g, ' ').split(/\s+/).filter(Boolean);
+function wer(ref, hyp) {
+  const r = norm(ref), h = norm(hyp);
+  if (!r.length) return null;
+  const d = Array.from({ length: r.length + 1 }, (_, i) => [i, ...Array(h.length).fill(0)]);
+  for (let j = 1; j <= h.length; j++) d[0][j] = j;
+  for (let i = 1; i <= r.length; i++) for (let j = 1; j <= h.length; j++) d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (r[i - 1] === h[j - 1] ? 0 : 1));
+  return { e: d[r.length][h.length], n: r.length };
+}
+const pct = (a, b) => (b ? Math.round((100 * a) / b) + '%' : '-');
+const q = (xs, p) => { const s = [...xs].sort((a, b) => a - b); return s.length ? s[Math.min(s.length - 1, Math.floor(p * s.length))] : 0; };
+
+// --pairs: two sessions per clip, its own language (must stay) and its usual confusion (must switch): it<->fr,
+// de->en, en->fr. Half the calls of all four sessions, and the cases that broke live.
+const PARTNER = { it: 'fr', fr: 'it', de: 'en', en: 'fr' };
+export async function evaluate({ stt, set, page, sessions = LANGS, only = '', limit = 0, every = 1, pairs = false, log = console.log }) {
+  const manifest = readFileSync(join(set, 'manifest.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    .filter((e) => !only || (only === 'short' ? e.short : only === 'long' ? !e.short : e.source === only));
+  const items = (limit ? manifest.slice(0, limit) : manifest).filter((_, i) => i % every === 0);
+  const decision = pageDecision(page);
+  const rows = [];
+  for (const e of items) {
+    const wav = readFileSync(join(set, e.file));
+    for (const s of pairs ? [e.lang, PARTNER[e.lang]] : sessions) {
+      const t0 = Date.now();
+      let res;
+      try { res = await (await fetch(`${stt}/api/stt?lang=${s}`, { method: 'POST', body: wav })).json(); } catch (err) { res = { ok: false, error: String(err) }; }
+      const ms = Date.now() - t0;
+      const words = norm(res.text);
+      const loan = words.length > 0 && words.every((w) => LOANWORDS.has(w.replace(/'/g, '')));
+      const target = (norm(e.text).every((w) => LOANWORDS.has(w.replace(/'/g, ''))) ? s : e.lang);
+      const reply = decision.decide(res, s, 1);
+      rows.push({ id: e.id, lang: e.lang, dialect: e.dialect || '', short: !!e.short, source: e.source, session: s, text: res.text || '', stt: res.language || '', engine: res.engine || '', lid: res.lid || null, sure: res.sure, by: res.by || '', reply, target, ms, serverMs: res.latencyMs || 0, wer: e.dialect ? null : wer(e.text, res.text), loan });
+    }
+  }
+  return { rows, kind: decision.kind };
+}
+
+export function report(rows, title = '') {
+  const out = [];
+  const matrix = (label, pick, filter = () => true) => {
+    const rs = rows.filter(filter);
+    const cols = [...LANGS, 'other'];
+    out.push(`\n${label} (${rs.length} turns; rows = true language, columns = predicted)`);
+    out.push('| true \\ got | ' + cols.join(' | ') + ' | correct |');
+    out.push('|---|' + cols.map(() => '---:').join('|') + '|---:|');
+    for (const t of LANGS) {
+      const r = rs.filter((x) => x.lang === t);
+      if (!r.length) continue;
+      const c = cols.map((k) => r.filter((x) => (k === 'other' ? !LANGS.includes(pick(x)) : pick(x) === k)).length);
+      out.push(`| ${t} | ${c.join(' | ')} | ${pct(r.filter((x) => pick(x) === (x.target || x.lang)).length, r.length)} |`);
+    }
+    const ok = rs.filter((x) => pick(x) === (x.target || x.lang)).length;
+    out.push(`| all | ${cols.map(() => '').join(' | ')} | ${pct(ok, rs.length)} |`);
+  };
+  out.push(`## ${title}`);
+  matrix('STT language, all turns', (x) => x.stt);
+  matrix('Reply language, the turn in another session language (a switch is due)', (x) => x.reply, (x) => x.session !== x.lang);
+  matrix('Reply language, the turn in the session language (must stay)', (x) => x.reply, (x) => x.session === x.lang);
+  matrix('Reply language, short turns (1-2 words) in another session', (x) => x.reply, (x) => x.short && x.session !== x.lang);
+  matrix('Reply language, Swiss German (all sessions)', (x) => x.reply, (x) => x.dialect === 'gsw');
+  out.push('\nTranscript WER (hint = the session language) and latency');
+  out.push('| lang | WER same session | WER other session | client p50/p90 ms | server p50/p90 ms |');
+  out.push('|---|---:|---:|---:|---:|');
+  for (const t of LANGS) {
+    const r = rows.filter((x) => x.lang === t);
+    const w = (f) => { const xs = r.filter((x) => x.wer && f(x)); const e = xs.reduce((a, x) => a + x.wer.e, 0), n = xs.reduce((a, x) => a + x.wer.n, 0); return n ? (100 * e / n).toFixed(1) + '%' : '-'; };
+    out.push(`| ${t} | ${w((x) => x.session === t)} | ${w((x) => x.session !== t)} | ${q(r.map((x) => x.ms), 0.5)}/${q(r.map((x) => x.ms), 0.9)} | ${q(r.map((x) => x.serverMs), 0.5)}/${q(r.map((x) => x.serverMs), 0.9)} |`);
+  }
+  const all = rows.map((x) => x.serverMs);
+  out.push(`| all | | | ${q(rows.map((x) => x.ms), 0.5)}/${q(rows.map((x) => x.ms), 0.9)} | ${q(all, 0.5)}/${q(all, 0.9)} |`);
+  return out.join('\n');
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
+  const set = args.set || defaultSet();
+  if (!set) { console.error('no lang-eval set: run scripts/lang-eval/build-set.py first'); process.exit(2); }
+  const page = args.page || join(repo, 'src', 'web-app', 'js', 'dev-backend.js');
+  const { rows, kind } = await evaluate({ stt: args.stt || 'http://127.0.0.1:8815', set, page, sessions: args.sessions ? String(args.sessions).split(',') : LANGS, only: args.only || '', limit: Number(args.limit || 0), every: Number(args.every || 1), pairs: !!args.pairs });
+  if (args.json) writeFileSync(args.json, JSON.stringify({ kind, rows }, null, 1));
+  console.log(report(rows, `${args.title || args.stt || ''} (page decision: ${kind})`));
+}

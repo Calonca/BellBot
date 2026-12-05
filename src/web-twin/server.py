@@ -128,10 +128,11 @@ def load_config():
         if os.environ.get(k):
             cfg[k] = os.environ[k]
     # "stt": {"engine": "parakeet" (the only one), "model_dir", "python", "provider", "threads", "english_dir",
-    # "swiss_dir"}; STT_ENGINE, STT_MODEL_DIR, STT_PYTHON, STT_PROVIDER, STT_THREADS, STT_ENGLISH_DIR and
-    # STT_SWISS_DIR override it.
+    # "swiss_dir", "lid_dir", "lid_size", "lid_python", "lid_threads"}; STT_ENGINE, STT_MODEL_DIR, STT_PYTHON,
+    # STT_PROVIDER, STT_THREADS, STT_ENGLISH_DIR, STT_SWISS_DIR and STT_LID_* override it (STT_LID_DIR=off: no LID).
     stt = dict(cfg.get("stt") or {})
-    for k in ("engine", "model_dir", "python", "provider", "threads", "english_dir", "swiss_dir"):
+    for k in ("engine", "model_dir", "python", "provider", "threads", "english_dir", "swiss_dir", "lid_dir",
+              "lid_size", "lid_python", "lid_threads", "lid_frames"):
         if os.environ.get("STT_" + k.upper()):
             stt[k] = os.environ["STT_" + k.upper()]
     cfg["stt"] = {k: (os.path.expanduser(v) if isinstance(v, str) else v) for k, v in stt.items()}
@@ -631,6 +632,102 @@ def strong_lang(text, lang):
     return sum(1 for w in words if w in LANG_WORDS.get(lang, ())) >= 2
 
 
+HOTEL_LANGS = ("en", "it", "fr", "de")
+# Words a guest of any language says ("Hello?", "Okay", "Merci" in a Basel German sentence, "Ciao"): a turn made
+# only of these never switches the session, however sure the voice sounds (#180: one "Hello?" flipped French).
+LOANWORDS = set("hello hi hey okay ok yes yeah no merci ciao sorry bye super perfect pardon bravo danke hallo "
+                "salut si oui ja nein mhm hm mm".split())
+# Language ID thresholds, picked on the lang-eval set (scripts/lang-eval, Goldmine BellBot/features lang-balance).
+LID_SURE = float(os.environ.get("LID_SURE", "0.80"))  # p over en/it/fr/de at or above which a turn switches
+LID_SHORT = float(os.environ.get("LID_SHORT", "0.90"))  # the same for a one- or two-word turn
+LID_MASS = float(os.environ.get("LID_MASS", "0.50"))  # below this share on the four, the clip is not one of them
+
+
+class LidWorker:
+    """Whisper language ID (lid_worker.py) in a warm worker: the language heard from the voice, over en/it/fr/de."""
+
+    def __init__(self, python, model_dir, threads=2, frames=1000):
+        # frames: the mel window the encoder sees. 1000 (10 s) was as accurate as Whisper's 3000 on the eval set and
+        # 2.3x faster (base int8, 2 threads, loaded host: p50 280 ms against 639 ms).
+        self.py, self.dir, self.threads, self.frames = python, model_dir, threads, frames
+        self.proc, self.lock = None, threading.Lock()
+
+    @property
+    def available(self):
+        return bool(self.py and os.path.exists(self.py) and self.dir and os.path.isdir(self.dir))
+
+    def _start(self):
+        if self.proc and self.proc.poll() is None:
+            return
+        self.proc = subprocess.Popen([self.py, "-I", os.path.join(HERE, "lid_worker.py"), self.dir, str(self.threads),
+                                      str(self.frames)],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                     text=True, bufsize=1)
+        if not self.proc.stdout.readline().startswith('{"ready"'):
+            self.proc.kill()
+            self.proc = None
+            raise RuntimeError("language ID worker failed to start")
+
+    def warm(self):
+        with self.lock:
+            self._start()
+
+    def detect(self, wav):
+        with self.lock:
+            self._start()
+            self.proc.stdin.write(json.dumps({"wav": wav}) + "\n")
+            self.proc.stdin.flush()
+            out = json.loads(self.proc.stdout.readline() or "{}")
+        return out if out.get("ok") else None
+
+    def close(self):
+        if self.proc:
+            self.proc.kill()
+
+
+def decide_lang(text, lid, hint, engine):
+    """The turn's language and whether it is sure enough to switch the session: (lang, p, sure, by).
+
+    The voice decides (Whisper language ID over en/it/fr/de) and the words back it up. Measured on the lang-eval set
+    (Goldmine BellBot/features lang-balance): Whisper is right on real sentences, but on one- or two-word clips it
+    leans to English ("Danke." and "Ciao." came out en at p 0.9). So a short turn is sure only when the voice and the
+    words agree, or the voice is very sure of a language other than English. A turn of loanwords only ("Hello?",
+    "Merci") is never sure. A clip whose Whisper top language is outside the four (sv, nl, pl...) is sure only when
+    the words agree and it has four words or more (\"Där om vi\" never switches). Without language ID the words alone
+    decide as before."""
+    words = re.findall(r"[a-zßà-ÿœ']+", text.lower().replace("’", "'"))
+    n = len(words)
+    guess = guess_lang(text)
+    if engine == "parakeet-swiss" and not guess:
+        guess = "de"  # the Swiss model writes Standard German: no clear words means German (#185)
+    loan = bool(words) and all(w.strip("'") in LOANWORDS for w in words)
+    if not lid:
+        return guess or hint, None, bool(guess) and n >= 3 and not loan, "words" if guess else "hint"
+    p, lang = lid["p"], lid["lang"]
+    outside = lid.get("top") not in HOTEL_LANGS or lid.get("mass", 1) < LID_MASS
+    agree = bool(guess) and guess == lang
+    if loan:
+        return lang if agree else (guess or hint or lang), p, False, "loanwords"
+    if n <= 2:
+        if agree:
+            return lang, p, True, "short:voice+words"
+        if not guess and lang != "en" and p >= LID_SHORT and not outside:
+            return lang, p, True, "short:voice"
+        return guess or (lang if p >= LID_SHORT and lang != "en" else hint) or lang, p, False, "short:unsure"
+    if outside:
+        return (guess or hint or lang), p, agree and n >= 4, "outside:" + str(lid.get("top"))
+    if guess and guess != lang:
+        # Voice and words disagree (Whisper tiny heard real French callers as English at p 0.97): neither switches.
+        return (hint if hint in (guess, lang) else guess), p, False, "disagree"
+    if p >= LID_SURE:
+        return lang, p, True, "voice"
+    if agree:
+        return lang, p, True, "voice+words"
+    if hint in HOTEL_LANGS and lid["probs"].get(hint, 0) >= 0.2:
+        return hint, p, False, "sticky"
+    return lang, p, False, "voice-unsure"
+
+
 class ParakeetSTT:
     """Parakeet TDT 0.6B in a warm worker process: Ultra int8 on sherpa-onnx (parakeet_worker.py), or
     with "provider": "webgpu", v3 (fp16 encoder) on onnx-asr + ONNX Runtime WebGPU (parakeet_webgpu_worker.py).
@@ -648,6 +745,8 @@ class ParakeetSTT:
         self.threads = int(stt.get("threads") or 4)
         self.en_dir = None  # Parakeet 110M English, resident beside the multilingual model (cpu only)
         self.swiss_dir = None  # Swiss Parakeet Ultra, resident too (cpu only): the German route
+        self.lid = None  # LidWorker: Whisper language ID on each final, beside the decode (SpeechSetup sets it)
+        self.last_lid, self.last_sure, self.last_by = None, None, ""
         self.ffmpeg = shutil.which("ffmpeg")
         self.proc = None
         self.start_lock = threading.Lock()
@@ -723,13 +822,40 @@ class ParakeetSTT:
                     subprocess.run([self.ffmpeg, "-loglevel", "error", "-y", "-i", src, "-ac", "1", "-ar", "16000",
                                     "-c:a", "pcm_s16le", wav], check=True, timeout=30)
                 self._start()
+                # Language ID runs beside the first decode (its own worker and threads), finals only.
+                lid_box, lid_thread = {}, None
+                if not partial and self.lid and self.lid.available:
+                    def _lid():
+                        try:
+                            lid_box["r"] = self.lid.detect(wav)
+                        except Exception:
+                            lid_box["r"] = None
+                    lid_thread = threading.Thread(target=_lid, daemon=True)
+                    lid_thread.start()
                 reply = self._ask({"wav": wav, "lang": lang or ""})
+                lid = None
+                if lid_thread:
+                    lid_thread.join(2.0)
+                    lid = lid_box.get("r")
+                # The voice says another language than the model the hint picked: decode once more on the right one.
+                # (English model on an Italian turn, Swiss model on a French one, 0.6B on a German one.)
+                sure_voice = bool(lid and lid.get("top") in HOTEL_LANGS and lid.get("p", 0) >= LID_SURE)
+                if sure_voice and reply.get("ok"):
+                    want = "swiss" if lid["lang"] == "de" and self.swiss_dir else "en" if lid["lang"] == "en" else "multi"
+                    eng = reply.get("engine")
+                    wrong = ((eng == "parakeet-110m-en" and want != "en") or (eng == "parakeet-swiss" and want != "swiss")
+                             or (eng == "parakeet-0.6b" and want == "swiss"))
+                    if wrong:
+                        again = self._ask({"wav": wav, "lang": "", "model": "multi" if want == "en" else want})
+                        if again.get("ok") and again.get("text", "").strip():
+                            again["first"] = " ".join(reply.get("text", "").split())
+                            reply = again
                 # The German route: the 0.6B has no Swiss German, so a final it wrote in German (or in Dutch, which
                 # is how it hears Basel) is decoded again on the Swiss German model, which writes Standard German.
                 # A turn with a de hint went straight to the Swiss model in the worker. Partials never pay twice.
                 first = " ".join(reply.get("text", "").split())
                 if (not partial and self.swiss_dir and reply.get("ok") and reply.get("engine") == "parakeet-0.6b"
-                        and first and guess_lang(first) == "de"):
+                        and first and guess_lang(first) == "de" and not (sure_voice and lid["lang"] != "de")):
                     again = self._ask({"wav": wav, "lang": lang or "", "model": "swiss"})
                     if again.get("ok") and again.get("text", "").strip():
                         again["first"] = first
@@ -755,6 +881,13 @@ class ParakeetSTT:
         # hälfe?" came out as "Scheiße mehr Hilfe?" and one stray word made it Italian, and the session switched.
         if self.last_engine == "parakeet-swiss" and heard not in ("de", "") and (lang or "") in ("de", "gsw", "nl"):
             heard = heard if strong_lang(text, heard) else "de"
+        self.last_lid, self.last_sure, self.last_by = None, None, ""
+        if not partial and text:
+            lid = lid if self.lid else None
+            if lid:
+                heard, _, self.last_sure, self.last_by = decide_lang(text, lid, hint, self.last_engine)
+                self.last_lid = {"lang": lid["lang"], "p": lid["p"], "top": lid.get("top"), "mass": lid.get("mass"),
+                                 "ms": lid.get("ms")}
         return text, heard if text else hint, []
 
     def _ask(self, req):
@@ -832,6 +965,21 @@ class SpeechSetup:
             if why:
                 print("  parakeet: Swiss German model not available — %s (German turns use the 0.6B)" % why, flush=True)
         stt.configure(python, model_dir, en_dir, swiss_dir)
+        if (cfg["stt"].get("provider") or "cpu") != "webgpu":
+            lid_dir, why = voice_setup.ensure_whisper_lid(self.progress, cfg=cfg)
+            lid_py = cfg["stt"].get("lid_python") or cfg.get("KOKORO_PYTHON") or voice_setup.kokoro_python()
+            if why or not lid_dir:
+                print("  language ID: off — %s (the words decide the language)" % (why or "stt.lid_dir is empty"), flush=True)
+                stt.lid = None
+            else:
+                stt.lid = LidWorker(lid_py, lid_dir, int(cfg["stt"].get("lid_threads") or 2),
+                                    int(cfg["stt"].get("lid_frames") or 1000))
+                try:
+                    stt.lid.warm()
+                    print("  language ID: ready (%s)" % os.path.basename(lid_dir), flush=True)
+                except Exception as e:
+                    print("  language ID: off — %s" % e, flush=True)
+                    stt.lid = None
         try:
             if not stt.available:
                 raise RuntimeError("%s is not a Parakeet model folder" % model_dir)
@@ -1079,6 +1227,9 @@ class Handler(SimpleHTTPRequestHandler):
         return self._json({"ok": True, "text": text, "language": detected, "segments": segments,
                            "engine": getattr(t.stt, "last_engine", ""),
                            **({"first": t.stt.last_first} if getattr(t.stt, "last_first", "") else {}),
+                           # Language ID: the voice's verdict, and whether the turn is sure enough to switch the session.
+                           **({"lid": t.stt.last_lid} if getattr(t.stt, "last_lid", None) else {}),
+                           **({"sure": t.stt.last_sure, "by": t.stt.last_by} if getattr(t.stt, "last_sure", None) is not None else {}),
                            "latencyMs": round((time.perf_counter() - t0) * 1000)})
 
 

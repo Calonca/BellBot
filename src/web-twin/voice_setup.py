@@ -21,6 +21,7 @@ Progress object passed in. Standard library only.
 Prerequisite: python3 with venv and pip (ffmpeg only for recordings that are not already 16 kHz mono
 WAV). Without them this returns a short reason instead of a traceback.
 """
+import glob
 import hashlib
 import os
 import platform
@@ -322,6 +323,63 @@ def ensure_parakeet_swiss(progress=None, cfg=None):
             return None, str(e)
         except Exception as e:
             return None, "Swiss German model setup failed (%s)" % e
+
+
+# Spoken language ID: Whisper's language detection, restricted to the hotel's en/it/fr/de (lid_worker.py), so the
+# language is heard from the voice instead of read from a transcript that is already wrong (#196: Italian came
+# back from Parakeet as French words, and the French session hint kept it French). OpenAI Whisper (MIT), the
+# sherpa-onnx int8 export; only the encoder and one decoder step run. tiny is the default (latency); "lid_size":
+# "base" (STT_LID_SIZE=base) is 3 points more accurate (see the lang-eval note). Fetched into .build-voice/models/, pinned by revision and sha256.
+WHISPER_LID = {
+    "tiny": {
+        "name": "whisper-lid-tiny-int8", "label": "Whisper tiny language ID",
+        "repo": "csukuangfj/sherpa-onnx-whisper-tiny", "revision": "65176e2deb88badc814a94058666cadccc29b61c",
+        "subdir": "",
+        "files": [
+            ("tiny-encoder.int8.onnx", 12937772, "d24fb083ae3b1041fc24e97971d60e280c9342201fbb67b0ab428a8b4a51a434"),
+            ("tiny-decoder.int8.onnx", 89855401, "d2fece8dd42771f1df975c6c0445770d0c292bf7547c2cae04a6c0cc57540925"),
+        ],
+    },
+    "base": {
+        "name": "whisper-lid-base-int8", "label": "Whisper base language ID",
+        "repo": "csukuangfj/sherpa-onnx-whisper-base", "revision": "bb53ee204431c90d314c1cc08d28d23e5b7927cc",
+        "subdir": "",
+        "files": [
+            ("base-encoder.int8.onnx", 29120534, "0b8fb1304b6109976038efff5ace81720e00386f3ff6b54ee8c75291ca0a1e11"),
+            ("base-decoder.int8.onnx", 130672026, "9759d217388a01b3a4c7c15533201067b48ae819c4daafc8624e64b9409dc02d"),
+        ],
+    },
+}
+
+
+def whisper_lid_dir(size="base"):
+    return os.path.join(CACHE, "models", WHISPER_LID[size]["name"])
+
+
+def ensure_whisper_lid(progress=None, cfg=None):
+    """Return (lid_model_dir, error). "stt": {"lid_dir": ...} is used as it is ("" turns language ID off, and the
+    words decide as before); "lid_size": "tiny" picks the small model. Otherwise the pinned files are fetched once."""
+    progress = progress or Progress()
+    stt = (cfg or {}).get("stt") or {}
+    if "lid_dir" in stt:
+        folder = os.path.expanduser(str(stt["lid_dir"] or ""))
+        if folder in ("", "off"):
+            return None, None
+        return (folder, None) if glob.glob(os.path.join(folder, "*encoder*.onnx")) else \
+            (None, "stt.lid_dir %s has no encoder" % folder)
+    size = stt.get("lid_size") or "tiny"  # base is surer on short turns but cost ~+430 ms p50 on this loaded host
+    spec, folder = WHISPER_LID[size], whisper_lid_dir(size)
+    with _LOCK:
+        if _model_ready(spec, folder):
+            return folder, None
+        try:
+            os.makedirs(folder, exist_ok=True)
+            _fetch_model(spec, folder, progress, time.monotonic() + PARAKEET_TIMEOUT)
+            return folder, None
+        except _SetupError as e:
+            return None, str(e)
+        except Exception as e:
+            return None, "language ID model setup failed (%s)" % e
 
 
 # The German voice: Piper de_DE-thorsten-medium (Piper 1.5; CC0 data, CC0 base model), run by piper_worker.py
