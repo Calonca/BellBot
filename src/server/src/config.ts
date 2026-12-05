@@ -71,6 +71,8 @@ export type Config = {
   readonly bigFallbackModel: string;
   /** A delegation that has not answered within this is stopped and the fixed fallback line is spoken. */
   readonly bigBudgetMs: number;
+  /** max_tokens of a job's first attempt; 0 keeps the model's own (8192). The durable retry doubles it. */
+  readonly bigMaxTokens: number;
 
   /* ---- optional services, proxied until they are ported ---- */
   readonly ttsUrl: string | undefined;
@@ -211,6 +213,7 @@ export const config: Config = {
     return env("BELLBOT_BIG_FALLBACK_MODEL") ?? (keeraMode || env("BELLBOT_BIG_LLM_URL") !== undefined ? "apertus-v1-5-70b" : LIVE_MODEL_ID);
   },
   bigBudgetMs: number("BELLBOT_BIG_BUDGET_MS", 45_000),
+  bigMaxTokens: number("BELLBOT_BIG_MAX_TOKENS", 0),
 
   // BELLBOT_SPEECH_URL names the speech server (src/web-twin/server.py: Kokoro, Piper, Parakeet) once;
   // BELLBOT_TTS_URL / BELLBOT_STT_URL still point either service somewhere else.

@@ -23,12 +23,15 @@ import path from "node:path";
 import {
   AssistantEntry,
   ConversationIdle,
+  GenerationTask,
   LiveDoc,
   configure,
   defineDoc,
   defineExtension,
   defineTool,
+  hook,
   type Conversation,
+  type HookApi,
   type Extension,
   type ModelRef,
   type Session,
@@ -122,6 +125,10 @@ export type JobState = {
   places?: MapPlace[];
   /** Characters of inline reasoning in the answer that counted. */
   reasoningChars?: number;
+  /** Time this round has actually run, journaled every few seconds: a dead server does not spend the budget. */
+  spentMs?: number;
+  /** When the budget runs out, rebased on every (re)start of tracking: now + budget - spentMs. */
+  deadlineAt?: number;
 };
 export type JobView = Readonly<JobState> & { conversationId: number };
 
@@ -636,6 +643,100 @@ const spoken = (text: string): string => text
   .replace(/\\boxed\{([^}]*)\}/g, "$1").replace(/\\[()[\]]/g, "")
   .replace(/\*\*|__|`/g, "").replace(/^\s*[-*•]\s+/gm, "").replace(/\s+/g, " ").trim();
 
+/* -------------------------------------------------------------- the durable retry (#162) */
+/**
+ * 70B-thinking can reach max_tokens inside <|inner_prefix|> and return no answer. Such a response is
+ * successful for the provider, so the `afterResponse` hook turns it into a retryable error before
+ * pi-durable classifies it: pi-durable journals the attempt (an error assistant entry, skipped in the
+ * next request's context), sleeps its backoff durably and runs the request again under
+ * `settings.retry`. The entry's errorMessage carries the next attempt's plan as JSON, and
+ * `beforeProviderRequest` reads the newest plan of the run from the journal: attempt 2 doubles
+ * max_tokens, attempt 3 (or 2, when there is no time or no open thinking) goes to plain 70B.
+ * A restart in the backoff resumes on the journaled plan.
+ */
+export const RETRY_MARK = "bellbot-retry";
+export type RetryPlan = { attempt: number; reason: "open-reasoning" | "empty"; model: string; maxTokens: number };
+const MAX_ATTEMPTS = 3;
+/** Plain 70B's attempt: four short spoken sentences need far less; it answers in a few seconds. */
+const FALLBACK_MAX_TOKENS = 400;
+/** Kept free after a thinking attempt: the backoff (2-4 s) and plain 70B's answer. */
+const RETRY_SHARE_MS = 12_000;
+/** 70B-thinking on Keera streams about 50-60 tokens/s (438 in 8.8 s, 4096 in 67 s). */
+const THINK_TOKENS_PER_S = 55;
+/** The max_tokens a thinking attempt starting `inMs` from now can spend and still leave the retry its share. */
+const fitTokens = (deadlineAt: number | undefined, inMs = 0): number =>
+  deadlineAt ? Math.max(256, Math.floor((deadlineAt - Date.now() - inMs - RETRY_SHARE_MS) / 1000 * THINK_TOKENS_PER_S)) : 16384;
+
+const planOf = (message: unknown): RetryPlan | undefined => {
+  const m = message as { role?: string; stopReason?: string; errorMessage?: string } | undefined;
+  if (m?.role !== "assistant" || m.stopReason !== "error" || !m.errorMessage?.startsWith(RETRY_MARK)) return undefined;
+  try { return JSON.parse(m.errorMessage.slice(RETRY_MARK.length + 1, m.errorMessage.indexOf("}") + 1)) as RetryPlan; } catch { return undefined; }
+};
+/** The newest plan since the newest user message: the attempt this request is. */
+const latestPlan = async (api: HookApi, context: Context): Promise<RetryPlan | undefined> => {
+  let cursor: unknown;
+  for (let page = 0; page < 4; page++) {
+    const { items, next } = await api.entries({ order: "descending" }, 25, cursor as never, context);
+    for (const entry of items) {
+      const message = entry.model?.[0];
+      if (message?.role === "user") return undefined;
+      const plan = planOf(message);
+      if (plan) return plan;
+    }
+    if (next === undefined) return undefined;
+    cursor = next;
+  }
+  return undefined;
+};
+
+export const durableRetryExtension = (cfg: Config, bigModel: string, fallbackModel: string): Extension => defineExtension({
+  name: "concierge-durable-retry",
+  hooks: [hook(GenerationTask, {
+    afterResponse: async (message, api, context) => {
+      if (message.stopReason !== "stop" && message.stopReason !== "length") return;
+      if (message.content.some((b) => b.type === "toolCall")) return;
+      const text = answerText(message);
+      if (stripReasoning(text).answer !== "") return;
+      const prev = await latestPlan(api, context);
+      const attempt = prev?.attempt ?? 1;
+      const job = await api.snapshot(JobDoc, api.conversationId, context);
+      const reason: RetryPlan["reason"] = text.includes("<|inner_prefix|>") ? "open-reasoning" : "empty";
+      const remaining = (job?.deadlineAt || Date.now() + cfg.bigBudgetMs) - Date.now();
+      if (attempt >= MAX_ATTEMPTS || prev?.model === fallbackModel || remaining < 6000) {
+        log(`jobs: ${job?.id} attempt ${attempt} ${reason}, no retry left (${Math.round(remaining)} ms of budget)`);
+        trace("job.retry", { id: job?.id, attempt, reason, giveUp: true, remainingMs: Math.round(remaining) });
+        return;
+      }
+      // More room only helps a thought that was cut off, and only when the doubled room still fits the budget.
+      const used = prev?.maxTokens ?? (cfg.bigMaxTokens || fitTokens(job?.deadlineAt, -(Date.now() - message.timestamp)));
+      const room = Math.min(used * 2, fitTokens(job?.deadlineAt, 2000 * 2 ** (attempt - 1)));
+      const plan: RetryPlan = attempt === 1 && reason === "open-reasoning" && room > used * 1.3
+        ? { attempt: attempt + 1, reason, model: bigModel, maxTokens: room }
+        : { attempt: attempt + 1, reason, model: fallbackModel, maxTokens: FALLBACK_MAX_TOKENS };
+      // Retryable for pi-durable (pi-ai's "returned an empty response"): journaled, backed off, sent again.
+      message.stopReason = "error";
+      message.errorMessage = `${RETRY_MARK} ${JSON.stringify(plan)} the model returned an empty response (${reason}, ${text.length} chars)`;
+      log(`jobs: ${job?.id} attempt ${attempt} gave no answer (${reason}); pi-durable retries as attempt ${plan.attempt} on ${plan.model}, max_tokens ${plan.maxTokens}`);
+      trace("job.retry", { id: job?.id, ...plan, remainingMs: Math.round(remaining) });
+    },
+    beforeProviderRequest: async ({ model, payload }, api, context) => {
+      if (model.api !== "openai-completions") return undefined;
+      const plan = await latestPlan(api, context);
+      const job = await api.snapshot(JobDoc, api.conversationId, context);
+      const body = { ...(payload as Record<string, unknown>) };
+      if (plan) body.model = plan.model;
+      let maxTokens = plan?.maxTokens ?? cfg.bigMaxTokens;
+      // A thinking attempt ends with time left for one more on plain 70B: its max_tokens follows the budget left.
+      if (/thinking/i.test(String(body.model)) && job?.deadlineAt) maxTokens = Math.min(maxTokens || 8192, fitTokens(job.deadlineAt));
+      if (maxTokens) {
+        if ("max_completion_tokens" in body) body.max_completion_tokens = maxTokens; else body.max_tokens = maxTokens;
+      }
+      log(`jobs: ${job?.id} request attempt ${plan?.attempt ?? 1} on ${String(body.model)}, max_tokens ${maxTokens || "default"}`);
+      return { payload: body };
+    },
+  })],
+});
+
 /* ------------------------------------------------------------------------------- the jobs */
 export type JobEvent =
   | { t: "progress"; text: string }
@@ -680,14 +781,14 @@ export type JobsOptions = {
   factsExtension: Extension;
   /** Research jobs' agent: the reasoning prompt, no tools (delegateResearchExtension). Quick prompt when absent. */
   researchExtension?: Extension;
+  /** The durable retry of an answerless response (durableRetryExtension), selected by every job. */
+  retryExtension?: Extension;
   deps: JobDeps;
   /** Jobs that were running when the process stopped are re-acquired here. */
   resume?: boolean;
 };
 
-/** The thinking call's share ends this long before the hard cap: the salvage's plain 70B needs it. */
-const SALVAGE_MS = 10_000;
-/** Research's hard cap: gathering (about 8 s) plus thinking (20-35 s measured), plus the salvage's share. */
+/** Research's hard cap: gathering (about 8 s) plus thinking (20-35 s measured), plus the durable retry's share. */
 const RESEARCH_CAP_MS = 60_000;
 /** When a still-running comparison says so, once. */
 const THINKING_NOTE_MS = 10_000;
@@ -698,7 +799,8 @@ const answerText = (message: AssistantMessage | undefined): string =>
   message === undefined ? "" : message.content.filter((b) => b.type === "text").map((b) => b.text).join("\n").trim();
 
 export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
-  const { harness, ctx, cfg, big, fallback, extension, factsExtension, researchExtension, deps } = options;
+  const { harness, ctx, cfg, big, fallback, extension, factsExtension, researchExtension, retryExtension, deps } = options;
+  const withRetry = (e: Extension): Extension[] => retryExtension ? [e, retryExtension] : [e];
   // A thinking model takes no tools (Keera: 400 "auto tool choice requires --enable-auto-tool-choice"):
   // code gathers the facts first and the model gets none of the tools. The fallback keeps the tools.
   const factsFirst = /thinking/i.test(big.modelId);
@@ -767,17 +869,26 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
   const track = async (id: string, conversationId: number): Promise<void> => {
     if (tracking.has(id)) return;
     tracking.add(id);
+    let ticker: NodeJS.Timeout | undefined;
     try {
       const conversation = await harness.conversation(conversationId as never, ctx);
       if (conversation === undefined) return;
       const job = await read(conversationId);
       if (job === undefined || job.status !== "running") return;
-      // Research: the thinking model gets the budget less the salvage's share; the salvage ends by the hard cap.
+      // Research gets the longer cap; the durable retry (durableRetryExtension) sizes each attempt to fit in it.
       const research = job.depth === "research";
-      const cap = job.startedAt + (research ? Math.max(cfg.bigBudgetMs, RESEARCH_CAP_MS) : cfg.bigBudgetMs);
+      const budget = research ? Math.max(cfg.bigBudgetMs, RESEARCH_CAP_MS) : cfg.bigBudgetMs;
+      // The budget counts only time this process ran the job: spentMs is journaled every few seconds, and
+      // a restart rebases the deadline on it instead of on startedAt (a dead server spent nothing).
+      const segmentStart = Date.now();
+      const spent = Math.max(0, job.spentMs ?? (segmentStart - job.startedAt));
+      const deadline = segmentStart + budget - spent;
+      await harness.commit(async (tx) => { const j = await tx.doc(JobDoc, conversationId as never); j.spentMs = spent; j.deadlineAt = deadline; }, ctx);
+      if (job.spentMs !== undefined) trace("job.budget", { id, spentMs: Math.round(spent), remainingMs: Math.round(deadline - segmentStart), deadMs: Math.round(segmentStart - job.startedAt - spent) });
+      ticker = setInterval(() => {
+        void harness.commit(async (tx) => { const j = await tx.doc(JobDoc, conversationId as never); if (j.status === "running") j.spentMs = spent + (Date.now() - segmentStart); }, ctx).catch(() => {});
+      }, 2000);
       let usedFallback = job.model === fallback.modelId;
-      let salvaged = usedFallback;
-      let deadline = research && !salvaged ? cap - SALVAGE_MS : cap;
       let thinking: NodeJS.Timeout | undefined;
       let submission = job.submission
         ? await (harness as unknown as { submission(id: string, ctx: Context): Promise<{ wait(ctx: Context): Promise<Settled> } | undefined> }).submission((/^\d+$/.test(job.submission) ? Number(job.submission) : job.submission) as never, ctx)
@@ -792,7 +903,7 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
         submission = admitted as never;
       }
       // A guest asking at 10-20 s hears that the comparison is still going, which is true until it settles.
-      if (research && !salvaged) {
+      if (research && !usedFallback) {
         const thinkingOn = String((submission as { id?: unknown }).id ?? "");
         thinking = setTimeout(() => {
           void read(conversationId).then((j) => {
@@ -800,29 +911,7 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
           }).catch(() => {});
         }, THINKING_NOTE_MS);
       }
-      /** Thinking cut off or empty: once, plain 70B over the same facts, never a filler line. */
-      const salvage = async (why: string): Promise<boolean> => {
-        if (salvaged || !factsFirst) return false;
-        salvaged = true;
-        usedFallback = true;
-        clearTimeout(thinking);
-        log(`jobs: ${id} ${why}; salvaging on ${fallback.modelId} over the same facts`);
-        trace("job.salvage", { id, why });
-        if (why === "budget") { try { await conversation.abort(ctx); } catch { /* already idle */ } }
-        await progress(conversationId, "Writing the answer from what I found");
-        await conversation.configure({ model: fallback, extensions: [factsExtension] }, ctx);
-        const fresh = await read(conversationId);
-        const again = await conversation.submit({
-          type: "input", requestId: `salvage:${id}:${fresh?.followups?.length ?? 0}`,
-          content: `Facts you may state (the only ones):\n${fresh?.verified[fresh.verified.length - 1] ?? ""}\n\n${fresh?.question ?? ""}\n\n` +
-            `Answer now, directly, without deliberating: ${research ? "your pick with one reason, the alternative and the walk, " : ""}` +
-            `in at most four short spoken sentences${fresh?.lang ? ` in the guest's language (${fresh.lang})` : ""}.`,
-        }, ctx);
-        await update(conversationId, (j) => { j.model = fallback.modelId; j.submission = String(again.id); });
-        submission = again as never;
-        deadline = cap;
-        return true;
-      };
+      // Thinking cut off or empty is retried inside the run by pi-durable (durableRetryExtension), never here.
       for (;;) {
         let timer: NodeJS.Timeout | undefined;
         const settled = await Promise.race([
@@ -833,7 +922,6 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
         const now = await read(conversationId);
         if (now === undefined || now.status !== "running") return; // cancelled meanwhile: keep that
         if (settled === "budget") {
-          if (research && await salvage("budget")) continue;
           await conversation.abort(ctx);
           await update(conversationId, (j) => { j.status = "failed"; j.reason = "budget"; j.doneAt = Date.now(); });
           return;
@@ -846,7 +934,6 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
           const guarded = guardFacts(firstPerson(spoken(raw)), now.verified, now.question, guideNames);
           log(`jobs: ${id} answered by ${now.model} (reasoning ${reasoningChars} chars, ${raw.length} chars answer, ${guarded.dropped.length} dropped${guarded.places.length ? `, unknown places ${JSON.stringify(guarded.places)}` : ""})`);
           if (guarded.dropped.length > 0) log(`jobs: ${id} dropped: ${JSON.stringify(guarded.dropped).slice(0, 400)}`);
-          if (raw === "" && await salvage(reasoningChars ? "reasoning never closed" : "empty reply")) continue;
           clearTimeout(thinking);
           await update(conversationId, (j) => { j.status = "done"; j.answer = guarded.text; j.doneAt = Date.now(); j.reasoningChars = reasoningChars; j.places = answerPlaces(guarded.text, j.candidates ?? []); });
           return;
@@ -858,7 +945,7 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
           // The endpoint and the model, never the key: a 403 "invalid API key" from the gateway can only be
           // traced if the journal says which URL and model the failing request went to.
           log(`jobs: ${id} ${big.modelId} at ${cfg.bigBaseUrl} failed (${reason}: ${JSON.stringify(live?.runFailure?.detail ?? settled.detail ?? "").slice(0, 300)}); continuing on ${fallback.modelId}`);
-          await conversation.configure({ model: fallback, extensions: [extension] }, ctx);
+          await conversation.configure({ model: fallback, extensions: withRetry(extension) }, ctx);
           try {
             const again = await conversation.submit({ type: "continue" }, ctx);
             await update(conversationId, (j) => { j.model = fallback.modelId; j.submission = String(again.id); });
@@ -882,6 +969,7 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
       log(`jobs: ${id} failed:`, error instanceof Error ? error.message : String(error));
       try { await update(conversationId, (j) => { if (j.status === "running") { j.status = "failed"; j.reason = "error"; j.doneAt = Date.now(); } }); } catch { /* closed */ }
     } finally {
+      clearInterval(ticker);
       tracking.delete(id);
     }
   };
@@ -899,7 +987,7 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
       const researching = depth === "research" && factsFirst && researchExtension !== undefined;
       const conversationId = await harness.commit(async (tx) => {
         const created = await tx.createConversation({ ownership: { kind: "ownerless" } });
-        await configure(tx, created.id, { model: big, extensions: [factsFirst ? (researching ? researchExtension : factsExtension) : extension], maxTurns: 6 });
+        await configure(tx, created.id, { model: big, extensions: withRetry(factsFirst ? (researching ? researchExtension as Extension : factsExtension) : extension), maxTurns: 6 });
         const job = await tx.doc(JobDoc, created.id);
         Object.assign(job, {
           id, question: content, lang: start.lang ?? "", reference: start.reference ?? "", status: "running",
@@ -974,7 +1062,7 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
         j.answers = [...(j.answers ?? []), j.answer].slice(-4);
         j.followups = [...(j.followups ?? []), follow];
         j.question = `${j.question.slice(-1500)}\n\nYou answered: ${j.answer.slice(0, 600)}\n\nThe guest follows up: ${follow}`;
-        j.status = "running"; j.answer = ""; j.reason = ""; j.doneAt = 0; j.startedAt = Date.now(); j.submission = ""; j.progress = [];
+        j.status = "running"; j.answer = ""; j.reason = ""; j.doneAt = 0; j.startedAt = Date.now(); j.submission = ""; j.progress = []; delete j.spentMs; delete j.deadlineAt;
       });
       trace("job.resumed", { id, round, text: follow });
       void (async () => {
