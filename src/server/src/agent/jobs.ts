@@ -585,7 +585,9 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
         if (!usedFallback && (reason === "model_error" || reason === "no_model")) {
           usedFallback = true;
           const live = await harness.snapshot(LiveDoc, conversationId as never, ctx);
-          log(`jobs: ${id} ${big.modelId} failed (${reason}: ${JSON.stringify(live?.runFailure?.detail ?? settled.detail ?? "").slice(0, 300)}); continuing on ${fallback.modelId}`);
+          // The endpoint and the model, never the key: a 403 "invalid API key" from the gateway can only be
+          // traced if the journal says which URL and model the failing request went to.
+          log(`jobs: ${id} ${big.modelId} at ${cfg.bigBaseUrl} failed (${reason}: ${JSON.stringify(live?.runFailure?.detail ?? settled.detail ?? "").slice(0, 300)}); continuing on ${fallback.modelId}`);
           await conversation.configure({ model: fallback, extensions: [extension] }, ctx);
           try {
             const again = await conversation.submit({ type: "continue" }, ctx);
@@ -596,6 +598,7 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
             log(`jobs: ${id} could not continue:`, error instanceof Error ? error.message : String(error));
           }
         }
+        log(`jobs: ${id} ended ${reason} on ${now.model} at ${cfg.bigBaseUrl}`);
         await update(conversationId, (j) => {
           j.status = reason === "interrupted" || reason === "restart_limit" ? "interrupted" : reason === "aborted" ? "cancelled" : "failed";
           j.reason = reason;
