@@ -126,10 +126,10 @@ def load_config():
               "KOKORO_VOICES", "PIPER_PYTHON", "PIPER_MODEL"):
         if os.environ.get(k):
             cfg[k] = os.environ[k]
-    # "stt": {"engine": "parakeet" (the only one), "model_dir", "python", "provider", "threads"};
-    # STT_ENGINE, STT_MODEL_DIR, STT_PYTHON, STT_PROVIDER and STT_THREADS override it.
+    # "stt": {"engine": "parakeet" (the only one), "model_dir", "python", "provider", "threads", "english_dir"};
+    # STT_ENGINE, STT_MODEL_DIR, STT_PYTHON, STT_PROVIDER, STT_THREADS and STT_ENGLISH_DIR override it.
     stt = dict(cfg.get("stt") or {})
-    for k in ("engine", "model_dir", "python", "provider", "threads"):
+    for k in ("engine", "model_dir", "python", "provider", "threads", "english_dir"):
         if os.environ.get("STT_" + k.upper()):
             stt[k] = os.environ["STT_" + k.upper()]
     cfg["stt"] = {k: (os.path.expanduser(v) if isinstance(v, str) else v) for k, v in stt.items()}
@@ -552,6 +552,7 @@ class ParakeetSTT:
         self.model_dir = stt.get("model_dir") or default_dir
         self.py = stt.get("python") or default_py
         self.threads = int(stt.get("threads") or 4)
+        self.en_dir = None  # Parakeet 110M English, resident beside the multilingual model (cpu only)
         self.ffmpeg = shutil.which("ffmpeg")
         self.proc = None
         self.start_lock = threading.Lock()
@@ -559,9 +560,10 @@ class ParakeetSTT:
         self.busy, self.finals_waiting = False, 0
         self.configure(self.py, self.model_dir)
 
-    def configure(self, python, model_dir):
-        """Point at a (newly provisioned) interpreter and model folder."""
+    def configure(self, python, model_dir, en_dir=None):
+        """Point at a (newly provisioned) interpreter and model folder (and the English model, if any)."""
         self.py, self.model_dir = python, model_dir
+        self.en_dir = en_dir if self.provider != "webgpu" else None
         marker = "config.json" if self.provider == "webgpu" else "tokens.txt"
         self.available = bool(model_dir and os.path.exists(python)
                               and os.path.isfile(os.path.join(model_dir, marker)))
@@ -575,7 +577,7 @@ class ParakeetSTT:
             return
         worker = "parakeet_webgpu_worker.py" if self.provider == "webgpu" else "parakeet_worker.py"
         self.proc = subprocess.Popen([self.py, "-I", os.path.join(HERE, worker), self.model_dir,
-                                      str(self.threads), self.provider],
+                                      str(self.threads), self.provider] + ([self.en_dir] if self.en_dir else []),
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                      text=True, bufsize=1)
         ready = self.proc.stdout.readline()
@@ -624,7 +626,7 @@ class ParakeetSTT:
                     subprocess.run([self.ffmpeg, "-loglevel", "error", "-y", "-i", src, "-ac", "1", "-ar", "16000",
                                     "-c:a", "pcm_s16le", wav], check=True, timeout=30)
                 self._start()
-                self.proc.stdin.write(json.dumps({"wav": wav}) + "\n")
+                self.proc.stdin.write(json.dumps({"wav": wav, "lang": lang or ""}) + "\n")
                 self.proc.stdin.flush()
                 reply = json.loads(self.proc.stdout.readline() or "{}")
         finally:
@@ -636,8 +638,11 @@ class ParakeetSTT:
         text = " ".join(reply.get("text", "").split())
         if re.fullmatch(r"[\s.\-_,!?…]*", text):
             text = ""
-        # Parakeet writes what was said in the language it was said in; it never translates.
-        return text, guess_lang(text), []
+        # Parakeet writes what was said in the language it was said in; it never translates. It reports no
+        # language: the English model's sure turns are "en", others are read from the words, else the hint.
+        self.last_engine = reply.get("engine") or ""
+        hint = lang if lang and lang != "auto" else ""
+        return text, (reply.get("language") or guess_lang(text) or hint) if text else hint, []
 
     def close(self):
         if self.proc:
@@ -698,7 +703,12 @@ class SpeechSetup:
         stt = self.twin.stt
         if not isinstance(stt, ParakeetSTT) or stt.provider != (cfg["stt"].get("provider") or "cpu"):
             stt = ParakeetSTT(cfg)
-        stt.configure(python, model_dir)
+        en_dir = None
+        if (cfg["stt"].get("provider") or "cpu") != "webgpu":
+            en_dir, why = voice_setup.ensure_parakeet_en(self.progress, cfg=cfg)
+            if why:
+                print("  parakeet: English model not available — %s (the multilingual model takes every turn)" % why, flush=True)
+        stt.configure(python, model_dir, en_dir)
         try:
             if not stt.available:
                 raise RuntimeError("%s is not a Parakeet model folder" % model_dir)
@@ -944,6 +954,7 @@ class Handler(SimpleHTTPRequestHandler):
                                "latencyMs": round((time.perf_counter() - t0) * 1000)})
         text, detected, segments = out
         return self._json({"ok": True, "text": text, "language": detected, "segments": segments,
+                           "engine": getattr(t.stt, "last_engine", ""),
                            "latencyMs": round((time.perf_counter() - t0) * 1000)})
 
 
