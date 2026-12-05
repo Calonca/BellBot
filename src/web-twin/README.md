@@ -63,6 +63,27 @@ The web app's demo server (`src/server`) uses this server as its speech service:
 - Prerequisite: `python3` with `venv` and `pip` (and network for the first run). The first run is
   bounded at an hour; on a slow link the 650 MB encoder takes most of it.
 
+### Swiss German (the German route)
+
+Parakeet v3 and Ultra have no Swiss German: in the live test of 2026-12-05 a Basel guest came back as Dutch
+("Oké, dat is niet slecht") or as German that meant nothing ("Weißt du, wenn es Hotel habe ich zumacht").
+
+- Model: [`Thuul/swiss-parakeet-ultra`](https://huggingface.co/Thuul/swiss-parakeet-ultra), its `sherpa-onnx/`
+  int8 export (pinned revision, sha256-checked, about 630 MB, `.build-voice/models/swiss-parakeet-ultra-int8`).
+  A fine-tune of Parakeet Ultra on Swiss German (SPC_R) and de/en/fr/it (VoxPopuli): Swiss German speech in,
+  Standard German text out. CC-BY-4.0 (commercial use with attribution), like Ultra and v3.
+- Route: a turn whose hint is `de` (the session is German, or this turn's partials were) decodes on it
+  directly, one pass. A final the 0.6B wrote in German (or in Dutch, which counts as German) is decoded again
+  on it; `/api/stt` then answers `"engine": "parakeet-swiss"` and `"first"` (the 0.6B's text). Partials are
+  never decoded twice. Its English, French and Italian come out as heard, and the words decide the language.
+- Measured on this host (loaded 10-core CPU, 4 threads), 12 ASGDTS clips (3.7-7.8 s, 17 dialect examples
+  from the Flurin17 card, MIT) and 60 i4ds city sentences (40 Basel, 20 other, 2-4 s): WER 66.7% → 40.0%
+  (ASGDTS), 44.6% → 36.5% (Basel), 61.7% → 50.3% (other dialects); decode p50 200 ms / 141 ms / 128 ms,
+  max 427 ms. Details: Goldmine `BellBot/features/2026-12-05-german-swiss-german-goldmine.md`.
+- Rejected: Whisper large-v3(-turbo) Swiss German fine-tunes (0.8-1.5B; several seconds per clip on this CPU;
+  most are CC-BY-NC) and Flurin17's Parakeet Swiss German (CC-BY-NC, `.nemo`/GGUF only).
+- `"swiss_dir"` (or `STT_SWISS_DIR`) points at another folder; `"swiss_dir": ""` turns the route off.
+
 ### Settings (`"stt"` in `twin.local.json`)
 
 ```json
@@ -128,7 +149,10 @@ Kokoro has no German, so `/api/tts` with `"lang": "de"` uses a Piper voice (`pip
 - Model: `de_DE-thorsten-medium` (Piper 1.5, medium, 22,050 Hz, about 63 MB), from
   `rhasspy/piper-voices` at revision `0e65c26a`, sha256-pinned.
 - Licence: CC0 dataset (Thorsten-Voice) and CC0 base model (rdh), so the whole chain is CC0.
-- Fetch: `sh scripts/get-face-models.sh` puts it in `Models/piper/` (git-ignored).
+- Fetch: automatic. The server fetches it once in the background into `.build-voice/models/piper/`
+  (pinned revision and sha256 in `voice_setup.py`, `PIPER_DE`). An existing `Models/piper/` copy
+  (`sh scripts/get-face-models.sh`) is still used. Before this, a host without `Models/piper/` had no German
+  voice at all: German replies were silent ("Voice is off") or read by the English Kokoro voice.
 - Runtime: the Kokoro Python environment is enough (onnxruntime, numpy, phonemizer, espeakng_loader).
   `PIPER_PYTHON` picks another one; `PIPER_MODEL` another `.onnx` (with its `.onnx.json` beside it).
 - Speed here: about 0.1–0.4 s per sentence on 4 CPU threads.

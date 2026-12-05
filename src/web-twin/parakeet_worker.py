@@ -15,6 +15,11 @@ turn: a hint of en (or none) decodes on the English model first; when its averag
 says it is unsure (German read as English scored -0.36 against -0.08 to -0.10 for English), or the hint is
 another language, the multilingual model decodes the turn. Parakeet reports no language itself: an English
 turn the English model is sure of is "en", anything else is left to server.py to read from the words.
+
+With <swiss_model_dir> (Swiss Parakeet Ultra: Swiss German speech in, Standard German text out) a third model
+stays resident: a hint of de or gsw decodes on it directly, and a request with "model": "swiss" (server.py
+sends one when the 0.6B wrote German or Dutch) decodes on it. Its engine is "parakeet-swiss".
+Every answer carries "lp", the average token log probability of the text it returns.
 """
 import glob
 import json
@@ -73,8 +78,9 @@ def main():
     model_dir, threads, provider = sys.argv[1], int(sys.argv[2]), sys.argv[3]
     rec = load(model_dir, threads, provider)
     english = load(sys.argv[4], threads, provider) if len(sys.argv) > 4 and sys.argv[4] else None
+    swiss = load(sys.argv[5], threads, provider) if len(sys.argv) > 5 and sys.argv[5] else None
     # One short decode so the first guest does not pay for ONNX Runtime's lazy setup.
-    for r in (rec, english):
+    for r in (rec, english, swiss):
         if r:
             decode(r, np.zeros(16000, dtype=np.float32))
     print(json.dumps({"ready": True}), flush=True)
@@ -85,15 +91,18 @@ def main():
             samples = read_wav(req["wav"])
             hint = (req.get("lang") or "").strip().lower()
             text, lp, engine, lang = "", None, "", ""
-            if english and hint in ("", "en", "auto"):
+            if swiss and (req.get("model") == "swiss" or hint in ("de", "gsw")):
+                text, lp = decode(swiss, samples)
+                engine, lang = "parakeet-swiss", ""  # it also writes en/fr/it: server.py reads the words
+            elif english and hint in ("", "en", "auto"):
                 text, lp = decode(english, samples)
                 engine, lang = "parakeet-110m-en", "en"
                 if text and (lp is None or lp < UNSURE):
                     engine = ""  # unsure: probably not English
             if not engine:
-                text, _ = decode(rec, samples)
+                text, lp = decode(rec, samples)
                 engine, lang = "parakeet-0.6b", ""
-            print(json.dumps({"ok": True, "text": text, "language": lang, "engine": engine,
+            print(json.dumps({"ok": True, "text": text, "language": lang, "engine": engine, "lp": lp,
                               "ms": round((time.perf_counter() - t) * 1000)}), flush=True)
         except Exception as e:  # keep serving
             print(json.dumps({"ok": False, "error": str(e)[:200]}), flush=True)

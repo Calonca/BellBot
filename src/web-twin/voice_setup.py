@@ -275,6 +275,93 @@ def ensure_parakeet_en(progress=None, cfg=None):
             return None, "English model setup failed (%s)" % e
 
 
+# Swiss German: Thuul/swiss-parakeet-ultra (CC-BY-4.0, like the Parakeet Ultra and v3 it is fine-tuned from),
+# the sherpa-onnx int8 export, a drop-in for the Ultra folder. Swiss German speech in, Standard German text out;
+# also trained on de/en/fr/it. Resident beside the 0.6B on the cpu flavour; the twin sends it a turn when the
+# guest's language is German or the 0.6B wrote German or Dutch (Parakeet v3 has no Swiss German: a Basel guest
+# came back as "Oké, dat is niet slecht"). 6.3 vs 3.7 errors per 13 ASGDTS clips' words, see the twin README.
+PARAKEET_SWISS = {
+    "name": "swiss-parakeet-ultra-int8",
+    "label": "Swiss Parakeet Ultra",
+    "repo": "Thuul/swiss-parakeet-ultra",
+    "revision": "ed269f70b86bf2f438549f2217917123b00ad08f",
+    "subdir": "sherpa-onnx/",
+    "files": [
+        ("encoder.int8.onnx", 614377537, "10d59e43fffd6c22cd77bae77d08f64df235a8269301ff746b4b0d1acf1ffece"),
+        ("decoder.int8.onnx", 11895671, "2ad805fdc676b1a4c4044d204163284f475c2f207db3e55fa53e62cd0ecd6e9c"),
+        ("joiner.int8.onnx", 6402320, "b7653179085a528aac6919cf680936b9154b3bdef0f0df92bf179a50b94e2527"),
+        ("tokens.txt", 93939, "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"),
+    ],
+}
+
+
+def parakeet_swiss_dir():
+    return os.path.join(CACHE, "models", PARAKEET_SWISS["name"])
+
+
+def ensure_parakeet_swiss(progress=None, cfg=None):
+    """Return (swiss_model_dir, error). "stt": {"swiss_dir": ...} is used as it is; "swiss_dir": "" turns the
+    Swiss German model off. Otherwise the pinned files are fetched once and checked against their sha256."""
+    progress = progress or Progress()
+    stt = (cfg or {}).get("stt") or {}
+    if "swiss_dir" in stt:
+        folder = os.path.expanduser(str(stt["swiss_dir"] or ""))
+        if not folder:
+            return None, None
+        return (folder, None) if os.path.isfile(os.path.join(folder, "tokens.txt")) else \
+            (None, "stt.swiss_dir %s has no tokens.txt" % folder)
+    spec, folder = PARAKEET_SWISS, parakeet_swiss_dir()
+    with _LOCK:
+        if _model_ready(spec, folder):
+            return folder, None
+        try:
+            os.makedirs(folder, exist_ok=True)
+            _fetch_model(spec, folder, progress, time.monotonic() + PARAKEET_TIMEOUT)
+            return folder, None
+        except _SetupError as e:
+            return None, str(e)
+        except Exception as e:
+            return None, "Swiss German model setup failed (%s)" % e
+
+
+# The German voice: Piper de_DE-thorsten-medium (Piper 1.5; CC0 data, CC0 base model), run by piper_worker.py
+# in the Kokoro venv. Provisioned here so German replies are spoken with no manual step: the live test of
+# 2026-12-05 had no Models/piper/ on the dev host, so every German reply was silent ("Voice is off") or read by
+# the English Kokoro voice.
+PIPER_DE = {
+    "name": "piper",
+    "label": "German voice",
+    "repo": "rhasspy/piper-voices",
+    "revision": "0e65c26a78e9a841beb05f417d0240aca74d38cb",
+    "subdir": "de/de_DE/thorsten/medium/",
+    "files": [
+        ("de_DE-thorsten-medium.onnx", 63221984, "fd270eb3d1ebf91d763f8a0f949b1b1bebdfefaea18c3aaf8577dd34536e064f"),
+        ("de_DE-thorsten-medium.onnx.json", 6455, "e5bb7410dcbbcc0be6f4544f6bc66612b315ab5cb3099ec44bb46d860bc7cca9"),
+    ],
+}
+
+
+def piper_model_path():
+    return os.path.join(CACHE, "models", PIPER_DE["name"], PIPER_DE["files"][0][0])
+
+
+def ensure_piper(progress=None):
+    """Return (model.onnx, error): the pinned German Piper voice in .build-voice/models/piper/."""
+    progress = progress or Progress()
+    folder = os.path.dirname(piper_model_path())
+    with _LOCK:
+        if _model_ready(PIPER_DE, folder):
+            return piper_model_path(), None
+        try:
+            os.makedirs(folder, exist_ok=True)
+            _fetch_model(PIPER_DE, folder, progress, time.monotonic() + TIMEOUT)
+            return piper_model_path(), None
+        except _SetupError as e:
+            return None, str(e)
+        except Exception as e:
+            return None, "German voice setup failed (%s)" % e
+
+
 def parakeet_flavour(cfg):
     return "webgpu" if ((cfg or {}).get("stt") or {}).get("provider") == "webgpu" else "cpu"
 
@@ -350,7 +437,7 @@ def _fetch_model(spec, folder, progress, deadline):
         dest = os.path.join(folder, name)
         span = (15 + 83 * done / total, 15 + 83 * (done + size) / total)
         if not (os.path.isfile(dest) and os.path.getsize(dest) == size and _matches(dest, sha)):
-            _download(HF % (repo, revision, name), dest, sha, progress,
+            _download(HF % (repo, revision, spec.get("subdir", "") + name), dest, sha, progress,
                       "%s %s" % (spec["label"], name), span, deadline)
         done += size
     with open(os.path.join(folder, ".verified"), "w") as f:
