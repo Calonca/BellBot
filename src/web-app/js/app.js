@@ -242,6 +242,142 @@
     info: { localOnly: false, backend: N.backend },
   };
 
+  /* ------------------------------------------------------------ ready bar
+     Until 2026-12-05 the page said "Listening" as soon as it rendered, while Parakeet and Kokoro were
+     still loading and before any touch had opened the microphone. The traces show what that cost: the
+     first guest turn was "It loaded." / "You can talk now.", answered "Sorry, could you say that again?"
+     with reply heard:0. Four labelled gates, each filled by its own event; the listening line appears
+     only when all four are true. The estimates are the measured cold starts: speech recognition 3.1 s
+     (sttWarmMs), the reply voice 2.0-2.7 s (ttsWarmMs), the model under 1 s (much longer while a local
+     model prepares), the microphone on the guest's first touch. */
+  const READY_ORDER = ['speech', 'voice', 'model', 'mic'];
+  const READY_LABEL = { speech: 'Speech recognition', voice: 'Voice', model: 'Language model', mic: 'Microphone' };
+  const READY_WAIT = { speech: 'loading the recogniser', voice: 'loading the reply voice', model: 'reaching the model', mic: 'touch the screen to allow it' };
+  const READY_TIMEOUT = { speech: 30000, voice: 25000, model: 45000, mic: Infinity };
+  S.ready = {
+    t0: performance.now(), known: false, ready: false, allTraced: false, tts: false, audio: false,
+    gates: {
+      speech: { done: false, at: null, failed: '', note: '', est: 3100 },
+      voice: { done: false, at: null, failed: '', note: '', est: 2400 },
+      model: { done: false, at: null, failed: '', note: '', est: 1600 },
+      mic: { done: false, at: null, failed: '', note: '', est: 0 },
+    },
+  };
+  const traceUi = (name, payload) => { try { window.bellbotTrace && window.bellbotTrace(name, payload); } catch (e) { /* no dev trace */ } };
+  // In the browser the gates always exist: the bar shows from the first paint (all pending), not only
+  // after the first status poll. On the iPad no gate events arrive, so the page keeps its old line.
+  const readyKnown = () => N.backend === 'dev';
+  const readyNow = () => !readyKnown() || S.ready.ready;
+  function applyGate(key, done, opts) {
+    const o = opts || {};
+    const r = S.ready, g = r.gates[key];
+    let changed = false;
+    if (o.fail) {
+      if (g.failed !== o.fail) {
+        g.failed = o.fail; g.done = false; changed = true;
+        traceUi('ui.ready', { gate: key, ms: Math.round(performance.now() - r.t0), failed: true });
+      }
+      return changed;
+    }
+    if (g.failed) { g.failed = ''; changed = true; }
+    if (done) { if (g.note) { g.note = ''; changed = true; } }
+    else if (o.note && g.note !== o.note) { g.note = o.note; changed = true; }
+    if (o.est > 0 && g.est !== o.est) g.est = o.est;
+    if (done && !g.done) {
+      g.done = true; g.at = Math.round(performance.now() - r.t0);
+      traceUi('ui.ready', { gate: key, ms: g.at });
+      changed = true;
+    } else if (!done && g.done) { g.done = false; g.at = null; changed = true; }
+    return changed;
+  }
+  function refreshReady() {
+    const r = S.ready;
+    applyGate('voice', r.tts && r.audio, { note: !r.tts ? READY_WAIT.voice : !r.audio ? 'touch the screen to start the audio' : '' });
+    const all = READY_ORDER.every((k) => r.gates[k].done);
+    if (all && !r.ready) {
+      r.ready = true;
+      if (!r.allTraced) { r.allTraced = true; traceUi('ui.ready', { gate: 'all', ms: Math.round(performance.now() - r.t0) }); }
+    } else if (!all) { r.ready = false; }
+    return all;
+  }
+  function applyReadyStatus(g) {
+    if (!g) return false;
+    const r = S.ready;
+    r.known = true;
+    let changed = applyGate('speech', g.speech, { note: g.speech ? '' : READY_WAIT.speech, est: g.sttWarmMs || 0 });
+    changed = applyGate('mic', g.mic, { note: g.mic ? '' : READY_WAIT.mic, fail: g.micError || '' }) || changed;
+    r.tts = g.voice;
+    r.audio = g.audio;
+    changed = applyGate('model', g.model, { note: g.model ? '' : READY_WAIT.model }) || changed;
+    refreshReady();
+    return changed;
+  }
+  // The bar itself: four labelled tracks, filled from the estimates until their event arrives.
+  function readyBar() {
+    const r = S.ready;
+    const rows = READY_ORDER.map((k) => {
+      const g = r.gates[k];
+      const cls = g.failed ? 'failed' : g.done ? 'done' : '';
+      const note = g.failed || g.note || (g.done ? 'ready' : READY_WAIT[k]);
+      return '<div class="ready-step ' + cls + '" id="ready-' + k + '">'
+        + '<span class="ready-label">' + READY_LABEL[k] + '<b id="ready-' + k + '-pct"></b></span>'
+        + '<div class="bar"><i id="ready-' + k + '-fill"></i></div>'
+        + '<span class="ready-note" id="ready-' + k + '-note">' + esc(note) + '</span></div>';
+    }).join('');
+    const failed = READY_ORDER.find((k) => r.gates[k].failed);
+    const head = failed ? READY_LABEL[failed] + ' is not ready' : 'Getting ready';
+    const foot = failed
+      ? '<div class="ready-foot failed">' + esc(r.gates[failed].failed) + ' <button class="guide-link" data-act="retryReady" id="readyRetry">Retry</button></div>'
+      : '<div class="ready-foot">The guest can talk once every step is done.</div>';
+    return '<div class="ready-bar" id="readyBar" role="status" aria-live="polite">'
+      + '<div class="ready-head"><span>' + esc(head) + '</span><span class="ready-ms" id="readyMs">' + ((performance.now() - r.t0) / 1000).toFixed(1) + ' s</span></div>'
+      + '<div class="ready-steps">' + rows + '</div>' + foot + '</div>';
+  }
+  let readyFrame = 0;
+  function paintReady() {
+    readyFrame = 0;
+    const r = S.ready;
+    if (!document.getElementById('readyBar')) return;
+    if (r.ready) return;
+    const now = performance.now();
+    for (const k of READY_ORDER) {
+      const g = r.gates[k];
+      const fill = document.getElementById('ready-' + k + '-fill');
+      if (!fill) continue;
+      if (!g.done && !g.failed && READY_TIMEOUT[k] !== Infinity && now - r.t0 > READY_TIMEOUT[k]) {
+        applyGate(k, false, { fail: READY_LABEL[k] + ' is taking too long.' });
+        render();
+        return;
+      }
+      const pct = g.done || g.failed ? 100 : g.est > 0 ? Math.min(88, Math.round(((now - r.t0) / g.est) * 88)) : 8;
+      fill.style.width = pct + '%';
+      const step = document.getElementById('ready-' + k);
+      if (step) step.className = 'ready-step ' + (g.failed ? 'failed' : g.done ? 'done' : '');
+      const pctEl = document.getElementById('ready-' + k + '-pct');
+      if (pctEl) pctEl.textContent = g.done ? '✓' : g.failed ? '!' : pct + '%';
+      const note = document.getElementById('ready-' + k + '-note');
+      if (note) note.textContent = g.failed || g.note || (g.done ? 'ready' : READY_WAIT[k]);
+    }
+    const ms = document.getElementById('readyMs');
+    if (ms) ms.textContent = ((now - r.t0) / 1000).toFixed(1) + ' s';
+    readyFrame = requestAnimationFrame(paintReady);
+  }
+  function startReadyPaint() {
+    if (!readyFrame && readyKnown() && !S.ready.ready && document.getElementById('readyBar')) readyFrame = requestAnimationFrame(paintReady);
+  }
+  function retryReady() {
+    const r = S.ready;
+    for (const k of READY_ORDER) Object.assign(r.gates[k], { done: false, at: null, failed: '', note: '' });
+    Object.assign(r, { ready: false, allTraced: false, known: true, t0: performance.now() });
+    if (N.backend === 'dev') {
+      call('ready.status').then((g) => { applyReadyStatus(g); render(); })
+        .catch((e) => { applyGate('model', false, { fail: errorText(e) }); render(); });
+    }
+    if (S.chat && S.chat.voice && S.chat.voice.state === 'idle') call('voice.start').catch(() => {});
+    traceUi('ui.ready', { gate: 'retry', ms: 0 });
+    render();
+  }
+
   let tour = null; // { el, video, audio }: the hotel video playing over BellBot's face (hotelTour)
   let kioskWanted = null;
   let kioskState = 'paused';
@@ -668,6 +804,10 @@
   /* ------------------------------------------------------------ render */
   let tablet = null; // { root, header, content, kind, avatar }
 
+  const readyDock = document.createElement('div');
+  readyDock.className = 'ready-dock';
+  document.body.appendChild(readyDock);
+
   function render() {
     const active = document.activeElement;
     const focusId = active && active.id;
@@ -695,6 +835,11 @@
     }
     syncKioskWatch();
     syncRecognize();
+    // The bar must be on screen whatever the screen is (the plain URL opens the 3D lobby, where the
+    // home/chat markup is not mounted): dock it at the bottom when the screen does not already carry it.
+    if (readyKnown() && !readyNow() && !document.getElementById('readyBar')) readyDock.innerHTML = readyBar();
+    else readyDock.innerHTML = '';
+    startReadyPaint();
     requestAnimationFrame(syncPreview);
     mirrorMood();
     traceUI();
@@ -1153,7 +1298,9 @@
     // Check in sits top right; anyone (no booking needed) can ask BellBot from the big mic at the bottom.
     return `${line}<div class="home-top">${dot}<span class="grow"></span>${modelControl(false)}
       <button class="capsule home-checkin ${S.recognize.invite ? 'invite' : ''}" data-act="goCheckIn" id="homeCheckIn">${icon('key-round')}Check in</button></div>
-      ${ask ? `<div class="home-bar"><div class="voice"><div class="voice-state" id="homeListen"><i></i>Listening — say hello whenever you are ready</div></div></div>` : ''}`;
+      ${ask ? `<div class="home-bar"><div class="voice">${readyKnown() && !readyNow()
+        ? readyBar()
+        : '<div class="voice-state" id="homeListen"><i></i>Listening — say hello whenever you are ready</div>'}</div></div>` : ''}`;
   }
   let homeModelsLoading = false;
   function loadHomeModels() {
@@ -1828,16 +1975,17 @@
     const voiceBtn = vtitle ? round
       ? `<button class="voice-btn round" data-act="voice" id="guestVoice"><span class="disc">${icon(symbol, symbol === 'square' ? 'fill' : '')}</span><span class="headline">${vtitle}</span></button>`
       : `<button class="voice-btn" data-act="voice" id="guestVoice">${icon(symbol, symbol === 'square' ? 'fill' : '')}${vtitle}</button>` : '';
-    const stateLine = `<div class="voice-state" id="guestState" aria-label="${esc(voiceStatus())}"><i class="${st === 'recording' ? 'rec' : ''}"></i>${esc(micOff ? speechWaitText(sr) : st === 'idle' && !c.working ? (c.voice.useHotelSpeech ? 'Hotel speech service' : 'On-device voice') : voiceStatus())}</div>`;
+    const stateLine = `<div class="voice-state" id="guestState" aria-label="${esc(voiceStatus())}"><i class="${st === 'recording' ? 'rec' : ''}"></i>${esc(micOff ? speechWaitText(sr) : st === 'idle' && !c.working ? (readyKnown() && !readyNow() ? 'Getting ready' : c.voice.useHotelSpeech ? 'Hotel speech service' : 'On-device voice') : voiceStatus())}</div>`;
     const guestTurn = last?.guest ? last : c.lines[c.lines.length - 2];
     const capturing = st === 'recording' || st === 'recorded' || st === 'transcribing';
     const caption = capturing ? c.partial : (guestTurn?.spoken ? guestTurn.text : '');
     const live = caption ? `<div class="live-caption" aria-live="polite">${esc(caption)}</div>` : '';
     // Nothing is transcribed while the turn stands by, so the guest is told the microphone is still
     // theirs rather than being asked to say it again (the iPad draws the same line).
-    // Until the speech models are warm the first turns are slow (6-11 s after a restart): say why.
-    const hint = S.speechReady && !S.speechReady.warm
-      ? `<div class="voice-hint caption" id="guestWarming" style="color:var(--muted);text-align:center">Getting ready… (speech models loading)</div>`
+    // Until every gate is done (speech models, voice, model, microphone) the page shows the ready bar,
+    // never the listening line: the old line was on screen at 0 s and the first turn was "It loaded.".
+    const hint = readyKnown() && !readyNow()
+      ? readyBar()
       : st === 'standby'
       ? `<div class="voice-hint caption" id="guestStandby" style="color:var(--muted);text-align:center;display:flex;gap:10px;align-items:center;justify-content:center">Listening — speak whenever you are ready.<button class="guide-link" data-act="stopListening" id="guestListenStop" aria-label="Stop listening">Stop</button></div>`
       : '';
@@ -3601,7 +3749,40 @@
     render();
   });
   N.on('models.state', (m) => { S.models = m; render(); });
-  N.on('speech.ready', (p) => { const was = S.speechReady && S.speechReady.warm; S.speechReady = p; if (was !== p.warm) render(); });
+  N.on('speech.ready', (p) => {
+    const was = S.speechReady && S.speechReady.warm;
+    S.speechReady = p;
+    const r = S.ready;
+    const before = readyNow();
+    r.known = true;
+    applyGate('speech', p.stt !== 'loading', { note: p.stt === 'loading' ? READY_WAIT.speech : '', est: Number(p.sttWarmMs) > 0 ? Number(p.sttWarmMs) : 0 });
+    r.tts = p.tts !== 'loading';
+    if (Number(p.ttsWarmMs) > 0) r.gates.voice.est = Number(p.ttsWarmMs);
+    applyGate('model', p.llm === undefined ? true : p.llm === true, {
+      note: p.llm === 'preparing' ? 'the local model is starting' : p.llm === true ? '' : READY_WAIT.model,
+      est: p.llm === 'preparing' ? 20000 : 0,
+      fail: p.llm === false ? 'The language model is not reachable.' : '',
+    });
+    refreshReady();
+    if (was !== p.warm || before !== readyNow()) render();
+  });
+  N.on('audio.state', (p) => {
+    S.ready.audio = !!p && p.state === 'running';
+    S.ready.known = true;
+    refreshReady();
+    render();
+  });
+  N.on('mic.state', (p) => {
+    S.ready.known = true;
+    applyGate('mic', p && p.state === 'open', {
+      note: p && p.state === 'asking' ? 'asking the browser for permission' : READY_WAIT.mic,
+      fail: p && p.state === 'denied' ? (p.error || 'The microphone is blocked.') : '',
+    });
+    refreshReady();
+    render();
+  });
+  // A warm reload can answer /api/dev/status before these listeners exist: ask once, now.
+  if (N.backend === 'dev') call('ready.status').then((g) => { if (applyReadyStatus(g)) render(); }).catch(() => {});
   N.on('models.downloads', (d) => { S.downloads = d || { models: [] }; syncDownloads(); });
   N.on('operator.import', (p) => {
     if (!S.setup) return;
@@ -3851,6 +4032,7 @@
         if (tour) return stopHotelTour();
         if (c.working || isPlayback() || c.voice.state === 'transcribing') return cancelChat();
         return toggleRecording();
+      case 'retryReady': return retryReady();
       case 'stopListening':
         c.voice.state = 'idle';
         c.partial = '';
