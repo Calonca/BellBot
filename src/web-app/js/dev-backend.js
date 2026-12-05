@@ -1225,7 +1225,9 @@
       closed = true;
       urls.forEach((u) => URL.revokeObjectURL(u));
       if (playback && playback.id === current) playback = null;
-      if (current === voiceAttempt) restVoice();
+      // The reply is over: back to idle first, so restVoice re-arms the normal listening (standby), not
+      // the louder barge-in bar that only applies while BellBot is actually talking.
+      if (current === voiceAttempt) { if (voice.state === 'speaking' || voice.state === 'preparingSpeech') setVoice('idle'); restVoice(); }
       resolveFinished();
     };
     playback = { id: current, stop: () => { ended = true; queue.length = 0; if (audio) audio.pause(); close(); } };
@@ -1268,7 +1270,7 @@
     if (current !== voiceAttempt) { if (first) URL.revokeObjectURL(first); return; }
     await new Promise((resolve, reject) => {
       const urls = [];
-      const finish = (err) => { if (playback && playback.id === current) playback = null; urls.forEach((u) => u && URL.revokeObjectURL(u)); if (current === voiceAttempt) restVoice(); err ? reject(err) : resolve(); };
+      const finish = (err) => { if (playback && playback.id === current) playback = null; urls.forEach((u) => u && URL.revokeObjectURL(u)); if (current === voiceAttempt) { if (voice.state === 'speaking' || voice.state === 'preparingSpeech') setVoice('idle'); restVoice(); } err ? reject(err) : resolve(); };
       if (first) {
         let audio = null, stopped = false;
         playback = { id: current, stop: () => { stopped = true; if (audio) audio.pause(); finish(); } };
