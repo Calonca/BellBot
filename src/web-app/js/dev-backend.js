@@ -2950,6 +2950,16 @@ function lookSignals(faces, video, matched) {
       pushGate();
       return { ...gate };
     },
+    // "Skip face check" after a failed match: clears the attempts and opens the stay without enrolling a face.
+    'face.skip': async () => {
+      const g = gate.checkedInGuest;
+      if (!g || gate.busy || gate.resetting) throw new Error('There is no stay to open. Start the check-in again.');
+      await clearAttemptsFor(g.bookingReference);
+      Object.assign(gate, { deskRequired: false, recordUnavailable: false });
+      stop('Face check skipped.');
+      pushGate();
+      return openSession(g.bookingReference, false, true);
+    },
     'debug.guests': async () => { await D.sync(); return Promise.all(stays().map(async (r) => {
       const rec = record(r.reference);
       const a = await attempts(r.reference).catch(() => A.empty());
