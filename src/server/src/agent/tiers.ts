@@ -6,10 +6,13 @@
  *     handed; an unknown hotel fact becomes "I'll check with reception", and a question that needs real
  *     work becomes "let me look into that" with no attempted answer.
  *   Tier 2, decision: zero-latency rules first, then one JSON-schema-constrained call that says
- *     none, delegate, or a route action (map, navigate, nearby, ride, stay) the page opens beside the
- *     live reply. It runs beside Tier 1 and never gates it. A rule that fires at 0 ms is known before
- *     Tier 1 starts, so its first clause fits ("let me look into that"); a model decision that lands
- *     later leaves the live line neutral.
+ *     side, noise, none, delegate, unclear, or a route action (map, navigate, nearby, ride, stay) the
+ *     page opens beside the live reply. It runs beside Tier 1 and never gates it. A rule that fires at
+ *     0 ms is known before Tier 1 starts, so its first clause fits ("let me look into that"); a model
+ *     decision that lands later leaves the live line neutral.
+ *   The first question is always "was this said to BellBot?": side talk (people talking to each other, a
+ *     phone call, a TV, talk about BellBot in the third person) and noise (empty transcript, echo) are never
+ *     answered (tiers.ts `ignored`), and a fluent sentence is never "unclear".
  *   Tier 3, big model: async, budgeted, cancellable, off the audio path. Its answer is spoken as the
  *     next turn and from then on the page hands it to Tier 1 as a known fact. The page keeps a pending
  *     delegation across later small-talk turns and cancels it when new speech supersedes it.
@@ -23,6 +26,7 @@
 import { HOTEL_FACTS } from "./orchestrator.ts";
 import { bookingPrompt, type BookingInput } from "./booking.ts";
 import { guardFacts, type JobStatus, type JobView, type Jobs } from "./jobs.ts";
+import { log } from "../log.ts";
 /* ------------------------------------------------------------------------------------ prompts */
 const LANGUAGE_NAMES: Readonly<Record<string, string>> = {
   en: "English", de: "German", fr: "French", it: "Italian", es: "Spanish", pt: "Portuguese"
@@ -42,6 +46,8 @@ export const LIVE_SYSTEM = "You are BellBot, the night concierge robot at Maison
   "If answering needs planning, recommendations or knowledge beyond these facts, say in one short sentence " +
   "\"let me look into that\" and do not attempt the answer. " +
   "If the guest's words make no sense together (a garbled speech transcript), reply only: " + JSON.stringify("Sorry, could you say that again?") + " " +
+  "If the guest asks whether you can hear them, say yes, you can hear them, and ask what they need. " +
+  "Never name a tool, a function, an API or a service: you are speaking aloud to a guest, so say only what you can tell them or check for them. " +
   "Never say you booked, ordered, reserved or arranged anything, and never give directions yourself.\n" + HOTEL_FACTS;
 
 /** Added when the rules already delegated before Tier 1 started. */
@@ -56,18 +62,22 @@ export const BIG_SYSTEM = "You are the planning mind behind BellBot, the night c
   "For the hotel use only these facts. Never say you booked, ordered or reserved anything: rides and " +
   "bookings are offered separately by the kiosk.\n" + HOTEL_FACTS;
 
-export const DECISION_SYSTEM = "You route a hotel concierge robot's conversation. Classify the guest's message.\n" +
+export const DECISION_SYSTEM = "You triage one speech segment heard by a hotel concierge robot at its kiosk. Answer the first question first: was this said TO BellBot?\n" +
+  "side = people talking to each other, a phone call, a TV, or talk about BellBot in the third person. The bracketed line before the words carries the kiosk's cheap signals, and facing=no or sinceBotMs in the thousands is a strong side prior. A segment said to someone else is never answered.\n" +
+  "noise = an empty or near-empty transcript, a cough, or the robot's own echo.\n" +
+  "Only a segment addressed to BellBot takes one of the route classes:\n" +
   "none = a short spoken reply is enough: greetings, small talk, thanks, questions about the hotel (breakfast, Wi-Fi, " +
-  "check-out, gym, lifts, reception), yes/no, or anything a receptionist answers in one sentence.\n" +
-  "delegate = needs thinking or knowledge: planning an evening or a day, recommendations with conditions, comparisons, " +
-  "explanations, history, multi-step questions, anything needing more than two sentences.\n" +
+  "check-out, gym, lifts, reception), yes/no, \"do you hear me\", \"can you hear me\", \"hello?\", or anything a receptionist answers in one sentence.\n" +
+  "delegate = needs thinking or knowledge: planning an evening, a day or a trip, recommendations with conditions, comparisons, " +
+  "explanations (\"explain why\"), history, multi-step questions, anything needing more than two sentences.\n" +
   "map = show a named place on a map. navigate = walking directions to a named place. nearby = search a category near " +
   "the hotel (cafes, pharmacies). ride = a car or taxi to a destination. stay = the guest's reservation, room or checkout date.\n" +
-  "unclear = the words make no sense as something a guest would say: a garbled or broken speech transcript, a fragment, " +
-  "or words that do not fit together (\"Put it first time.\", \"And the of the\"). Never delegate these.\n" +
+  "unclear = said to BellBot, but the words are a broken speech transcript: a garbled run of words or a fragment of a sentence " +
+  "(\"Put it first time.\", \"And the of the\"). A fluent sentence is never unclear, however odd its subject. Never delegate these.\n" +
+  "Worked examples: \"can you hear me?\" is none; \"Put it first time.\" is unclear; \"plan our evening, dinner then a museum, and explain why\" is delegate; \"[segment faces=2 facing=no] yeah people have Revolut so they can just use it\" is side, because not one word is for BellBot.\n" +
   "value = the place, category or destination for map, navigate, nearby and ride; empty otherwise. Reply with JSON only.";
 
-export const DECISIONS = ["none", "delegate", "unclear", "map", "navigate", "nearby", "ride", "stay"] as const;
+export const DECISIONS = ["none", "delegate", "unclear", "side", "noise", "map", "navigate", "nearby", "ride", "stay"] as const;
 /** Tier 1's whole line for a transcript nobody can make sense of: code-written, never a Tier 3 job. */
 export const SAY_AGAIN = "Sorry, could you say that again?";
 /** How long Tier 1's first words wait for the decision model when no rule decided. */
@@ -88,7 +98,7 @@ export const DELEGATE_FALLBACK = "I couldn't put a good answer together just now
 export type Decided = { decision: Decision; value: string; by: "rules" | "model" | "live" | "fallback"; ms: number };
 
 const HOTEL_FACT = /\b(breakfast|wi-?fi|wireless|internet|password|check-?in|check-?out|checkout|gym|lift|elevator|reception|lounge|room \d{3}|key|towel|luggage|parking|pool|spa|sauna|laundry|minibar|pillow)\b/i;
-const SMALL_TALK = /^(hi|hello|hey|hallo|gr[üu]ezi|bonjour|ciao|good (morning|afternoon|evening|night)|thanks?|thank you|merci|danke|ok(ay)?|cool|great|nice|bye|goodbye|see you|how are you|how('s| is) it going|how are things|who are you|what('s| is) your name|what can you do|are you a robot|yes|no|sure)\b/i;
+const SMALL_TALK = /^(hi|hello|hey|hallo|gr[üu]ezi|bonjour|ciao|good (morning|afternoon|evening|night)|thanks?|thank you|merci|danke|ok(ay)?|cool|great|nice|bye|goodbye|see you|how are you|how('s| is) it going|how are things|who are you|what('s| is) your name|what can you do|are you a robot|yes|no|sure|((can|do) you (still )?(hear|heard|see|understand) me|are you (there|listening|awake)|you (there|ok\b))|hello[?.!]*$)/i;
 const NEEDS_THINKING = /\b(plan|itinerary|schedule|recommend|suggest|ideas?|compare|difference between|explain|why|history|tell me (about|more)|what should (i|we) do|where should (i|we)|things to do|spend (a|the|my|our)|day trip|with (kids|children|a baby|my family)|romantic|budget|rainy day|best (way|place|time|restaurant|museum))\b/i;
 /** Hotel facts, language, room and stay: Tier 1 answers from the facts and never promises to look further. */
 export const LIVE_PINNED = "\nAnswer this yourself from the hotel facts. Never say you will look into it. If the facts do not have it, " +
@@ -193,14 +203,70 @@ export async function* streamChat(
   }
 }
 
+/* ------------------------------------------------------------------- the segment's signals */
+/**
+ * What the kiosk knows about one speech segment before any model runs: how many faces the camera saw and
+ * whether one was facing and near the kiosk, how long ago BellBot stopped speaking, whether the guest spoke
+ * over the reply, and how loud the segment was. All optional: a page with no camera or no meter sends none,
+ * and then every segment is treated as addressed, exactly as before this triage.
+ */
+export type SegmentSignals = {
+  /** Seconds of speech in the segment (0 for a batch caller). */
+  speechMs?: number;
+  /** The guest spoke while BellBot's reply was still playing. */
+  duringReply?: boolean;
+  /** Milliseconds since BellBot's last spoken line ended. */
+  sinceBotMs?: number;
+  /** Faces in the camera frame, largest first (0 with the camera off). */
+  faces?: number;
+  /** The largest face is frontal: the nose sits between the eyes (yaw proxy). */
+  facing?: boolean;
+  /** The largest face is near the kiosk: its box covers enough of the frame. */
+  near?: boolean;
+  /** A face in view matched an enrolled guest. */
+  known?: boolean;
+  /** Peak loudness of the segment, 0-1 from the page's meter. */
+  loud?: number;
+};
+
+/** The signals as one short line in front of the words: cheap prior art for the decision model. */
+export const segmentPreamble = (segment: SegmentSignals | undefined): string => {
+  if (segment === undefined) return "";
+  const parts: string[] = [];
+  if (typeof segment.faces === "number") parts.push(`faces=${Math.max(0, Math.min(6, Math.round(segment.faces)))}`);
+  if (segment.facing !== undefined) parts.push(`facing=${segment.facing ? "yes" : "no"}`);
+  if (segment.near !== undefined) parts.push(`near=${segment.near ? "yes" : "no"}`);
+  if (segment.known !== undefined) parts.push(`known=${segment.known ? "yes" : "no"}`);
+  if (typeof segment.sinceBotMs === "number") parts.push(`sinceBotMs=${Math.max(0, Math.min(3_600_000, Math.round(segment.sinceBotMs)))}`);
+  if (segment.duringReply !== undefined) parts.push(`duringReply=${segment.duringReply ? "yes" : "no"}`);
+  if (typeof segment.loud === "number") parts.push(`loud=${Math.max(0, Math.min(1, segment.loud)).toFixed(2)}`);
+  return parts.length === 0 ? "" : `[segment ${parts.join(" ")}]\n`;
+};
+
+/**
+ * Two or more faces and none of them facing the kiosk: the people the microphone hears are talking to each
+ * other. A rule never delegates on this prior; the decision model decides inside the window instead.
+ */
+export const addresseeInDoubt = (segment: SegmentSignals | undefined): boolean =>
+  segment !== undefined && typeof segment.faces === "number" && segment.faces >= 2 && segment.facing !== true;
+
+/** Saying "you" (or a greeting, or asking a question): the words are for BellBot, whatever the camera saw. */
+const ADDRESSES_BELLBOT = /\b(you|your|yours|yourself|bellbot|bot|please|could you|would you|can you|do you|are you|hey|hi|hello|hallo|gr[üu]ezi|bonjour|ciao)\b|\?/i;
+
+/**
+ * The kiosk's own side rule, decided at 0 ms with no model call: two or more faces and none turned to the
+ * kiosk, and a segment that never addresses BellBot. That is two guests talking to each other.
+ */
+export const sidePrior = (text: string, segment: SegmentSignals | undefined): boolean =>
+  addresseeInDoubt(segment) && !ADDRESSES_BELLBOT.test(text);
 /** Tier 2's one call: `{decision, value}` under a JSON schema, temperature 0, a handful of tokens. */
-export const modelDecision = async (ep: Endpoint, text: string, signal?: AbortSignal): Promise<{ decision: Decision; value: string }> => {
+export const modelDecision = async (ep: Endpoint, text: string, segment?: SegmentSignals, signal?: AbortSignal): Promise<{ decision: Decision; value: string }> => {
   const response = await fetch(`${ep.baseUrl}/chat/completions`, {
     method: "POST",
     headers: headers(ep),
     body: JSON.stringify({
       model: ep.model,
-      messages: [{ role: "system", content: DECISION_SYSTEM }, { role: "user", content: text }],
+      messages: [{ role: "system", content: DECISION_SYSTEM }, { role: "user", content: segmentPreamble(segment) + text }],
       max_tokens: 40,
       temperature: 0,
       response_format: { type: "json_schema", json_schema: { name: "decision", strict: true, schema: DECISION_SCHEMA } },
@@ -257,6 +323,8 @@ export type TurnInput = {
   job?: string;
   /** The guest spoke while BellBot's reply was still playing (ducked, not stopped). */
   duringReply?: boolean;
+  /** The kiosk's cheap signals for this speech segment (face count, facing, proximity, timing, loudness). */
+  segment?: SegmentSignals;
   /** BellBot's previous reply was cut off by this turn: what was actually heard, and what was not. */
   interrupted?: { spoken: string; unsaid: string };
   signal: AbortSignal;
@@ -266,6 +334,8 @@ export type TurnInput = {
 export type TurnEvent =
   | { t: "d"; text: string }
   | { t: "backchannel" }
+  /** Said to someone else, or not speech: no reply, no job, no line in the chat. */
+  | { t: "ignored"; reason: "side" | "noise"; ms: number }
   | { t: "decision"; decision: Decision; value: string; by: Decided["by"]; ms: number; beforeFirstToken: boolean }
   | { t: "live-done"; ms: number }
   | { t: "job"; id: string; action: "started" | "steered" | "cancelled" | "read"; status: JobStatus; ms: number; readMs?: number }
@@ -276,6 +346,8 @@ export type TurnEvent =
 
 export type TurnTimings = {
   decision?: Decided;
+  /** The segment was triaged as not addressed (or not speech): nothing was said and no job was started. */
+  ignored?: "side" | "noise";
   decisionBeforeFirstToken?: boolean;
   firstTokenMs?: number;
   firstClauseMs?: number;
@@ -423,18 +495,26 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
   }
   const askedUpdate = job !== undefined && ASK_UPDATE.test(input.text);
 
-  // Tier 2, the zero-latency half: a rule known before Tier 1 starts shapes its first clause.
-  const ruled = cancelled || askedUpdate ? "none" : ruleDecision(input.text);
+  // Tier 2, the zero-latency half: a rule known before Tier 1 starts shapes its first clause. A rule never
+  // delegates while the addressee is in doubt (two faces, none turned to the kiosk): two people talking to each
+  // other must not start a 70B job on one phrase, so the model decides inside the window instead.
+  const ruledByRule = cancelled || askedUpdate ? "none" : ruleDecision(input.text);
+  const ruled = ruledByRule === "delegate" && addresseeInDoubt(input.segment) ? undefined : ruledByRule;
   const pinned = !cancelled && !askedUpdate && staysLocal(input.text);
   let decided: Decided | undefined;
   let following: Promise<void> | undefined;
+  // A side talk or a noise segment is never answered: Tier 1 is aborted before a word plays, no job runs.
+  let ignored: "side" | "noise" | undefined;
+  let releaseIgnored: () => void = () => {};
+  const ignoredAt = new Promise<void>((resolve) => { releaseIgnored = resolve; });
   const announce = (d: Decided): void => {
     if (decided !== undefined) return;
     decided = d;
     timings.decision = d;
     timings.decisionBeforeFirstToken = timings.firstTokenMs === undefined;
     emit({ t: "decision", decision: d.decision, value: d.value, by: d.by, ms: d.ms, beforeFirstToken: timings.decisionBeforeFirstToken });
-    if (d.decision === "delegate") following = delegate();
+    if (d.decision === "side" || d.decision === "noise") { ignored = d.decision; releaseIgnored(); }
+    else if (d.decision === "delegate") following = delegate();
   };
 
   // Tier 3: steer the running job with a follow-up, or admit a new one; then follow it for the page.
@@ -500,7 +580,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
   if (ruled !== undefined) announce({ decision: ruled, value: "", by: "rules", ms: since() });
 
   // Tier 2, the model half: beside Tier 1, never in front of it.
-  const decision = ruled !== undefined ? Promise.resolve() : modelDecision(eps.decision, input.text, input.signal)
+  const decision = ruled !== undefined ? Promise.resolve() : modelDecision(eps.decision, input.text, input.segment, input.signal)
     .then((d) => announce({ ...d, by: "model", ms: since() }))
     .catch(() => { /* advisory: Tier 1 has answered either way */ });
 
@@ -523,9 +603,14 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
     }
     timings.firstClauseMs = timings.firstTokenMs;
   } else {
+    // The kiosk can triage a side segment with no model at all: two faces, none turned this way, and not one word
+    // addressed to BellBot. Nothing is said and nothing is admitted.
+    if (!cancelled && !askedUpdate && sidePrior(input.text, input.segment)) {
+      announce({ decision: "side", value: "", by: "rules", ms: since() });
+    }
     // Tier 1 starts now. When no rule decided, its words wait a short window for Tier 2 (the request is
     // already in flight): a delegate inside the window turns the line into an acknowledgement of the
-    // question, and an unclear transcript into "say that again", with no Tier 3 job.
+    // question, a side/noise triage drops the segment unanswered, and "unclear" is only advisory.
     const liveCtrl = new AbortController();
     const stopLive = (): void => liveCtrl.abort();
     input.signal.addEventListener("abort", stopLive, { once: true });
@@ -540,37 +625,44 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
         emit({ t: "d", text: delta });
       }
     };
+    // Kept for the log: a live reply that comes back empty used to be swallowed, so a failing endpoint or a
+    // rejected request left no trace anywhere (the guest just heard nothing).
+    let liveError = "";
     const stream = async (messages: readonly Message[], signal: AbortSignal): Promise<void> => {
       try {
         for await (const delta of streamChat(eps.live, messages, { maxTokens: askedUpdate && job?.status === "done" ? 220 : 90, signal })) {
           pending.push(delta);
           flush();
         }
-      } catch {
+      } catch (error) {
         // The live model failed or was replaced: the page shows its own line. A pending decision still lands.
+        if (liveError === "" && !signal.aborted) liveError = error instanceof Error ? error.message : String(error);
       }
     };
     const primary = stream(ruled === "delegate" ? ackMessages(input) : [
       { role: "system", content: liveSystem(input, false, job, cancelled, askedUpdate) + (pinned ? LIVE_PINNED : "") }, ...history, { role: "user", content: input.text },
     ], liveCtrl.signal);
     if (!open) {
+      // The wait ends on the decision, on a side/noise triage, or on the window: whichever comes first.
       let timer: NodeJS.Timeout | undefined;
-      await Promise.race([decision, new Promise<void>((resolve) => { timer = setTimeout(resolve, eps.decisionWindowMs ?? DECISION_WINDOW_MS); })]);
+      await Promise.race([decision, ignoredAt, new Promise<void>((resolve) => { timer = setTimeout(resolve, eps.decisionWindowMs ?? DECISION_WINDOW_MS); })]);
       clearTimeout(timer);
       timings.decisionWindowMs = since();
       const shaped = decided?.decision;
-      if (shaped === "unclear" || (shaped === "delegate" && !pinned)) {
+      if (ignored !== undefined) {
+        // Said to someone else, or not speech: not one word of Tier 1 is released and no job runs.
+        liveCtrl.abort();
+        await primary;
+        pending.length = 0;
+      } else if (shaped === "delegate" && !pinned) {
         liveCtrl.abort();
         await primary;
         pending.length = 0;
         open = true;
-        if (shaped === "unclear") {
-          pending.push(SAY_AGAIN);
-          flush();
-        } else {
-          await stream(ackMessages(input), input.signal);
-        }
+        await stream(ackMessages(input), input.signal);
       } else {
+        // "unclear" is advisory now: Tier 1 already answers a garbled transcript with "say that again" when it
+        // reads one, and the decision model no longer overrules a fluent sentence.
         open = true;
         flush();
       }
@@ -578,11 +670,23 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
     await primary;
     flush();
     input.signal.removeEventListener("abort", stopLive);
+    if (liveText.trim() === "" && liveError !== "" && ignored === undefined) {
+      log(`tiers: the live model returned no text (${eps.live.model} at ${eps.live.baseUrl}): ${liveError}`);
+    } else if (liveText.trim() === "" && ignored === undefined) {
+      log(`tiers: the live model returned no text (${eps.live.model} at ${eps.live.baseUrl}) for "${input.text.slice(0, 80)}"`);
+    }
   }
   timings.liveDoneMs = since();
   emit({ t: "live-done", ms: timings.liveDoneMs });
 
   await decision;
+  // A side/noise triage that landed after the window: the words are dropped and nothing more runs. A page that
+  // already started speaking this segment stops on the ignored event.
+  if (ignored !== undefined) {
+    timings.ignored = ignored;
+    emit({ t: "ignored", reason: ignored, ms: since() });
+    return timings;
+  }
   // Tier 1 said it would look into it and nothing else delegated: keep its word.
   if (!input.signal.aborted && !cancelled && !askedUpdate && !pinned && LOOKING_INTO.test(liveText) && (decided === undefined || decided.decision === "none")) {
     decided = undefined;

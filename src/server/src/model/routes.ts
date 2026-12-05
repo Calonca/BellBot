@@ -26,7 +26,7 @@ import type { LocalLlm } from "./local-llm.ts";
 import { SelectionError, type Orchestrator } from "../agent/orchestrator.ts";
 import { HOTEL, MapsError, type Destination, type Maps, type TravelMode } from "../maps/google.ts";
 import { TILE_ATTRIBUTION, loadTiles } from "../maps/tiles.ts";
-import { deliver, runTurn, type TierEndpoints, type TurnEvent } from "../agent/tiers.ts";
+import { deliver, runTurn, type SegmentSignals, type TierEndpoints, type TurnEvent } from "../agent/tiers.ts";
 
 /** The guest-facing rejection, re-exported: it is the router's text wherever it is read. */
 export { SELECTION_ERROR } from "../agent/orchestrator.ts";
@@ -80,6 +80,25 @@ const proxy = async (
   });
   response.end(payload);
   void request;
+};
+
+/** The segment signals the page sends, bounded: numbers clamped, booleans only, nothing free-form. */
+const segmentSignals = (segment: Record<string, unknown>): SegmentSignals => {
+  const num = (value: unknown, max: number): number | undefined =>
+    typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.min(max, Math.round(value))) : undefined;
+  const bool = (value: unknown): boolean | undefined => (typeof value === "boolean" ? value : undefined);
+  const loud = typeof segment.loud === "number" && Number.isFinite(segment.loud) ? Math.max(0, Math.min(1, segment.loud)) : undefined;
+  const out: SegmentSignals = {};
+  const speechMs = num(segment.speechMs, 60_000); if (speechMs !== undefined) out.speechMs = speechMs;
+  const sinceBotMs = num(segment.sinceBotMs, 3_600_000); if (sinceBotMs !== undefined) out.sinceBotMs = sinceBotMs;
+  const faces = num(segment.faces, 6); if (faces !== undefined) out.faces = faces;
+  if (loud !== undefined) out.loud = Math.round(loud * 100) / 100;
+  const duringReply = bool(segment.duringReply); if (duringReply !== undefined) out.duringReply = duringReply;
+  // `frontal` is the same signal under the name the page used first; both are accepted.
+  const facing = bool(segment.facing) ?? bool(segment.frontal); if (facing !== undefined) out.facing = facing;
+  const near = bool(segment.near); if (near !== undefined) out.near = near;
+  const known = bool(segment.known); if (known !== undefined) out.known = known;
+  return out;
 };
 
 /** `_model`: a syntactically valid, non-local id, or a failure like dev_server.py's. */
@@ -209,6 +228,9 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     const job = typeof body.job === "string" && body.job ? body.job.slice(0, 80) : undefined;
     const reference = typeof body.reference === "string" && body.reference ? body.reference.slice(0, 40) : undefined;
     const duringReply = body.duringReply === true;
+    // The kiosk's cheap signals for this segment (face count, facing, proximity, time since BellBot spoke,
+    // loudness): bounded here, never trusted for anything but the triage preamble and the rule gate.
+    const segment = isRecord(body.segment) ? segmentSignals(body.segment) : undefined;
     const cut = isRecord(body.interrupted) ? body.interrupted : undefined;
     const interrupted = cut ? { spoken: String(cut.spoken ?? "").slice(0, 1200), unsaid: String(cut.unsaid ?? "").slice(0, 1200) } : undefined;
     const ctrl = new AbortController();
@@ -220,7 +242,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     // Token deltas are not traced one by one; the turn's live and spoken text close it.
     const turn = `turn-${++turnSeq}`;
     let liveText = "", spokenText = "";
-    trace("turn.start", { turn, text, ...(job ? { job } : {}), duringReply: body.duringReply === true, interrupted: interrupted !== undefined });
+    trace("turn.start", { turn, text, ...(job ? { job } : {}), duringReply: body.duringReply === true, interrupted: interrupted !== undefined, ...(segment ? { segment } : {}) });
     const emit = (event: TurnEvent): void => {
       if (event.t === "d") liveText += event.text;
       else if (event.t === "r") spokenText += event.text;
@@ -232,10 +254,11 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
       const timings = await runTurn(tierEndpoints(), {
         text, history, known, signal: ctrl.signal, duringReply,
         ...(interrupted ? { interrupted } : {}),
+        ...(segment ? { segment } : {}),
         ...(lang ? { lang } : {}), ...(job ? { job } : {}), ...(reference ? { reference } : {}), ...(booking ? { booking } : {}),
       }, emit);
       trace("turn.done", { turn, ...timings, ...(spokenText ? { spoken: spokenText } : {}) });
-      log(`answer: decision=${timings.decision?.decision}/${timings.decision?.by}@${timings.decision?.ms} first=${timings.firstTokenMs} clause=${timings.firstClauseMs}` +
+      log(`answer: decision=${timings.decision?.decision}/${timings.decision?.by}@${timings.decision?.ms}${timings.ignored ? ` ignored=${timings.ignored}` : ""} first=${timings.firstTokenMs} clause=${timings.firstClauseMs}` +
         ` live=${timings.liveDoneMs}${timings.jobReadMs !== undefined ? ` jobRead=${timings.jobReadMs}` : ""}${timings.jobDoneMs !== undefined ? ` job=${timings.jobStatus}@${timings.jobDoneMs} spoken=${timings.deliverDoneMs}` : ""}`);
     } catch (error) {
       log("answer:", error instanceof Error ? error.message : String(error));
