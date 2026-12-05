@@ -127,10 +127,11 @@ def load_config():
               "KOKORO_VOICES", "PIPER_PYTHON", "PIPER_MODEL", "TTS_WORKERS", "TTS_THREADS"):
         if os.environ.get(k):
             cfg[k] = os.environ[k]
-    # "stt": {"engine": "parakeet" (the only one), "model_dir", "python", "provider", "threads", "english_dir"};
-    # STT_ENGINE, STT_MODEL_DIR, STT_PYTHON, STT_PROVIDER, STT_THREADS and STT_ENGLISH_DIR override it.
+    # "stt": {"engine": "parakeet" (the only one), "model_dir", "python", "provider", "threads", "english_dir",
+    # "swiss_dir"}; STT_ENGINE, STT_MODEL_DIR, STT_PYTHON, STT_PROVIDER, STT_THREADS, STT_ENGLISH_DIR and
+    # STT_SWISS_DIR override it.
     stt = dict(cfg.get("stt") or {})
-    for k in ("engine", "model_dir", "python", "provider", "threads", "english_dir"):
+    for k in ("engine", "model_dir", "python", "provider", "threads", "english_dir", "swiss_dir"):
         if os.environ.get("STT_" + k.upper()):
             stt[k] = os.environ["STT_" + k.upper()]
     cfg["stt"] = {k: (os.path.expanduser(v) if isinstance(v, str) else v) for k, v in stt.items()}
@@ -460,12 +461,27 @@ class PiperTTS(KokoroTTS):
     def __init__(self, cfg, kokoro_python=None):
         # Default: Kokoro's environment, configured or provisioned (it has onnxruntime and phonemizer).
         self.py = cfg.get("PIPER_PYTHON") or cfg.get("KOKORO_PYTHON") or kokoro_python
-        self.model = cfg.get("PIPER_MODEL") or PIPER_DEFAULT_MODEL
+        self.configured = bool(cfg.get("PIPER_MODEL"))
+        self.model = cfg.get("PIPER_MODEL") or (PIPER_DEFAULT_MODEL if os.path.exists(PIPER_DEFAULT_MODEL)
+                                                else voice_setup.piper_model_path())
         self.voice = os.path.basename(self.model)[:-len(".onnx")] if self.model.endswith(".onnx") else "piper"
         self.proc = None
         self.lock = threading.Lock()
-        self.available = bool(self.py and os.path.exists(self.py) and os.path.exists(self.model)
-                              and os.path.exists(self.model + ".json"))
+
+    @property
+    def available(self):  # rechecked: the voice and Kokoro's venv may be provisioned after start-up
+        return bool(self.py and os.path.exists(self.py) and os.path.exists(self.model)
+                    and os.path.exists(self.model + ".json"))
+
+    def provision(self, kokoro_python=None):
+        """Fetch the pinned German voice into .build-voice/models/piper/ (voice_setup.ensure_piper), then use it."""
+        if self.available or self.configured:
+            return None
+        model, error = voice_setup.ensure_piper()
+        if error:
+            return error
+        self.model, self.py = model, self.py or kokoro_python
+        return None if self.available else "the German voice has no Python environment yet (Kokoro's venv)"
 
     def _start(self):
         if self.proc and self.proc.poll() is None:
@@ -505,9 +521,15 @@ class SpeechTTS:
     def __init__(self, cfg):
         self.kokoro = KokoroTTS(cfg)
         self.piper = PiperTTS(cfg, self.kokoro.py)
-        self.langs = sorted(([l for l in KOKORO_VOICES] if self.kokoro.available else [])
-                            + ([l for l in PIPER_LANGS] if self.piper.available else []))
-        self.available = bool(self.langs)
+
+    @property
+    def langs(self):
+        return sorted(([l for l in KOKORO_VOICES] if self.kokoro.available else [])
+                      + ([l for l in PIPER_LANGS] if self.piper.available else []))
+
+    @property
+    def available(self):
+        return bool(self.langs)
 
     def engine(self, lang):
         if lang in PIPER_LANGS:
@@ -579,11 +601,21 @@ SHARED = {w for w in {w for v in LANG_WORDS.values() for w in v} if sum(w in v f
 LANG_WORDS = {k: v - SHARED for k, v in LANG_WORDS.items()}
 
 
+# The hotel speaks en/de/fr/it only. Parakeet v3 has no Swiss German and writes it as Dutch ("Oké, dat is niet
+# slecht", live test 2026-12-05), which scored as English: Dutch words count for German, never for a language of
+# their own, so a misheard Basel guest is German and goes to the Swiss German model.
+DUTCH_WORDS = set("dat niet het een ik jij je wat hoe waar zijn veel goed slecht maar ook nog wel geen voor naar heb "
+                  "hebt kunt kun mij mijn jullie zo nee dank bedankt alstublieft oké hoi wij zij hier daar echt "
+                  "kan wil weet wordt worden gaan gaat doen moet mag".split())
+
+
 def guess_lang(text):
-    """The language of a transcript Parakeet decoded, from the words themselves ("" when nothing stands out)."""
+    """The language of a transcript Parakeet decoded, from the words themselves ("" when nothing stands out).
+    Only en/de/fr/it come out; Dutch-looking words count as German."""
     t = text.lower().replace("’", "'")
     words = re.findall(r"[a-zà-ÿœ]+(?:'[a-zà-ÿ]*)?|[a-zà-ÿ]+-[a-zà-ÿ]+", t)
     score = {k: 3 * sum(1 for w in words if w in v or w.split("'")[0] + "'" in v) for k, v in LANG_WORDS.items()}
+    score["de"] += 3 * sum(1 for w in words if w in DUTCH_WORDS and not any(w in v for k, v in LANG_WORDS.items() if k != "de"))
     for k, suffixes in LANG_SUFFIXES.items():
         score[k] += sum(1 for w in words if w.endswith(suffixes))
     for k, letters in LANG_LETTERS.items():
@@ -608,6 +640,7 @@ class ParakeetSTT:
         self.py = stt.get("python") or default_py
         self.threads = int(stt.get("threads") or 4)
         self.en_dir = None  # Parakeet 110M English, resident beside the multilingual model (cpu only)
+        self.swiss_dir = None  # Swiss Parakeet Ultra, resident too (cpu only): the German route
         self.ffmpeg = shutil.which("ffmpeg")
         self.proc = None
         self.start_lock = threading.Lock()
@@ -615,10 +648,11 @@ class ParakeetSTT:
         self.busy, self.finals_waiting = False, 0
         self.configure(self.py, self.model_dir)
 
-    def configure(self, python, model_dir, en_dir=None):
-        """Point at a (newly provisioned) interpreter and model folder (and the English model, if any)."""
+    def configure(self, python, model_dir, en_dir=None, swiss_dir=None):
+        """Point at a (newly provisioned) interpreter and model folder (and the English and Swiss models, if any)."""
         self.py, self.model_dir = python, model_dir
         self.en_dir = en_dir if self.provider != "webgpu" else None
+        self.swiss_dir = swiss_dir if self.provider != "webgpu" else None
         marker = "config.json" if self.provider == "webgpu" else "tokens.txt"
         self.available = bool(model_dir and os.path.exists(python)
                               and os.path.isfile(os.path.join(model_dir, marker)))
@@ -632,7 +666,8 @@ class ParakeetSTT:
             return
         worker = "parakeet_webgpu_worker.py" if self.provider == "webgpu" else "parakeet_worker.py"
         self.proc = subprocess.Popen([self.py, "-I", os.path.join(HERE, worker), self.model_dir,
-                                      str(self.threads), self.provider] + ([self.en_dir] if self.en_dir else []),
+                                      str(self.threads), self.provider]
+                                     + ([self.en_dir or "", self.swiss_dir] if self.swiss_dir else [self.en_dir] if self.en_dir else []),
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                      text=True, bufsize=1)
         ready = self.proc.stdout.readline()
@@ -681,9 +716,17 @@ class ParakeetSTT:
                     subprocess.run([self.ffmpeg, "-loglevel", "error", "-y", "-i", src, "-ac", "1", "-ar", "16000",
                                     "-c:a", "pcm_s16le", wav], check=True, timeout=30)
                 self._start()
-                self.proc.stdin.write(json.dumps({"wav": wav, "lang": lang or ""}) + "\n")
-                self.proc.stdin.flush()
-                reply = json.loads(self.proc.stdout.readline() or "{}")
+                reply = self._ask({"wav": wav, "lang": lang or ""})
+                # The German route: the 0.6B has no Swiss German, so a final it wrote in German (or in Dutch, which
+                # is how it hears Basel) is decoded again on the Swiss German model, which writes Standard German.
+                # A turn with a de hint went straight to the Swiss model in the worker. Partials never pay twice.
+                first = " ".join(reply.get("text", "").split())
+                if (not partial and self.swiss_dir and reply.get("ok") and reply.get("engine") == "parakeet-0.6b"
+                        and first and guess_lang(first) == "de"):
+                    again = self._ask({"wav": wav, "lang": lang or "", "model": "swiss"})
+                    if again.get("ok") and again.get("text", "").strip():
+                        again["first"] = first
+                        reply = again
         finally:
             with self.cond:
                 self.busy = False
@@ -696,8 +739,16 @@ class ParakeetSTT:
         # Parakeet writes what was said in the language it was said in; it never translates. It reports no
         # language: the English model's sure turns are "en", others are read from the words, else the hint.
         self.last_engine = reply.get("engine") or ""
+        self.last_first = reply.get("first") or ""  # what the 0.6B wrote before the German route re-decoded it
         hint = lang if lang and lang != "auto" else ""
-        return text, (reply.get("language") or guess_lang(text) or hint) if text else hint, []
+        # The Swiss German model writes Standard German (and en/fr/it as heard): no clear words means German.
+        fallback = "de" if self.last_engine == "parakeet-swiss" else hint
+        return text, (reply.get("language") or guess_lang(text) or fallback) if text else hint, []
+
+    def _ask(self, req):
+        self.proc.stdin.write(json.dumps(req) + "\n")
+        self.proc.stdin.flush()
+        return json.loads(self.proc.stdout.readline() or "{}")
 
     def close(self):
         if self.proc:
@@ -763,7 +814,12 @@ class SpeechSetup:
             en_dir, why = voice_setup.ensure_parakeet_en(self.progress, cfg=cfg)
             if why:
                 print("  parakeet: English model not available — %s (the multilingual model takes every turn)" % why, flush=True)
-        stt.configure(python, model_dir, en_dir)
+        swiss_dir = None
+        if (cfg["stt"].get("provider") or "cpu") != "webgpu":
+            swiss_dir, why = voice_setup.ensure_parakeet_swiss(self.progress, cfg=cfg)
+            if why:
+                print("  parakeet: Swiss German model not available — %s (German turns use the 0.6B)" % why, flush=True)
+        stt.configure(python, model_dir, en_dir, swiss_dir)
         try:
             if not stt.available:
                 raise RuntimeError("%s is not a Parakeet model folder" % model_dir)
@@ -1010,6 +1066,7 @@ class Handler(SimpleHTTPRequestHandler):
         text, detected, segments = out
         return self._json({"ok": True, "text": text, "language": detected, "segments": segments,
                            "engine": getattr(t.stt, "last_engine", ""),
+                           **({"first": t.stt.last_first} if getattr(t.stt, "last_first", "") else {}),
                            "latencyMs": round((time.perf_counter() - t0) * 1000)})
 
 
@@ -1031,6 +1088,11 @@ def main():
         failure = voice_setup.ensure_face_models()
         print("  Browser models: %s" % ("ready" if failure is None else "not fetched — " + failure), flush=True)
     threading.Thread(target=face_models, name="face-models", daemon=True).start()
+    # The German voice (Piper thorsten), pinned, fetched once into .build-voice/models/piper/ in the background.
+    def german_voice():
+        failure = twin.tts.piper.provision(twin.tts.kokoro.py)
+        print("  German voice: %s" % ("ready (%s)" % twin.tts.piper.voice if failure is None else "off — " + failure), flush=True)
+    threading.Thread(target=german_voice, name="german-voice", daemon=True).start()
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     print("BellBot web twin on http://%s:%d/" % (args.host if args.host != "0.0.0.0" else "localhost", args.port))
