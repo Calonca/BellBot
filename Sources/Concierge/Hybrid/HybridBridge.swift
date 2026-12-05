@@ -420,8 +420,10 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         case "arrival.lookup": return ["returning": try arrival.lookup(string(args["reference"]), scanner: scanner)]
         case "arrival.scanID":
             let spoken = args["spokenGuidance"] as? Bool == true
+            // The guest talks through the check-in: the edge guide takes the photo once the card is steady.
+            let autoCapture = args["autoCapture"] as? Bool == true
             defer { stopArrivalPrompt() }
-            return try await arrival.scanID(scanner: scanner, presenter: presenter()) { [weak self] text in
+            return try await arrival.scanID(scanner: scanner, presenter: presenter(), autoCapture: autoCapture) { [weak self] text in
                 guard spoken, let self else { return }
                 self.stopArrivalPrompt()
                 self.scanPromptTask = Task {

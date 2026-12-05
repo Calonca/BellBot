@@ -187,6 +187,8 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
     let onCancel: () -> Void
     let onFailure: (_ message: String, _ countsAsAttempt: Bool) -> Void
     var onPrompt: ((String) -> Void)? = nil
+    /// Take the photo by itself once the edge guide reports a steady, readable card (voice check-in).
+    var autoCapture = false
 
     func makeUIViewController(context: Context) -> CaptureController {
         let controller = CaptureController()
@@ -448,6 +450,8 @@ struct FrontDocumentCamera: UIViewControllerRepresentable {
             case .ready:
                 if printVisible == false {
                     showPrompt("Tilt the ID so the print is clear.", detail: "I found the edges. Face the photo side toward the camera and angle it away from glare.", speak: true)
+                } else if readyToCapture, callbacks?.autoCapture == true, shutter.isEnabled {
+                    capture()
                 } else if readyToCapture {
                     showPrompt("Ready. Tap Capture photo side.", detail: "I can see the edges and the print. Keep the ID here until you tap.", speak: true)
                 } else if printVisible == true {

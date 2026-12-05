@@ -26,7 +26,25 @@
     traceQueue.push({ t, name, payload });
     if (traceListeners.size) for (const fn of traceListeners) { try { fn(name, payload, t); } catch (e) { /* a view must not break the trace */ } }
   }
-  function traceEvent(name, payload) {
+  // The trace goes to the server's log: nothing read from an ID (names, document numbers, MRZ, portraits)
+  // and no check-in sheet's HTML is in it. ID events keep their state only.
+  const ID_TRACE = /^(?:(?:call|done|fail)\.(?:idtest\.|arrival\.(?:scanID|chooseSignedID|presentStagedID|acceptDemoID))|idtest\.)/;
+  function traceSafe(name, payload) {
+    if (name === 'arrival.state' && payload) {
+      const c = payload.check || {};
+      return { reservation: payload.reservation ? { reference: payload.reservation.reference } : null,
+        check: { state: c.state, eligible: c.eligible, verdict: c.verdict }, signedID: payload.signedID, demoGuest: !!payload.demoGuest };
+    }
+    if (name === 'dev.sheet') return { open: !!payload };
+    if (ID_TRACE.test(name)) {
+      let status;
+      try { status = JSON.parse(String(payload && payload.out || '{}')).status; } catch (e) { /* not JSON */ }
+      return { ms: payload && payload.ms, status, error: name.startsWith('fail.') ? payload && payload.error : undefined };
+    }
+    return payload;
+  }
+  function traceEvent(name, raw) {
+    const payload = traceSafe(name, raw);
     const t = Math.round(performance.now() - traceT0);
     if (name === 'voice.level') { if (t - traceLevelAt < 1000) return; traceLevelAt = t; }
     if (name === 'concierge.delta') {
@@ -533,7 +551,10 @@
     return { status: 'verified' };
   }
 
-  function captureSpecimen(initialKey, forced) {
+  // auto: the guest talks through the check-in. The simulated camera "sees" a steady card and takes the
+  // photo by itself after a moment (the iPad's edge guide does this for real: three steady frames).
+  function captureSpecimen(initialKey, forced, auto = false) {
+    let steady = 0;
     const samples = Object.entries(SPECIMENS).map(([key, specimen]) => [key, specimen.label]).concat([
       ['unreadable', 'Blurry photo'], ['notSpecimen', 'Missing specimen marking'], ['expired', 'Expired specimen'],
     ]);
@@ -555,6 +576,7 @@
             </div>
           </div></div>
           <footer class="scan-actions">
+            ${auto ? '<p class="scan-auto" role="status">Hold it still: the photo is taken when the card is steady.</p>' : ''}
             <button type="button" class="scan-shutter" data-act="dev:pick" data-key="${esc(selected)}"><i aria-hidden="true"></i>Capture photo side</button>
             <details class="scan-samples"><summary>Demo samples</summary><div>${forced ? `<p>${esc(SCAN_ERRORS[forced])}</p>` : ''}${options}</div></details>
           </footer>
@@ -566,22 +588,31 @@
         if (name === 'fixture' && samples.some(([key]) => key === el?.dataset.key)) {
           selected = el.dataset.key;
           show();
+          armSteady();
           document.querySelector('.scan-samples summary')?.focus();
         }
       }
       window.addEventListener('bellbot-dev', selectFixture);
-      pendingChooser = (key) => {
+      function armSteady() {
+        if (!auto) return;
+        clearTimeout(steady);
+        steady = setTimeout(() => { if (pendingChooser === done) done(selected); }, 2500);
+      }
+      const done = (key) => {
+        clearTimeout(steady);
         window.removeEventListener('bellbot-dev', selectFixture);
         pendingChooser = null;
         emit('dev.sheet', null);
         resolve(key || null);
       };
+      pendingChooser = done;
       show();
+      armSteady();
       document.querySelector('.scan-shutter')?.focus();
     });
   }
 
-  async function scanID() {
+  async function scanID(args = {}) {
     const a = arrival;
     const forced = ctl.id !== 'normal' ? ctl.id : null;
     if (pendingChooser) fail('Finish the current capture first.');
@@ -590,7 +621,7 @@
       if (r) return r;
     }
     const defaultKey = a.reservation?.reference === 'ML-3176' ? 'noa' : 'alex';
-    const key = await captureSpecimen(defaultKey, forced);
+    const key = await captureSpecimen(defaultKey, forced, !!args.autoCapture);
     if (!key || a !== arrival) return { status: 'cancelled' };
     const error = forced || (SCAN_ERRORS[key] ? key : null);
     if (error) {
@@ -1031,6 +1062,7 @@
           else if (e.t === 'job-done') jobDone(e.id, e.status);
           // The map tool fired (a job's place, or the guest asked to see it): the page shows it.
           else if (e.t === 'show') { traceEvent('concierge.show', e); emit('concierge.show', e); }
+          else if (e.t === 'checkin') emit('concierge.checkin', e);
       };
       try {
         await readNdjson(r, onLine);
@@ -2663,7 +2695,7 @@ function lookSignals(faces, video, matched) {
     'operator.addDemoGuest': async (args) => { const st = addDemoGuest(args || {}); await issueDemoIDFor(st); return { reference: st.reference }; },
     'operator.demoIDCard': ({ reference }) => demoIDCard(reference),
     'operator.removeDemoGuest': ({ reference }) => { removeDemoGuest(reference); },
-    'arrival.scanID': () => scanID(),
+    'arrival.scanID': (args) => scanID(args),
     // Operator ID card test: one side, simulated read and assessment (the iPad uses Vision + local Apertus 8B).
     'idtest.scan': async (args) => {
       const key = await captureSpecimen('alex', ctl.id !== 'normal' ? ctl.id : null);
