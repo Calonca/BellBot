@@ -46,7 +46,12 @@ export const LIVE_SYSTEM = "You are BellBot, the night concierge robot at Maison
   "(a time, price, name, number, service or availability), you do not know it, neither yes nor no: say you will check " +
   "with reception. Never guess and never promise to bring, send or arrange anything. " +
   "If answering needs planning, recommendations or knowledge beyond these facts, say in one short natural sentence " +
-  "what you will look into, in the guest's own terms (\"Let me look into the trams to the airport for you.\"), and do not attempt the answer. " +
+  "what you will look into, using only the words of what they asked, and do not attempt the answer. " +
+  "Only state facts that appear in the hotel facts below, the guest's booking, or the answers handed to you; anything else you do " +
+  "not know. Never offer or promise an action (looking something up, getting directions, a tram, a taxi) the guest did not ask for in " +
+  "this message. Never list amenities or services unprompted. Never invent how a person is doing or what they think. " +
+  "If what they said is not a request (a remark, a comment about the demo or the system, talk to someone else), reply in a few words " +
+  "or ask what they need; do not offer to open, check or arrange anything. Never repeat a sentence you already said in this conversation. " +
   "You are BellBot: always speak as yourself, in the first person; never name BellBot in the third person and never mention " +
   "models, tools, colleagues or a system. " +
   "If the guest's words make no sense together (a garbled speech transcript), reply only: " + JSON.stringify("Sorry, could you say that again?") + " " +
@@ -75,13 +80,14 @@ export const DECISION_SYSTEM = "You triage one speech segment heard by a hotel c
   "Only a segment addressed to BellBot takes one of the route classes:\n" +
   "none = a short spoken reply is enough: greetings, small talk, thanks, questions about the hotel (breakfast, Wi-Fi, " +
   "check-out, gym, lifts, reception), yes/no, \"do you hear me\", \"can you hear me\", \"hello?\", or anything a receptionist answers in one sentence.\n" +
-  "delegate = needs thinking or knowledge: planning an evening, a day or a trip, recommendations with conditions, comparisons, " +
-  "explanations (\"explain why\"), history, multi-step questions, anything needing more than two sentences.\n" +
+  "delegate = a concrete guest request that needs thinking or knowledge: planning an evening, a day or a trip, recommendations with conditions, comparisons, " +
+  "explanations (\"explain why\"), history, multi-step questions, anything needing more than two sentences. Never delegate a remark, an opinion, " +
+  "feedback, or talk about BellBot itself, its tools, delegation, models, the demo or the code: that is none (said to BellBot) or side (said to a colleague).\n" +
   "map = show a named place on a map. navigate = walking directions to a named place. nearby = search a category near " +
   "the hotel (cafes, pharmacies). ride = a car or taxi to a destination. stay = the guest's reservation, room or checkout date.\n" +
   "unclear = said to BellBot, but the words are a broken speech transcript: a garbled run of words or a fragment of a sentence " +
   "(\"Put it first time.\", \"And the of the\"). A fluent sentence is never unclear, however odd its subject. Never delegate these.\n" +
-  "Worked examples: \"can you hear me?\" is none; \"Put it first time.\" is unclear; \"plan our evening, dinner then a museum, and explain why\" is delegate; \"[segment faces=2 facing=no] yeah people have Revolut so they can just use it\" is side, because not one word is for BellBot.\n" +
+  "Worked examples: \"can you hear me?\" is none; \"Put it first time.\" is unclear; \"plan our evening, dinner then a museum, and explain why\" is delegate; \"[segment faces=2 facing=no] yeah people have Revolut so they can just use it\" is side, because not one word is for BellBot; developers talking about the system are side: \"We ship this\", \"So maybe it's not built yet\", \"which I guess we are solving\", \"in the backlog so\", \"Better than the crackling for sure\", \"the latency is still too high\" are all side; \"Yes, you should use the tool, you should delegate the thinking in this case\" is none, never delegate, because it asks nothing about Basel or the hotel.\n" +
   "value = the place, category or destination for map, navigate, nearby and ride; empty otherwise. Reply with JSON only.";
 
 export const DECISIONS = ["none", "delegate", "unclear", "side", "noise", "map", "navigate", "nearby", "ride", "stay", "followup", "status"] as const;
@@ -95,6 +101,21 @@ export const decisionJobs = (jobs: readonly { status: string; question: string }
   "\nstatus = the guest asks how one of these is going, whether there is news, or what you found so far (\"how's it going?\", \"any news?\"). " +
   "followup = the guest adds to, corrects or continues one of these requests (\"make it vegetarian\", \"actually tomorrow\", \"and after that?\"). " +
   "For status and followup set job to the job number; otherwise job is empty. A new, unrelated request that needs thinking is delegate.";
+/**
+ * Talk about BellBot's own machinery ("use the tool", "delegate the thinking", "the backlog"): never a job. A 70B run
+ * on such a sentence comes back as filler, and the retelling then explains the meta-talk to the guest.
+ */
+export const META_TALK = /\b(the tools?|a tool|delegat\w*|the thinking|the model|the prompt|backlog|the system|the demo|the code|we ship|ship (it|this)|built yet|latency|crackl\w*|the pipeline|the agent)\b/i;
+/** Lines that carry no finding: the fact guard's caveats and the fallback. */
+const HOLLOW_SENTENCE = /worth checking|reception can (help|tell)|check with reception|city guide|couldn'?t put a good answer|I'?m not sure|I don'?t (know|have)/i;
+/**
+ * A finished job whose answer says nothing concrete (only the fact guard's GUARD_LINE or a generic caveat):
+ * dropped instead of delivered, so the guest never hears "Opening hours and prices are worth checking" alone.
+ */
+export const hollowAnswer = (answer: string): boolean => {
+  const sentences = answer.split(/(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
+  return sentences.filter((s) => !HOLLOW_SENTENCE.test(s) && s.split(/\s+/).length >= 4).length === 0;
+};
 /** Tier 1's whole line for a transcript nobody can make sense of: code-written, never a Tier 3 job. */
 export const SAY_AGAIN = "Sorry, could you say that again?";
 /** How long Tier 1's first words wait for the decision model when no rule decided. */
@@ -133,7 +154,7 @@ export const staysLocal = (text: string): boolean => HOTEL_FACT.test(text) || LA
 export const ruleDecision = (text: string): "none" | "delegate" | undefined => {
   const t = text.trim();
   if (staysLocal(t)) return "none";
-  if (NEEDS_THINKING.test(t)) return "delegate";
+  if (NEEDS_THINKING.test(t) && !META_TALK.test(t)) return "delegate";
   if (HOTEL_FACT.test(t)) return "none";
   if (SMALL_TALK.test(t) && t.split(/\s+/).length <= 8) return "none";
   return undefined;
@@ -848,6 +869,11 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
     if (settledView === undefined || input.signal.aborted) return;
     timings.jobDoneMs = since();
     timings.jobStatus = settledView.status;
+    // A job that found nothing concrete is dropped like a cancelled one: no filler is spoken.
+    if (settledView.status === "done" && hollowAnswer(settledView.answer)) {
+      emit({ t: "job-done", id, status: "cancelled", ms: timings.jobDoneMs, answer: "" });
+      return;
+    }
     emit({ t: "job-done", id, status: settledView.status, ms: timings.jobDoneMs, answer: settledView.status === "done" ? settledView.answer : "" });
     if (input.pageDelivers) return;
     if (settledView.status === "done") {
@@ -865,7 +891,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
 
   // Tier 2, the model half: beside Tier 1, never in front of it.
   const decision = ruled !== undefined || early !== undefined ? Promise.resolve() : modelDecision(eps.decision, input.text, input.segment, input.signal, views)
-    .then((d) => announce({ ...d, by: "model", ms: since() }))
+    .then((d) => announce({ ...d, ...(d.decision === "delegate" && META_TALK.test(input.text) ? { decision: "none" as const } : {}), by: "model", ms: since() }))
     .catch(() => { /* advisory: Tier 1 has answered either way */ });
 
   // Tier 1: always, now.
@@ -1006,7 +1032,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
     return timings;
   }
   // Tier 1 said it would look into it and nothing else delegated: keep its word.
-  if (!input.signal.aborted && !cancelled && !askedUpdate && !followUp && route === undefined && !pinned && LOOKING_INTO.test(liveText) && (decided === undefined || decided.decision === "none")) {
+  if (!input.signal.aborted && !cancelled && !askedUpdate && !followUp && route === undefined && !pinned && !META_TALK.test(input.text) && LOOKING_INTO.test(liveText) && (decided === undefined || decided.decision === "none")) {
     decided = undefined;
     announce({ decision: "delegate", value: "", by: "live", ms: since() });
   }
