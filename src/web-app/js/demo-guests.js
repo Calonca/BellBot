@@ -21,7 +21,7 @@
   const isDemo = (r) => !!r && !!find(r.reference);
 
   const NAME_PART = /^[\p{L}][\p{L}\p{M} '’-]{0,39}$/u;
-  const REF_RE = /^[\p{L}\p{N}][\p{L}\p{N}-]{0,15}$/u; // any code from 1 character: easy to type in a demo
+  const REF_RE = /^[A-Z0-9][A-Z0-9-]{0,15}$/; // any code from 1 character (letters A–Z, digits, hyphens), the same rule as the iPad
   /** Adds a demo guest. `taken(ref)` says whether another stay already uses a booking code. */
   function add({ name, givenName, surname, reference, nights, room, language }, taken) {
     const clean = (v) => String(v || '').normalize('NFC').replace(/\s+/g, ' ').trim();
@@ -32,7 +32,7 @@
     if (!NAME_PART.test(given) || (family && !NAME_PART.test(family))) fail('Enter a name using letters, spaces, hyphens or apostrophes.');
     let ref = clean(reference).toUpperCase();
     if (ref) {
-      if (!REF_RE.test(ref)) fail('Use up to 16 letters, digits or hyphens for the booking code.');
+      if (!REF_RE.test(ref)) fail('Use up to 16 letters A–Z, digits or hyphens for the booking code.');
       if (used(ref)) fail('That booking reference is already used.');
     } else {
       do { ref = 'ML-' + String(1000 + Math.floor(Math.random() * 9000)); } while (used(ref));
@@ -112,6 +112,8 @@
     }
   }).catch(() => {}).then(() => {
     persist = () => { nativeCall('demo.save', { state: JSON.stringify({ walkins: added(), demoids: ids() }) }).catch(() => {}); };
+    // The native app learns every saved guest at launch, so its arrival camera knows them before any code is typed.
+    for (const g of added()) nativeCall('demo.addGuest', asStay(g)).catch(() => {});
   });
   let arrivalRef = null; // the booking the app's check-in holds (arrival.state)
   N.on('arrival.state', (s) => { arrivalRef = s && s.reservation ? s.reservation.reference : null; });
@@ -125,6 +127,7 @@
     'operator.addDemoGuest': async (args) => {
       const stay = add(args || {}, (ref) => BUNDLED.includes(ref));
       await issueID(stay);
+      await nativeCall('demo.addGuest', asStay(stay)); // the same guest, registered in the iPad app
       return { reference: stay.reference };
     },
     'operator.removeDemoGuest': async ({ reference }) => {

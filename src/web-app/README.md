@@ -14,7 +14,7 @@ The iPad app's screens as a web page: develop in any browser, run on the iPad in
    mock sensors (ID, face, depth)              Sources/Concierge/Hybrid/ (HybridRootView, HybridBridge)
    → dev server (src/web-twin)                 → existing services: DepthScanner / ARKit, PassportAssessmentSession,
      Keera key stays server-side                  SignedHotelID, ReservationStore, WayfinderRouter, KeeraClient,
-     Kokoro voice, optional Whisper               ApertusEngine (llama.cpp), WayfinderVoice, VoiceBench, Keychain
+     open voices (Kokoro, Piper), Parakeet        ApertusEngine (llama.cpp), WayfinderVoice, VoiceBench, Keychain
 ```
 
 - The lobby is `src/robot-sim` in a frame, under the screens, as in `LobbyGuestExperience`.
@@ -32,13 +32,22 @@ The iPad app's screens as a web page: develop in any browser, run on the iPad in
   `LLM_API_KEY` keeps Keera (70B), and an explicit `LLM_BASE_URL` wins.
 - `?tablet=1` opens the guest tablet at start.
 - **Talk** asks for the real microphone, as on the iPad: the browser's permission prompt appears and the level meter follows the live input. A refused permission is reported, never replaced by a silent mock.
-- **Speech-to-text is a URL now.** The server does not build whisper. Set `BELLBOT_STT_URL` to a
-  running whisper-server and `POST /api/stt` proxies to it; with no URL the status says `"stt": false`
-  and the page takes the guest's words by typing. To provision whisper.cpp by hand, run
-  `python3 src/web-twin/voice_setup.py` (it downloads, builds and caches under `.build-voice/`), start
-  the `whisper-server` it prints, and point `BELLBOT_STT_URL` at it. `WHISPER_SERVER` and
-  `WHISPER_MODEL` in `src/web-twin/twin.local.json` configure the *twin*, which still has its own
-  server.
+- **Speech goes through the speech server.** `src/web-twin/server.py` hosts the open voices and
+  speech recognition; this server proxies `/api/tts` and `/api/stt` to it and reads its
+  `/api/config` for `/api/dev/status` (`ttsLangs`, `stt`, `sttDetail`, `sttEngine`). Start it on its
+  own port and set `BELLBOT_SPEECH_URL` (or `BELLBOT_TTS_URL` / `BELLBOT_STT_URL` separately):
+
+  ```sh
+  python3 src/web-twin/server.py --port 8796 &
+  cd src/server && BELLBOT_SPEECH_URL=http://127.0.0.1:8796 node src/index.ts
+  ```
+
+  Without it the status says `"stt": false` and the page takes the guest's words by typing.
+- **Speech-to-text needs no configuration.** On first use the speech server provisions Parakeet TDT 0.6B Ultra int8 (Moondream's post-training of NVIDIA Parakeet v3, both CC-BY-4.0; sherpa-onnx export) in the background: a venv with pinned `sherpa-onnx` wheels and the pinned, sha256-checked model (about 670 MB), both in the git-ignored `.build-voice/`. `/api/dev/status` reports `"stt": "preparing"` with the step in `"sttDetail"` until that finishes, and `POST /api/stt` answers 503 with a human sentence meanwhile, so the page says it is still setting itself up instead of pretending. Then `"sttEngine"` says what runs (`parakeet-cpu` or `parakeet-webgpu`).
+  - Prerequisites: `python3` with `venv` and `pip`, and `ffmpeg` for recordings that are not 16 kHz mono WAV.
+  - Parakeet is the only engine. If it cannot be set up, `"stt"` is `false` with the reason in `"sttDetail"`, and the page takes the guest's words by typing.
+  - Optional GPU path: `"stt": {"provider": "webgpu"}` (Parakeet v3 fp16 on ONNX Runtime WebGPU). Settings and licences: [web twin README](../web-twin/README.md#speech-recognition). To warm the cache without starting the server: `python3 src/web-twin/voice_setup.py`.
+- **Voices are open weights only.** Kokoro (en/fr/it/es/pt) and Piper's `de_DE-thorsten-medium` for German (run `sh scripts/get-face-models.sh` once to fetch it into `Models/piper/`). The browser's own voice (`speechSynthesis`) is never used: without a server voice for the language the reply is text only, with one quiet note. Details: [web twin README](../web-twin/README.md#german-voice).
 - Live places, directions, the map and BellBot's area answers run on OpenStreetMap by default, with no key (`MAPS_PROVIDER=osm`): places from Nominatim, with OSM opening hours (`src/server/src/maps/osm.ts`, `opening-hours.ts`); walking, cycling and driving routes from OSRM on the FOSSGIS servers; trams, buses and trains from the Swiss open timetable API (transport.opendata.ch); map tiles from OpenStreetMap, fetched by the server (`maps/tiles.ts`). These public services ask for light use: the server caches every answer and spaces Nominatim calls one a second. To self-host, point `MAPS_NOMINATIM_URL`, `MAPS_OSRM_URL`, `MAPS_TRANSIT_URL` or `MAPS_TILE_URL` at your own instances; `MAPS_USER_AGENT` names the client. The hotel's location is FHNW Campus Dreispitz (`src/server/src/maps/google.ts`, `HOTEL`).
 - To use Google instead, set `MAPS_PROVIDER=google` and `GOOGLE_MAPS_SERVER_KEY` in the repo-root `.env` (a key restricted to **Places API (New)** and **Routes API**; the page never sees it). The server keeps every SKU under Google's free monthly cap (`src/server/src/maps/budget.ts`; counts in `src/server/maps-usage.json`): Text Search Pro 4,000, Text Search Enterprise 800, Compute Routes Essentials 8,000; override with `MAPS_CAP_*`. The map itself stays on OpenStreetMap tiles.
 

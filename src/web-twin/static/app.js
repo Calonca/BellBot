@@ -645,7 +645,7 @@ async function init() {
   const sel = $('#model');
   for (const m of S.cfg.models) { const o = document.createElement('option'); o.value = o.textContent = m; sel.appendChild(o); }
   sel.value = S.cfg.defaultModel;
-  $('#services').textContent = `Apertus ${S.cfg.llm ? 'on' : 'no key'} · Kokoro ${S.cfg.tts ? 'on' : 'off'} · Whisper ${S.cfg.stt ? 'on' : 'off'}`;
+  $('#services').textContent = `Apertus ${S.cfg.llm ? 'on' : 'no key'} · Kokoro ${S.cfg.tts ? 'on' : 'off'} · Parakeet ${S.cfg.stt === true ? 'on' : S.cfg.stt ? 'preparing' : 'off'}`;
   if (!S.cfg.stt) $('#mic').disabled = true;
   $('#approach').onclick = () => deliver('approach');
   $('#send').onclick = () => { guestSays($('#text').value); $('#text').value = ''; };

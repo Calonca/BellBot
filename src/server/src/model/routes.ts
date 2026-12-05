@@ -311,6 +311,34 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     }
   };
 
+  /**
+   * What the speech server says about itself (its `/api/config`): which languages have an open voice,
+   * and whether speech recognition is ready, still "preparing", or off and why. Unreachable or not
+   * configured, both are off with one sentence; the page then answers in text and takes typed words.
+   */
+  const speechStatus = async (): Promise<Record<string, unknown>> => {
+    const base = cfg.ttsUrl ?? cfg.sttUrl;
+    const off = (detail: string) => ({ tts: false, ttsLangs: [], stt: false, sttDetail: detail, sttEngine: "" });
+    if (base === undefined) return off("speech recognition is not available");
+    let speech: unknown;
+    try {
+      const reply = await fetch(new URL("/api/config", base), { signal: AbortSignal.timeout(1500) });
+      speech = reply.ok ? await reply.json() : undefined;
+    } catch {
+      speech = undefined;
+    }
+    if (!isRecord(speech)) return off("the speech server is not reachable");
+    const ready = (value: unknown) => (value === "preparing" ? "preparing" : value === true);
+    return {
+      tts: cfg.ttsUrl === undefined ? false : ready(speech.tts),
+      ttsLangs: cfg.ttsUrl !== undefined && Array.isArray(speech.ttsLangs) ? speech.ttsLangs : [],
+      stt: cfg.sttUrl === undefined ? false : ready(speech.stt),
+      sttDetail: cfg.sttUrl === undefined ? "speech recognition is not available"
+        : typeof speech.sttDetail === "string" ? speech.sttDetail : "",
+      sttEngine: typeof speech.sttEngine === "string" ? speech.sttEngine : ""
+    };
+  };
+
   // The twin's per-model readiness (GET /api/ready next to /api/stt): "loading" until each speech model has
   // been warmed once. An older twin without the route reads as unknown, and the page treats unknown as warm.
   const speechReady = async (): Promise<Record<string, unknown>> => {
@@ -335,9 +363,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
       llmUrl: cfg.modelBaseUrl,
       // The one bit the page may know about the key: whether the dev server holds one.
       keeraConfigured: cfg.modelApiKey !== "",
-      tts: cfg.ttsUrl !== undefined,
-      stt: cfg.sttUrl !== undefined,
-      sttDetail: cfg.sttUrl === undefined ? "speech recognition is not available" : "",
+      ...(await speechStatus()),
       models: [...cfg.models],
       defaultModel: cfg.defaultModel
     };
@@ -370,7 +396,11 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     }
     const url = new URL(request.url ?? "/api/stt", "http://localhost");
     const lang = (url.searchParams.get("lang") ?? "").replace(/[^a-z]/g, "").slice(0, 3);
-    const query = lang ? `?lang=${lang}` : "";
+    // A live partial (?partial=1) is skipped by the speech server while a final decodes.
+    const params = new URLSearchParams();
+    if (lang) params.set("lang", lang);
+    if (url.searchParams.get("partial") === "1") params.set("partial", "1");
+    const query = params.size ? `?${params}` : "";
     const bodyBuffer = Buffer.isBuffer(body) ? body : Buffer.from(typeof body === "string" ? body : "");
     await proxy(request, response, cfg.sttUrl + query, {
       body: bodyBuffer,
@@ -380,7 +410,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
 
   const tts = async (body: unknown, request: IncomingMessage, response: ServerResponse): Promise<void> => {
     if (cfg.ttsUrl === undefined) {
-      json(response, { ok: false, error: "Kokoro is not configured" }, 404);
+      json(response, { ok: false, error: "no speech voice is configured (Kokoro, Piper)" }, 404);
       return;
     }
     await proxy(request, response, cfg.ttsUrl, {

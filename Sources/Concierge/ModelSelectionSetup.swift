@@ -196,10 +196,9 @@ struct ModelSelectionSetup: View {
 
 /// The room’s own noise, read by the same on-device model the guest microphone uses.
 ///
-/// Host experiments showed Whisper tiny.en turning ordinary room noise into the single word “You”
-/// with a no-speech probability so low that the wrapper’s 0.85 guard never fires. The guest flow now
-/// refuses a turn nobody spoke into; this is the operator’s way to judge the transcription itself on
-/// the iPad. It records three seconds with the operator silent and prints the words that come back.
+/// Host experiments showed the earlier Whisper tiny.en turning ordinary room noise into the single word
+/// “You”. Parakeet replaced it and is unmeasured on room noise; the guest flow refuses a turn nobody
+/// spoke into, and this is the operator’s way to judge the transcription itself on the iPad. It records three seconds with the operator silent and prints the words that come back.
 private struct VoiceNoiseProbe: View {
     @State private var running = false
     @State private var outcome: String?
@@ -249,7 +248,7 @@ private struct VoiceNoiseProbe: View {
             do {
                 try session.setCategory(.record, mode: .measurement)
                 try session.setActive(true)
-                // The guest path’s own container: 16 kHz mono 16-bit PCM, the same input for Whisper.
+                // The guest path’s own container: 16 kHz mono 16-bit PCM, the same input `OfflineSpeech` reads.
                 let recorder = try AVAudioRecorder(url: url, settings: [
                     AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16_000,
                     AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16,

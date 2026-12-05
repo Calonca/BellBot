@@ -248,6 +248,7 @@ const classifyExtension = (): Extension => defineExtension({
 /* ------------------------------------------------------------------------------------- answer */
 export const HOTEL_FACTS = `${HOTEL.name} (demo hotel), at ${HOTEL.site}, ${HOTEL.address}, in the Dreispitz quarter on the southern edge of Basel.
 - Reception is staffed 24 hours; at night BellBot handles arrivals and keys.
+- The hotel team can be reached by phone on +41 61 000 00 00.
 - Breakfast: breakfast room, door on the left of the reception desk, 06:30-10:30 (weekends until 11:00).
 - Lifts on the right of the lobby; rooms 210-215 and the gym are along the corridor past the lifts.
 - Gym: open 24 hours with the room key. Lounge with seating by the night window.
@@ -260,7 +261,7 @@ export const ANSWER_SYSTEM = "You are BellBot, the night concierge robot at Mais
   "anything.\n" + HOTEL_FACTS;
 
 /**
- * The guest's language, as Whisper heard it. The page sends the two-letter code; the model is told
+ * The guest's language, as speech recognition heard it. The page sends the two-letter code; the model is told
  * to answer in it even when the words came out mixed. Kept as a reader so the section stays a
  * single rendered string per turn, and reset after each answer.
  */

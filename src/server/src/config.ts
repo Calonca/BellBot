@@ -137,6 +137,12 @@ const startLocalLlm = explicitBase === undefined && env("BELLBOT_LIVE_LLM_URL") 
 /** The mode a route table was opened in decides JSON form and schema; those cannot change mid-open. */
 const localStart = explicitBase === undefined && !keeraMode;
 
+/** A path on the speech server, when BELLBOT_SPEECH_URL names one. */
+function speechUrl(pathname: string): string | undefined {
+  const base = env("BELLBOT_SPEECH_URL");
+  return base === undefined ? undefined : base.replace(/\/+$/, "") + pathname;
+}
+
 /** Swap the running key. Called by /api/operator/keera-key after the .env is written. */
 export const setModelApiKey = (value: string): void => {
   modelApiKey = value;
@@ -206,8 +212,10 @@ export const config: Config = {
   },
   bigBudgetMs: number("BELLBOT_BIG_BUDGET_MS", 45_000),
 
-  ttsUrl: env("BELLBOT_TTS_URL"),
-  sttUrl: env("BELLBOT_STT_URL")
+  // BELLBOT_SPEECH_URL names the speech server (src/web-twin/server.py: Kokoro, Piper, Parakeet) once;
+  // BELLBOT_TTS_URL / BELLBOT_STT_URL still point either service somewhere else.
+  ttsUrl: env("BELLBOT_TTS_URL") ?? speechUrl("/api/tts"),
+  sttUrl: env("BELLBOT_STT_URL") ?? speechUrl("/api/stt")
 };
 
 /** The served roots, in the shape `src/http/static.ts` wants. */

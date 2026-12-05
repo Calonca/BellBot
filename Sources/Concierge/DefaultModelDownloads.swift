@@ -56,7 +56,7 @@ enum DefaultModels {
     /// The guest voice: the Kokoro v1.0 int8 files `VoiceBenchWorker.synthesizeGuestReply` speaks with
     /// (model.int8.onnx, voices.bin, tokens.txt and espeak-ng-data, 160 MB), pinned in
     /// `VoiceModelFiles.kokoroInt8` and stored where the voice bench keeps them, so either one
-    /// finds what the other downloaded. Without it a reply falls back to the iPad's system voice.
+    /// finds what the other downloaded. Without it a reply is text only (open voices only, never the system voice).
     static let guestVoice = DefaultModel(
         id: VoiceModelID.kokoroInt8.rawValue,
         title: "Kokoro guest voice",
@@ -69,9 +69,8 @@ enum DefaultModels {
     /// only fetched by a build that can run it (sherpa-onnx linked, scripts/prepare-voice-bench.sh).
     static let all: [DefaultModel] = [eightB] + (VoiceModelCatalog.kokoroInt8.isAvailable ? [guestVoice] : [])
 
-    /// Speech recognition is not downloaded: whisper tiny.en ships inside the app
-    /// (scripts/prepare-speech.sh, Models/ggml-tiny.en-q5_1.bin). Nil when this build lacks it.
-    static var bundledSpeechModel: URL? { OfflineSpeech.bundledModel }
+    // Speech recognition is not a row here: Parakeet Ultra (`ParakeetSpeech`, `VoiceModelCatalog.speechRecognition`)
+    // is fetched by `ModelDownloader` after launch and shown by `SpeechRecognitionRow`.
 
     /// The model the app runs and shows as selected, until the operator chooses another one.
     /// This is the only place that decides it: the picker, the concierge, the bridge and the web
@@ -273,29 +272,61 @@ struct DefaultModelRow: View {
     }
 }
 
-/// Operator setup's view of the guest's speech: recognition ships in the app, the voice is downloaded.
-/// Says what is missing in a sentence, so a gap shows here and not at the guest's first word.
+/// Parakeet Ultra, the iPad's only speech-to-text, downloaded by `ModelDownloader` after launch
+/// (`ParakeetSpeech.start`). Until it is ready, voice input is off and guests type.
+struct SpeechRecognitionRow: View {
+    @ObservedObject private var downloader = ModelDownloader.shared
+
+    var body: some View {
+        let spec = ParakeetSpeech.spec
+        Group {
+            if ParakeetSpeech.isInstalled {
+                Label("Speech recognition · \(spec.name) · \(ModelDownloader.format(spec.totalBytes))",
+                      systemImage: "checkmark.circle")
+            } else {
+                switch downloader.state(of: spec) {
+                case .ready:
+                    Label("Speech recognition · \(spec.name) · \(ModelDownloader.format(spec.totalBytes))",
+                          systemImage: "checkmark.circle")
+                case .downloading(let done, let total, _):
+                    ProgressView(value: Double(done), total: Double(max(total, 1))) {
+                        Text("Downloading speech recognition · \(Int(done * 100 / max(total, 1)))% of \(ModelDownloader.format(total))")
+                            .font(.callout)
+                    }
+                    Button("Pause download") { downloader.cancel(spec.id) }
+                case .verifying:
+                    ProgressView { Text("Verifying SHA-256 · \(ModelDownloader.format(spec.totalBytes))").font(.callout) }
+                case .missing(let left):
+                    Label("Speech recognition has not downloaded yet · \(ModelDownloader.format(left)) left. Guests can type until then.",
+                          systemImage: "arrow.down.circle")
+                    Button("Download now") { ParakeetSpeech.start() }
+                case .failed(let message):
+                    Label(message, systemImage: "exclamationmark.triangle").font(.callout)
+                    Button("Try again") { ParakeetSpeech.start() }
+                }
+            }
+        }
+        .accessibilityIdentifier("speechRecognitionRow")
+    }
+}
+
+/// Operator setup's view of the guest's speech: recognition (Parakeet) and the voice (Kokoro) are both
+/// downloaded. Says what is missing in a sentence, so a gap shows here and not at the guest's first word.
 struct SpeechModelsSection: View {
     var body: some View {
         Section {
-            if let model = DefaultModels.bundledSpeechModel {
-                Label("Speech recognition · bundled with the app · \(model.lastPathComponent)", systemImage: "checkmark.circle")
-            } else {
-                Label("Speech recognition is missing from this build: run scripts/prepare-speech.sh and rebuild. Guests can type until then.",
-                      systemImage: "exclamationmark.triangle")
-                    .font(.callout)
-            }
+            SpeechRecognitionRow()
             if DefaultModels.all.contains(DefaultModels.guestVoice) {
                 DefaultModelRow(model: DefaultModels.guestVoice)
             } else {
-                Label("This build cannot run the guest voice (no sherpa-onnx): replies use the iPad's system voice. Run scripts/prepare-voice-bench.sh and link it.",
+                Label("This build cannot run the guest voice (no sherpa-onnx): replies are text only, never the iPad's system voice. Run scripts/prepare-voice-bench.sh and link it.",
                       systemImage: "exclamationmark.triangle")
                     .font(.callout)
             }
         } header: {
             Text("Guest speech")
         } footer: {
-            Text("Whisper tiny.en ships inside BellBot. The Kokoro voice (hexgrad Kokoro-82M, Apache-2.0; espeak-ng data, GPL-3.0) downloads on its own, 160 MB, pinned like the 8B.")
+            Text("Speech recognition (Parakeet Ultra by moondream on NVIDIA Parakeet TDT 0.6B v3, CC-BY-4.0, Core ML build by FluidInference) downloads on its own, 632 MB, pinned. The Kokoro voice (hexgrad Kokoro-82M, Apache-2.0; espeak-ng data, GPL-3.0) downloads on its own, 160 MB, pinned like the 8B.")
         }
         .accessibilityIdentifier("speechModels")
     }

@@ -16,8 +16,15 @@ enum OfflineDemoCheck {
                 guard ProcessInfo.processInfo.environment["BELLBOT_FORCE_OFFLINE"] == "1" else {
                     throw CheckFailure("Cloud connections must be disabled for this test.")
                 }
-                let speech = try await WayfinderVoice().checkService()
-                steps.append("Local synthesis and Whisper transcription: " + speech)
+                // Parakeet is downloaded after launch, and this check runs offline: before it has arrived the
+                // speech step is reported as skipped rather than failed.
+                if ParakeetSpeech.isInstalled {
+                    await ParakeetSpeech.shared.warm()
+                    let speech = try await WayfinderVoice().checkService()
+                    steps.append("Local synthesis and Parakeet transcription: " + speech)
+                } else {
+                    steps.append("Parakeet transcription skipped: speech recognition has not downloaded yet.")
+                }
                 let router = WayfinderRouter()
                 let answer = try await router.route("How do you say thank you in German?", model: nil, engine: engine)
                 guard case .reply(let reply) = answer, reply.localizedCaseInsensitiveContains("danke") else {
