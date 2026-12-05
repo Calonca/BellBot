@@ -1362,6 +1362,12 @@
       // passing trolley) has nothing to answer yet, so the turn stands by instead of ending: the
       // recorder stays open, the partial is cleared, and nothing is transcribed until the guest
       // speaks. Only a minute of standby resets it; a turn with speech hits the 30 s cap in voiceStart.
+      // A spoken turn that nobody is finishing (a finish that failed or was cancelled after the guest spoke)
+      // would keep r.from while the buffer grows: past 30 s it is dropped, so an upload stays bounded.
+      if (r.spoke && live && !['recording', 'recorded', 'transcribing'].includes(voice.state) && r.capture.samples() - (r.from || 0) > 30 * 16000) {
+        traceEvent('voice.reset', { reason: 'stale turn', state: voice.state });
+        freshRecorder(r);
+      }
       if (!r.spoke && live && now - quietSince > 5000) {
         if (voice.state === 'recording') { emit('voice.partial', { text: '' }); setVoice('standby'); }
         else if (voice.state === 'standby' && now - quietSince > 60000) { quietSince = now - 5001; freshRecorder(r); }
@@ -1370,7 +1376,22 @@
     let quietSince = performance.now(), seenState = voice.state, loudSince = 0, lastLoud = 0;
     return () => { clearInterval(timer); r.capture.stop(); ac.close().catch(() => {}); };
   }
+  // r.from stayed stale for 30 s and more in a live test (#127): a finish that threw after the guest had spoken
+  // ("Cancelled." when a reply's playback moved voiceAttempt, a failed upload) left r.spoke and r.from set,
+  // so the buffer kept growing from that old start until the next upload passed the body limit. Whatever
+  // ends the finish, a turn that is not being resumed starts again on an empty buffer.
   async function voiceFinish() {
+    const r = rec;
+    try { return await voiceFinishTurn(); } catch (e) {
+      if (r && r === rec && !r.typed && r.capture && voice.state !== 'recording') {
+        traceEvent('voice.reset', { reason: 'finish failed', error: String(e && e.message || e).slice(0, 80) });
+        freshRecorder(r);
+        if (voice.state === 'transcribing' || voice.state === 'recorded') setVoice('standby');
+      }
+      throw e;
+    }
+  }
+  async function voiceFinishTurn() {
     if (!rec || !['recording', 'recorded', 'standby'].includes(voice.state)) fail('The microphone couldn’t record. Try again or type your message.');
     const r = rec;
     const current = voiceAttempt;
