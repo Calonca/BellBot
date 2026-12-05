@@ -20,7 +20,9 @@ enum VoiceError: LocalizedError {
 }
 
 enum OfflineSpeech {
-    static let bundledModel = Bundle.main.url(forResource: "ggml-tiny.en-q5_1", withExtension: "bin")
+    /// whisper large-v3-turbo (q5_0) when this build carries it, else tiny.en: turbo hears a lobby far better.
+    static let bundledModel = Bundle.main.url(forResource: "ggml-large-v3-turbo-q5_0", withExtension: "bin")
+        ?? Bundle.main.url(forResource: "ggml-tiny.en-q5_1", withExtension: "bin")
     /// Silero v5.1.2 (ggml), bundled next to the Whisper model. It is the speech/non-speech gate:
     /// without it tiny.en turns silence, noise and tones into "You". Missing means ungated, not broken.
     static let bundledVADModel = Bundle.main.url(forResource: "ggml-silero-v5.1.2", withExtension: "bin")

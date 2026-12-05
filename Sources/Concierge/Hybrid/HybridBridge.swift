@@ -54,6 +54,8 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         }, onDeparture: { [weak self] in
             self?.handleDeparture()
         }, onStatus: { [weak self] state in
+            // Only a watching camera can say nobody is there; otherwise the face gate stands aside.
+            if state != "watching" { SpeechGate.facePresent = nil }
             self?.kioskStatus = state
             self?.updateDebugState(state == "watching" ? "starting" : state, faces: 0)
             self?.emit("kiosk.status", ["state": state])
@@ -186,6 +188,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     /// Presence, not identity: a face at the kiosk arms the microphone into standby and its departure
     /// lets the standby clock close it. Nothing here ends a stay.
     private func handlePresence(_ present: Bool, faces: Int) {
+        SpeechGate.facePresent = present
         guard mayWatch else { return }
         emit("presence.state", ["present": present, "faces": faces])
         guard let voice else { return }
