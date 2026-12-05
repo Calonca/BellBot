@@ -696,6 +696,12 @@ def main():
     # guest prompt. Nothing waits for it, and a failed warm-up leaves /api/tts working.
     if twin.tts.available:
         threading.Thread(target=twin.tts.warm, name="kokoro-warm", daemon=True).start()
+    # The page's Silero VAD (and face models) live in src/web-app/face-models/, git-ignored: without them
+    # the microphone falls back to a loudness gate. Fetched once, pinned, in the background.
+    def face_models():
+        failure = voice_setup.ensure_face_models()
+        print("  Browser models: %s" % ("ready" if failure is None else "not fetched — " + failure), flush=True)
+    threading.Thread(target=face_models, name="face-models", daemon=True).start()
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     print("BellBot web twin on http://%s:%d/" % (args.host if args.host != "0.0.0.0" else "localhost", args.port))

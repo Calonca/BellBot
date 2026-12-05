@@ -1226,6 +1226,10 @@
         if (level > 0.35) {
           spoke = true;
           quietSince = now;
+          // The turn heard speech: as the Silero gate does, mark it and keep the audio from 300 ms
+          // before this tick, or voiceFinish() reads the turn as silence and never transcribes it.
+          if (!r.spoke) r.from = Math.max(0, r.capture.samples() - Math.round(0.35 * 16000));
+          r.spoke = true;
           if (voice.state === 'standby') setVoice('recording'); // the guest took the turn back
           if (endedAt && now - endedAt < 1600) { endedAt = 0; emit('voice.resumed', {}); }
         } else if (spoke && level < 0.2 && now - quietSince > 400 && live && voice.state === 'recording') {

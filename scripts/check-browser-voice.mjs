@@ -142,7 +142,7 @@ await page.addInitScript(() => {
   setInterval(hook, 100);
 });
 
-await page.goto(origin + '/web-app/?tablet=1&view=2d', { waitUntil: 'networkidle' });
+await page.goto(origin + '/web-app/?tablet=1&view=2d', { waitUntil: 'load' }); // the page polls: never network-idle
 await page.waitForTimeout(2000);
 report.permissionBefore = await page.evaluate(async () => {
   try { return (await navigator.permissions.query({ name: 'microphone' })).state; } catch (e) { return 'unknown'; }
