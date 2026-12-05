@@ -45,14 +45,30 @@ struct WayfinderRouter {
         Ride requests only open a proposal. Never claim a booking or invent a destination.
         """
 
-    func route(_ message: String, model: KeeraModel?, engine: ApertusEngine, history: [WayfinderTurn] = [], localModel: LocalApertusModel = .mini) async throws -> WayfinderAction {
+    /// A durable tool-choice turn for the local path: `(kind, value)`, or `nil` when the reply was not a proposal.
+    typealias HarnessTurn = @Sendable (String) async throws -> (kind: String, value: String)?
+
+    func route(_ message: String, model: KeeraModel?, engine: ApertusEngine, history: [WayfinderTurn] = [], localModel: LocalApertusModel = .mini,
+               harness: HarnessTurn? = nil) async throws -> WayfinderAction {
         let input = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !input.isEmpty, input.count <= 1200 else { throw Failure.input }
         try Task.checkCancellation()
         if let model {
             let request = try Self.request(input, model: model, apiKey: KeeraKeyStore.read())
-            let data = try await KeeraClient.send(request)
-            return try Self.decode(data, model: model)
+            let data: Data
+            do { data = try await KeeraClient.send(request) } catch {
+                Self.report?("\(model.rawValue) request failed: \(error)")
+                throw error
+            }
+            let raw = String(decoding: data.prefix(2000), as: UTF8.self)
+            do {
+                let action = try Self.decode(data, model: model)
+                Self.report?("\(model.rawValue) → \(action) · raw: \(raw)")
+                return action
+            } catch {
+                Self.report?("\(model.rawValue) decode failed: \(error) · raw: \(raw)")
+                throw error
+            }
         }
         if let explicit = try Self.explicitLocalAction(for: input) { return explicit }
         func conversation() async throws -> WayfinderAction {
@@ -71,6 +87,19 @@ struct WayfinderRouter {
             input.range(of: pattern, options: [.regularExpression, .caseInsensitive]) == nil ? nil : (summary, tool)
         }
         guard !summaries.isEmpty else { return try await conversation() }
+        // The durable harness picks the tool in one turn, as the web server does. Its value must still be the
+        // guest's own words; on any harness failure the two-step on-device selection below runs instead.
+        if let harness, let chosen = try? await harness(input), let tool = Tool(rawValue: chosen.kind) {
+            switch tool {
+            case .stay: return .stay
+            case .clarify: return try await conversation()
+            default:
+                if input.localizedCaseInsensitiveContains(chosen.value) {
+                    return try Self.action(tool.rawValue, fields: ["value": chosen.value])
+                }
+            }
+        }
+        try Task.checkCancellation()
         summaries.append(("ask about something else", .clarify))
         let json = try JSONEncoder().encode(input)
         let quoted = String(decoding: json, as: UTF8.self)
@@ -141,29 +170,67 @@ struct WayfinderRouter {
     }
 
     static func decode(_ data: Data, model: KeeraModel) throws -> WayfinderAction {
-        guard data.count <= 131_072, let body = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+        guard data.count <= 131_072, let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let choices = body["choices"] as? [[String: Any]], choices.count == 1,
               let message = choices[0]["message"] as? [String: Any], message["role"] as? String == "assistant",
               message["function_call"] == nil || message["function_call"] is NSNull else { throw Failure.selection }
         let finish = choices[0]["finish_reason"] as? String
         if !model.usesNativeTools {
-            guard finish == "stop", message["tool_calls"] == nil || message["tool_calls"] is NSNull || (message["tool_calls"] as? [Any])?.isEmpty == true,
-                  let content = message["content"] as? String,
-                  let obj = try JSONSerialization.jsonObject(with: Data(content.utf8)) as? [String: Any],
-                  Set(obj.keys) == ["name", "arguments"], let name = obj["name"] as? String,
-                  let fields = obj["arguments"] as? [String: Any] else { throw Failure.selection }
-            return try action(name, fields: fields)
+            guard finish == "stop" || finish == "length", message["tool_calls"] == nil || message["tool_calls"] is NSNull || (message["tool_calls"] as? [Any])?.isEmpty == true,
+                  let content = message["content"] as? String else { throw Failure.selection }
+            // Thinking models wrap the object in reasoning and code fences; take the one JSON object out.
+            let visible = Self.strippingReasoning(content)
+            if let obj = Self.jsonObject(in: visible), Set(obj.keys) == ["name", "arguments"], let name = obj["name"] as? String,
+               let fields = obj["arguments"] as? [String: Any] {
+                if let picked = try? action(name, fields: fields) { return picked }
+                // An invented tool ("tools", "answer", …) with a sentence as its value: the model is answering,
+                // not choosing. Say the sentence rather than failing the turn.
+                if Tool(rawValue: name) == nil, let value = fields["value"] as? String {
+                    let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !text.isEmpty, !text.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) {
+                        return .reply(String(text.prefix(600)))
+                    }
+                }
+            }
+            // No tool in the reply: small talk. Answer with the model's own words rather than an error.
+            guard !visible.isEmpty, !visible.contains("{") else { throw Failure.selection }
+            return .reply(String(visible.prefix(600)))
         }
         guard finish == "tool_calls", let calls = message["tool_calls"] as? [[String: Any]], calls.count == 1,
               calls[0]["type"] as? String == "function", let function = calls[0]["function"] as? [String: Any],
               let name = function["name"] as? String, let args = function["arguments"] as? String,
-              let fields = try JSONSerialization.jsonObject(with: Data(args.utf8)) as? [String: Any] else { throw Failure.selection }
+              let fields = (try? JSONSerialization.jsonObject(with: Data(args.utf8))) as? [String: Any] else { throw Failure.selection }
         return try action(name, fields: fields)
+    }
+
+    /// Debug sink for the cloud route: Keera's raw reply and any error, shown in the debug panel's events.
+    nonisolated(unsafe) static var report: (@Sendable (String) -> Void)?
+
+    /// The reply without `<think>…</think>` reasoning (an unclosed one drops everything after it).
+    static func strippingReasoning(_ content: String) -> String {
+        var text = content
+        while let open = text.range(of: "<think>") {
+            if let close = text.range(of: "</think>", range: open.upperBound..<text.endIndex) {
+                text.removeSubrange(open.lowerBound..<close.upperBound)
+            } else { text.removeSubrange(open.lowerBound..<text.endIndex) }
+        }
+        if let close = text.range(of: "</think>") { text.removeSubrange(text.startIndex..<close.upperBound) }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// The first `{` to the last `}` of `text`, parsed, or nil.
+    static func jsonObject(in text: String) -> [String: Any]? {
+        guard let start = text.firstIndex(of: "{"), let end = text.lastIndex(of: "}"), start < end else { return nil }
+        return (try? JSONSerialization.jsonObject(with: Data(text[start...end].utf8))) as? [String: Any]
     }
 
     private static func action(_ name: String, fields: [String: Any]) throws -> WayfinderAction {
         guard let tool = Tool(rawValue: name) else { throw Failure.selection }
         if tool == .stay && fields.isEmpty { return .stay }
+        // Thinking models sometimes choose clarify without the question: ask a plain one instead of failing.
+        if tool == .clarify, ((fields["value"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return .clarify("Sorry, could you say that again? I can help with directions, nearby places, a ride, or your stay.")
+        }
         guard fields.count == 1, let raw = fields["value"] as? String,
               !raw.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { throw Failure.selection }
         let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)

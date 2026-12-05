@@ -1,5 +1,6 @@
 /* BellBot dev backend: runs the web UI in a desktop browser, without the iPad.
-   Real through dev_server.py: Apertus on Keera (concierge, classify), Kokoro voice, whisper.
+   Real through the server in src/server (node src/index.ts): the concierge as a pi-durable Harness,
+   the durable visit state, Kokoro voice and whisper when their URLs are configured.
    Faked here: local ID reading and assessment, signed IDs, TrueDepth enrollment/verification, Keychain records, reservations.
    Dev controls: press ` (backquote) or the "Dev controls" button to force sensor outcomes.
    Contract: BRIDGE.md. The Keera key stays in the dev server; this file never sees it. */
@@ -24,7 +25,52 @@
 
   /* ------------------------------------------------------------ server */
   let server = { llm: false, tts: false, stt: false, defaultModel: 'apertus-v1-5-70b' };
+  // The browser routes the way the iPad does (WayfinderRouter.explicitLocalAction): a fixed rule
+  // list decides the ordinary requests and everything else is conversation. The forced-tool router
+  // answered "stay" for both "directions to Basel SBB" and "how is it going", so it is not asked.
+  const CITY_PLACE = /\b(sbb|station|airport|museum|m[üu]nster|cathedral|marktplatz|rhine|bridge|old town|basel)\b/i;
+  function placeValue(text, place) {
+    if (place) return place;
+    const s = String(text);
+    const m = s.match(/\b(?:to|for|at|in)\s+([^\n]{2,40})$/i)
+      || s.match(/\b(?:where(?:'s| is| are)|find|locate|show me)\s+(?:the\s+|a\s+|an\s+)?([^\n]{2,40})$/i);
+    return m ? m[1].trim().replace(/[.?!]+$/, '') : '';
+  }
+  function localRoute(text) {
+    const t = String(text || '').trim();
+    if (!t) return { kind: 'chat', value: '' };
+    const place = (window.FloorPlan && window.FloorPlan.placeFor(t)) || null;
+    if (/\b(reservation|booking|my stay|my room|checkout|check-out|check out|late check)\b/i.test(t)) return { kind: 'stay', value: '' };
+    if (/\b(ride|taxi|cab|car|chauffeur|driver|transfer|pick me up)\b/i.test(t)) {
+      const dest = placeValue(t, place);
+      return dest ? { kind: 'ride', value: dest } : { kind: 'clarify', value: 'Where should the car take you?' };
+    }
+    if (/\b(directions?|walk|walking|route|navigate|take me|bring me|lead me|way to|how (do|can) i get|how to get|which (tram|bus))\b/i.test(t)) {
+      const dest = placeValue(t, place);
+      const mode = /\b(tram|bus|train|transit|public transport|s-bahn|metro)\b/i.test(t) ? 'transit'
+        : /\b(bike|bicycle|cycle|cycling)\b/i.test(t) ? 'bicycle' : /\b(drive|driving)\b/i.test(t) ? 'drive' : 'walk';
+      return dest ? { kind: 'navigate', value: dest, mode } : { kind: 'clarify', value: 'Where would you like to go?' };
+    }
+    if (/\b(nearby|near me|near here|near the hotel|around here|nearest|closest)\b/i.test(t)) {
+      const cat = (t.match(/\b(caf[ée]|coffee|restaurant|bar|pharmacy|chemist|atm|bank|supermarket|shop|hospital|bakery)\b/i) || [])[1];
+      return { kind: 'nearby', value: cat || 'caf\u00e9' };
+    }
+    // Naming a place is not a request to see it: "what time is breakfast" is a question.
+    if (/\b(where|show me|find|map|locate)\b/i.test(t) && (place || CITY_PLACE.test(t))) {
+      return { kind: 'map', value: placeValue(t, place) };
+    }
+    return { kind: 'chat', value: '' };
+  }
   const ready = fetch('/api/dev/status').then((r) => r.json()).then((s) => { server = s; }).catch(() => {});
+  // A keyless clone prepares the live model while the page loads, and whisper may still be warming:
+  // the copy fetched at load can say "preparing". Only true ever means ready.
+  async function watchPreparing() {
+    if (server.llm !== 'preparing' && server.stt !== 'preparing' && server.tts !== 'preparing') return;
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+    await serverStatus();
+    watchPreparing();
+  }
+  ready.then(watchPreparing);
   // /api/dev/status again. The dev server prepares whisper in the background, so the copy fetched at
   // load can still say "preparing" when the guest finally speaks.
   async function serverStatus() {
@@ -39,21 +85,22 @@
       r = await fetch(path, { method: body ? 'POST' : 'GET', headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined, signal });
     } catch (e) {
       if (e.name === 'AbortError') throw e;
-      fail('The dev server is not reachable. Start src/web-app/dev_server.py.');
+      fail('The server is not reachable. Start it with: cd src/server && node src/index.ts');
     }
     const data = await r.json().catch(() => ({ ok: false, error: 'The dev server returned an invalid response.' }));
     return data;
   }
 
-  /* ------------------------------------------------------------ durable state (src/web-durable, optional)
-     When the Node service behind `node src/web-durable/server.mjs` answers /durable/status it owns the
-     attempt records and the stay ledger (durable in one SQLite file, exactly-once per requestId).
-     When it does not, this file keeps the same records exactly as before, in localStorage.
+  /* ------------------------------------------------------------ durable state (src/server, same origin)
+     The server in src/server answers /durable/status and /durable/call itself, on the page's own
+     origin: it owns the attempt records and the stay ledger (durable in one SQLite file,
+     exactly-once per requestId). It is the only backend there is now; when it does not answer, this
+     file keeps the same records as before, in localStorage.
      `durableBackend()` is what the dev panel and app.info report, so a stale localStorage can never
-     quietly stand in for a broken service. */
+     quietly stand in for a server that is down. */
   // Same origin by default: the page's Content Security Policy allows connect-src 'self', not an
-  // arbitrary loopback port, and src/web-app/dev_server.py proxies /durable/* to the Node service.
-  // `?durable=http://host:port` still points at a service directly, which needs that origin in the CSP.
+  // arbitrary loopback port, and the server answers /durable/* on the port it serves the page from.
+  // `?durable=http://host:port` still points at another process, which needs that origin in the CSP.
   const DURABLE_BASE = String(new URLSearchParams(location.search).get('durable') || store.get('durableUrl', '')).replace(/\/+$/, '');
   const durable = { state: 'probing', url: DURABLE_BASE || 'same origin', store: null, piDurable: null, owns: [], error: null };
   const durableUp = () => durable.state === 'up';
@@ -80,7 +127,7 @@
     })
     .catch((e) => {
       Object.assign(durable, { state: 'down', error: e.message || 'unreachable' });
-      console.info('[dev] no durable service at ' + durable.url + ' (' + durable.error + '): attempt records and the stay ledger stay in localStorage. Start it with: node src/web-durable/server.mjs');
+      console.info('[dev] no durable service at ' + durable.url + ' (' + durable.error + '): attempt records and the stay ledger stay in localStorage. Start it with: cd src/server && node src/index.ts');
     })
     .finally(() => refreshPanel());
   async function durableCall(method, args) {
@@ -91,7 +138,7 @@
       r = await fetch(DURABLE_BASE + '/durable/call', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ method, args: args || {} }) });
     } catch (e) {
       durable.state = 'down'; durable.error = e.message || 'unreachable'; refreshPanel();
-      fail('The durable service stopped answering. Start node src/web-durable/server.mjs, or reload to fall back to localStorage.');
+      fail('The durable service stopped answering. Start it with: cd src/server && node src/index.ts, or reload to fall back to localStorage.');
     }
     const body = await r.json().catch(() => null);
     if (!body) fail('The durable service returned an invalid response.');
@@ -195,6 +242,10 @@
   async function attempts(ref) {
     if (!durableUp()) return A.read(attemptsAll(), ref);
     return (await durableCall('arrival.lookup', { reference: ref })).record;
+  }
+  async function clearAttemptsFor(ref) {
+    if (durableUp()) await durableCall('gate.startNewArrival', { reference: ref, requestId: requestIdFor('gate.retryFace:' + ref + ':' + (++scanSeq)) }).catch(() => {});
+    else saveAttempts(ref, A.clear());
   }
   /** A.begin: claim the scan under its requestId. */
   async function beginAttempt(ref, requestId) {
@@ -696,24 +747,30 @@
      the welcome screen and the row in Operator setup can be reviewed here. */
   // The default set, named once, mirroring DefaultModels in the app.
   const DEFAULT_MODEL = { id: 'apertus-v1.5-8b-text', title: 'Apertus v1.5 8B', short: '8B', repo: 'Colby/apertus-v1.5-8b-text-Q4_K_M-GGUF', total: 5059027136 };
-  const downloads = { ready: false, done: 0, total: DEFAULT_MODEL.total, timer: null };
+  // The guest voice downloads through the same machinery on the iPad, so it gets a row of its own.
+  const VOICE_MODEL = { id: 'kokoro-guest-voice', title: 'Kokoro guest voice', short: 'Voice', repo: 'hexgrad/Kokoro-82M', total: 167772160, detail: 'Reads replies aloud on this iPad.' };
+  const downloads = { ready: false, voiceReady: false, done: 0, voiceDone: 0, total: DEFAULT_MODEL.total, timer: null };
   // One place decides the twin's default model, mirroring DefaultModels.selection in the app:
   // the 8B is the declared default, and the browser runs it only once the simulated download lands.
   // A configured Keera model stands in for it only because a browser cannot run an on-device one.
-  const defaultSessionModel = () => (!localOnly && server.llm && catalog.includes(server.defaultModel))
+  const defaultSessionModel = () => (!localOnly && server.llm === true && catalog.includes(server.defaultModel))
     ? 'cloud:' + server.defaultModel
     : 'local:eightB';
   function downloadsState() {
     // A browser runs Apertus on Keera and fetches nothing; the progress is only replayed on request (dev controls).
     if (!ctl.fakeDownload) return { models: [] };
     const state = downloads.ready ? 'ready' : downloads.timer ? 'downloading' : 'waiting';
+    const voiceState = downloads.voiceReady ? 'ready' : downloads.timer ? 'downloading' : 'waiting';
     return { models: [{ ...DEFAULT_MODEL, detail: 'Reads the ID at check-in on this iPad.',
-      done: downloads.ready ? downloads.total : downloads.done, state }] };
+      done: downloads.ready ? downloads.total : downloads.done, state },
+      { ...VOICE_MODEL, done: downloads.voiceReady ? VOICE_MODEL.total : downloads.voiceDone, state: voiceState }] };
   }
   function startDefaultDownload() {
     if (downloads.ready || downloads.timer) return;
     downloads.timer = setInterval(() => {
       downloads.done = Math.min(downloads.total, downloads.done + downloads.total / 40);
+      downloads.voiceDone = Math.min(VOICE_MODEL.total, downloads.voiceDone + VOICE_MODEL.total / 8);
+      if (downloads.voiceDone >= VOICE_MODEL.total) downloads.voiceReady = true;
       if (downloads.done >= downloads.total) {
         downloads.ready = true;
         clearInterval(downloads.timer);
@@ -743,7 +800,9 @@
   async function conciergeAnswer({ text, history }) {
     if (ctl.offline || localOnly) fail(OFFLINE);
     await ready;
-    if (!server.llm) fail('Enter a valid Keera API key.');
+    if (server.llm !== true) await serverStatus();
+    if (server.llm === 'preparing') fail('BellBot is still starting its local model. Try again in a moment.');
+    if (server.llm !== true) fail('Enter a valid Keera API key.');
     const ctrl = new AbortController();
     aborts.add(ctrl);
     const run = { text: '', sentences: [], spoken: 0, speaker: null, done: false, ctrl };
@@ -818,9 +877,23 @@
 
   /* ------------------------------------------------------------ voice (WayfinderVoice) */
   const voice = { state: 'idle', useHotelSpeech: false };
-  // language: the guest's, as Whisper last heard it (the hotel video's narration follows it)
-  const voiceStatus = () => ({ state: voice.state, useHotelSpeech: voice.useHotelSpeech, hotelSpeechAvailable: !localOnly && !!(server.tts && server.stt), language: guestLang });
-  function setVoice(state) { voice.state = state; emit('voice.state', voiceStatus()); }
+  const voiceStatus = () => ({ state: voice.state, useHotelSpeech: voice.useHotelSpeech, hotelSpeechAvailable: !localOnly && !!(server.tts && server.stt),
+    // Always listening needs a real microphone: the typed stand-in would pop its sheet after every turn.
+    autoListen: !localOnly && ctl.mic !== 'typed' && !!navigator.mediaDevices && !!window.MediaRecorder,
+    // the guest's language, as speech recognition last heard it (the hotel video's narration follows it)
+    language: guestLang });
+  function setVoice(state) { if (state === 'recording' && voice.state !== 'recording') voice.since = performance.now(); voice.state = state; emit('voice.state', voiceStatus()); }
+  // A turn starts on an empty buffer: what the microphone heard while nobody was speaking (standby, a
+  // finished reply) is not the guest's words. The stream and its meter stay open, so nothing is reopened.
+  function freshRecorder(r) {
+    if (!r || !r.capture) return;
+    if (r.capture.trim) r.capture.trim(0);
+    r.sent = 0;
+    r.from = 0;
+    r.spoke = false;
+    r.speechMs = 0;
+    r.startedAt = performance.now();
+  }
   let rec = null, playback = null, voiceAttempt = 0;
   function voiceStop() {
     voiceAttempt++;
@@ -829,7 +902,43 @@
     if (playback) { playback.stop(); playback = null; }
     if (voice.state !== 'idle') setVoice('idle');
   }
+  // Full duplex: one microphone stream for the whole conversation. It keeps listening while BellBot
+  // thinks and speaks (echo cancellation keeps BellBot's own voice out), so the guest can interrupt.
+  function stopPlayback() {
+    voiceAttempt++;
+    if (playback) { playback.stop(); playback = null; }
+  }
+  const micAlive = () => rec && !rec.typed && rec.stream && rec.stream.active && rec.capture;
+  // The screen always listens: once the guest has touched the page the microphone stays armed, and
+  // after a reply it rests in standby instead of going dark. There is no Talk button to press.
+  let armed = false;
+  async function restVoice() {
+    if (!armed || voice.state !== 'idle') return;
+    if (voice.useHotelSpeech && ctl.offline) return;
+    try {
+      await voiceStart();
+      if (voice.state === 'recording') setVoice('standby'); // resting: the guest speaks when they like
+    } catch (e) { /* a refused microphone is reported by voiceStart itself */ }
+  }
+  // The guest spoke over BellBot's thinking or reply: the reply stops, and the words already in the
+  // buffer (up to 3 s of pre-roll, the first words included) become the next turn.
+  function bargeIn() {
+    const was = voice.state;
+    if (!micAlive() || !['idle', 'preparingSpeech', 'speaking'].includes(was)) return;
+    stopPlayback();
+    rec.sent = 0;
+    rec.from = 0;      // transcribe the pre-roll, so the first words of the interruption are kept
+    rec.spoke = true;
+    rec.speechMs = 250;
+    setVoice('recording');
+    emit('voice.bargein', { from: was });
+  }
   async function voiceStart() {
+    armed = true;
+    // Talk in standby asks for the same turn back: the recorder never stopped, so nothing new opens.
+    if (voice.state === 'standby' && rec) { setVoice('recording'); return; }
+    // The microphone is still open from the last turn: a new turn starts on it, nothing is asked again.
+    if (micAlive() && ['idle', 'preparingSpeech', 'speaking'].includes(voice.state)) { stopPlayback(); freshRecorder(rec); setVoice('recording'); return; }
     voiceStop();
     if (voice.useHotelSpeech && ctl.offline) fail('This session is running in offline-only mode.');
     const current = voiceAttempt;
@@ -847,7 +956,7 @@
       if (current !== voiceAttempt) fail('Cancelled.');
       rec.vad = vad;
       let stream;
-      try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); } catch (e) {
+      try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } }); } catch (e) {
         rec = null;
         fail('The browser did not give BellBot the microphone. Allow it in the address bar, then talk again, or type your message.');
       }
@@ -858,8 +967,9 @@
         // Partial transcripts need the transcriber; without one the recording is still taken.
         if (rec.transcribe) rec.partials = setInterval(() => partialTranscript(rec, current), 1300);
         // 30 s cap on a turn, counted only once the guest has started speaking; silence just keeps listening.
-        const cap = () => { if (rec && voice.state === 'recording') { if (!rec.spoke) { rec.timer = setTimeout(cap, 30000); return; } rec.capture.stop(); setVoice('recorded'); } };
-        rec.timer = setTimeout(cap, 30000);
+        const turn = rec;
+        const cap = () => { if (rec === turn && voice.state === 'recording') { if (!turn.spoke) { turn.timer = setTimeout(cap, 30000); return; } setVoice('recorded'); } };
+        turn.timer = setTimeout(cap, 30000);
       } else rec.typed = true;
     }
     setVoice('recording');
@@ -868,14 +978,15 @@
   // Streams words while the guest speaks: re-transcribes the audio so far, one request at a time.
   async function partialTranscript(r, attempt) {
     // Nothing is sent to the transcriber before the guest has started speaking: silence gives Whisper nothing
-    // to read and it invents words ("you", "Thank you.").
-    if (!r || !r.spoke || r.busy || attempt !== voiceAttempt || !r.capture || r.capture.samples() === r.sent) return;
+    // to read and it invents words ("you", "Thank you."). The stream outlives a turn, so the live
+    // microphone is recognised by identity, not by the attempt that happened to open it.
+    if (!r || r !== rec || !r.spoke || r.busy || voice.state !== 'recording' || !r.capture || r.capture.samples() === r.sent) return;
     r.busy = true;
     r.sent = r.capture.samples();
     try {
       const res = await transcribeSwiss(r.capture.wav(r.from), true);
       const words = res.ok ? heardWords(res, r) : '';
-      if (attempt === voiceAttempt && voice.state === 'recording' && words) emit('voice.partial', { text: words });
+      if (r === rec && voice.state === 'recording' && words) emit('voice.partial', { text: words });
     } catch (e) { /* the final transcript still runs */ }
     r.busy = false;
   }
@@ -917,6 +1028,7 @@
           // Whisper gets the audio from 300 ms before the speech began, not the silence before it.
           if (!r.spoke) r.from = Math.max(0, runFrom - 0.3 * 16000);
           r.spoke = true;
+          if (voice.state === 'standby') setVoice('recording'); // the guest took the turn back
           if (endedAt && now - endedAt < 1600) { endedAt = 0; emit('voice.resumed', {}); }
         }
       } else if (!spoke) run = 0;
@@ -941,11 +1053,58 @@
       const level = Math.max(0, Math.min(1, (db + 55) / 40));
       emit('voice.level', { level: r.vad && !spoke ? Math.min(level, 0.3) : level });
       if (!r.vad) gate(level > 0.5, level < 0.2, 50, r.capture.samples());
+      // Silence is not a turn: a guest who has not said a word after 5 s (mic noise, a chair, a
+      // passing trolley) has nothing to answer yet, so the turn stands by instead of ending: the
+      // recorder stays open, the partial is cleared, and nothing is transcribed until the guest
+      // speaks. Only a minute of standby abandons the turn; a turn that did contain speech belongs
+      // to the endpoint gate above, and the 30 s cap in voiceStart.
+      const now = performance.now();
+      const live = r === rec && r.stream === stream; // this stream is still the open microphone
+      // A new posture starts the silence clock again: the count that stands a turn by belongs to the
+      // spell of listening, not to the recording object.
+      // A new posture starts the silence clock again: the count that stands a turn by belongs to the
+      // spell of listening, not to the recording object.
+      if (voice.state !== seenState) { seenState = voice.state; quietSince = now; spoke = false; loudSince = 0; }
+      // Full duplex: the guest speaks while BellBot thinks or talks. A higher bar, held for 250 ms, so a
+      // cough or what echo cancellation leaves of BellBot's own voice does not cut it off. While nobody
+      // speaks the buffer keeps only the last 3 s: the pre-roll the interruption keeps its first words in.
+      if (live && ['idle', 'preparingSpeech', 'speaking'].includes(voice.state)) {
+        if (level > 0.5) {
+          loudSince = loudSince || now;
+          if (now - loudSince > 250) { bargeIn(); seenState = 'recording'; spoke = true; quietSince = now; loudSince = 0; }
+        } else {
+          loudSince = 0;
+          if (r.capture.trim) r.capture.trim(3 * 16000); // ≤3 s of pre-roll
+        }
+        return;
+      }
+      // End of speech without the Silero model: a loudness gate at a higher bar, on the same turn rules.
+      if (!r.vad) {
+        if (level > 0.35) {
+          spoke = true;
+          quietSince = now;
+          if (voice.state === 'standby') setVoice('recording'); // the guest took the turn back
+          if (endedAt && now - endedAt < 1600) { endedAt = 0; emit('voice.resumed', {}); }
+        } else if (spoke && level < 0.2 && now - quietSince > 400 && live && voice.state === 'recording') {
+          spoke = false;
+          endedAt = now;
+          emit('voice.endpoint', {});
+        }
+      }
+      // Silence is not a turn: a guest who has not said a word after 5 s (mic noise, a chair, a
+      // passing trolley) has nothing to answer yet, so the turn stands by instead of ending: the
+      // recorder stays open, the partial is cleared, and nothing is transcribed until the guest
+      // speaks. Only a minute of standby resets it; a turn with speech hits the 30 s cap in voiceStart.
+      if (!r.spoke && live && now - quietSince > 5000) {
+        if (voice.state === 'recording') { emit('voice.partial', { text: '' }); setVoice('standby'); }
+        else if (voice.state === 'standby' && now - quietSince > 60000) { quietSince = now - 5001; freshRecorder(r); }
+      }
     }, 50);
+    let quietSince = performance.now(), seenState = voice.state, loudSince = 0;
     return () => { clearInterval(timer); r.capture.stop(); ac.close().catch(() => {}); };
   }
   async function voiceFinish() {
-    if (!rec || !['recording', 'recorded'].includes(voice.state)) fail('The microphone couldn’t record. Try again or type your message.');
+    if (!rec || !['recording', 'recorded', 'standby'].includes(voice.state)) fail('The microphone couldn’t record. Try again or type your message.');
     const r = rec;
     const current = voiceAttempt;
     clearTimeout(r.timer);
@@ -957,14 +1116,15 @@
       setVoice('transcribing');
       await sleep(300);
     } else {
-      if (r.meter) r.meter();
-      clearInterval(r.partials);
-      r.stream.getTracks().forEach((t) => t.stop());
+      // The stream and its meter stay open: the guest may interrupt the reply this turn starts. The
+      // words of this turn are taken now, before the buffer is trimmed for the next one.
+      const turnWav = r.capture.wav(r.from);
+      r.sent = 0;
       if (current !== voiceAttempt) fail('Cancelled.');
       if (!r.spoke) {
         // The microphone never heard speech: nothing is sent, and the turn ends quietly.
-        rec = null;
-        voiceStop();
+        freshRecorder(r);
+        setVoice('standby');
         return { text: '', noSpeech: true };
       }
       setVoice('transcribing');
@@ -986,7 +1146,7 @@
         if (current !== voiceAttempt) fail('Cancelled.');
       } else {
         let res;
-        try { res = await transcribeSwiss(r.capture.wav(r.from)); } catch (e) { res = { ok: false }; }
+        try { res = await transcribeSwiss(turnWav); } catch (e) { res = { ok: false }; }
         // The guest's language, as Whisper heard it: the answer and BellBot's voice follow it.
         if (res && res.ok && SWISS_LANGS.has(res.language) && spokenText(res.text)) guestLang = res.language;
         if (current !== voiceAttempt) fail('Cancelled.');
@@ -995,15 +1155,15 @@
         text = heardWords(res, r);
         if (!text && spokenText(res.text)) {
           // Whisper heard noise and wrote words for it: the turn ends quietly, as for silence.
-          rec = null;
-          voiceStop();
+          freshRecorder(r);
+          setVoice('standby');
           return { text: '', noSpeech: true };
         }
       }
     }
     if (current !== voiceAttempt) fail('Cancelled.');
-    rec = null;
-    voiceStop();
+    if (r.typed) { rec = null; voiceStop(); }
+    else { freshRecorder(r); setVoice('idle'); } // the live mic keeps listening: the reply can be interrupted
     if (!text || !text.trim()) fail('No speech was recognized. Try again or type your message.');
     return { text: text.trim() };
   }
@@ -1037,7 +1197,8 @@
     if (!res.ok || !res.language || SWISS_LANGS.has(res.language)) return res;
     return (await fetch('/api/stt?lang=' + guestLang, { method: 'POST', body: wav })).json();
   }
-  const serverVoice = (lang) => !!server.tts && !localOnly && (server.ttsLangs || ['en', 'fr', 'it']).includes(lang);
+  // "preparing" is a string, and must not read as ready: only true means the voice is there.
+  const serverVoice = (lang) => server.tts === true && !localOnly && (server.ttsLangs || ['en', 'fr', 'it']).includes(lang);
   // No open voice for the reply (no server TTS, or not for this language): the text is already in the chat,
   // so nothing is spoken; the first time, one quiet note says why. Never the browser's own (closed) voice.
   let textOnlyNoted = false;
@@ -1047,7 +1208,7 @@
     .then((r) => (r.ok ? r.blob() : null)).then((b) => (b ? URL.createObjectURL(b) : null)).catch(() => null);
   // A voice that takes sentences as they arrive: each is rendered at once and played in order.
   function streamSpeaker() {
-    voiceStop();
+    stopPlayback();
     const current = voiceAttempt;
     setVoice('preparingSpeech');
     const kokoro = serverVoice(guestLang);
@@ -1064,7 +1225,7 @@
       closed = true;
       urls.forEach((u) => URL.revokeObjectURL(u));
       if (playback && playback.id === current) playback = null;
-      if (current === voiceAttempt) setVoice('idle');
+      if (current === voiceAttempt) restVoice();
       resolveFinished();
     };
     playback = { id: current, stop: () => { ended = true; queue.length = 0; if (audio) audio.pause(); close(); } };
@@ -1088,7 +1249,7 @@
     };
   }
   async function voiceSpeak({ text }) {
-    voiceStop();
+    stopPlayback();
     if (voice.useHotelSpeech && ctl.offline) fail('This session is running in offline-only mode.');
     const current = voiceAttempt;
     setVoice('preparingSpeech');
@@ -1107,7 +1268,7 @@
     if (current !== voiceAttempt) { if (first) URL.revokeObjectURL(first); return; }
     await new Promise((resolve, reject) => {
       const urls = [];
-      const finish = (err) => { if (playback && playback.id === current) playback = null; urls.forEach((u) => u && URL.revokeObjectURL(u)); if (current === voiceAttempt) setVoice('idle'); err ? reject(err) : resolve(); };
+      const finish = (err) => { if (playback && playback.id === current) playback = null; urls.forEach((u) => u && URL.revokeObjectURL(u)); if (current === voiceAttempt) restVoice(); err ? reject(err) : resolve(); };
       if (first) {
         let audio = null, stopped = false;
         playback = { id: current, stop: () => { stopped = true; if (audio) audio.pause(); finish(); } };
@@ -1176,6 +1337,7 @@
       }
     }
     emit('face.debugState', { status, faces: faces.length });
+    emit('face.debugLabels', { faces: status === 'live' ? faces.map((f) => f.debug || { label: 'Face', matched: false }) : [] });
   }
   async function recognizeCamera(generation) {
     if (!recognizer.video) {
@@ -1280,6 +1442,8 @@
       const who = best && (lookup(best)?.guestName || best);
       face.label = best && bestScore >= MATCH ? `${who} · ${bestScore.toFixed(2)}` : `Unknown${who ? ` (closest ${who} · ${bestScore.toFixed(2)})` : ''}`;
       face.known = !!best && bestScore >= MATCH;
+      face.debug = { label: face.label, matched: face.known, guestName: who || undefined, reference: best || undefined,
+        score: best ? bestScore : undefined, threshold: MATCH, enrolledFaces: enrolled.length };
     }
     if (generation !== cameraVersion) return { status: 'paused' };
     debugCamera('live', faces);
@@ -1434,7 +1598,8 @@
       box.querySelector('#dcArrivalHint').textContent = !kioskWatching ? 'Arrival detection paused.' : !enrolled ? 'Check in and enroll a demo guest to simulate recognition.' : '';
       const d = durableBackend();
       const where = d.state === 'up' ? `node · pi-durable ${d.piDurable} · ${d.store}` : d.state === 'probing' ? 'probing…' : `local — ${d.url} unreachable`;
-      box.querySelector('#dcStatus').textContent = `Server: Apertus ${server.llm ? 'on' : 'off (no key)'} · voices ${server.tts ? (server.ttsLangs || []).join('/') || 'on' : 'off'} · whisper ${server.stt ? 'on' : 'off'}\ndurable: ${where}`;
+      const state = (v, on) => (v === true ? on : v === 'preparing' ? 'preparing' : 'off');
+      box.querySelector('#dcStatus').textContent = `Server: Apertus ${server.llm === true ? 'on' : server.llm === 'preparing' ? 'preparing' : 'off (no key)'} · voices ${state(server.tts, (server.ttsLangs || []).join('/') || 'on')} · ${server.sttEngine || 'speech-to-text'} ${state(server.stt, 'on')}\ndurable: ${where}`;
       box.querySelector('#dcStatus').style.whiteSpace = 'pre-wrap';
     };
     refreshPanel = status;
@@ -1447,7 +1612,7 @@
       if (t.id === 'dcFakeDownload') {
         ctl.fakeDownload = t.checked;
         if (ctl.fakeDownload) startDefaultDownload();
-        else { clearInterval(downloads.timer); Object.assign(downloads, { ready: false, done: 0, timer: null }); }
+        else { clearInterval(downloads.timer); Object.assign(downloads, { ready: false, voiceReady: false, done: 0, voiceDone: 0, timer: null }); }
         emit('models.downloads', downloadsState());
       }
       if (t.id === 'dcOffline') { ctl.offline = t.checked; emit('models.state', modelsState()); emit('voice.state', voiceStatus()); }
@@ -1496,7 +1661,7 @@
       await ready;
       if (visit !== visitEpoch) return;
       const html = `<div class="overlay"><div class="dev-sheet" role="dialog" aria-label="Voice models"><h3>Voice models (dev)</h3>
-        <p>Open voices on the dev server (Kokoro, Piper for German): ${server.tts ? (server.ttsLangs || []).join(', ') || 'ready' : 'not configured'}. whisper: ${server.stt ? 'ready' : 'not configured'}. Without a voice, replies are text only.</p>
+        <p>Open voices on the dev server (Kokoro, Piper for German): ${server.tts ? (server.ttsLangs || []).join(', ') || 'ready' : 'not configured'}. ${server.sttEngine || 'speech-to-text'}: ${server.stt === true ? 'ready' : 'not configured'}. Without a voice, replies are text only.</p>
         <p>Speech detection: ${(await window.BellBotVAD.load()) ? 'Silero VAD in the browser.' : 'Silero VAD model missing (run scripts/get-face-models.sh), so a loudness gate decides; noise may pass it.'}</p>
         <p>The iPad's voice bench (Chatterbox, system voices) is native only.</p><button class="cancel" data-act="dev:close">Close</button></div></div>`;
       return emit('dev.sheet', html);
@@ -1545,6 +1710,35 @@
       startArrival();
     },
     'gate.retry': () => { gate.loaded = true; startArrival(); },
+    // "Try again" after a failed face match: forget the stay's attempts and reopen the verify step.
+    'gate.retryFace': async () => {
+      const g = gate.checkedInGuest;
+      if (!g || gate.busy || gate.resetting) return { ...gate };
+      await clearAttemptsFor(g.bookingReference);
+      Object.assign(gate, { deskRequired: false, recordUnavailable: false });
+      if (record(g.bookingReference)) Object.assign(gate, { enrolled: true, message: 'Let’s try again. Look straight at the camera.' });
+      else if (signedForGate && signedForGate.reference === g.bookingReference) gate.message = 'Let’s try again. Look straight at the camera.';
+      else startArrival();
+      pushGate();
+      return { ...gate };
+    },
+    'debug.guests': async () => Promise.all(stays().map(async (r) => {
+      const rec = record(r.reference);
+      const a = await attempts(r.reference).catch(() => A.empty());
+      return { reference: r.reference, guestName: r.guestName, room: r.room, enrolled: !!rec, hasFace: !!(rec && rec.embedding),
+        blocked: blocked(a), qualityFailures: a.qualityFailures || 0, attemptText: guestText(a),
+        inSession: !!(ledger && ledger.stay && ledger.stay.confirmationCode === r.reference),
+        atGate: !!(gate.checkedInGuest && gate.checkedInGuest.bookingReference === r.reference) };
+    })),
+    'debug.reverify': async ({ reference } = {}) => {
+      const r = lookup(reference);
+      if (!r) throw new Error(`No booking ${reference}.`);
+      if (gate.busy) throw new Error('A face scan is running. Cancel it first.');
+      await clearVisit();
+      await clearAttemptsFor(r.reference);
+      if (!(await returning(r))) throw new Error(`${r.guestName} has no current face enrollment. Check them in first.`);
+      return { returning: true };
+    },
     'gate.erase': async () => {
       if (gate.busy || gate.resetting) return;
       gate.resetting = true; gate.message = 'The device owner must authenticate to clear enrollment.'; pushGate();
@@ -1589,6 +1783,24 @@
     'operator.demoIDCard': ({ reference }) => demoIDCard(reference),
     'operator.removeDemoGuest': ({ reference }) => { removeDemoGuest(reference); },
     'arrival.scanID': () => scanID(),
+    // Operator ID card test: one side, simulated read and assessment (the iPad uses Vision + local Apertus 8B).
+    'idtest.scan': async (args) => {
+      const key = await captureSpecimen('alex', ctl.id !== 'normal' ? ctl.id : null);
+      if (!key) return { status: 'cancelled' };
+      if (SCAN_ERRORS[key]) fail(SCAN_ERRORS[key]);
+      const p = SPECIMENS[key].passport;
+      const guestName = p.givenName + ' ' + p.surname;
+      const expectedName = (args && args.guestName || '').trim() || guestName;
+      const expectedEnding = ((args && args.documentEnding || '').trim() || p.documentEnding).slice(-4);
+      emit('idtest.read', { status: 'read', guestName, documentEnding: p.documentEnding, portrait: true, expectedName, expectedEnding });
+      await new Promise((r) => setTimeout(r, 1200));
+      const issues = [];
+      if (expectedName.toLowerCase() !== guestName.toLowerCase()) issues.push('nameMismatch');
+      if (expectedEnding !== p.documentEnding) issues.push('docNumberMismatch');
+      const verdict = !issues.length ? 'consistent' : issues.length === 1 && issues[0] === 'nameMismatch' ? 'needsReview' : 'inconsistent';
+      return { status: 'read', guestName, documentEnding: p.documentEnding, portrait: true, expectedName, expectedEnding,
+        verdict, issues, question: issues.length ? 'Does the guest have another ID that matches the booking?' : '', seconds: 1.2 };
+    },
     'arrival.chooseSignedID': async () => {
       if (!arrival.reservation) return { status: 'cancelled' };
       const key = await chooser('Choose a signed demo ID', 'Files on this iPad (mock).', Object.entries(SIGNED_IDS).map(([k, v]) => [k, v.label + '.bellbotid']));
@@ -1648,10 +1860,10 @@
       emit('models.state', state);
       return state;
     },
-    'concierge.route': async ({ text, history, model }) => {
-      const res = await keeraCall('/api/dev/route', { text, history: (history || []).slice(-6), model: cloudModel(model) });
-      return res.action;
-    },
+    // Decided here, not by the router: the iPad has always routed with a fixed rule list, and the
+    // guest's own words are the only thing a route needs. A chat turn streams the concierge's own
+    // answer in app.js; a greeting never becomes "open your reservation".
+    'concierge.route': async ({ text }) => localRoute(text),
     'concierge.classify': async ({ text, model }) => {
       const res = await keeraCall('/api/dev/classify', { text, model: cloudModel(model) });
       return { action: res.action };
@@ -1667,12 +1879,32 @@
     'voice.stop': () => voiceStop(),
     'voice.setHotelSpeech': ({ on }) => { voice.useHotelSpeech = !localOnly && !!on; emit('voice.state', voiceStatus()); return voiceStatus(); },
     'native.present': (args) => present(args),
-    'operator.status': async () => { await ready; return { issuerInstalled: true, issuerStaged: false, eightBInstalled: downloads.ready, eightBNote: 'Not used in the browser (Apertus runs on Keera).', eightBFile: 'apertus-v1.5-8b-text-q4_k_m.gguf', keeraConfigured: !!server.llm, speechHost: server.tts ? 'dev server (Kokoro, whisper)' : null, speechAddress: '', webUI: true }; },
+    'operator.status': async () => {
+      await ready;
+      // The key lives on the server: the only thing the page learns is whether one is configured.
+      const s = await serverStatus();
+      return { issuerInstalled: true, issuerStaged: false, eightBInstalled: downloads.ready, eightBNote: 'Not used in the browser (Apertus runs on the server endpoint).', eightBFile: 'apertus-v1.5-8b-text-q4_k_m.gguf', keeraConfigured: !!s.keeraConfigured, speechHost: s.tts ? 'dev server (Kokoro, whisper)' : null, speechAddress: '', webUI: true };
+    },
     'operator.chooseIssuerKey': () => ({ message: 'The browser uses a built-in demo issuer. Hotel public key installed.' }),
     'operator.importEightB': () => fail('The offline 8B model runs only on the iPad. In a browser, Apertus runs on Keera through the dev server.'),
     'operator.cancelImport': () => {},
-    'operator.saveKeeraKey': () => fail('In a browser the Keera key stays in the dev server (LLM_API_KEY or the git-ignored .env).'),
-    'operator.removeKeeraKey': () => fail('In a browser the Keera key stays in the dev server (LLM_API_KEY or the git-ignored .env).'),
+    // In a browser the key is the dev server's: one POST to the same origin, and the server writes it
+    // to the git-ignored .env (0600) and swaps it into the running config. Nothing comes back but
+    // "configured", and the field is cleared before the call so the key is not left in the DOM.
+    'operator.saveKeeraKey': async ({ key } = {}) => {
+      const r = await fetch('/api/operator/keera-key', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key }) });
+      const data = await r.json().catch(() => ({ ok: false, error: 'The dev server returned an invalid response.' }));
+      if (!r.ok || !data.ok) throw new Error(data.error || 'The dev server refused the key.');
+      await serverStatus();
+      return { message: 'Key saved on the dev server. It never reaches this page, and the next request uses it.' };
+    },
+    'operator.removeKeeraKey': async () => {
+      const r = await fetch('/api/operator/keera-key', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ remove: true }) });
+      const data = await r.json().catch(() => ({ ok: false, error: 'The dev server returned an invalid response.' }));
+      if (!r.ok || !data.ok) throw new Error(data.error || 'The dev server could not remove the key.');
+      await serverStatus();
+      return { message: 'Key removed from the dev server.' };
+    },
     'operator.saveSpeech': () => fail('In a browser the dev server provides speech (Kokoro and whisper).'),
     'operator.setWebUI': () => fail('The native SwiftUI screens exist only on the iPad.'),
     'lobby.call': () => {},

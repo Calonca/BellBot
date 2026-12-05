@@ -66,6 +66,11 @@ if [[ -n ${BELLBOT_SPEECH_CONFIG_FILE:-} ]]; then
   export DEVICECTL_CHILD_BELLBOT_SPEECH_BOOTSTRAP
   DEVICECTL_CHILD_BELLBOT_SPEECH_BOOTSTRAP=$(cat "$BELLBOT_SPEECH_CONFIG_FILE")
 fi
+# The hosted BellBot server for live maps and area answers: {"baseURL":"https://…","token":"…"}.
+if [[ -n ${BELLBOT_SERVER_CONFIG_FILE:-} ]]; then
+  export DEVICECTL_CHILD_BELLBOT_SERVER_BOOTSTRAP
+  DEVICECTL_CHILD_BELLBOT_SERVER_BOOTSTRAP=$(cat "$BELLBOT_SERVER_CONFIG_FILE")
+fi
 if [[ -z "$variant" ]]; then
   check_id=$(uuidgen)
   export DEVICECTL_CHILD_BELLBOT_FORCE_OFFLINE=1
@@ -85,7 +90,7 @@ if (( configure_keera )); then
 else
   "${launch[@]}"
 fi
-unset DEVICECTL_CHILD_BELLBOT_SPEECH_BOOTSTRAP
+unset DEVICECTL_CHILD_BELLBOT_SPEECH_BOOTSTRAP DEVICECTL_CHILD_BELLBOT_SERVER_BOOTSTRAP
 if [[ -n "$variant" ]]; then exit 0; fi
 echo "On first check-in, present the demo passport and confirm the stay. Enroll if prompted, then verify your face."
 echo "Waiting for the on-device booking and car test (Ctrl-C leaves the app installed)."

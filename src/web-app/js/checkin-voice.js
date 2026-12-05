@@ -5,9 +5,12 @@
   'use strict';
   const bridge = window.bellbotNative;
   const native = bridge?.backend === 'native';
+  let serverVoice = false;
   let audio = null;
+  let audioURL = null;
   let available = false;
   let muted = !native;
+  let guestMuted = false;
   let active = true;
   let activation = 0;
   let promptKey = null;
@@ -21,7 +24,10 @@
     if (!playback) return;
     playback = null;
     if (native) bridge.call('arrival.stopPrompt').catch(() => {});
-    else if (audio) { audio.pause(); audio = null; }
+    else {
+      if (audio) { audio.pause(); audio.src = ''; audio = null; }
+      if (audioURL) { URL.revokeObjectURL(audioURL); audioURL = null; }
+    }
   }
 
   function stop() {
@@ -50,20 +56,44 @@
         if (activation !== startingActivation) play();
       }).catch(failed);
     } else {
-      fetch('/api/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: promptText, lang: 'en' }) })
-        .then(r => (r.ok ? r.blob() : Promise.reject(new Error('no voice'))))
-        .then(blob => {
-          if (playback !== current) return;
-          const url = URL.createObjectURL(blob);
-          const a = new Audio(url);
-          audio = a;
-          const done = () => { URL.revokeObjectURL(url); if (audio === a) audio = null; if (playback === current) playback = null; };
-          a.onended = done;
-          a.onerror = () => { done(); failed(); };
-          return a.play().catch(() => { done(); failed(); });
-        })
-        .catch(failed);
+      speakWithServer(current, failed);
     }
+  }
+
+  /* A browser speaks the prompt with the server's open voice (Kokoro behind /api/tts), never its own. */
+  function speakWithServer(current, failed) {
+    fetch('/api/tts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: promptText, lang: 'en' }),
+    })
+      .then(response => (response.ok ? response.blob() : null))
+      .then(blob => {
+        if (!blob || playback !== current) return;
+        if (audioURL) URL.revokeObjectURL(audioURL);
+        audioURL = URL.createObjectURL(blob);
+        audio = new Audio(audioURL);
+        audio.onended = () => { if (playback === current) playback = null; };
+        audio.onerror = failed;
+        return audio.play().catch(failed);
+      })
+      .catch(failed);
+  }
+
+  function probeServerVoice(tries = 0) {
+    fetch('/api/dev/status')
+      .then(response => (response.ok ? response.json() : null))
+      .then(status => {
+        const tts = status && status.tts;
+        if (tts === true && (status.ttsLangs || ['en']).includes('en')) {
+          serverVoice = true;
+          refreshAvailability();
+          if (!guestMuted) setMuted(false);
+          return;
+        }
+        if (tts === 'preparing' && tries < 12) setTimeout(() => probeServerVoice(tries + 1), 2500);
+      })
+      .catch(() => {});
   }
 
   function setAvailable(value) {
@@ -87,18 +117,20 @@
   }
 
   function refreshVoices() {
-    fetch('/api/dev/status').then(r => r.json())
-      .then(s => setAvailable(Boolean(s.tts && (s.ttsLangs || ['en']).includes('en') && window.Audio)))
-      .catch(() => setAvailable(false));
+    refreshAvailability();
+  }
+
+  function refreshAvailability() {
+    setAvailable(Boolean(serverVoice && window.Audio));
   }
 
   window.CheckInVoice = {
     get enabled() { return available && !muted; },
     get muted() { return muted; },
     available: () => available,
-    setMuted,
+    setMuted(value) { guestMuted = true; setMuted(value); },
     toggle() {
-      if (available) setMuted(!muted);
+      if (available) { guestMuted = true; setMuted(!muted); }
       return available && !muted;
     },
     prompt(key, text) {
@@ -125,6 +157,7 @@
     bridge.on('models.downloads', () => { if (!available) askAvailable(); });
   } else {
     refreshVoices();
+    probeServerVoice();
   }
   window.addEventListener('pagehide', stop);
   document.addEventListener('visibilitychange', () => {

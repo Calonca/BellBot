@@ -158,8 +158,10 @@
   ];
 
   window.BaselGuide = {
-    origin: { lat: 47.55843, lng: 7.58767 },
-    hotelName: 'Maison du Rhin', originName: 'Marktplatz',
+    // FHNW Campus Dreispitz stands in for the hotel (src/server/src/maps/google.ts, HOTEL). The offline
+    // schematic and its walking estimates below still describe central Basel: they are the no-network fallback.
+    origin: { lat: 47.5326, lng: 7.6104 },
+    hotelName: 'Maison du Rhin', originName: 'Campus Dreispitz',
     hotel, station, bridge, schifflaende, barfuesserplatz, cathedral, museum, gate, stops, results,
     openNow, mapSVG, mapLabels,
   };

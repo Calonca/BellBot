@@ -13,6 +13,29 @@ python3 -m http.server 8765 --bind 127.0.0.1
 
 Open [the local lobby](http://127.0.0.1:8765/), tap the robot’s tablet or **Open tablet**, then enter `ML-2048` for Alex Morgan or `ML-3176` for Noa Keller. Choose the matching specimen to review and confirm the stay. Choose Sam River to see how a mismatch is handled. This fixture-only rehearsal uses a local directory and a scripted comparison. Camera capture, OCR, model inference and depth scans run in the iPad app.
 
+## Run the guest web UI
+
+The iPad screens also run in a desktop browser, served by the one TypeScript server that owns the
+durable visit state and runs the concierge as a pi-durable Harness:
+
+```sh
+cd src/server && pnpm install && node src/index.ts     # http://127.0.0.1:8791
+```
+
+Open <http://127.0.0.1:8791/>, add `?tablet=1` to start on the guest tablet. Camera, TrueDepth,
+passport scanning and local Apertus stay on the iPad; the browser fakes the sensors and uses the
+model endpoint named by `LLM_BASE_URL`.
+
+The first start provisions the **live model** by itself, with no key: pinned llama.cpp b12977 and
+Apertus Mini 1.5B Instruct Q4_K_M (the iPad's own GGUF, 980,773,984 bytes, sha256-pinned) into the
+git-ignored `.build-voice/` and `Models/`, then serves it on `http://127.0.0.1:8799/v1`. Expect about
+1 GB and one to six minutes on the first run (measured: 74 s on a fast link, 337 s on a slow one),
+and about 5 s on later starts (cache hit plus model load, nothing downloaded). While it prepares,
+`/api/dev/status` answers `"llm": "preparing"`; then `true`. An `LLM_API_KEY` keeps Keera as the
+endpoint (the 70B delegation path) and an explicit `LLM_BASE_URL` still wins; `BELLBOT_LIVE_LLM_URL`
+names another local endpoint. [Server layout, routes and checks](src/server/README.md) ·
+[Web UI](src/web-app/README.md)
+
 ## Try the local concierge on a Mac
 
 On an Apple silicon Mac with the Swift 6 compiler, prepare the pinned runtime and model once. These commands download the assets on the first run.
@@ -53,7 +76,7 @@ The Mac downloads checksum-pinned llama.cpp, Apertus Mini, whisper.cpp and Engli
 
 For the selfie demo, tap **Take a selfie** at guest arrival. Review your picture and tap **Use selfie**. BellBot generates a **NO REAL ID · SPECIMEN** card for Mira Rhein on the iPad. Tap **Use this demo ID** to have local Apertus assess its generated fields, then **Continue to face check** and follow the TrueDepth head turn. A match opens a disposable Basel stay. Ending the session discards the demo reservation. The selfie and card stay in memory. The card follows the [event generator’s specimen format](https://github.com/Calonca/BellBot/blob/feat/guest-arrival/Tests/HelblingScanner/alex-morgan.png).
 
-For a booking-backed check-in, use the booking reference field. BellBot fetches the default models by itself: from the first launch it downloads local Apertus v1.5 8B (5.06 GB, from a pinned Hugging Face revision, verified by SHA-256) while the hotel sets up and the guest registers, and shows the same progress on the welcome screen and in **Operator setup**. A download paused by the lock screen continues on the next launch; **Operator setup** takes the GGUF from Files instead. The default is declared once, in `Sources/Concierge/DefaultModelDownloads.swift` (`DefaultModels`): its rows say what is fetched and where from, `DefaultModels.selection` says which model the app runs, and the picker, the concierge and the web page all read that answer. When the download lands, the app moves from Mini to the 8B by itself unless someone picked a model. Provision the hotel’s public key and issue a signed portrait for a consenting guest before the first check-in. [Issuer setup and two-person iPad test](tools/hotel-id/README.md)
+For a booking-backed check-in, use the booking reference field. BellBot fetches the default models by itself: from the first launch it downloads local Apertus v1.5 8B (5.06 GB, from a pinned Hugging Face revision, verified by SHA-256) while the hotel sets up and the guest registers, and the Kokoro v1.0 int8 guest voice (160 MB, the pinned files in `Sources/Concierge/VoiceBench/VoiceModelFiles.swift`, in builds that link sherpa-onnx) next to it, and shows the same progress on the welcome screen and in **Operator setup**. Speech recognition is not downloaded: whisper tiny.en ships in the app (`scripts/prepare-speech.sh`), and **Operator setup** says so under **Guest speech**. A download paused by the lock screen continues on the next launch; **Operator setup** takes the GGUF from Files instead. The default is declared once, in `Sources/Concierge/DefaultModelDownloads.swift` (`DefaultModels`): its rows say what is fetched and where from, `DefaultModels.selection` says which model the app runs, and the picker, the concierge and the web page all read that answer. When the download lands, the app moves from Mini to the 8B by itself unless someone picked a model. Provision the hotel’s public key and issue a signed portrait for a consenting guest before the first check-in. [Issuer setup and two-person iPad test](tools/hotel-id/README.md)
 
 1. Enter `ML-2048` or `ML-3176`. For a signed mock ID, present the file for that booking. For a printed photo specimen, tap **Open camera** and show the photo side to the front camera. For a passport specimen, show the photo page. Follow the live edge guide and capture once when the print is clear. BellBot reads the fields and crops the printed portrait on the iPad. Local Apertus compares the name and document ending with the booking. A staged signed credential supplies the hotel’s reference portrait automatically, or the app prompts for it. Review the stay and tap **Confirm and continue**.
 2. Tap **Agree and enroll**. Center your face, turn slightly, then face the camera again. BellBot compares the signed portrait with the live face in the frame that supplied the twelfth depth sample. A match saves a stay-specific template in the device-only Keychain and opens the concierge.

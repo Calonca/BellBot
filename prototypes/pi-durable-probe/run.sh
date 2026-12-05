@@ -6,4 +6,5 @@ if [[ -z ${DEVELOPER_DIR:-} && -d /Applications/Xcode.app/Contents/Developer ]];
   export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 fi
 swift --version
-swift test 2>&1 | tail -40
+# No test target any more (Tests/ProbeTests was deleted): build what is left.
+swift build 2>&1 | tail -40

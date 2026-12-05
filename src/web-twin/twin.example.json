@@ -1,13 +1,13 @@
 {
   "ATTEMPTS_FILE": "~/path/to/attempts.store.json (optional; default: src/web-twin/attempts.store.json, git-ignored)",
   "LLM_ENV_FILE": "~/path/to/.env with LLM_API_KEY (or set LLM_API_KEY in the environment)",
-  "KOKORO_PYTHON": "~/path/to/venv-with-kokoro-onnx/bin/python",
-  "KOKORO_MODEL": "~/path/to/kokoro-v1.0.int8.onnx",
-  "KOKORO_VOICES": "~/path/to/voices-v1.0.bin",
+  "KOKORO_PYTHON": "~/path/to/venv-with-kokoro-onnx/bin/python (optional override: voice_setup.py provisions its own)",
+  "KOKORO_MODEL": "~/path/to/kokoro-v1.0.int8.onnx (optional override; KOKORO_* all three or none)",
+  "KOKORO_VOICES": "~/path/to/voices-v1.0.bin (optional override)",
   "PIPER_MODEL": "optional; default Models/piper/de_DE-thorsten-medium.onnx (scripts/get-face-models.sh)",
-  "PIPER_PYTHON": "optional; default KOKORO_PYTHON (needs onnxruntime, numpy, phonemizer, espeakng_loader)",
-  "WHISPER_SERVER": "~/path/to/whisper.cpp/build/bin/whisper-server",
-  "WHISPER_MODEL": "~/path/to/ggml-large-v3-turbo-q5_0.bin",
+  "PIPER_PYTHON": "optional; default the Kokoro environment (needs onnxruntime, numpy, phonemizer, espeakng_loader)",
+  "WHISPER_SERVER": "~/path/to/whisper.cpp/build/bin/whisper-server (optional override)",
+  "WHISPER_MODEL": "~/path/to/ggml-large-v3-turbo-q5_0.bin (optional override)",
   "stt": {"engine": "whisper", "model_dir": "~/path/to/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8 (engine parakeet only)",
           "python": "~/path/to/venv-with-sherpa-onnx/bin/python (engine parakeet only)", "provider": "cpu", "threads": 4}
 }

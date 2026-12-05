@@ -1,0 +1,28 @@
+{
+	"name": "pi-durable-kit-bridge",
+	"private": true,
+	"type": "module",
+	"description": "JavaScriptCore bundle of @earendil-works/pi-durable for PiDurableKit",
+	"scripts": {
+		"typecheck": "tsc --noEmit -p .",
+		"build": "pnpm run typecheck && node build.mjs",
+		"update": "node scripts/update.mjs",
+		"test": "bash ../../../../../tools/e2e.sh",
+		"verify": "node verify/route-surface.mjs"
+	},
+	"dependencies": {
+		"@earendil-works/chord": "1.8.0",
+		"@earendil-works/pi-ai": "1.8.0",
+		"@earendil-works/pi-codemode": "1.8.0",
+		"@earendil-works/pi-durable": "1.8.0",
+		"@earendil-works/pi-telemetry": "1.8.0",
+		"quickjs-wasi": "3.6.2"
+	},
+	"devDependencies": {
+		"core-js": "^3.45.0",
+		"esbuild": "^0.28.2",
+		"typescript": "^5.9.0",
+		"web-streams-polyfill": "^4.1.0"
+	},
+	"license": "CC0-1.0"
+}

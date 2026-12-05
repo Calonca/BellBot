@@ -1,2 +1,0 @@
-# pi-durable pulls protobufjs, whose postinstall pnpm blocks by default.
-dangerouslyAllowAllBuilds: true

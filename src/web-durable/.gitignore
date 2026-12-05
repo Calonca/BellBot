@@ -1,5 +1,0 @@
-# the durable store itself (one SQLite file, WAL sidecars) — never committed
-*.sqlite
-*.sqlite-wal
-*.sqlite-shm
-node_modules/

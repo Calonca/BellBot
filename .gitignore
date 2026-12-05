@@ -32,6 +32,7 @@ build/
 .swiftpm/
 DerivedData/
 Models/*.gguf
+Models/*.onnx
 Models/*.part
 Vendor/
 xcuserdata/
@@ -44,5 +45,8 @@ issuer.private
 
 # Browser face models (scripts/get-face-models.sh)
 src/web-app/face-models/
-# Piper German voice for the dev server (scripts/get-face-models.sh)
+# Piper German voice for the speech server (scripts/get-face-models.sh)
 Models/piper/
+
+# Google Maps free-tier usage counter (src/server/src/maps/budget.ts)
+maps-usage.json

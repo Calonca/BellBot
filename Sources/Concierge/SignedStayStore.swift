@@ -124,6 +124,15 @@ enum SignedStayStore {
         return record.attempts
     }
 
+    /// Debug / "Try again": forgets the stay's verification attempts (including a sticky noMatch).
+    static func clearAttempts(for guest: DemoGuestBinding) throws {
+        let (record, exists) = try load(guest)
+        guard exists else { return }
+        var next = record
+        next.attempts = IdentityAttempts()
+        try save(next, replacing: true)
+    }
+
     /// Keeps the guest's latest appearance embedding with the current enrollment. Erased with the stay.
     static func rememberAppearance(_ embedding: [Double], for guest: DemoGuestBinding) throws {
         var (record, exists) = try load(guest)
@@ -134,12 +143,12 @@ enum SignedStayStore {
     }
 
     /// Every current stay with an appearance embedding, for the lobby camera's debug labels.
-    static func knownFaces() -> [(name: String, embedding: [Double])] {
+    static func knownFaces() -> [(guest: DemoGuestBinding, embedding: [Double])] {
         guard let bindings = try? AppGuestDirectory.load().bindings else { return [] }
         return bindings.compactMap { guest in
             guard let stay = try? current(for: guest), let vector = stay.faceEmbedding, vector.count == 256 else { return nil }
-            return (guest.guestName, vector.map(Double.init))
-        }.sorted { $0.name < $1.name }
+            return (guest, vector.map(Double.init))
+        }.sorted { $0.guest.guestName < $1.guest.guestName }
     }
 
     static func erase(for guest: DemoGuestBinding) throws {

@@ -135,6 +135,8 @@
   // Third person view: BellBot's screen is for looking at, not using. A click on it is not passed to the app;
   // it flies the camera into the screen (Robot screen view), where the guest UI is usable.
   document.addEventListener('click', (e) => {
+    // Operator setup is a form: its clicks belong to the form (Save key), not to the camera.
+    if (S.screen === 'setup') return;
     if (S.view !== '3d' || !tablet || !tablet.root.contains(e.target)) return;
     e.preventDefault();
     e.stopPropagation();
@@ -290,6 +292,212 @@
     }
     if (debugStatus.textContent !== label) debugStatus.textContent = label;
   });
+  /* Debug info: who the camera sees, the gate/session state, and one-tap re-verify for any enrolled guest. */
+  const debugFacesEl = document.getElementById('cameraDebugFaces');
+  const debugStateEl = document.getElementById('cameraDebugState');
+  const debugGuestsEl = document.getElementById('cameraDebugGuests');
+  const debugNoteEl = document.getElementById('cameraDebugNote');
+  let debugFacesAt = 0;
+  N.on('face.debugLabels', ({ faces }) => {
+    debugFacesAt = Date.now();
+    debugFacesEl.innerHTML = (faces || []).map((f) => {
+      const score = typeof f.score === 'number' ? `<b class="score">${f.score.toFixed(2)}${f.threshold ? ` / ${Number(f.threshold).toFixed(2)}` : ''}</b>` : '';
+      const name = f.matched ? f.guestName : f.guestName ? `Unknown · closest ${f.guestName}` : f.label;
+      return `<li class="${f.matched ? 'matched' : 'unknown'}"><span>${esc(name || 'Face')}</span>${score}</li>`;
+    }).join('');
+  });
+  function renderDebugState() {
+    if (debugPanel.hidden || !debugPanel.open) return;
+    if (Date.now() - debugFacesAt > 2500 && debugFacesEl.childElementCount) debugFacesEl.innerHTML = '';
+    const g = S.gate || {};
+    const who = S.session?.guest ? `${S.session.guest.guestName} (${S.session.guest.bookingReference})` : S.session?.visitor ? 'Visitor' : '—';
+    const rows = [
+      ['Backend', N.backend], ['Screen', S.screen], ['Arrival cam', kioskState], ['Session', who],
+      ['Gate guest', g.checkedInGuest ? `${g.checkedInGuest.guestName} (${g.checkedInGuest.bookingReference})` : '—'],
+      ['Gate', [g.busy && 'scanning', g.enrolled && 'enrolled', g.deskRequired && 'desk required', g.recordUnavailable && 'record unavailable'].filter(Boolean).join(', ') || 'idle'],
+      ['Message', g.message || '—'],
+    ];
+    const html = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(String(v))}</dd>`).join('');
+    if (debugStateEl.innerHTML !== html) debugStateEl.innerHTML = html;
+  }
+  let debugGuestsBusy = false;
+  async function loadDebugGuests() {
+    if (debugGuestsBusy || debugPanel.hidden || !debugPanel.open) return;
+    debugGuestsBusy = true;
+    try {
+      const guests = await call('debug.guests');
+      debugGuestsEl.innerHTML = (guests || []).map((g) => {
+        const bits = [g.reference, g.room, g.enrolled ? (g.hasFace ? 'enrolled + face' : 'enrolled') : 'not enrolled',
+          g.inSession && 'in session', g.atGate && 'at gate'].filter(Boolean).join(' · ');
+        const warn = g.blocked ? `<small class="warn">Blocked: ${esc(g.attemptText || 'needs reception')}</small>`
+          : g.qualityFailures ? `<small class="warn">${g.qualityFailures} failed scan(s)</small>` : '';
+        return `<li><button type="button" data-reverify="${esc(g.reference)}" ${g.enrolled ? '' : 'disabled'}>
+          <span>${esc(g.guestName)}</span><small>${esc(bits)}</small>${warn}</button></li>`;
+      }).join('') || '<li><small>No bookings</small></li>';
+    } catch (e) {
+      debugNoteEl.textContent = errorText(e);
+    } finally { debugGuestsBusy = false; }
+  }
+  debugGuestsEl.addEventListener('click', async (ev) => {
+    const btn = ev.target.closest('[data-reverify]');
+    if (!btn) return;
+    const reference = btn.dataset.reverify;
+    debugNoteEl.textContent = `Starting verify for ${reference}…`;
+    try {
+      if (S.gate?.busy) await call('face.cancel').catch(() => {});
+      clearGuestUI();
+      await call('debug.reverify', { reference });
+      S.automaticArrival = false;
+      S.screen = 'gate';
+      S.note = '';
+      if (!S.tabletOpen) openTablet();
+      render();
+      debugNoteEl.textContent = '';
+    } catch (e) {
+      debugNoteEl.textContent = errorText(e);
+      render();
+    }
+    loadDebugGuests();
+  });
+  document.getElementById('cameraDebugRefresh').addEventListener('click', (ev) => { ev.preventDefault(); loadDebugGuests(); });
+  setInterval(renderDebugState, 700);
+  setInterval(loadDebugGuests, 4000);
+  debugPanel.addEventListener('toggle', () => { renderDebugState(); loadDebugGuests(); });
+  /* Debug tabs: Camera (above) and Audio. The guest UI has no audio controls since the always-listening
+     cutover, so the Audio tab is the operator's way to see and drive the voice plane. */
+  let debugTab = 'camera';
+  const debugTabs = [...debugPanel.querySelectorAll('[data-debug-tab]')];
+  const debugPanes = [...debugPanel.querySelectorAll('.debug-pane')];
+  function showDebugTab(tab) {
+    debugTab = tab;
+    debugTabs.forEach((b) => b.setAttribute('aria-selected', String(b.dataset.debugTab === tab)));
+    debugPanes.forEach((p) => { p.hidden = p.dataset.pane !== tab; });
+    requestAnimationFrame(placeDebugPreview);
+    if (tab === 'audio') { refreshVoiceStatus(); renderAudioDebug(); renderAudioLog(); }
+  }
+  debugTabs.forEach((b) => b.addEventListener('click', () => showDebugTab(b.dataset.debugTab)));
+
+  const audioLevelEl = document.getElementById('audioDebugLevel');
+  const audioStateEl = document.getElementById('audioDebugState');
+  const audioPartialEl = document.getElementById('audioDebugPartial');
+  const audioLogEl = document.getElementById('audioDebugLog');
+  const audioNoteEl = document.getElementById('audioDebugNote');
+  const audioTextEl = document.getElementById('audioDebugText');
+  const audioBtn = (name) => debugPanel.querySelector(`[data-audio="${name}"]`);
+  const audio = { voice: { state: 'idle', useHotelSpeech: false, hotelSpeechAvailable: false }, level: 0, peak: 0, partial: '', log: [] };
+  const audioVisible = () => !debugPanel.hidden && debugPanel.open && debugTab === 'audio';
+  const clock = () => new Date().toTimeString().slice(0, 8);
+  function audioLog(event, detail = '', err = false) {
+    audio.log.unshift({ at: clock(), event, detail: String(detail ?? ''), err });
+    audio.log.length = Math.min(audio.log.length, 60);
+    if (audioVisible()) renderAudioLog();
+  }
+  function renderAudioLog() {
+    audioLogEl.innerHTML = audio.log.map((l) => `<li class="${l.err ? 'err' : ''}">${l.at} <b>${esc(l.event)}</b> ${esc(l.detail)}</li>`).join('');
+  }
+  const voiceNow = () => (S.chat ? { ...audio.voice, ...S.chat.voice } : audio.voice);
+  function renderAudioDebug() {
+    if (!audioVisible()) return;
+    const v = voiceNow();
+    const c = S.chat;
+    const rows = [
+      ['Backend', N.backend], ['Screen', S.screen], ['Voice', v.state],
+      ['Chat', c ? [c.working && 'thinking', c.audio && 'audio busy', c.playback && 'playing', c.resumed && 'resumed'].filter(Boolean).join(', ') || 'open' : '— (no chat)'],
+      ['Level', `${audio.level.toFixed(2)} · peak ${audio.peak.toFixed(2)}`],
+      ['Hotel speech', v.hotelSpeechAvailable ? (v.useHotelSpeech ? 'on' : 'off') : 'unavailable'],
+      ['Read replies', c ? (c.readVoiceReplies ? 'on' : 'off') : '—'],
+      ['Check-in voice', window.CheckInVoice ? (window.CheckInVoice.available() ? (window.CheckInVoice.muted ? 'muted' : 'on') : 'unavailable') : '—'],
+    ];
+    const html = rows.map(([k, val]) => `<dt>${esc(k)}</dt><dd>${esc(String(val))}</dd>`).join('');
+    if (audioStateEl.innerHTML !== html) audioStateEl.innerHTML = html;
+    const partial = c ? c.partial || '' : audio.partial;
+    if (audioPartialEl.textContent !== partial) audioPartialEl.textContent = partial;
+    const listening = ['recording', 'standby', 'recorded'].includes(v.state);
+    audioBtn('listen').textContent = listening ? 'Listening…' : 'Listen';
+    audioBtn('listen').disabled = listening || !!c?.audio;
+    audioBtn('finish').disabled = !['recording', 'recorded'].includes(v.state);
+    audioBtn('hotel').disabled = !v.hotelSpeechAvailable;
+    audioBtn('hotel').setAttribute('aria-pressed', String(!!v.useHotelSpeech));
+    audioBtn('readReplies').disabled = !c;
+    audioBtn('readReplies').setAttribute('aria-pressed', String(!!c?.readVoiceReplies));
+    audioBtn('checkinVoice').disabled = !window.CheckInVoice?.available();
+    audioBtn('checkinVoice').setAttribute('aria-pressed', String(!!window.CheckInVoice?.enabled));
+  }
+  async function refreshVoiceStatus() {
+    try { Object.assign(audio.voice, await call('voice.status') || {}); renderAudioDebug(); }
+    catch (e) { audioLog('voice.status', errorText(e), true); }
+  }
+  N.on('voice.state', (v) => { const before = audio.voice.state; Object.assign(audio.voice, v || {}); if (v?.state !== before) audioLog('state', `${before} → ${v?.state}`); renderAudioDebug(); });
+  N.on('voice.partial', (p) => { audio.partial = String(p?.text || ''); renderAudioDebug(); });
+  N.on('voice.endpoint', (p) => audioLog('endpoint', p?.state || ''));
+  N.on('voice.resumed', () => audioLog('resumed', 'guest kept talking'));
+  N.on('debug.route', (p) => { const d = String(p?.detail || ''); audioLog('route', d, /failed/.test(d)); console.log('[route]', d); });
+  N.on('voice.level', (p) => {
+    audio.level = Math.max(0, Math.min(1, Number(p?.level) || 0));
+    audio.peak = Math.max(audio.level, audio.peak * 0.97);
+    if (audioVisible()) audioLevelEl.style.width = `${Math.round(audio.level * 100)}%`;
+  });
+  async function audioAction(name, label, run) {
+    audioNoteEl.textContent = '';
+    audioLog(name, label);
+    try {
+      const result = await run();
+      if (result !== undefined) audioLog(`${name} ✓`, typeof result === 'string' ? result : JSON.stringify(result));
+    } catch (e) {
+      audioLog(`${name} ✗`, errorText(e), true);
+      audioNoteEl.textContent = errorText(e);
+    }
+    renderAudioDebug();
+  }
+  debugPanel.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-audio]');
+    if (!btn) return;
+    ev.preventDefault();
+    const c = S.chat;
+    switch (btn.dataset.audio) {
+      case 'listen':
+        return audioAction('listen', c ? 'chat turn' : 'opening BellBot chat', async () => {
+          if (!S.chat) await openVisitor();
+          if (S.chat && !['recording', 'standby', 'recorded'].includes(S.chat.voice.state)) await toggleRecording(false);
+        });
+      case 'finish':
+        return audioAction('finish', '', async () => {
+          if (c) return toggleRecording(true);
+          return (await call('voice.finish'))?.text || '(no text)';
+        });
+      case 'stop':
+        return audioAction('stop', '', async () => {
+          await call('voice.stop');
+          if (S.chat) { S.chat.playback = null; S.chat.audio = false; render(); }
+        });
+      case 'hotel':
+        return audioAction('hotel speech', voiceNow().useHotelSpeech ? 'off' : 'on', async () => {
+          const v = await call('voice.setHotelSpeech', { on: !voiceNow().useHotelSpeech });
+          Object.assign(audio.voice, v || {});
+          if (S.chat) { Object.assign(S.chat.voice, v || {}); render(); }
+        });
+      case 'readReplies':
+        if (!c) return;
+        c.readVoiceReplies = !c.readVoiceReplies;
+        audioLog('read replies', c.readVoiceReplies ? 'on' : 'off');
+        render();
+        return renderAudioDebug();
+      case 'checkinVoice':
+        audioLog('check-in voice', window.CheckInVoice?.toggle() ? 'on' : 'muted');
+        return renderAudioDebug();
+      case 'speak': {
+        const text = audioTextEl.value.trim();
+        if (!text) return;
+        return audioAction('speak', text, () => (S.chat ? play(text) : call('voice.speak', { text })));
+      }
+      case 'clear':
+        audio.log = [];
+        return renderAudioLog();
+    }
+  });
+  audioTextEl.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); audioBtn('speak').click(); } });
+  setInterval(renderAudioDebug, 500);
+  debugPanel.addEventListener('toggle', () => { if (debugTab === 'audio') { refreshVoiceStatus(); renderAudioLog(); } });
   debugPanel.addEventListener('toggle', placeDebugPreview);
   const debugLayout = new ResizeObserver(placeDebugPreview);
   debugLayout.observe(debugViewport);
@@ -343,7 +551,7 @@
 
   /* ------------------------------------------------------------ lobby scene (src/robot-sim in a frame) */
   // ../render_lobby.png: the app bundle copies src/robot-model/render_lobby.png to its root, next to web-app/;
-  // dev_server.py serves the same file at /render_lobby.png.
+  // the server in src/server serves the same file at /render_lobby.png.
   const lobby = document.createElement('div');
   lobby.className = 'lobby';
   lobby.innerHTML = `<img class="lobby-image" src="../render_lobby.png" alt="" aria-hidden="true">
@@ -564,10 +772,12 @@
     const slot = layer.querySelector('#googleMapSlot');
     if (slot) {
       const sheet = S.chat.map;
-      const matches = G.results(sheet.action.value || '');
+      const matches = mapMatches(sheet);
       const selected = matches.find((s) => s.id === sheet.selection) || matches[0];
-      window.BellBotMaps.attach(sheet, slot, matches, selected, sheet.walking || sheet.action.kind === 'navigate',
-        render, (id) => { sheet.selection = id; render(); });
+      const walking = sheet.walking || sheet.action.kind === 'navigate';
+      const srv = walking && selected?.live ? routeState(sheet, selected) : null;
+      window.BellBotMaps.attach(sheet, slot, matches, selected, walking,
+        render, (id) => { sheet.selection = id; render(); }, srv?.status === 'ready' ? srv.data.path : null);
     } else window.BellBotMaps.close();
     const guide = tablet.content.querySelector('[data-guide-key]');
     const cameraPrompt = layer.querySelector('.scan-camera .scan-prompt h2');
@@ -622,12 +832,10 @@
   function syncDownloads() {
     const line = downloadLine();
     for (const slot of document.querySelectorAll('[data-download-line]')) slot.innerHTML = line;
-    // The default set's first row is the one Operator setup shows; the page names no model id.
-    const row = (S.downloads.models || [])[0] || null;
-    for (const slot of document.querySelectorAll('[data-download-row]')) {
-      slot.innerHTML = row ? downloadRow(row) : '';
-      slot.style.display = row ? '' : 'none';
-    }
+    // Every row of the default set, not just the first: the guest voice downloads through the same
+    // machinery, so its row is shown in the same style with the same states.
+    const rows = (S.downloads.models || []).map((row) => `<div class="row" data-download-row>${downloadRow(row)}</div>`).join('');
+    for (const slot of document.querySelectorAll('[data-download-rows]')) slot.innerHTML = rows;
     const percent = modelProgressText();
     for (const badge of document.querySelectorAll('[data-model-progress]')) badge.textContent = percent;
   }
@@ -640,7 +848,8 @@
         : guideAction('Retry guest record', 'rotate-cw', 'gateRetry', 'gateRetry');
       return guidedScreen({ key: 'reception', title: g.resetting ? 'One moment.' : g.deskRequired ? 'Let’s get you some help.' : g.missingIssuer ? 'This iPad needs the hotel key.' : 'Your stay is unavailable.',
         speech: 'Please follow the instructions on screen.', body: `<p class="guide-caption" id="depthStatus" role="status">${esc(g.message)}</p>`,
-        actions: g.resetting ? '' : g.recordUnavailable ? retry : guideAction('Call the hotel', 'phone', 'askDesk', 'help') });
+        actions: g.resetting ? '' : g.recordUnavailable ? retry
+          : (g.deskRequired && g.checkedInGuest ? guideAction('Try again', 'rotate-cw', 'faceRetry', 'faceRetry') + guideLink('Call the hotel', 'help', 'askDesk') : guideAction('Call the hotel', 'phone', 'askDesk', 'help')) });
     }
     const title = g.enrolled ? 'Welcome back.' : 'Ready for a face check?';
     const caption = g.enrolled ? 'Look at the iPad so I can open your stay.' : 'With your permission, I’ll match your face to the photo on your signed ID.';
@@ -828,10 +1037,19 @@
     // the browser runs its own recognition camera; on the iPad the arrival watcher reports through kioskStatus
     const camText = S.camera === 'noModel' ? 'No face model' : S.camera === 'unavailable' ? 'Camera off' : 'Camera on';
     const dot = N.backend === 'dev' ? `<span class="camera-on ${S.camera && S.camera !== 'active' ? 'off' : ''}" id="cameraOn"><i></i>${camText}</span>` : '';
+    // The model capsule sits beside Check in, so the operator can switch models before a guest opens a chat.
+    if (!S.models) loadHomeModels();
     // Check in sits top right; anyone (no booking needed) can ask BellBot from the big mic at the bottom.
-    return `${line}<div class="home-top">${dot}<span class="grow"></span>
+    return `${line}<div class="home-top">${dot}<span class="grow"></span>${modelControl(false)}
       <button class="capsule home-checkin ${S.recognize.invite ? 'invite' : ''}" data-act="goCheckIn" id="homeCheckIn">${icon('key-round')}Check in</button></div>
-      ${ask ? `<div class="home-bar"><div class="voice" style="pointer-events:auto"><button class="voice-btn" data-act="askBellBot" id="homeAsk">${icon('mic')}Talk to BellBot</button><div class="voice-state"><i></i>On-device voice</div></div></div>` : ''}`;
+      ${ask ? `<div class="home-bar"><div class="voice"><div class="voice-state" id="homeListen"><i></i>Listening — say hello whenever you are ready</div></div></div>` : ''}`;
+  }
+  let homeModelsLoading = false;
+  function loadHomeModels() {
+    if (homeModelsLoading) return;
+    homeModelsLoading = true;
+    call('models.list').then((m) => { if (m && !S.models) { S.models = m; render(); } })
+      .catch(() => {}).finally(() => { homeModelsLoading = false; });
   }
   // Visitor chat: hotel info and wayfinding without a stay. Shown only when the backend says it has it (app.info).
   const visitorChat = () => !!S.info.visitorChat;
@@ -1087,10 +1305,11 @@
   }
   function voiceStatus() {
     const c = S.chat;
-    return { recording: 'Listening', recorded: 'Recording ready', transcribing: 'Transcribing', preparingSpeech: 'Preparing voice', speaking: 'Speaking' }[c.voice.state]
+    return { recording: 'Listening', standby: 'Standing by', recorded: 'Recording ready', transcribing: 'Transcribing', preparingSpeech: 'Preparing voice', speaking: 'Speaking' }[c.voice.state]
       || (c.working ? 'Thinking' : 'Ready to help');
   }
-  const canSubmit = () => !S.chat.working && S.chat.voice.state === 'idle' && !S.chat.audio && !tour;
+  // Standby counts as free: the guest may type and send while the microphone waits for them.
+  const canSubmit = () => !S.chat.working && ['idle', 'standby'].includes(S.chat.voice.state) && !S.chat.audio && !tour;
   const isPlayback = () => ['preparingSpeech', 'speaking'].includes(S.chat.voice.state);
 
   function selectedModel() {
@@ -1150,18 +1369,25 @@
     const suggestions = showSuggestions ? `<div class="suggestions">${suggestion('Directions to Basel SBB', 'tram-front', 'guestStation', 'navigate', 'Basel SBB')}${suggestion('About the hotel', 'circle-play', 'guestHotel', 'hotelTour', '')}<span class="spacer"></span>${suggestion('Find a nearby café', 'coffee', 'guestCafe', 'nearby', 'café')}</div>` : '';
 
     const st = c.voice.state;
-    const symbol = st === 'idle' && !c.working ? 'mic' : st === 'recorded' ? 'audio-waveform' : 'square';
-    const vtitle = { idle: c.working ? 'Cancel response' : 'Talk to BellBot', preparingSpeech: 'Stop playback', speaking: 'Stop playback', recording: 'Finish recording', recorded: 'Transcribe recording', transcribing: 'Cancel transcription' }[st];
+    // There is no Talk button: the screen always listens, and standby is where it rests. What is left
+    // is the control a live turn needs — stop the playback, cancel the transcription, discard a clip.
+    const symbol = st === 'recorded' ? 'audio-waveform' : 'square';
+    const vtitle = { preparingSpeech: 'Stop playback', speaking: 'Stop playback', recorded: 'Transcribe recording', transcribing: 'Cancel transcription' }[st];
     const round = portrait && !compact;
-    const voiceBtn = round
-      ? `<button class="voice-btn round" data-act="voice" id="guestVoice" ${c.audio && st === 'idle' ? 'disabled' : ''}><span class="disc">${icon(symbol, symbol === 'square' ? 'fill' : '')}</span><span class="headline">${vtitle}</span></button>`
-      : `<button class="voice-btn" data-act="voice" id="guestVoice" ${c.audio && st === 'idle' ? 'disabled' : ''}>${icon(symbol, symbol === 'square' ? 'fill' : '')}${vtitle}</button>`;
+    const voiceBtn = vtitle ? round
+      ? `<button class="voice-btn round" data-act="voice" id="guestVoice"><span class="disc">${icon(symbol, symbol === 'square' ? 'fill' : '')}</span><span class="headline">${vtitle}</span></button>`
+      : `<button class="voice-btn" data-act="voice" id="guestVoice">${icon(symbol, symbol === 'square' ? 'fill' : '')}${vtitle}</button>` : '';
     const stateLine = `<div class="voice-state" id="guestState" aria-label="${esc(voiceStatus())}"><i class="${st === 'recording' ? 'rec' : ''}"></i>${esc(st === 'idle' && !c.working ? (c.voice.useHotelSpeech ? 'Hotel speech service' : 'On-device voice') : voiceStatus())}</div>`;
     const guestTurn = last?.guest ? last : c.lines[c.lines.length - 2];
     const capturing = st === 'recording' || st === 'recorded' || st === 'transcribing';
     const caption = capturing ? c.partial : (guestTurn?.spoken ? guestTurn.text : '');
     const live = caption ? `<div class="live-caption" aria-live="polite">${esc(caption)}</div>` : '';
-    const voice = `<div class="voice">${live}${voiceBtn}${stateLine}</div>`;
+    // Nothing is transcribed while the turn stands by, so the guest is told the microphone is still
+    // theirs rather than being asked to say it again (the iPad draws the same line).
+    const hint = st === 'standby'
+      ? `<div class="voice-hint caption" id="guestStandby" style="color:var(--muted);text-align:center;display:flex;gap:10px;align-items:center;justify-content:center">Listening — speak whenever you are ready.<button class="guide-link" data-act="stopListening" id="guestListenStop" aria-label="Stop listening">Stop</button></div>`
+      : '';
+    const voice = `<div class="voice">${live}${voiceBtn}${stateLine}${hint}</div>`;
     let zone;
     if (round) zone = `<div class="voice-zone portrait">${showSuggestions ? `<div style="width:100%;padding-bottom:18px">${suggestions}</div>` : ''}${voice}</div>`;
     else if (!compact && !short) zone = `<div class="voice-zone">${suggestions}${voice}</div>`;
@@ -1205,6 +1431,14 @@
     chatActiveAt = Date.now();
     const c = S.chat;
     if (!canSubmit()) return;
+    // A turn sent out of standby ends it: the microphone must not stay open behind a typed line, and
+    // the stop takes the nudge that would follow with it. A guest who speaks instead goes back to
+    // recording first, which canSubmit then refuses, so their words still get a spoken turn.
+    if (c.voice.state === 'standby') {
+      c.voice.state = 'idle';
+      c.partial = '';
+      call('voice.stop').catch(() => {});
+    }
     c.notice = '';
     c.showingEditor = false;
     c.working = true;
@@ -1225,14 +1459,16 @@
     try {
       // Apertus writes a free answer (streamed) while it also picks an action; open questions get the answer.
       // The iPad's router supplies its final reply. The browser backend also streams a separate answer.
-      const answer = N.backend === 'dev' ? call('concierge.answer', { text, history }).catch((e) => ({ error: e })) : null;
+      const answer = N.backend === 'dev' ? call('concierge.answer', { text, history }).catch((e) => ({ error: e }))
+        // On the iPad the hosted server answers open questions, with its Google Maps tools.
+        : viaNative() && mapsLive() ? serverPost('/api/dev/answer', { text, history }, 30000).catch((e) => ({ error: e })) : null;
       const action = await call('concierge.route', { text, history, model: S.models && S.models.selected });
       if (token !== c.token) return;
       const indoor = indoorTarget(action, text);
       if (indoor) {
         if (answer) call('concierge.dropAnswer').catch(() => {});
         offerIndoor(indoor, readAloud && c.readVoiceReplies);
-      } else if (answer && action.kind === 'clarify' && !(await Promise.race([answer, Promise.resolve(null)]))?.error) {
+      } else if (answer && (action.kind === 'clarify' || action.kind === 'chat') && !(await Promise.race([answer, Promise.resolve(null)]))?.error) {
         const ln = line(false, '');
         c.lines.push(ln);
         c.streamLine = ln;
@@ -1241,8 +1477,8 @@
         const res = await answer;
         c.streamLine = null;
         if (token !== c.token) return;
-        ln.text = res.error || !res.text ? (action.value || ln.text) : res.text;
-        if (res.error && readAloud) play(ln.text);
+        ln.text = res.error || !res.text ? (action.value || ln.text || 'I’m here. Ask me for directions, a ride, or your stay.') : res.text;
+        if ((res.error || N.backend === 'native') && readAloud) play(ln.text);
       } else {
         if (answer) call('concierge.dropAnswer').catch(() => {});
         respond(action);
@@ -1568,7 +1804,7 @@
     }
     if (a.kind === 'ride') openSheet({ kind: 'carEditor', place: a.value || '' });
     else if (a.kind === 'stay') openSheet({ kind: 'stay' });
-    else if (['map', 'nearby', 'navigate'].includes(a.kind)) { c.map = { action: a, selection: null, walking: false }; render(); }
+    else if (['map', 'nearby', 'navigate'].includes(a.kind)) { c.map = { action: a, selection: null, walking: false }; loadLivePlaces(c.map); render(); }
     else { c.showingEditor = true; render(); }
   }
 
@@ -1592,8 +1828,15 @@
         c.partial = '';
         c.audio = false;
         c.resumed = false;
-        // BellBot may still be working on the previous turn: a submit now would drop the words,
-        // so they go to the composer for the guest to send when the reply lands.
+        // The guest interrupted BellBot while it was still thinking or speaking: the new words win,
+        // the old turn is cancelled (its reply stops) and this one is answered instead.
+        if (c.working) {
+          c.token++;
+          c.working = false;
+          c.streamLine = null;
+          c.playback = null;
+          call('concierge.cancel').catch(() => {});
+        }
         if (!canSubmit()) {
           if (c.draft) c.draft += ' ';
           c.draft += text;
@@ -1865,74 +2108,145 @@
   }
 
   /* ------------------------------------------------------------ map: WayfinderMap */
+  /* Live places and routes come from the server's hosted Google Maps (Places API, Routes API); the
+     bundled Basel guide answers when the server has no key or the network is down. */
+  const MAP_ICONS = [[/caf|coffee|bakery/i, 'coffee'], [/restaurant|food|bistro|pizza|kebab/i, 'utensils'],
+    [/pharmac|apothe|drug/i, 'briefcase-medical'], [/station|tram|bus|train/i, 'tram-front'],
+    [/museum|gallery|church|cathedral|landmark|monument/i, 'landmark'], [/park|garden/i, 'tree-deciduous']];
+  const mapIcon = (category) => (MAP_ICONS.find(([re]) => re.test(category)) || [null, 'map-pin'])[1];
+  const toStop = (p) => ({ id: p.id, placeId: p.id, live: true, name: p.name, category: p.category, icon: mapIcon(p.category),
+    location: p.location, meters: p.meters, minutes: Math.max(1, Math.round(p.meters / 75)), address: p.address,
+    openNow: p.openNow, mapsUri: p.mapsUri, directions: [] });
+  // The iPad loads this page from its bundle (file:), so it reaches the hosted server through the native
+  // bridge (server.post, token in the Keychain); a browser served by the server calls it on its own origin.
+  const viaNative = () => N.backend === 'native' && S.info.server === true;
+  async function serverPost(path, body, timeout = 12000) {
+    const data = viaNative() ? await call('server.post', { path, body })
+      : await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+        signal: AbortSignal.timeout(timeout) }).then((r) => r.json());
+    if (!data || data.ok === false) throw new Error(data?.error || 'The BellBot server is unavailable.');
+    return data;
+  }
+  const mapsLive = () => (/^https?:$/.test(location.protocol) || viaNative()) && navigator.onLine && !localOnly()
+    && !(S.models?.forcedOffline ?? S.info.forcedOffline);
+  let mapsConfig;
+  const mapsConfigured = () => (viaNative() ? Promise.resolve({ places: true })
+    : (mapsConfig ||= fetch('/api/maps/config', { cache: 'no-store' }).then((r) => r.json()).catch(() => ({ places: false }))));
+  async function loadLivePlaces(m) {
+    if (!mapsLive() || !(await mapsConfigured()).places) return;
+    m.places = { status: 'loading', stops: [] };
+    render();
+    try {
+      const data = await serverPost('/api/maps/places', { query: m.action.value || '' }, 10000);
+      m.places = { status: 'ready', stops: data.places.map(toStop) };
+    } catch (e) {
+      m.places = { status: 'failed', stops: [], error: e.message };
+    }
+    if (S.chat?.map === m) render();
+  }
+  const mapMatches = (m) => (m.places?.status === 'ready' && m.places.stops.length ? m.places.stops : G.results(m.action.value || ''));
+  const mapMode = (m) => m.action.mode || 'walk';
+  /** The server route for `stop`, fetched once per stop and mode. */
+  function routeState(m, stop) {
+    const key = `${stop.id}|${mapMode(m)}`;
+    m.routes ||= {};
+    if (!m.routes[key]) {
+      const entry = m.routes[key] = { status: 'loading' };
+      serverPost('/api/maps/route', { placeId: stop.placeId, name: stop.name, mode: mapMode(m) })
+        .then((data) => Object.assign(entry, { status: 'ready', data: data.route }))
+        .catch((e) => Object.assign(entry, { status: 'failed', error: e.message }))
+        .finally(() => { if (S.chat?.map === m) render(); });
+    }
+    return m.routes[key];
+  }
+  const MODE_WORD = { walk: 'Walk', transit: 'By tram and train', drive: 'Drive', bicycle: 'Cycle' };
+
   function mapSheet() {
     const m = S.chat.map;
     const query = m.action.value || '';
-    const matches = G.results(query);
+    const matches = mapMatches(m);
     const picked = matches.find((s) => s.id === m.selection);
     const selected = picked || matches[0];
     const showsRoute = m.action.kind === 'navigate' || m.walking;
+    const mode = mapMode(m);
+    // A list of places until the guest picks one (or there is only one, or directions were asked for one place).
+    const detail = !!picked || matches.length === 1;
+    const srv = detail && showsRoute && selected?.live ? routeState(m, selected) : null;
+    const srvRoute = srv?.status === 'ready' ? srv.data : null;
     const canRequestRoute = !localOnly() && !(S.models?.forcedOffline ?? S.info.forcedOffline) && navigator.onLine;
     const online = /^https?:$/.test(location.protocol) && canRequestRoute;
     const nativeRoute = location.protocol === 'file:' && N.backend === 'native' && canRequestRoute;
     const live = online && m.live?.status === 'ready';
-    const route = live && m.live.request === selected?.id && m.live.route;
-    const routeFailed = live && m.live.request === selected?.id && m.live.routeError;
-    // A list of places until the guest picks one (or there is only one, or directions were asked for one place).
-    const detail = !!picked || matches.length === 1;
+    const livePlaces = !!matches[0]?.live; // Google Places results (server key) instead of the hotel's guide
+    const jsRoute = !selected?.live && live && m.live.request === selected?.id && m.live.route;
+    const route = srvRoute
+      ? { legs: [{ steps: srvRoute.steps.map((s) => ({ instructions: s.instruction })) }], localizedValues: { duration: srvRoute.duration, distance: srvRoute.distance }, warnings: srvRoute.warnings }
+      : jsRoute;
+    const routeFailed = srv ? srv.status === 'failed' : live && m.live.request === selected?.id && m.live.routeError;
     let directions = '', routeLink = '';
     if (detail && showsRoute) {
       const steps = route ? (route.legs || []).flatMap((leg) => (leg.steps || []).map((step) => step.instructions).filter(Boolean)) : selected.directions;
-      const heading = route ? `Walk from ${G.originName}` : live && !routeFailed ? 'Finding a walking route…' : `Walking route from ${G.originName}`;
+      const finding = srv ? srv.status === 'loading' : live && !routeFailed;
+      const heading = route ? `${MODE_WORD[mode] || 'Walk'} from ${G.originName}` : finding ? 'Finding a route…' : selected.live ? 'Directions unavailable' : `Walking route from ${G.originName}`;
       const navigation = new URL('https://www.google.com/maps/dir/');
       navigation.search = new URLSearchParams({ api: '1', origin: `${G.origin.lat},${G.origin.lng}`,
-        destination: `${selected.location.lat},${selected.location.lng}`, travelmode: 'walking', dir_action: 'navigate' });
-      directions = `<section class="route-card"><p class="route-head" aria-live="polite">${icon('footprints')}${esc(heading)}</p>
-        ${routeFailed ? '<p class="sample-note">Google walking directions are unavailable. Showing the hotel’s saved directions.</p>' : ''}
-        ${route || !live || routeFailed ? `<ol class="route-steps">${steps.map((d, i) => `<li><span class="n">${i + 1}</span><span>${esc(d)}</span></li>`).join('')}
+        destination: `${selected.location.lat},${selected.location.lng}`, travelmode: { walk: 'walking', transit: 'transit', drive: 'driving', bicycle: 'bicycling' }[mode], dir_action: 'navigate' });
+      const handoff = srvRoute?.mapsUri || navigation.href;
+      directions = `<section class="route-card"><p class="route-head" aria-live="polite">${icon(mode === 'transit' ? 'tram-front' : 'footprints')}${esc(heading)}</p>
+        ${routeFailed ? `<p class="sample-note">${esc(srv?.error || 'Google directions are unavailable.')}${selected.live ? '' : ' Showing the hotel’s saved directions.'}</p>` : ''}
+        ${(route || (!live && !srv) || routeFailed) && steps.length ? `<ol class="route-steps">${steps.map((d, i) => `<li><span class="n">${i + 1}</span><span>${esc(d)}</span></li>`).join('')}
           <li class="arrive"><span class="n">${icon('flag')}</span><span>Arrive at ${esc(selected.name)}</span></li></ol>` : ''}
-        ${route ? '<p class="sample-note">Google’s walking routes are in beta and may omit sidewalks or pedestrian paths.</p>' : ''}
+        ${route && mode === 'walk' ? '<p class="sample-note">Google’s walking routes are in beta and may omit sidewalks or pedestrian paths.</p>' : ''}
         ${route ? (route.warnings || []).map((warning) => `<p class="sample-note">${esc(warning)}</p>`).join('') : ''}</section>`;
-      if (online) routeLink = `<a class="tbtn secondary" href="${esc(navigation.href)}" target="_blank" rel="noopener noreferrer">${icon('arrow-up-right')}<span>Continue in Google Maps</span></a>`;
+      if (online) routeLink = `<a class="tbtn secondary" href="${esc(handoff)}" target="_blank" rel="noopener noreferrer">${icon('arrow-up-right')}<span>Continue in Google Maps</span></a>`;
     }
-    const walkText = (s) => `${s.minutes} min walk · ${s.meters >= 1000 ? (s.meters / 1000).toFixed(1) + ' km' : s.meters + ' m'}`;
+    const distance = (s) => (s.meters >= 1000 ? (s.meters / 1000).toFixed(1) + ' km' : (s.live ? Math.round(s.meters / 10) * 10 : s.meters) + ' m');
+    const walkText = (s) => `${s.minutes} min walk · ${distance(s)}`;
+    // Live places carry only Google's open-now flag; the guide's stops carry sample hours, ratings and prices.
+    const openState = (s) => (s.live ? (s.openNow === undefined ? null : { open: s.openNow, text: s.openNow ? 'Open now' : 'Closed now' }) : G.openNow(s));
     const placeMeta = (s) => {
-      const o = G.openNow(s);
-      return `<span class="${o.open ? 'open' : 'closed'}">${esc(o.text)}</span>${s.rating ? `<span>${icon('star', 'star')}${s.rating.toFixed(1)}</span>` : ''}${s.priceText ? `<span>${esc(s.priceText)}</span>` : ''}`;
+      const o = openState(s);
+      return `${o ? `<span class="${o.open ? 'open' : 'closed'}">${esc(o.text)}</span>` : ''}${s.rating ? `<span>${icon('star', 'star')}${s.rating.toFixed(1)}</span>` : ''}${s.priceText ? `<span>${esc(s.priceText)}</span>` : ''}`;
     };
+    const sampleNote = livePlaces ? '<p class="sample-note">Places from Google Maps.</p>' : '<p class="sample-note">Hours, prices and ratings are sample details for this demo.</p>';
     let side, foot, title;
     if (!selected) {
-      title = 'No places found';
-      side = `<div class="tcard empty-card">${icon('map-pin')}<p class="card-title">No local matches for “${esc(query)}”</p>
+      const searching = m.places?.status === 'loading';
+      title = searching ? 'Searching…' : 'No places found';
+      side = searching ? `<div class="tcard empty-card">${icon('map-pin')}<p class="card-title">Searching Google Maps for “${esc(query)}”…</p></div>`
+        : `<div class="tcard empty-card">${icon('map-pin')}<p class="card-title">No local matches for “${esc(query)}”</p>
         <p class="card-text">The hotel’s guide covers central Basel. Ask BellBot for Basel SBB, the Kunstmuseum, cafés or pharmacies.</p></div>`;
       foot = `<span class="spacer"></span>${tbtn('primary', 'closeMap', 'Done', 'check')}`;
     } else if (!detail) {
       title = query ? `${esc(capital(query))} nearby` : m.action.kind === 'navigate' ? 'Where to?' : 'Around the hotel';
       side = `<p class="list-note">${matches.length} places · walking times from ${esc(G.hotelName)}</p>
-        ${matches.map((s) => `<button class="place-card" data-act="pickStop" data-id="${esc(s.id)}">${tile(s.kind, s.icon)}
+        ${matches.map((s) => `<button class="place-card" data-act="pickStop" data-id="${esc(s.id)}">${tile(s.kind || 'live', s.icon)}
           <span class="pc-main"><span class="pc-name">${esc(s.name)}</span><span class="pc-sub">${esc(s.category)} · ${walkText(s)}</span>
           <span class="pc-meta">${placeMeta(s)}</span></span>${icon('chevron-right', 'pc-go')}</button>`).join('')}
-        <p class="sample-note">Hours, prices and ratings are sample details for this demo.</p>`;
+        ${sampleNote}`;
       foot = `<span class="spacer"></span>${tbtn('primary', 'closeMap', 'Done', 'check')}`;
     } else {
-      const o = G.openNow(selected);
+      const o = openState(selected);
       const walk = route ? esc([route.localizedValues?.duration, route.localizedValues?.distance].filter(Boolean).join(' · ')) : walkText(selected);
-      title = showsRoute ? 'Walking directions' : esc(selected.category);
-      side = `<div class="place-detail">${tile(selected.kind, selected.icon, 'hero')}
+      title = showsRoute ? (mode === 'walk' ? 'Walking directions' : 'Directions') : esc(selected.category);
+      side = `<div class="place-detail">${tile(selected.kind || 'live', selected.icon, 'hero')}
         <div><h2 class="pd-title">${esc(selected.name)}</h2><p class="pd-sub">${esc(selected.category)} · ${G.originName} ${icon('arrow-right', 'inline')} ${walk}</p></div>
-        <div class="pd-chips"><span class="tchip ${o.open ? 'good' : 'warn'}">${icon('clock')}${esc(o.text)}</span>
+        <div class="pd-chips">${o ? `<span class="tchip ${o.open ? 'good' : 'warn'}">${icon('clock')}${esc(o.text)}</span>` : ''}
           ${selected.rating ? `<span class="tchip">${icon('star', 'star')}${selected.rating.toFixed(1)}</span>` : ''}${selected.priceText ? `<span class="tchip">${icon('banknote')}${esc(selected.priceText)}</span>` : ''}</div>
-        ${showsRoute ? directions : `<p class="pd-blurb">${esc(selected.blurb || '')}</p>
+        ${showsRoute ? directions : selected.live ? `${selected.address ? `<p class="pd-blurb">${esc(selected.address)}</p>` : ''}
           <div class="facts"><div class="fact">${icon('footprints')}<div><b>${selected.minutes} min</b><span>on foot</span></div></div>
-            <div class="fact">${icon('route')}<div><b>${selected.meters >= 1000 ? (selected.meters / 1000).toFixed(1) + ' km' : selected.meters + ' m'}</b><span>from the hotel</span></div></div>
+            <div class="fact">${icon('route')}<div><b>${distance(selected)}</b><span>from the hotel</span></div></div></div>`
+        : `<p class="pd-blurb">${esc(selected.blurb || '')}</p>
+          <div class="facts"><div class="fact">${icon('footprints')}<div><b>${selected.minutes} min</b><span>on foot</span></div></div>
+            <div class="fact">${icon('route')}<div><b>${distance(selected)}</b><span>from the hotel</span></div></div>
             <div class="fact">${icon('clock')}<div><b>${esc(selected.hoursText)}</b><span>sample hours</span></div></div></div>`}
-        <p class="sample-note">Hours, prices and ratings are sample details for this demo.</p></div>`;
+        ${sampleNote}</div>`;
       foot = `${matches.length > 1 ? backButton('placesBack', '', 'All places') : ''}<span class="spacer"></span>
-        ${nativeRoute ? tbtn('secondary', 'googleRoute', 'Google walking route', 'navigation', `data-id="${esc(selected.id)}"`) : ''}${routeLink}
-        ${showsRoute ? tbtn('primary', 'closeMap', 'Done', 'check') : tbtn('primary', 'walk', 'Show the way', 'footprints')}`;
+        ${nativeRoute && !selected.live ? tbtn('secondary', 'googleRoute', 'Google walking route', 'navigation', `data-id="${esc(selected.id)}"`) : ''}${routeLink}
+        ${showsRoute ? tbtn('primary', 'closeMap', 'Done', 'check') : tbtn('primary', 'walk', mode === 'walk' ? 'Show the way' : 'Directions', 'footprints')}`;
     }
-    const routeStop = detail && showsRoute ? selected : null;
-    const pins = matches.map((s) => {
+    const routeStop = detail && showsRoute && selected?.path ? selected : null;
+    const pins = matches.filter((s) => s.path).map((s) => {
       const end = s.path[s.path.length - 1], on = detail && selected && s.id === selected.id;
       return `<button class="map-pin k-${s.kind} ${on ? 'on' : ''}" style="left:${end.x}%;top:${end.y}%" data-act="pickStop" data-id="${esc(s.id)}" aria-label="${esc(s.name)}"><span>${icon(s.icon)}</span>${on ? `<em>${esc(s.name)}</em>` : ''}</button>`;
     }).join('');
@@ -1940,8 +2254,8 @@
     const labels = G.mapLabels.map(([t, x, y, k]) => `<span class="cm-label ${k}" style="left:${x}%;top:${y}%">${esc(t)}</span>`).join('');
     const plan = `<div class="city-map">${G.mapSVG(routeStop)}${labels}${pins}${you}</div>`;
     const mapLabel = live ? 'Google Maps' : online && (!m.live || m.live.status === 'loading') ? 'Loading Google Maps…' : 'Offline city guide · North up';
-    return touchSheet({ label: 'Places', eyebrow: `${icon('map')}Central Basel`, title, close: closeButton('closeMap'), cls: 'places', keep: 'map-sheet',
-      body: `<div class="places-body"><div class="places-map"><div class="map-fill" ${online ? 'id="googleMapSlot"' : ''}>${live ? '' : plan}</div>
+    return touchSheet({ label: 'Places', eyebrow: `${icon('map')}${livePlaces ? 'Around the hotel' : 'Central Basel'}`, title, close: closeButton('closeMap'), cls: 'places', keep: 'map-sheet',
+      body: `<div class="places-body"><div class="places-map"><div class="map-fill" ${online ? 'id="googleMapSlot"' : ''}>${live || livePlaces ? '' : plan}</div>
           <span class="map-badge">${icon('map')}${mapLabel}</span></div>
         <div class="places-side" data-keep-scroll="map">${side}</div></div>`,
       foot });
@@ -1952,7 +2266,7 @@
     const c = S.chat;
     const m = selectedModel();
     const sendLabel = c.working ? 'Cancel' : (m && m.cloud ? 'Send to Keera' : 'Send');
-    const disabled = !c.working && (!c.draft.trim() || c.voice.state !== 'idle');
+    const disabled = !c.working && (!c.draft.trim() || !['idle', 'standby'].includes(c.voice.state));
     const title = c.voiceDraft ? 'Review transcript' : 'Type a message';
     return touchSheet({ label: title, eyebrow: 'Message BellBot', title, close: closeButton('closeEditor'), cls: 'paper compact',
       body: `<textarea class="composer" id="guestDraft" rows="3" placeholder="Message BellBot">${esc(c.draft)}</textarea>`,
@@ -2086,18 +2400,18 @@
       + rowEl(`<span class="footnote">${esc(s.issuerStatus || (st.issuerInstalled ? 'Hotel public key installed. Replacing it invalidates existing stays.' : "Import the public.bellbotkey file from the hotel's issuer."))}</span>`));
     const eightB = group('Offline Apertus 8B',
       rowEl(`${icon(st.eightBInstalled ? 'circle-check' : 'hard-drive')}<span>${st.eightBInstalled ? 'Installed on this iPad' : st.eightBNote ? esc(st.eightBNote) : 'Not installed · 5.06 GB'}</span>`)
-      + '<div class="row" data-download-row></div>'
+      + '<div data-download-rows></div>'
       + (s.importing ? rowEl(`<div style="flex:1;display:flex;flex-direction:column;gap:6px"><span>Importing and verifying · ${s.importProgress || 0}%</span><div class="bar"><i style="width:${s.importProgress || 0}%"></i></div></div>`) + rowEl('<button class="btn-plain" data-act="cancelImport">Cancel import</button>')
         : rowEl(`<button class="btn-plain" data-act="importEightB" ${busy ? 'disabled' : ''}>${st.eightBInstalled ? 'Replace GGUF from Files' : 'Import GGUF from Files'}</button>`))
       + (s.importError ? rowEl(`<span>${esc(s.importError)}</span>`) : ''),
       `Choose ${esc(st.eightBFile || 'apertus-v1.5-8b-text-q4_k_m.gguf')} from Files.`);
     const tests = group('Model tests', rowEl(`<button class="btn-plain" data-act="present" data-screen="modelTest" ${s.importing || busy ? 'disabled' : ''}>Choose a model to test</button>`));
     const keera = group('Keera API key',
-      (st.keeraConfigured === undefined || st.keeraConfigured === null ? '' : rowEl(`${icon(st.keeraConfigured ? 'key-round' : 'key')}<span>${st.keeraConfigured ? (dev ? 'Key held by the dev server' : 'Key saved on this iPad') : 'No key configured'}</span>`))
-      + rowEl(`<input class="text-input" type="password" id="keeraKey" placeholder="Enter a new API key" autocomplete="off" autocapitalize="none" spellcheck="false" ${busy || dev ? 'disabled' : ''}>`)
-      + rowEl(`<button class="btn-plain" data-act="saveKey" ${busy || dev ? 'disabled' : ''}>${st.keeraConfigured ? 'Replace key' : 'Save key'}</button>`)
-      + (st.keeraConfigured && !dev ? rowEl(`<button class="btn-danger" data-act="askRemoveKey" ${busy ? 'disabled' : ''}>Remove key</button>`) : ''),
-      dev ? 'In a browser the key stays in the dev server (LLM_API_KEY or the git-ignored .env). It never reaches the page.' : '');
+      (st.keeraConfigured === undefined || st.keeraConfigured === null ? '' : rowEl(`${icon(st.keeraConfigured ? 'key-round' : 'key')}<span>${st.keeraConfigured ? (dev ? 'Key saved on the dev server' : 'Key saved on this iPad') : 'No key configured'}</span>`))
+      + rowEl(`<input class="text-input" type="password" id="keeraKey" placeholder="Enter a new API key" autocomplete="off" autocapitalize="none" spellcheck="false" ${busy ? 'disabled' : ''}>`)
+      + rowEl(`<button class="btn-plain" data-act="saveKey" ${busy ? 'disabled' : ''}>${st.keeraConfigured ? 'Replace key' : 'Save key'}</button>`)
+      + (st.keeraConfigured ? rowEl(`<button class="btn-danger" data-act="askRemoveKey" ${busy ? 'disabled' : ''}>Remove key</button>`) : ''),
+      dev ? 'The key is saved on the dev server, in the git-ignored .env at the repository root (mode 0600, other lines kept), and never returns to the page. The server loads that .env at start and uses a new key from the next request, without a restart.' : '');
     const speech = group('Hotel speech service',
       (st.speechHost ? rowEl(`${icon('audio-waveform')}<span>Saved service · ${esc(st.speechHost)}</span>`) : '')
       + rowEl(`<input class="text-input" id="speechAddress" placeholder="HTTPS service address" inputmode="url" autocapitalize="none" spellcheck="false" value="${esc(s.speechAddress)}" ${busy || dev ? 'disabled' : ''}>`)
@@ -2121,10 +2435,56 @@
         dev ? 'Demo guests live in this browser only. Adding one issues their demo ID (Demo ID: a QR card to print or show on a phone). They check in with their code or by scanning that card, then enroll their face. Removing one voids the ID and forgets their face enrollment.'
           : 'Demo guests live on this iPad only. Adding one issues their demo ID (a QR card to print). They check in with their code; at the ID step the iPad uses the demo ID it issued (it does not read the card) and enrolls their face without an ID portrait. Removing one voids the ID and forgets their face enrollment.');
     }
+    if (s.idTest) return idTestPage(s.idTest);
+    const idTestEntry = group('ID card verification', rowEl('<button class="btn-plain" data-act="openIdTest" id="openIdTest">Test ID card verification</button>'),
+      'Scans one side of a specimen card. Apple Vision reads it and Apertus 8B on this iPad checks it. Nothing is sent to the cloud.');
     return `<div class="page-head"><button class="btn btn-plain" data-act="closeSetup">Done</button><span class="headline">Operator setup</span><span style="width:44px"></span></div>
-      <div class="page-body" data-keep-scroll="setup"><div class="inner">${demo}${dev ? issuer + eightB + tests + keera + speech + ui
+      <div class="page-body" data-keep-scroll="setup"><div class="inner">${idTestEntry}${demo}${dev ? issuer + eightB + tests + keera + speech + ui
         : group('More settings', rowEl(`<button class="btn-plain" data-act="present" data-screen="operatorSetup" ${busy ? 'disabled' : ''}>Hotel key, models, keys and speech</button>`))}
       ${s.status && s.message ? `<p class="body">${esc(s.message)}</p>` : ''}</div></div>`;
+  }
+
+  // Operator test: scan one side of an ID card, then the local Apertus 8B assessment (idtest.scan).
+  function idTestPage(t) {
+    const group = (title, rows, foot) => `<div class="group"><div class="group-title">${title}</div><div class="group-card">${rows}</div>${foot ? `<div class="group-foot">${foot}</div>` : ''}</div>`;
+    const rowEl = (inner) => `<div class="row">${inner}</div>`;
+    const busy = t.state === 'scanning' || t.state === 'assessing';
+    const field = (k, ph, extra) => `<input class="text-input" data-idtest="${k}" placeholder="${ph}" value="${esc(t[k] || '')}" autocomplete="off" spellcheck="false" ${busy ? 'disabled' : ''} ${extra}>`;
+    const r = t.result;
+    const VERDICT = { consistent: ['circle-check', 'Consistent: the card matches'], needsReview: ['circle-alert', 'Needs review'], inconsistent: ['x', 'Inconsistent: the card does not match'] };
+    const ISSUE = { nameMismatch: 'Name differs from the expected name', docNumberMismatch: 'Document number ending differs' };
+    const kv = (k, v) => rowEl(`<span class="grow">${k}</span><span class="mono">${esc(v)}</span>`);
+    let out = '';
+    if (r) {
+      out = group('Read from the card (Apple Vision)',
+        kv('Name', r.guestName) + kv('Document ending', '••••' + r.documentEnding) + kv('Portrait found', r.portrait ? 'Yes' : 'No')
+        + kv('Checksums and dates', 'Valid'));
+      const v = r.verdict && VERDICT[r.verdict];
+      out += group('Assessment (Apertus 8B on this iPad)',
+        t.state === 'assessing' ? rowEl(`<span>Checking against ${esc(r.expectedName)} · ••••${esc(r.expectedEnding)}…</span>`)
+        : r.modelError ? rowEl(`${icon('circle-alert')}<span>${esc(r.modelError)}</span>`)
+        : v ? rowEl(`${icon(v[0])}<span class="grow"><b>${v[1]}</b></span>${r.seconds != null ? `<span class="footnote">${r.seconds.toFixed(1)} s</span>` : ''}`)
+          + (r.issues || []).map((i) => rowEl(`<span>${ISSUE[i] || esc(i)}</span>`)).join('')
+          + (r.question ? rowEl(`<span class="footnote">${esc(r.question)}</span>`) : '')
+          + kv('Compared with', `${r.expectedName} · ••••${r.expectedEnding}`) : '');
+    }
+    return `<div class="page-head"><button class="btn btn-plain" data-act="closeIdTest" ${busy ? 'disabled' : ''}>Back</button><span class="headline">Test ID card</span><span style="width:44px"></span></div>
+      <div class="page-body" data-keep-scroll="idtest"><div class="inner">
+      ${group('Expected holder (optional)', rowEl(field('guestName', 'Name, e.g. Alex Morgan', 'maxlength="60"') + field('documentEnding', 'Last 4 of document no.', 'maxlength="4" inputmode="numeric" style="max-width:220px"')),
+        'Leave empty to check the card against what it says. Fill in to test a mismatch.')}
+      ${group('Scan', rowEl(`<button class="btn-plain" data-act="idTestScan" id="idTestScan" ${busy ? 'disabled' : ''}>${t.state === 'scanning' ? 'Scanning…' : r ? 'Scan another card' : 'Scan ID card (photo side)'}</button>`))}
+      ${t.error ? `<p class="body">${esc(t.error)}</p>` : ''}${out}</div></div>`;
+  }
+  async function idTestScan() {
+    const t = S.setup && S.setup.idTest;
+    if (!t) return;
+    t.state = 'scanning'; t.error = ''; t.result = null; render();
+    try {
+      const r = await call('idtest.scan', { guestName: t.guestName || '', documentEnding: t.documentEnding || '' });
+      if (r.status === 'cancelled') { t.state = 'idle'; t.result = null; }
+      else { t.state = 'done'; t.result = r; }
+    } catch (e) { t.state = 'idle'; t.error = errorText(e); }
+    if (S.setup && S.setup.idTest === t) render();
   }
 
   async function loadSetup() {
@@ -2252,6 +2612,7 @@
     if (S.screen === 'home' && g && g.busy) S.screen = 'gate'; // a scan started (e.g. from the native UI)
     if (S.screen === 'gate') render();
   });
+  N.on('idtest.read', (r) => { const t = S.setup && S.setup.idTest; if (t && t.state === 'scanning') { t.state = 'assessing'; t.result = r; render(); } });
   N.on('arrival.state', (a) => { S.arrival = a; if (a.reservation) S.enterReference = false; else S.stayConfirmed = null; if (S.screen === 'gate') render(); });
   window.addEventListener('checkinvoicechange', () => { if (S.screen === 'gate') render(); });
   N.on('session.opened', (p) => openConcierge(p));
@@ -2320,7 +2681,7 @@
     } else if (t.id === 'guestDraft') {
       S.chat.draft = t.value;
       const b = document.getElementById('guestSend');
-      if (b && !S.chat.working) b.disabled = !S.chat.draft.trim() || S.chat.voice.state !== 'idle';
+      if (b && !S.chat.working) b.disabled = !S.chat.draft.trim() || !['idle', 'standby'].includes(S.chat.voice.state);
     } else if (t.id === 'dashMessage') {
       S.dash.message = t.value;
       const b = document.getElementById('dashAsk');
@@ -2328,6 +2689,7 @@
     } else if (t.id === 'dropoff') S.sheet.dropoff = t.value;
     else if (t.id === 'speechAddress') S.setup.speechAddress = t.value;
     else if (t.dataset && t.dataset.demo && S.setup) S.setup.demoForm[t.dataset.demo] = t.value;
+    else if (t.dataset && t.dataset.idtest && S.setup && S.setup.idTest) S.setup.idTest[t.dataset.idtest] = t.value;
   });
   app.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && e.target.id === 'bookingReference') { e.preventDefault(); act('lookup', e.target); }
@@ -2350,6 +2712,23 @@
     e.preventDefault();
     act(home ? 'askBellBot' : 'voice'); // the mic button's own action: start, finish, or stop a reply in progress
   }
+  // The guest screen always listens. The first gesture anywhere arms the microphone — the browser
+  // will not open one without one — so there is no Talk button to press: on BellBot's face the same
+  // gesture opens the visitor chat, which starts listening, and a live chat goes to standby.
+  let armedByGesture = false;
+  function armOnGesture(e) {
+    if (armedByGesture) return;
+    // Switching models is the operator's gesture, not a guest saying hello.
+    if (e && e.target && e.target.closest && e.target.closest('.model-capsule, .menu-layer, [data-act="pickModel"], [data-act="refreshModels"], [data-act="present"]')) return;
+    if (S.devSheet || S.screen === 'gate' || S.screen === 'arrival' || S.screen === 'setup') return;
+    const home = S.screen === 'home' && !S.session && visitorChat();
+    if (!home && !(S.chat && S.screen === 'concierge')) return;
+    armedByGesture = true;
+    if (home) { openVisitor(); return; }
+    if (S.chat.voice.state === 'idle') call('voice.start').then(render).catch(() => {});
+  }
+  document.addEventListener('pointerdown', armOnGesture, { capture: true, passive: true });
+  document.addEventListener('keydown', armOnGesture, { capture: true });
   app.addEventListener('click', (e) => {
     const el = e.target.closest('[data-act]');
     if (!el || el.disabled) return;
@@ -2429,6 +2808,9 @@
       case 'erase': S.confirmingReset = false; return runArrival('gate.erase');
       // operator setup
       case 'closeSetup': S.screen = S.setupFrom === 'home' ? 'home' : 'gate'; S.setup = null; return render();
+      case 'faceRetry':
+        S.note = '';
+        return call('gate.retryFace').then((g) => { if (g) { S.gate = g; render(); } }, (e) => { S.note = errorText(e); render(); });
       case 'goCheckIn': S.automaticArrival = false; S.screen = 'gate'; S.recognize.invite = ''; return render();
       case 'goHome': return endSession(false);
       case 'askBellBot': return openVisitor();
@@ -2440,6 +2822,9 @@
       }
       case 'removeDemoGuest': return setupAction('operator.removeDemoGuest', { reference: el.dataset.ref });
       case 'showDemoID': return showDemoID(el.dataset.ref);
+      case 'openIdTest': S.setup.idTest = { state: 'idle' }; return render();
+      case 'closeIdTest': S.setup.idTest = null; return render();
+      case 'idTestScan': return idTestScan();
       case 'confirmStay': S.stayConfirmed = S.arrival.reservation && S.arrival.reservation.reference; return render();
       case 'printDemoID': return window.print();
       case 'issuerKey': return setupAction('operator.chooseIssuerKey', { staged: !!el.dataset.staged }, (r) => { if (r && r.message) S.setup.issuerStatus = r.message; });
@@ -2518,6 +2903,11 @@
         if (tour) return stopHotelTour();
         if (c.working || isPlayback() || c.voice.state === 'transcribing') return cancelChat();
         return toggleRecording();
+      case 'stopListening':
+        c.voice.state = 'idle';
+        c.partial = '';
+        call('voice.stop').catch(() => {});
+        return render();
       case 'cancel': return cancelChat();
       case 'compose': c.showingEditor = true; render(); { const t = document.getElementById('guestDraft'); if (t && !c.voiceDraft) t.focus(); } return;
       case 'closeEditor': c.showingEditor = false; return render();

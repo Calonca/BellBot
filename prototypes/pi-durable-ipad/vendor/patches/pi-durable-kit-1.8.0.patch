@@ -1,0 +1,1104 @@
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/.npmrc vendored/JS/.npmrc
+--- pristine/JS/.npmrc	1970-01-01 01:00:00.000000000 +0100
++++ vendored/JS/.npmrc	2026-12-04 23:27:20.456524174 +0100
+@@ -0,0 +1 @@
++dangerously-allow-all-builds=true
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/package.json vendored/JS/package.json
+--- pristine/JS/package.json	2026-10-31 12:50:11.000000000 +0100
++++ vendored/JS/package.json	2026-12-04 23:27:20.456673842 +0100
+@@ -1,25 +1,28 @@
+ {
+-  "name": "pi-durable-kit-bridge",
+-  "private": true,
+-  "type": "module",
+-  "description": "JavaScriptCore bundle of @earendil-works/pi-durable for PiDurableKit",
+-  "scripts": {
+-    "typecheck": "tsc --noEmit -p .",
+-    "build": "npm run typecheck && node build.mjs",
+-    "update": "node scripts/update.mjs",
+-    "test": "node --test test/*.test.ts"
+-  },
+-  "dependencies": {
+-    "@earendil-works/chord": "1.4.0",
+-    "@earendil-works/pi-ai": "1.4.0",
+-    "@earendil-works/pi-codemode": "1.4.0",
+-    "@earendil-works/pi-durable": "1.4.0"
+-  },
+-  "devDependencies": {
+-    "core-js": "^3.45.0",
+-    "esbuild": "^0.28.2",
+-    "typescript": "^5.9.0",
+-    "web-streams-polyfill": "^4.1.0"
+-  },
+-  "license": "CC0-1.0"
++	"name": "pi-durable-kit-bridge",
++	"private": true,
++	"type": "module",
++	"description": "JavaScriptCore bundle of @earendil-works/pi-durable for PiDurableKit",
++	"scripts": {
++		"typecheck": "tsc --noEmit -p .",
++		"build": "pnpm run typecheck && node build.mjs",
++		"update": "node scripts/update.mjs",
++		"test": "node --test test/*.test.ts port/*.test.ts",
++		"verify": "node verify/route-surface.mjs"
++	},
++	"dependencies": {
++		"@earendil-works/chord": "1.8.0",
++		"@earendil-works/pi-ai": "1.8.0",
++		"@earendil-works/pi-codemode": "1.8.0",
++		"@earendil-works/pi-durable": "1.8.0",
++		"@earendil-works/pi-telemetry": "1.8.0",
++		"quickjs-wasi": "3.6.2"
++	},
++	"devDependencies": {
++		"core-js": "^3.45.0",
++		"esbuild": "^0.28.2",
++		"typescript": "^5.9.0",
++		"web-streams-polyfill": "^4.1.0"
++	},
++	"license": "CC0-1.0"
+ }
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/pnpm-workspace.yaml vendored/JS/pnpm-workspace.yaml
+--- pristine/JS/pnpm-workspace.yaml	1970-01-01 01:00:00.000000000 +0100
++++ vendored/JS/pnpm-workspace.yaml	2026-12-04 23:27:20.456743759 +0100
+@@ -0,0 +1,4 @@
++allowBuilds:
++  core-js: true
++  esbuild: true
++  protobufjs: true
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/port/commit-shim.test.ts vendored/JS/port/commit-shim.test.ts
+--- pristine/JS/port/commit-shim.test.ts	1970-01-01 01:00:00.000000000 +0100
++++ vendored/JS/port/commit-shim.test.ts	2026-12-04 23:27:20.456780051 +0100
+@@ -0,0 +1,101 @@
++// Smoke test for the 1.8 port's HostStorage.commit bridge. Swift's CustomStorage.commit takes every batch in one
++// call and returns a CommitResult carrying one sequence number per durable batch; the bridge replays those receipts.
++// This drives a real Session through that shape, with MemoryStorage standing in for the Swift side.
++import assert from "node:assert/strict";
++import { test } from "node:test";
++import { createSession, MemoryStorage } from "@earendil-works/pi-durable";
++import { contextOf } from "../src/bridge/core.ts";
++
++/** src/bridge/storage.ts's HostStorage.commit: every batch in one call, receipts replayed before resolving. */
++class BatchedStorage {
++	inner = new MemoryStorage();
++
++	async commit(batches, receive, context) {
++		const seqs = [];
++		const result = await this.inner.commit(
++			batches,
++			(index, seq) => {
++				seqs[index] = seq;
++			},
++			context,
++		);
++		// What Swift hands back as { stored, seqs }: replayed in order, before the Session starts its next commit.
++		for (const [index, seq] of seqs.entries()) receive(index, seq);
++		return result;
++	}
++	mintId() {
++		return this.inner.mintId();
++	}
++	conversation(...args) {
++		return this.inner.conversation(...args);
++	}
++	scanConversations(...args) {
++		return this.inner.scanConversations(...args);
++	}
++	entry(...args) {
++		return this.inner.entry(...args);
++	}
++	findLatestHeadMarker(...args) {
++		return this.inner.findLatestHeadMarker(...args);
++	}
++	scanEntries(...args) {
++		return this.inner.scanEntries(...args);
++	}
++	task(...args) {
++		return this.inner.task(...args);
++	}
++	scanTasks(...args) {
++		return this.inner.scanTasks(...args);
++	}
++	submission(...args) {
++		return this.inner.submission(...args);
++	}
++	scanSubmissions(...args) {
++		return this.inner.scanSubmissions(...args);
++	}
++	submissionByRequest(...args) {
++		return this.inner.submissionByRequest(...args);
++	}
++	findDocument(...args) {
++		return this.inner.findDocument(...args);
++	}
++	document(...args) {
++		return this.inner.document(...args);
++	}
++	scanDocuments(...args) {
++		return this.inner.scanDocuments(...args);
++	}
++	close(context) {
++		return this.inner.close(context);
++	}
++}
++
++test("a Session commits through a batch-at-once Storage and accepts CommitResult", async () => {
++	const context = contextOf(undefined);
++	const session = createSession(new BatchedStorage());
++	const conversation = await session.commit((tx) => tx.createConversation({ ownership: { kind: "ownerless" } }), context);
++	assert.ok(conversation !== undefined);
++	const entryId = await session.commit(
++		(tx) =>
++			tx.appendEntry(conversation.id, {
++				kind: "app.note",
++				model: [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: 0 }],
++				data: {},
++			}),
++		context,
++	);
++	assert.ok(entryId !== undefined);
++	await session.close(context);
++});
++
++test("a refused batch comes back as CommitResult.refused, not a throw", async () => {
++	const context = contextOf(undefined);
++	const storage = new BatchedStorage();
++	const first = await storage.commit([[{ type: "conversation", value: { id: 7 } }]], () => {}, context);
++	assert.equal(first.kind, "stored");
++	// The same ID twice is what Durable itself refuses; the bridge turns it into CommitResult.refused.
++	const second = await storage.commit([[{ type: "conversation", value: { id: 7 } }]], () => {}, context);
++	assert.equal(second.kind, "refused");
++	assert.equal(second.stored, 0);
++	await storage.close(context);
++});
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/PORT-NOTES.md vendored/JS/PORT-NOTES.md
+--- pristine/JS/PORT-NOTES.md	1970-01-01 01:00:00.000000000 +0100
++++ vendored/JS/PORT-NOTES.md	2026-12-04 23:27:20.456551632 +0100
+@@ -0,0 +1,62 @@
++# PiDurableKit JS: pi-durable 1.4.0 -> 1.8.0 port notes
++
++Baseline: finnvoor/PiDurableKit at 4e1120bb, the pristine tree `vendor/patches/pi-durable-kit-1.8.0.patch` applies to.
++Baseline error list at 1.8.0 before fixes: 43 type errors.
++
++**This copy is the finished port, not the probe's.** The probe kept the 1.4 Swift protocol and shimmed it in JS; here
++the Swift changed too (see `../../SWIFT-PORT.md`), so the commit bridge carries batches and the report shim is gone.
++
++## State now
++
++- `JS/package.json`: all four @earendil-works/* at 1.8.0, plus explicit `@earendil-works/pi-telemetry` (1.8.0) and
++  `quickjs-wasi` (3.6.2). pnpm does not hoist transitive deps the way the shipped package-lock.json did, and
++  `build.mjs` reads `node_modules/quickjs-wasi/quickjs.wasm` by path.
++- `pnpm-workspace.yaml`'s `allowBuilds` approves core-js, esbuild and protobufjs. `JS/.npmrc` still carries
++  `dangerously-allow-all-builds=true`, but pnpm 12.18 ignores that key — `pnpm approve-builds --all` wrote the
++  workspace setting that actually works. `pnpm install` now exits 0 on a clean clone.
++- `pnpm-lock.yaml` is the pinned one; `package-lock.json` is stale and removed from this copy.
++- typecheck: clean. `node build.mjs`: 3.40 MB bundle + worker + notices. `node --test test/*.test.ts port/*.test.ts`: 5/5.
++- `port/commit-shim.test.ts`: 2/2, drives a real 1.8.0 Session through the batch-at-once commit bridge.
++- `verify/route-surface.mjs`: 4/4, the concierge route surface (tools, decode, reopen) against a real 1.8.0 Harness.
++
++## Mechanical changes (38 of 43 errors)
++
++| upstream change | files |
++| --- | --- |
++| `Context` no longer on the chord root; now `@earendil-works/chord/context` (12 imports) | core, docs, env, envapi, extensions, harness, models x2, scopes, state, storage, tx |
++| `JsonValue` now `@earendil-works/chord/json` (2 imports) | docs, scopes |
++| `WatchChange` -> `FileChange`, tagged `{kind:"paths"\|"overflow"\|"failed"}` | env, envapi |
++| `FileWatcher.close()` -> `stop(context)` | env, envapi |
++| `FileSystem.flushDir(path, context)` added: implemented as backend `sync` after a directory stat | env |
++| `SqliteExecutor.runCounted`: `run` then `SELECT changes()` on the same handle | sqlite |
++| `ProgressPolicy.persistWithinMs` added, resolved from `DEFAULT_PROGRESS_POLICY` | state |
++| `Storage.commit(batches, receive, context) -> CommitResult`: batches sent to Swift one call at a time, each `receive`d, refusal mapped from `StorageRequestError` | storage |
++| `WatchEnd`/`SessionEnd` tagged by `kind` (`listener_error`/`failed`/`closed`) | core, state, storage, scopes |
++| `WatchCall<T>` tagged by `kind` (`value` carries `value`+`ops`) | harness (`pipe`) |
++| `onReport(error, info)` -> `onReport(report)`, `ReportInfo.kind` instead of `info.type` | harness |
++| `subscribeCommits` -> `observeCommits({advance,end}) -> {detach}` | harness |
++| `Harness.taskGraph()` -> `observeTaskGraph(observer, ctx) -> {value, detach}` | harness |
++| `Conversation.viewState()` -> `Harness.observeConversation(id, observer, ctx)` | harness |
++
++## Structural (5 of 43): still open, stubbed to fail loudly
++
++1. `watchEvents()` removed in 1.5. `conversation.events` now throws. The Swift `Harness.watchEvents(_:) -> AgentEventStream`
++   is the app-facing feature that depends on it.
++2. `Harness.retryTask()` removed in 1.8 (its reports became `task_interrupted`). `harness.retryTask` now throws;
++   `Harness.retryTask(_:)` and the `taskParked` report kind in Swift no longer have an upstream counterpart.
++
++## Swift bridge touch points — done in this copy, see ../../SWIFT-PORT.md
++
++- `CustomStorage.commit(_ batches: [[JSONValue]]) -> CommitResult` (Sources/PiDurableKit/Session.swift). 1.8 wants
++  `commit(batches, receive) -> CommitResult`; the host call is request/response, so Swift returns one seq per batch and
++  `HostStorage.commit` replays the receipts. `HostRouter.swift`'s `storage.custom` `"commit"` case sends
++  `{kind, stored, seqs, refused}`. One round trip, batches stay atomic, refusals are values not throws.
++- `HarnessReport.init(info:)` (Sources/PiDurableKit/Reports.swift) now switches on `info["kind"]`; the probe's
++  `{...info, type: kind}` rewrite in `src/bridge/harness.ts` is gone. `session_failed` -> `storage_failed`;
++  `task_parked` -> `task_interrupted` with `reason`/`restarts`.
++- `FileChange` payload: JS emits `{paths}`/`{overflow}` for kinds `paths`/`overflow`, which `Environment.watch` already
++  reads by key. No change needed, but the wire no longer carries `kind`.
++- `CommitPublication` shape for `harness.commits` is now `{seq, changes: CommitChange[]}`; Swift decodes it by field,
++  unchanged in this port.
++- `CustomExecutionEnvironment.flushFile(at:)` now also receives directories: JsonlStorage flushes a directory's entries
++  through it (only when `fsync: true`).
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/src/bridge/core.ts vendored/JS/src/bridge/core.ts
+--- pristine/JS/src/bridge/core.ts	2026-10-31 12:50:11.000000000 +0100
++++ vendored/JS/src/bridge/core.ts	2026-12-04 23:27:20.456933844 +0100
+@@ -1,7 +1,7 @@
+ // Bridge plumbing shared by every module: Swift → JavaScript calls, JavaScript → Swift host calls, pushed streams,
+ // and scoped handles that let Swift reach JavaScript objects (transactions, tool calls, task runs) by number.
+ import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
+-import type { Context } from "@earendil-works/chord";
++import type { Context } from "@earendil-works/chord/context";
+ import { native, runtimeCallbacks } from "../runtime/native.ts";
+ 
+ export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
+@@ -238,9 +238,9 @@
+ }
+ 
+ /** The error a stream ends with for a watch's terminal result: a listener's error, or the one that failed the Session. */
+-export function watchEndError(end: { reason: string; error?: unknown }): unknown {
+-	if (end.reason === "listener_error") return end.error;
+-	if (end.reason === "session_failed") {
++export function watchEndError(end: { kind: string; error?: unknown }): unknown {
++	if (end.kind === "listener_error") return end.error;
++	if (end.kind === "failed") {
+ 		const cause = end.error;
+ 		return Object.assign(new Error(`The session failed: ${cause instanceof Error ? cause.message : messageOf(cause)}`, { cause }), {
+ 			name: "SessionFailed",
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/src/bridge/docs.ts vendored/JS/src/bridge/docs.ts
+--- pristine/JS/src/bridge/docs.ts	2026-10-31 12:50:11.000000000 +0100
++++ vendored/JS/src/bridge/docs.ts	2026-12-04 23:27:20.456955594 +0100
+@@ -1,5 +1,6 @@
+ // Application documents defined from Swift: scopes, keyed families, rewindable history, and migrations.
+-import type { Context, JsonValue } from "@earendil-works/chord";
++import type { Context } from "@earendil-works/chord/context";
++import type { JsonValue } from "@earendil-works/chord/json";
+ import {
+ 	type ConversationId,
+ 	defineDoc,
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/src/bridge/envapi.ts vendored/JS/src/bridge/envapi.ts
+--- pristine/JS/src/bridge/envapi.ts	2026-10-31 12:50:11.000000000 +0100
++++ vendored/JS/src/bridge/envapi.ts	2026-12-04 23:27:20.457013928 +0100
+@@ -1,6 +1,6 @@
+ // Execution environments as Swift sees them (`ExecutionEnv` in Swift): the environment of a tool call, task phase, or
+ // section, or one the host builds for a conversation, reached through handles.
+-import type { Context } from "@earendil-works/chord";
++import type { Context } from "@earendil-works/chord/context";
+ import type { ConversationId } from "@earendil-works/pi-durable";
+ import type { BinaryReader, DirReader, ExecutionEnv, ListFilesOptions, Result, TextLineReader } from "@earendil-works/pi-durable/env";
+ import { type Args, closeHandle, contextOf, emit, finish, handle, openHandle, openStream, register } from "./core.ts";
+@@ -168,13 +168,14 @@
+ 			envOf(args).watch(
+ 				args.targets,
+ 				(change) => {
+-					if ("error" in change) finish(stream, change.error);
+-					else emit(stream, change);
++					if (change.kind === "failed") finish(stream, change.error);
++					else if (change.kind === "overflow") emit(stream, { overflow: true });
++					else emit(stream, { paths: change.paths });
+ 				},
+ 				context,
+ 			),
+ 		);
+-		openStream(stream, () => watcher.close(contextOf(undefined)));
++		openStream(stream, () => watcher.stop(contextOf(undefined)));
+ 		emit(stream, { mode: watcher.mode });
+ 	},
+ });
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/src/bridge/env.ts vendored/JS/src/bridge/env.ts
+--- pristine/JS/src/bridge/env.ts	2026-10-31 12:50:11.000000000 +0100
++++ vendored/JS/src/bridge/env.ts	2026-12-04 23:27:20.456980553 +0100
+@@ -5,7 +5,7 @@
+ // Two backends: `NativeBackend`, a sandbox rooted at one host directory (the model never sees the app's container paths
+ // and cannot leave the directory; a shell runs there only when Swift enables it, on macOS), and `HostBackend`, an
+ // environment implemented in Swift (`CustomExecutionEnvironment`).
+-import type { Context } from "@earendil-works/chord";
++import type { Context } from "@earendil-works/chord/context";
+ import {
+ 	type BinaryReader,
+ 	type DirReader,
+@@ -28,7 +28,7 @@
+ 	type ShellExecResult,
+ 	type TextLine,
+ 	type TextLineReader,
+-	type WatchChange,
++	type FileChange,
+ 	type WatchTarget,
+ } from "@earendil-works/pi-durable/env";
+ import { type Args, host, register } from "./core.ts";
+@@ -327,12 +327,24 @@
+ 	}
+ 
+ 	/**
++	 * Flushes a directory's list of names through the backend's `sync`, which fsyncs the host directory: a rename or
++	 * creation in it survives a crash once this resolves. A path that is no directory fails `not_directory`.
++	 */
++	async flushDir(path: string, context: Context): Promise<Result<void, FileError>> {
++		const absolute = this.#path(path);
++		const info = await this.#run(absolute, context, (target) => this.backend.stat(target, true));
++		if (!info.ok) return info;
++		if (info.value.kind !== "directory") return err(new FileError("not_directory", "Not a directory", absolute));
++		return this.#run(absolute, context, (target) => this.backend.sync(target));
++	}
++
++	/**
+ 	 * Polls the watched trees twice a second: `polling` mode, since neither backend reports changes itself. A change
+ 	 * undone between two snapshots can be missed.
+ 	 */
+ 	async watch(
+ 		targets: readonly WatchTarget[],
+-		onChange: (change: WatchChange) => void,
++		onChange: (change: FileChange) => void,
+ 		context: Context,
+ 	): Promise<Result<FileWatcher, FileError>> {
+ 		const stop = aborted(context, targets[0]?.path ?? "/");
+@@ -370,11 +382,11 @@
+ 				}
+ 				for (const path of previous.keys()) if (!next.has(path)) appearedOrVanished(path);
+ 				previous = next;
+-				if (!closed && changed.size > 0) onChange({ paths: [...changed].sort() });
++				if (!closed && changed.size > 0) onChange({ kind: "paths", paths: [...changed].sort() });
+ 			} catch (error) {
+ 				if (closed) return;
+ 				closed = true;
+-				onChange({ error: fileError(error, resolved[0]?.path ?? "/") });
++				onChange({ kind: "failed", error: fileError(error, resolved[0]?.path ?? "/") });
+ 				return;
+ 			}
+ 			if (!closed) timer = setTimeout(poll, POLL_INTERVAL_MS);
+@@ -382,7 +394,7 @@
+ 		timer = setTimeout(poll, POLL_INTERVAL_MS);
+ 		return ok({
+ 			mode: "polling",
+-			close: async () => {
++			stop: async () => {
+ 				closed = true;
+ 				if (timer !== undefined) clearTimeout(timer);
+ 			},
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/src/bridge/extensions.ts vendored/JS/src/bridge/extensions.ts
+--- pristine/JS/src/bridge/extensions.ts	2026-10-31 12:50:11.000000000 +0100
++++ vendored/JS/src/bridge/extensions.ts	2026-12-04 23:27:20.457034803 +0100
+@@ -1,6 +1,6 @@
+ // Extensions defined in Swift (tools, sections, hooks, wraps, and durable tasks, each calling back into Swift), and
+ // JavaScript extensions evaluated as they are.
+-import type { Context } from "@earendil-works/chord";
++import type { Context } from "@earendil-works/chord/context";
+ import {
+ 	CompactionTask,
+ 	type Extension,
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/src/bridge/harness.ts vendored/JS/src/bridge/harness.ts
+--- pristine/JS/src/bridge/harness.ts	2026-10-31 12:50:11.000000000 +0100
++++ vendored/JS/src/bridge/harness.ts	2026-12-04 23:27:20.457080053 +0100
+@@ -1,5 +1,5 @@
+ // Harnesses, conversations, submissions, documents, and task inspection.
+-import type { Context } from "@earendil-works/chord";
++import type { Context } from "@earendil-works/chord/context";
+ import {
+ 	AgentDoc,
+ 	InboxDoc,
+@@ -18,7 +18,6 @@
+ 	type SubmissionDraft,
+ 	type SubmissionId,
+ 	type TaskId,
+-	watchEvents,
+ 	type WatchHandle,
+ } from "@earendil-works/pi-durable";
+ import { type Args, emit, finish, host, hostSync, openStream, register, serializeError, watchEndError, withHandle } from "./core.ts";
+@@ -137,7 +136,10 @@
+ function pipe<T>(stream: number, watch: WatchHandle<T>, map: (value: T, ops: readonly unknown[]) => unknown = (value) => value): void {
+ 	openStream(stream, () => watch.stop());
+ 	emit(stream, map(watch.value, []));
+-	watch.start(async (value, ops) => emit(stream, map(value, ops)));
++	// A `failed` call keeps the watch open: the last value stands until the next one arrives.
++	watch.start(async (call) => {
++		if (call.kind === "value") emit(stream, map(call.value, call.ops));
++	});
+ 	watch.closed.then(
+ 		(end) => finish(stream, watchEndError(end)),
+ 		(error) => finish(stream, error),
+@@ -195,10 +197,12 @@
+ 						}
+ 					: {}),
+ 				...(args.clock ? { now: () => hostSync<number>("harness.now", { harness: args.id }) } : {}),
+-				onReport: (error, info) => {
++				onReport: (report) => {
++					// pi-durable 1.8 tags every report by `kind`; Swift's `HarnessReport` reads that tag.
++					const { error, ...info } = report;
+ 					const message = error instanceof Error ? error.message : String(error);
+-					if (args.report) void host("harness.report", { harness: args.id, message, info: info ?? null }).catch(() => undefined);
+-					else console.warn("pi-durable:", info?.type ?? "report", message);
++					if (args.report) void host("harness.report", { harness: args.id, message, info }).catch(() => undefined);
++					else console.warn("pi-durable:", report.kind, message);
+ 				},
+ 			},
+ 			context,
+@@ -215,7 +219,11 @@
+ 	},
+ 	"harness.resume": (args) => harnessState(args.harness).harness.resume(),
+ 	"harness.wakeState": (args) => harnessState(args.harness).harness.wake(),
+-	"harness.retryTask": (args, context) => harnessState(args.harness).harness.retryTask(args.task as TaskId, context),
++	"harness.retryTask": () => {
++		// pi-durable 1.8 removed Harness.retryTask; parked tasks became `task_interrupted` reports. Kept so the Swift
++		// method (Harness.retryTask(_:)) still resolves and fails loudly instead of silently doing nothing.
++		throw new Error("retryTask is not supported by pi-durable 1.8: an interrupted task is not retried by the harness");
++	},
+ 	"harness.setModels": (args) => {
+ 		harnessState(args.harness).setModels?.(args.models);
+ 	},
+@@ -278,15 +286,18 @@
+ 	"harness.abortTask": (args, context) => harnessState(args.harness).harness.abortTask(args.task as TaskId, context),
+ 	"harness.commits": (args) => {
+ 		const stream = args.stream as number;
+-		const unsubscribe = harnessState(args.harness).harness.subscribeCommits((publication) => emit(stream, publication));
+-		openStream(stream, unsubscribe);
++		const observation = harnessState(args.harness).harness.observeCommits({
++			advance: (publication) => emit(stream, publication),
++			end: () => finish(stream),
++		});
++		openStream(stream, () => observation.detach());
+ 	},
+ 	"harness.taskGraph": async (args, context) => {
+-		const graph = await harnessState(args.harness).harness.taskGraph(context);
++		const graph = await harnessState(args.harness).harness.observeTaskGraph({ advance: () => undefined, end: () => undefined }, context);
+ 		try {
+ 			return graph.value;
+ 		} finally {
+-			graph.dispose();
++			graph.detach();
+ 		}
+ 	},
+ 	"harness.watchTaskGraph": async (args, context) => {
+@@ -354,11 +365,16 @@
+ 	"conversation.entry": async (args, context) =>
+ 		(await (await conversation(args, context)).commit((tx) => tx.entry(args.entry as EntryId), context)) ?? null,
+ 	"conversation.view": async (args, context) => {
+-		const view = await (await conversation(args, context)).viewState(context);
++		const target = await conversation(args, context);
++		const view = await harnessState(args.harness).harness.observeConversation(
++			target.id,
++			{ advance: () => undefined, end: () => undefined },
++			context,
++		);
+ 		try {
+ 			return view.value;
+ 		} finally {
+-			view.dispose();
++			view.detach();
+ 		}
+ 	},
+ 	"conversation.watch": async (args, context) => {
+@@ -385,16 +401,11 @@
+ 	"conversation.changes": async (args, context) => {
+ 		pipe(args.stream, await (await conversation(args, context)).watch(context), (view, ops) => ({ view, ops }));
+ 	},
+-	"conversation.events": async (args, context) => {
+-		const stream = args.stream as number;
+-		const events = await watchEvents(harnessState(args.harness).harness, args.conversation, context);
+-		openStream(stream, () => events.stop());
+-		emit(stream, [events.snapshot]);
+-		events.start(async (batch) => emit(stream, batch));
+-		events.closed.then(
+-			(end) => finish(stream, watchEndError(end)),
+-			(error) => finish(stream, error),
+-		);
++	"conversation.events": async (_args, _context) => {
++		// pi-durable 1.5 removed `watchEvents()`, the agent-event translation this stream exposed. Reproducing it needs a
++		// subscription over `conversation.changes()` / `Harness.observeConversation()` plus a port of its translation
++		// layer; that is a design decision, not a mechanical port, so this fails loudly until it is made.
++		throw new Error("conversation.events is unavailable: pi-durable 1.8 removed watchEvents()");
+ 	},
+ 
+ 	/** A built-in conversation document: `pi.agent` (optionally as of an entry), `pi.live`, `pi.inbox`, `pi.usage`, `pi.provider`. */
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/src/bridge/models.ts vendored/JS/src/bridge/models.ts
+--- pristine/JS/src/bridge/models.ts	2026-10-31 12:50:11.000000000 +0100
++++ vendored/JS/src/bridge/models.ts	2026-12-04 23:27:20.457151471 +0100
+@@ -1,5 +1,5 @@
+ // Model access: pi-ai Models collections, credentials kept by Swift, OAuth sign-in, custom and faux providers.
+-import type { Context } from "@earendil-works/chord";
++import type { Context } from "@earendil-works/chord/context";
+ import {
+ 	type AnyModel,
+ 	type AssistantMessage,
+@@ -43,7 +43,7 @@
+ import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
+ import { followingCatalog, HostModelsStore, withRemoteCatalogs } from "./catalog.ts";
+ import { type Args, emit, finish, host, openStream, register } from "./core.ts";
+-import type { Context as ChordContext } from "@earendil-works/chord";
++import type { Context as ChordContext } from "@earendil-works/chord/context";
+ 
+ // MARK: Models
+ 
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/src/bridge/scopes.ts vendored/JS/src/bridge/scopes.ts
+--- pristine/JS/src/bridge/scopes.ts	2026-10-31 12:50:11.000000000 +0100
++++ vendored/JS/src/bridge/scopes.ts	2026-12-04 23:27:20.457175138 +0100
+@@ -1,5 +1,6 @@
+ // Invocation scopes: what a Swift tool call, task phase, hook, or section can do while it runs.
+-import type { Context, JsonValue } from "@earendil-works/chord";
++import type { Context } from "@earendil-works/chord/context";
++import type { JsonValue } from "@earendil-works/chord/json";
+ import type {
+ 	ConversationHandle,
+ 	ConversationId,
+@@ -102,7 +103,7 @@
+ 		emit(args.stream, watchHandle.value ?? args.doc.initial);
+ 		watchHandle.start(async (value) => emit(args.stream, value ?? args.doc.initial));
+ 		watchHandle.closed.then(
+-			(end) => finish(args.stream, watchEndError(end as { reason: string; error?: unknown })),
++			(end) => finish(args.stream, watchEndError(end as unknown as { kind: string; error?: unknown })),
+ 			(error) => finish(args.stream, error),
+ 		);
+ 	},
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/src/bridge/sqlite.ts vendored/JS/src/bridge/sqlite.ts
+--- pristine/JS/src/bridge/sqlite.ts	2026-10-31 12:50:11.000000000 +0100
++++ vendored/JS/src/bridge/sqlite.ts	2026-12-04 23:27:20.457199013 +0100
+@@ -39,6 +39,12 @@
+ 	async run(sql: string, ...params: SqliteValue[]): Promise<void> {
+ 		await host("sqlite.run", { database: this.database, transaction: this.transactionId, sql, params: params.map(encode) });
+ 	}
++	/** `run`, then SQLite's `changes()` on the same connection and transaction: the statement's counted rows. */
++	async runCounted(sql: string, ...params: SqliteValue[]): Promise<number> {
++		await this.run(sql, ...params);
++		const row = await this.get<{ changes: number }>("SELECT changes() AS changes");
++		return row?.changes ?? 0;
++	}
+ 	async get<T extends object>(sql: string, ...params: SqliteValue[]): Promise<T | undefined> {
+ 		const row = await host<Record<string, Wire> | null>("sqlite.get", {
+ 			database: this.database,
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/src/bridge/state.ts vendored/JS/src/bridge/state.ts
+--- pristine/JS/src/bridge/state.ts	2026-10-31 12:50:11.000000000 +0100
++++ vendored/JS/src/bridge/state.ts	2026-12-04 23:27:20.457219846 +0100
+@@ -1,5 +1,5 @@
+ // Open harnesses and the conversions every module shares.
+-import type { Context } from "@earendil-works/chord";
++import type { Context } from "@earendil-works/chord/context";
+ import {
+ 	DEFAULT_COMPACTION_POLICY,
+ 	DEFAULT_PROGRESS_POLICY,
+@@ -41,7 +41,7 @@
+ export const harnesses = new Map<number, HarnessState>();
+ 
+ /** How each opened harness or session ended, kept after it closed so a late caller still learns why. */
+-export const endings = new Map<number, Promise<{ reason: "closed" } | { reason: "failed"; error: unknown }>>();
++export const endings = new Map<number, Promise<{ kind: "closed" } | { kind: "failed"; error: unknown }>>();
+ 
+ export function harnessState(id: number): HarnessState {
+ 	const state = harnesses.get(id);
+@@ -151,6 +151,7 @@
+ 		progress: {
+ 			partialIntervalMs: settings.progress?.partialIntervalMs ?? DEFAULT_PROGRESS_POLICY.partialIntervalMs,
+ 			outputIntervalMs: settings.progress?.outputIntervalMs ?? DEFAULT_PROGRESS_POLICY.outputIntervalMs,
++			persistWithinMs: settings.progress?.persistWithinMs ?? DEFAULT_PROGRESS_POLICY.persistWithinMs,
+ 		},
+ 		toolExecution: settings.toolExecution ?? "parallel",
+ 		steeringMode: settings.steeringMode ?? "one-at-a-time",
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/src/bridge/storage.ts vendored/JS/src/bridge/storage.ts
+--- pristine/JS/src/bridge/storage.ts	2026-10-31 12:50:11.000000000 +0100
++++ vendored/JS/src/bridge/storage.ts	2026-12-04 23:27:20.457240013 +0100
+@@ -1,8 +1,8 @@
+ // Storage backends chosen by Swift, including ones implemented in Swift (`CustomStorage`), plain Sessions without a
+ // Harness, and pi-durable's conformance suites run against Swift implementations.
+-import type { Context } from "@earendil-works/chord";
++import type { Context } from "@earendil-works/chord/context";
+ import { apply, type Op } from "@earendil-works/chord/delta";
+-import { createRegistry, createSession, MemoryStorage, type Storage, StorageRequestError } from "@earendil-works/pi-durable";
++import { type CommitResult, createRegistry, createSession, MemoryStorage, type Seq, type Storage, StorageRequestError } from "@earendil-works/pi-durable";
+ import { JsonlStorage } from "@earendil-works/pi-durable/storage/jsonl";
+ import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
+ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+@@ -36,8 +36,22 @@
+ 		return (await this.#call<T | null>(operation, args, context)) ?? undefined;
+ 	}
+ 
+-	commit(writes: readonly unknown[], context: Context) {
+-		return this.#call("commit", { writes }, context) as never;
++	/**
++	 * Swift's `CustomStorage.commit(_ batches:)` takes every batch in one call and returns a `CommitResult` with one
++	 * sequence number per durable batch. The host call is request/response, so the receipts come back with the result
++	 * and are replayed here, in order, before `commit()` resolves — before the Session starts its next commit.
++	 */
++	async commit(batches: readonly (readonly unknown[])[], receive: (index: number, seq: Seq) => void, context: Context): Promise<CommitResult> {
++		const result = await this.#call<{ kind: "stored" | "refused"; stored: number; seqs: number[]; refused?: string | null }>(
++			"commit",
++			{ batches },
++			context,
++		);
++		for (const [index, seq] of result.seqs.entries()) receive(index, seq as Seq);
++		if (result.kind === "refused") {
++			return { kind: "refused", stored: result.stored, refused: new StorageRequestError(result.refused ?? "refused") };
++		}
++		return { kind: "stored", stored: result.stored };
+ 	}
+ 	mintId() {
+ 		return this.#call("mintId", {}) as never;
+@@ -213,7 +227,7 @@
+ 		const ending = endings.get(args.harness);
+ 		if (ending === undefined) throw new Error("The harness is closed");
+ 		void ending.then((end) => {
+-			emit(stream, end.reason === "failed" ? { reason: "failed", error: serializeError(end.error) } : { reason: "closed" });
++			emit(stream, end.kind === "failed" ? { reason: "failed", error: serializeError(end.error) } : { reason: "closed" });
+ 			finish(stream);
+ 		});
+ 	},
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/src/bridge/tx.ts vendored/JS/src/bridge/tx.ts
+--- pristine/JS/src/bridge/tx.ts	2026-10-31 12:50:11.000000000 +0100
++++ vendored/JS/src/bridge/tx.ts	2026-12-04 23:27:20.457274888 +0100
+@@ -1,6 +1,6 @@
+ import type { TelemetryCarrier } from "@earendil-works/pi-telemetry";
+ // Transactions: Swift runs a closure inside a pi-durable commit and reaches the `Tx` through a handle.
+-import type { Context } from "@earendil-works/chord";
++import type { Context } from "@earendil-works/chord/context";
+ import {
+ 	type ConversationId,
+ 	type ConversationOwnership,
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/src/versions.ts vendored/JS/src/versions.ts
+--- pristine/JS/src/versions.ts	2026-10-31 12:50:11.000000000 +0100
++++ vendored/JS/src/versions.ts	2026-12-04 23:27:20.457610433 +0100
+@@ -1,7 +1,7 @@
+ // Generated by build.mjs. Do not edit.
+ export const VERSIONS = {
+-	"piDurable": "1.4.0",
+-	"piAI": "1.4.0",
+-	"chord": "1.4.0",
+-	"piCodemode": "1.4.0"
++	"piDurable": "1.8.0",
++	"piAI": "1.8.0",
++	"chord": "1.8.0",
++	"piCodemode": "1.8.0"
+ } as const;
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/JS/verify/route-surface.mjs vendored/JS/verify/route-surface.mjs
+--- pristine/JS/verify/route-surface.mjs	1970-01-01 01:00:00.000000000 +0100
++++ vendored/JS/verify/route-surface.mjs	2026-12-04 23:27:20.457771768 +0100
+@@ -0,0 +1,215 @@
++// The route surface ConciergeHarness.swift mirrors, run against the genuine pi-durable 1.8.0 in Node.
++//
++// This is the executable spec for the Swift port: the six proposal tools, the strict decode (native tool call first,
++// the prompt's JSON form as fallback), SELECTION_ERROR on rejection with the diagnostic kept separate, and one
++// conversation per booking reference that survives close() + reopen of the same SQLite file.
++//
++// Run it from this directory, after `pnpm install`:
++//
++//   node verify/route-surface.mjs
++//
++// Linux cannot compile the Swift. This runs the same 1.8.0 surface the Swift package binds to, so a decoding or
++// durability mistake in the design shows up here even though a binding mistake would not.
++import assert from "node:assert/strict";
++import { mkdtemp, rm } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
++import { Harness, createRegistry, defineExtension, defineTool } from "@earendil-works/pi-durable";
++import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
++import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
++
++const SELECTION_ERROR = "Apertus couldn’t select a tool. Try a place name and what you’d like to do there.";
++
++// Verbatim from src/web-app/dev_server.py (WayfinderRouter in Sources/Concierge/WayfinderTools.swift).
++const ROUTER_INSTRUCTION = `Choose one concierge tool for the guest's request. Use only the requested place or category as its value.
++Use clarify for missing destinations, unrelated requests, or contradictory instructions.
++Ride requests only open a proposal. Never claim a booking or invent a destination.`;
++
++const TOOLS = [
++	["map", "Show a named place on a map."],
++	["navigate", "Get walking directions from the hotel to a named place."],
++	["nearby", "Search near the hotel for a category of place, such as cafes or pharmacies."],
++	["ride", "Prepare a car proposal to a stated destination for guest review."],
++	["stay", "Show the guest's hotel stay or reservation."],
++	["clarify", "Ask a short question when the request is unclear, unsupported or lacks a destination."],
++];
++const TOOL_NAMES = new Set(TOOLS.map(([name]) => name));
++const ACTION_SCHEMA = {
++	type: "object",
++	properties: { kind: { type: "string" }, value: { type: "string" } },
++	required: ["kind", "value"],
++	additionalProperties: false,
++};
++
++/** dev_server.py tool_action(): the one validation both decode paths share. */
++function toolAction(name, fields) {
++	if (!TOOL_NAMES.has(name)) throw new Error(SELECTION_ERROR);
++	if (name === "stay" && fields !== null && typeof fields === "object" && Object.keys(fields).length === 0) {
++		return { kind: "stay", value: "" };
++	}
++	const keys = fields !== null && typeof fields === "object" ? Object.keys(fields) : [];
++	const raw = keys.length === 1 ? fields.value : undefined;
++	if (typeof raw !== "string" || [...raw].some((c) => c.codePointAt(0) < 32 || c.codePointAt(0) === 127)) {
++		throw new Error(SELECTION_ERROR);
++	}
++	const value = raw.trim();
++	if (!value || [...raw].length > 160 || name === "stay") throw new Error(SELECTION_ERROR);
++	return { kind: name, value };
++}
++
++/** Native tool call first, the prompt's JSON form second. Throws SelectionError on anything else. */
++function decode(message) {
++	const calls = message.content.filter((block) => block.type === "toolCall");
++	if (message.stopReason === "toolUse") {
++		if (calls.length !== 1) throw new Error(SELECTION_ERROR);
++		return { form: "native", action: toolAction(calls[0].name, calls[0].arguments) };
++	}
++	if (message.stopReason !== "stop" || calls.length > 0) throw new Error(SELECTION_ERROR);
++	const text = message.content
++		.filter((block) => block.type === "text")
++		.map((block) => block.text)
++		.join("");
++	let object;
++	try {
++		object = JSON.parse(text);
++	} catch {
++		throw new Error(SELECTION_ERROR);
++	}
++	const keys = object !== null && typeof object === "object" && !Array.isArray(object) ? Object.keys(object).sort() : [];
++	if (keys.join(",") !== "arguments,name") throw new Error(SELECTION_ERROR);
++	if (object.arguments === null || typeof object.arguments !== "object" || Array.isArray(object.arguments)) {
++		throw new Error(SELECTION_ERROR);
++	}
++	return { form: "json", action: toolAction(object.name, object.arguments) };
++}
++
++/** The six proposal-only tools: they validate, echo {kind, value}, and touch no store. */
++function conciergeExtension() {
++	const tools = TOOLS.map(([name, description]) =>
++		defineTool({
++			name,
++			description,
++			parameters:
++				name === "stay"
++					? { type: "object", properties: {}, required: [], additionalProperties: false }
++					: {
++							type: "object",
++							properties: {
++								value: {
++									type: "string",
++									minLength: 1,
++									maxLength: 160,
++									description: name === "clarify" ? "Question for the guest" : "Place name or search category",
++								},
++							},
++							required: ["value"],
++							additionalProperties: false,
++						},
++			replay: "safe",
++			structuredOutputSchema: ACTION_SCHEMA,
++			execute: async (arguments_) => {
++				const action = toolAction(name, arguments_);
++				return {
++					output: [{ type: "text", text: JSON.stringify(action) }],
++					structuredOutput: action,
++					control: { terminate: true },
++				};
++			},
++		}),
++	);
++	return defineExtension({ name: "concierge", tools });
++}
++
++async function openHarness(path) {
++	const faux = fauxProvider();
++	const models = createModels();
++	models.setProvider(faux.provider);
++	const registry = createRegistry();
++	registry.install(conciergeExtension());
++	const storage = await openNodeSqliteStorage(path);
++	const harness = await Harness.open(storage, { models: () => models, registry }, BACKGROUND_CONTEXT);
++	return { harness, faux, model: { provider: faux.provider.id, modelId: faux.models[0].id } };
++}
++
++async function conversationCount(harness) {
++	const page = await harness.commit((tx) => tx.scanConversations({}, 100, undefined), BACKGROUND_CONTEXT);
++	return page.items.length;
++}
++
++async function route(harness, agent, reference, text) {
++	const conversation =
++		(await harness.conversation(reference.id, BACKGROUND_CONTEXT)) ??
++		(await harness.createConversation({ ownership: { kind: "ownerless" }, agent }, BACKGROUND_CONTEXT));
++	reference.id = conversation.id;
++	const submission = await conversation.submit({ type: "input", content: text }, BACKGROUND_CONTEXT);
++	await submission.wait(BACKGROUND_CONTEXT);
++	const context = await conversation.context(BACKGROUND_CONTEXT);
++	const message = [...context.messages].reverse().find((candidate) => candidate.role === "assistant");
++	if (message === undefined) throw new Error("the turn produced no assistant message");
++	try {
++		return { ok: true, action: decode(message).action };
++	} catch {
++		const detail = `model=${agent.model.modelId} stop=${message.stopReason} content=${JSON.stringify(message.content).slice(0, 300)}`;
++		return { ok: false, error: SELECTION_ERROR, detail };
++	}
++}
++
++const directory = await mkdtemp(join(tmpdir(), "concierge-route-"));
++const database = join(directory, "concierge.sqlite");
++const reference = { id: undefined };
++
++try {
++	// 1. A native tool call (finish_reason "tool_calls") decodes to {kind, value}.
++	{
++		const { harness, faux, model } = await openHarness(database);
++		faux.setResponses([fauxAssistantMessage(fauxToolCall("map", { value: "Basel SBB" }), { stopReason: "toolUse" })]);
++		const outcome = await route(harness, { model, instructions: ROUTER_INSTRUCTION }, reference, "Where is Basel SBB on the map?");
++		assert.deepEqual(outcome, { ok: true, action: { kind: "map", value: "Basel SBB" } });
++		console.log("native tool call ............", JSON.stringify(outcome.action));
++		await harness.close(BACKGROUND_CONTEXT);
++	}
++
++	// 2. The prompt's JSON form, with finish_reason "stop", decodes through the same validation.
++	{
++		const { harness, faux, model } = await openHarness(database);
++		faux.setResponses([fauxAssistantMessage('{"name":"navigate","arguments":{"value":"Marktplatz"}}')]);
++		const outcome = await route(harness, { model, instructions: ROUTER_INSTRUCTION }, reference, "How do I walk to Marktplatz?");
++		assert.deepEqual(outcome, { ok: true, action: { kind: "navigate", value: "Marktplatz" } });
++		assert.equal(await conversationCount(harness), 1, "the same reference reused its conversation");
++		console.log("json form fallback ..........", JSON.stringify(outcome.action), "(1 conversation)");
++		await harness.close(BACKGROUND_CONTEXT);
++	}
++
++	// 3. A plain refusal becomes SELECTION_ERROR, with the diagnostic kept out of the guest string.
++	{
++		const { harness, faux, model } = await openHarness(database);
++		faux.setResponses([fauxAssistantMessage("I would rather not.")]);
++		const outcome = await route(harness, { model, instructions: ROUTER_INSTRUCTION }, reference, "Book me a tiger.");
++		assert.equal(outcome.ok, false);
++		assert.equal(outcome.error, SELECTION_ERROR);
++		assert.ok(outcome.detail.length > 0 && !outcome.detail.includes(SELECTION_ERROR));
++		console.log("rejected reply ..............", JSON.stringify(outcome.error), "| detail kept separate");
++		await harness.close(BACKGROUND_CONTEXT);
++	}
++
++	// 4. close() + reopen of the same SQLite file: the conversation is still there and still answers.
++	{
++		const first = await openHarness(database);
++		const before = await conversationCount(first.harness);
++		await first.harness.close(BACKGROUND_CONTEXT);
++		const second = await openHarness(database);
++		const after = await conversationCount(second.harness);
++		assert.equal(after, before, "reopen did not create another conversation");
++		second.faux.setResponses([fauxAssistantMessage(fauxToolCall("nearby", { value: "pharmacies" }), { stopReason: "toolUse" })]);
++		const outcome = await route(second.harness, { model: { provider: second.faux.provider.id, modelId: second.faux.models[0].id }, instructions: ROUTER_INSTRUCTION }, reference, "Any pharmacies near here?");
++		assert.deepEqual(outcome.action, { kind: "nearby", value: "pharmacies" });
++		assert.equal(await conversationCount(second.harness), 1);
++		console.log("sqlite reopen ...............", `conversation ${reference.id} reused, ${after} conversation(s)`);
++		await second.harness.close(BACKGROUND_CONTEXT);
++	}
++
++	console.log("verify: 4/4 route-surface checks passed against pi-durable 1.8.0");
++} finally {
++	await rm(directory, { recursive: true, force: true });
++}
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/Package.swift vendored/Package.swift
+--- pristine/Package.swift	2026-10-31 12:50:11.000000000 +0100
++++ vendored/Package.swift	2026-12-04 23:27:20.457811268 +0100
+@@ -1,6 +1,9 @@
+ // swift-tools-version: 6.0
+ import PackageDescription
+ 
++// Vendored from finnvoor/PiDurableKit at 4e1120bb, carrying the pi-durable 1.8.0 JS bundle and the two Swift changes
++// 1.8 forces (CustomStorage.commit(batches:) -> CommitResult, HarnessReport tagging by `kind`). The upstream test
++// target is not vendored: it tests 1.4's semantics and would not compile against these types. See ../../SWIFT-PORT.md.
+ let package = Package(
+     name: "PiDurableKit",
+     platforms: [
+@@ -21,9 +24,5 @@
+             ],
+             linkerSettings: [.linkedLibrary("sqlite3")]
+         ),
+-        .testTarget(
+-            name: "PiDurableKitTests",
+-            dependencies: ["PiDurableKit"]
+-        ),
+     ]
+ )
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/Sources/PiDurableKit/Harness.swift vendored/Sources/PiDurableKit/Harness.swift
+--- pristine/Sources/PiDurableKit/Harness.swift	2026-10-31 12:50:11.000000000 +0100
++++ vendored/Sources/PiDurableKit/Harness.swift	2026-12-04 23:27:20.460479291 +0100
+@@ -517,8 +517,8 @@
+         case terminal
+     }
+ 
+-    /// Runs a task the restart limit parked (``Settings/restartLimit``) again: clears its restart count and starts
+-    /// scheduling. Does nothing for a task that isn't parked; throws for an unknown one.
++    /// Removed upstream in pi-durable 1.8: parked tasks became `task_interrupted` reports, and the harness has no
++    /// retry. This method now always throws; a host that wants to retry re-submits the guest's input instead.
+     public func retryTask(_ id: TaskID) async throws {
+         try await perform("harness.retryTask", ["task": id])
+     }
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/Sources/PiDurableKit/Reports.swift vendored/Sources/PiDurableKit/Reports.swift
+--- pristine/Sources/PiDurableKit/Reports.swift	2026-10-31 12:50:11.000000000 +0100
++++ vendored/Sources/PiDurableKit/Reports.swift	2026-12-04 23:27:20.460781044 +0100
+@@ -10,12 +10,14 @@
+ 
+     /// What a report is about (pi-durable `ReportInfo`).
+     public enum Kind: Sendable, Hashable {
+-        /// The error failed the harness's session, which closes: a storage error, often a platform reset.
++        /// The error failed the harness's session, which closes: a storage error, often a platform reset
++        /// (pi-durable 1.8 `storage_failed`).
+         case sessionFailed
+         /// The task ended faulted: its phase threw, or its abort handler was cut off ``Settings/restartLimit`` times.
+         case taskFaulted(ReportTask, extension: String?, restartLimit: Bool)
+-        /// The restart limit parked the task until ``Harness/retryTask(_:)``.
+-        case taskParked(ReportTask, extension: String?)
++        /// Crashes ended the task: it was cut off `restarts` times in a row, or a generation's run was interrupted
++        /// (pi-durable 1.8 `task_interrupted`; 1.4 called the parked variant `task_parked`).
++        case taskInterrupted(ReportTask, extension: String?, reason: ReportInterruptionReason, restarts: Int)
+         /// The task's stored state couldn't be migrated; it is blocked until the installed task types change.
+         case migrationFailed(ReportTask, extension: String?)
+         /// A running task keeps running under its old definition, which was uninstalled (`missingTask`) or replaced by
+@@ -38,11 +40,16 @@
+         self.message = message
+         let task = info?["task"].flatMap(ReportTask.init(json:))
+         let `extension` = info?["extension"]?.stringValue
+-        switch info?["type"]?.stringValue {
+-        case "session_failed": kind = .sessionFailed
++        // pi-durable 1.8 tags every report by `kind`; 1.4 used `type` and had no `task_interrupted`.
++        switch info?["kind"]?.stringValue {
++        case "storage_failed": kind = .sessionFailed
+         case "task_faulted" where task != nil:
+             kind = .taskFaulted(task!, extension: `extension`, restartLimit: info?["reason"]?.stringValue == "restart_limit")
+-        case "task_parked" where task != nil: kind = .taskParked(task!, extension: `extension`)
++        case "task_interrupted" where task != nil:
++            kind = .taskInterrupted(
++                task!, extension: `extension`,
++                reason: ReportInterruptionReason(rawValue: info?["reason"]?.stringValue ?? "") ?? .interrupted,
++                restarts: info?["restarts"]?.intValue ?? 0)
+         case "migration_failed" where task != nil: kind = .migrationFailed(task!, extension: `extension`)
+         case "task_outdated" where task != nil:
+             kind = .taskOutdated(task!, extension: `extension`, missingTask: info?["reason"]?.stringValue == "missing_task")
+@@ -57,6 +64,14 @@
+     }
+ }
+ 
++/// Why pi-durable interrupted a task (the `reason` of a 1.8 `task_interrupted` report).
++public enum ReportInterruptionReason: String, Sendable, Hashable, Codable {
++    /// Its abort handler was cut off ``Settings/restartLimit`` times in a row.
++    case restartLimit = "restart_limit"
++    /// The host kept stopping while the model answered.
++    case interrupted
++}
++
+ /// The task a ``HarnessReport`` is about (pi-durable `ReportTask`).
+ public struct ReportTask: Sendable, Hashable {
+     public let id: TaskID
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/Sources/PiDurableKit/Runtime/HostRouter.swift vendored/Sources/PiDurableKit/Runtime/HostRouter.swift
+--- pristine/Sources/PiDurableKit/Runtime/HostRouter.swift	2026-10-31 12:50:11.000000000 +0100
++++ vendored/Sources/PiDurableKit/Runtime/HostRouter.swift	2026-12-04 23:27:20.469514327 +0100
+@@ -821,7 +821,17 @@
+         let cursor = arguments["cursor"].flatMap { $0.isNull ? JSONValue?.none : $0 }
+         let integer = { (key: String) in arguments[key]?.intValue ?? 0 }
+         switch arguments["operation"]?.stringValue {
+-        case "commit": return .number(Double(try await storage.commit(arguments["writes"]?.arrayValue ?? [])))
++        case "commit":
++            // pi-durable 1.8 sends every batch of one commit in a single call and takes back
++            // { kind, stored, seqs, refused }; the JS bridge replays the receipts to the Session.
++            let batches = (arguments["batches"]?.arrayValue ?? []).map { $0.arrayValue ?? [] }
++            let result = try await storage.commit(batches)
++            return [
++                "kind": .string(result.kind.rawValue),
++                "stored": .number(Double(result.stored)),
++                "seqs": .array(result.sequences.map { .number(Double($0)) }),
++                "refused": result.refused.map(JSONValue.string) ?? .null,
++            ]
+         case "mintId": return .number(Double(try await storage.mintId()))
+         case "conversation": return try await storage.conversation(integer("id"))
+         case "scanConversations": return try await storage.scanConversations(query, limit: limit, cursor: cursor)
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/Sources/PiDurableKit/Session.swift vendored/Sources/PiDurableKit/Session.swift
+--- pristine/Sources/PiDurableKit/Session.swift	2026-10-31 12:50:11.000000000 +0100
++++ vendored/Sources/PiDurableKit/Session.swift	2026-12-04 23:27:20.469720037 +0100
+@@ -14,8 +14,13 @@
+ /// Most apps want ``Storage/sqlite(database:tablePrefix:)`` or ``Storage/jsonl(in:directory:fsync:)`` instead, which keep this
+ /// format for you.
+ public protocol CustomStorage: Sendable {
+-    /// Atomically persists one batch of `StorageWrite`s and returns its commit sequence number.
+-    func commit(_ writes: [JSONValue]) async throws -> Int
++    /// Atomically persists `batches` in order, each as one ordinary atomic commit with its own sequence number,
++    /// checked against the state the earlier ones left (pi-durable 1.8 `Storage.commit(batches, receive, context)`).
++    ///
++    /// The batches before a batch Durable's own checks refuse stay durable; that batch and the later ones do not.
++    /// Return one sequence number per durable batch, in order. A refusal is a return
++    /// (`CommitResult.refused(stored:refused:sequences:)`), not a throw: any error thrown here fails the session.
++    func commit(_ batches: [[JSONValue]]) async throws -> CommitResult
+     /// A fresh ID from the session-global numeric namespace.
+     func mintId() async throws -> Int
+     func conversation(_ id: Int) async throws -> JSONValue?
+@@ -40,6 +45,42 @@
+     func close() async throws
+ }
+ 
++/// What `CustomStorage.commit(_:)` stored (pi-durable 1.8 `CommitResult`): the number of durable batches, their
++/// sequence numbers, and, when one was refused, why.
++public struct CommitResult: Sendable, Hashable {
++    public enum Kind: String, Sendable, Hashable, Codable {
++        /// Every batch is durable.
++        case stored
++        /// A batch was refused: the batches before it are durable, it and the later ones are not.
++        case refused
++    }
++
++    public let kind: Kind
++    /// The number of durable batches.
++    public let stored: Int
++    /// The sequence number each durable batch committed at, in batch order.
++    public let sequences: [Int]
++    /// Why a batch was refused; `nil` for `.stored`.
++    public let refused: String?
++
++    public init(kind: Kind, stored: Int, sequences: [Int], refused: String? = nil) {
++        self.kind = kind
++        self.stored = stored
++        self.sequences = sequences
++        self.refused = refused
++    }
++
++    /// Every batch is durable; `sequences` holds one sequence number per batch.
++    public static func stored(_ sequences: [Int]) -> CommitResult {
++        CommitResult(kind: .stored, stored: sequences.count, sequences: sequences)
++    }
++
++    /// Durable's own checks refused a batch after `stored` batches.
++    public static func refused(stored: Int, refused: String, sequences: [Int] = []) -> CommitResult {
++        CommitResult(kind: .refused, stored: stored, sequences: sequences, refused: refused)
++    }
++}
++
+ // MARK: Plain sessions
+ 
+ /// A plain pi-durable session (pi-durable `createSession`): atomic commits of conversations, entries, and your
+diff -ruN '--exclude=node_modules' '--exclude=Tests' '--exclude=.github' '--exclude=*.lock' '--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=Documentation' '--exclude=ThirdPartyNotices.txt' '--exclude=Generated' '--exclude=pi-durable.js' '--exclude=codemode-worker.js' '--exclude=quickjs.wasm' pristine/VERSIONS vendored/VERSIONS
+--- pristine/VERSIONS	1970-01-01 01:00:00.000000000 +0100
++++ vendored/VERSIONS	2026-12-04 23:27:20.471866681 +0100
+@@ -0,0 +1,40 @@
++# Versions in this vendored copy
++
++Everything here ships together: the Swift package in `Sources/PiDurableKit` and the JavaScript it runs.
++
++## PiDurableKit
++
++- Upstream: https://github.com/finnvoor/PiDurableKit
++- Revision: `4e1120bb` (2026-10-31). Upstream has no tags or releases.
++- Licence: CC0-1.0 (see `LICENSE`).
++- Changes from 4e1120bb: the pi-durable 1.8.0 port (JS), the rebuilt bundle, and the Swift changes that forces:
++  `Session.swift`'s `CustomStorage.commit`, `HostRouter.swift`'s `storage.custom` commit case, `Reports.swift`'s
++  report tags, and `Harness.swift`'s `retryTask` doc. `../../SWIFT-PORT.md` lists exactly what changed and why;
++  `../patches/pi-durable-kit-1.8.0.patch` is the diff against pristine 4e1120bb.
++- Removed from the copy: upstream's `Tests/` (it asserts 1.4 semantics) and `.github/`.
++
++## pi-durable
++
++- Package: `@earendil-works/pi-durable` **1.8.0** (also chord 1.8.0, pi-ai 1.8.0, pi-codemode 1.8.0,
++  pi-telemetry 1.8.0, quickjs-wasi 3.6.2).
++- Licence: MIT (see `JS/licenses/earendil-works-pi.txt`); bundled dependency notices are in
++  `Sources/PiDurableKit/Resources/ThirdPartyNotices.txt`, regenerated by `node build.mjs`.
++- Bundle: `Sources/PiDurableKit/Resources/pi-durable.js`
++  - size: 3,566,833 bytes (3.40 MB)
++  - sha256: `26d39383c4c7eda058cb0b93608ddfa779c47b2f329b21493784fe2534422dfe`
++- Runtime: `Sources/PiDurableKit/Resources/quickjs.wasm` (quickjs-wasi 3.6.2, unmodified upstream)
++  - sha256: `d4c9375f2b1ca4dc95f72c8aa2982a7a9951ac8011490d79c6582df732b4bbd9`
++- Port patch: `../patches/pi-durable-kit-1.8.0.patch` — the whole diff from pristine 4e1120bb (25 files, 54 KB):
++  the JS port, the two Swift changes, the commit/report bridge changes, and `JS/verify/route-surface.mjs`. The ported
++  JS lives in `JS/` and rebuilds this bundle in place.
++
++## How the bundle was built
++
++```sh
++cd JS
++pnpm install                 # .npmrc + pnpm-workspace.yaml approve the three build scripts
++pnpm exec tsc --noEmit -p .  # clean
++node build.mjs               # writes ../Sources/PiDurableKit/Resources/pi-durable.js (3.40 MB) + notices
++node --test test/*.test.ts port/*.test.ts   # 5/5
++node verify/route-surface.mjs               # 4/4 against the genuine 1.8.0 in Node
++```

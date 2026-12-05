@@ -23,14 +23,29 @@ The iPad app's screens as a web page: develop in any browser, run on the iPad in
 
 ## Run in a browser
 
-- From the repository root, run `python3 src/web-app/dev_server.py`, then open the printed URL.
+- From the repository root, run `cd src/server && pnpm install && node src/index.ts`, then open
+  <http://127.0.0.1:8791/>. That server serves this page, answers the bridge table, owns the durable
+  visit state and runs the concierge; it is the only way to run the demo
+  ([src/server/README.md](../server/README.md)). With no Keera key it provisions the live model on
+  the first start (pinned llama.cpp b12977 + Apertus Mini 1.5B, about 1 GB and 5–6 minutes), serves
+  it on `127.0.0.1:8799`, and `/api/dev/status` says `"llm": "preparing"` until it is ready. An
+  `LLM_API_KEY` keeps Keera (70B), and an explicit `LLM_BASE_URL` wins.
 - `?tablet=1` opens the guest tablet at start.
 - **Talk** asks for the real microphone, as on the iPad: the browser's permission prompt appears and the level meter follows the live input. A refused permission is reported, never replaced by a silent mock.
-- **Speech-to-text needs no configuration.** On first use the dev server provisions whisper itself, in the background: it downloads whisper.cpp v1.8.2, builds only `whisper-server` with cmake, and fetches the app's own pinned `ggml-tiny.en-q5_1.bin` into `Models/` (the same file `scripts/prepare-speech.sh` uses for the iPad). The cache is `.build-voice/`; both locations are git-ignored. `/api/dev/status` reports `"stt": "preparing"` until that finishes, and `POST /api/stt` answers 503 with a human sentence meanwhile, so the page says it is still setting itself up instead of pretending.
-  - Prerequisites: a C/C++ toolchain, `cmake` and `ffmpeg` (the twin already needs ffmpeg to convert the recording). Without them the dev server says why in `"sttDetail"` (`cmake is not installed`, or `the compiler failed, see .build-voice/build.log`), and the recording stays on the computer while the app takes the words by typing.
-  - `WHISPER_SERVER` and `WHISPER_MODEL` (environment or `src/web-twin/twin.local.json`) are still honoured when both are set, and skip the provisioning entirely; neither is required. To warm the cache without starting the server: `python3 src/web-twin/voice_setup.py`.
-- **Voices are open weights only.** The dev server speaks with Kokoro (en/fr/it/es/pt) and Piper's `de_DE-thorsten-medium` for German (run `sh scripts/get-face-models.sh` once to fetch it into `Models/piper/`). The browser's own voice (`speechSynthesis`) is never used: without a server voice for the language the reply is text only, with one quiet note. Details: [web twin README](../web-twin/README.md#german-voice).
-- For Google Maps, set `GOOGLE_MAPS_BROWSER_KEY` in the server environment or repository-root `.env` and restart the dev server. Use a browser key restricted to the Maps JavaScript API and Routes API, with website referrers for the origins you serve, such as `http://localhost:8791/*` and `http://127.0.0.1:8791/*`. The browser receives this key from `/api/maps/config`.
+- **Speech goes through the speech server.** `src/web-twin/server.py` hosts the open voices and
+  speech recognition; this server proxies `/api/tts` and `/api/stt` to it and reads its
+  `/api/config` for `/api/dev/status` (`ttsLangs`, `stt`, `sttDetail`, `sttEngine`). Start it on its
+  own port and set `BELLBOT_SPEECH_URL` (or `BELLBOT_TTS_URL` / `BELLBOT_STT_URL` separately):
+
+  ```sh
+  python3 src/web-twin/server.py --port 8796 &
+  cd src/server && BELLBOT_SPEECH_URL=http://127.0.0.1:8796 node src/index.ts
+  ```
+
+  Without it the status says `"stt": false` and the page takes the guest's words by typing.
+- **Voices are open weights only.** Kokoro (en/fr/it/es/pt) and Piper's `de_DE-thorsten-medium` for German (run `sh scripts/get-face-models.sh` once to fetch it into `Models/piper/`). The browser's own voice (`speechSynthesis`) is never used: without a server voice for the language the reply is text only, with one quiet note. Details: [web twin README](../web-twin/README.md#german-voice).
+- For Google Maps, set `GOOGLE_MAPS_BROWSER_KEY` in the server environment and restart it. Use a browser key restricted to the Maps JavaScript API and Routes API, with website referrers for the origins you serve, such as `http://localhost:8791/*` and `http://127.0.0.1:8791/*`. The browser receives this key from `/api/maps/config`.
+- For live places, directions and BellBot's area answers, set `GOOGLE_MAPS_SERVER_KEY` in the repo-root `.env` (a separate key restricted to **Places API (New)** and **Routes API**, by API, not by referrer; the server calls Google, the page never sees it). The hotel's location is FHNW Campus Dreispitz (`src/server/src/maps/google.ts`, `HOTEL`). The server keeps every SKU under Google's free monthly cap (`src/server/src/maps/budget.ts`; counts in `src/server/maps-usage.json`): Text Search Pro 4,000, Text Search Enterprise 800 (opening hours, only for BellBot's answers, then it falls back to Pro fields), Compute Routes Essentials 8,000; destination lookups use the free IDs-only search. Override with `MAPS_CAP_*`. Without the key the map sheet uses the offline Basel guide and BellBot offers no area tools.
 
 ## Check voice in a browser
 
@@ -45,7 +60,7 @@ BELLBOT_BROWSER=/usr/bin/helium-browser PLAYWRIGHT_MODULE=/path/to/playwright \
 - `permission`: the page reports the microphone as `prompt` and asks for nothing until **Talk** is pressed.
 - `refusal`: a refused microphone is reported to the guest, and nothing pretends to record.
 - `capture`: the level meter follows the input the browser is given.
-- `e2e` (default): finish the turn and print the guest's line and BellBot's reply. Needs `"stt": true` and `"llm": true` on that dev server (see `/api/dev/status`); without a transcriber the script prints the app's explanation instead.
+- `e2e` (default): finish the turn and print the guest's line and BellBot's reply. Needs `"stt": true` and `"llm": true` on that server (see `/api/dev/status`); without a transcriber the script prints the app's explanation instead.
 
 Exit code 0 means the phase's expectations held; `--json` prints the whole report.
 
@@ -55,19 +70,18 @@ Exit code 0 means the phase's expectations held; `--json` prints the whole repor
 - The native build selects SwiftUI on first launch. Both builds remember the operator's interface preference.
 - Xcode: `src/web-app` is a folder reference (blue folder) in Copy Bundle Resources, like `src/robot-sim`.
 
-## Durable backend (optional)
+## Durable backend (same origin, part of the server)
 
-The attempt records and the stay ledger can live in a small Node service instead of localStorage:
-[`src/web-durable/`](../web-durable/README.md), on `@earendil-works/pi-durable` 1.8.0 and one SQLite
-file. Start it with `cd src/web-durable && pnpm install && node server.mjs` (127.0.0.1:8792); the dev
-backend probes it at load, delegates `gate.load`, `gate.startNewArrival`, `arrival.lookup`,
-`arrival.confirm`, `face.begin`, `stay.snapshot`, `stay.propose`, `stay.confirm` and `session.end`
-when it answers, and keeps using localStorage when it does not. `app.info.durable.live` and the last
-line of the dev controls panel say which one is live (`durable: node` or `durable: local`), so a
-stale localStorage cannot stand in for a service that is down. Nothing to install if you do not want
-it: with the service absent the page behaves exactly as before. This server proxies `/durable/*` to
-it, so the page stays on one origin and the CSP's `connect-src 'self'` is enough; `?durable=<url>` points
-the page at a different service directly, which needs that origin in the CSP.
+The attempt records and the stay ledger live in the server that serves this page
+([`src/server`](../server/README.md)), on `@earendil-works/pi-durable` 1.8.0 and one SQLite file it
+also runs the concierge on. The dev backend probes `/durable/status` at load, delegates
+`gate.load`, `gate.startNewArrival`, `arrival.lookup`, `arrival.confirm`, `face.begin`,
+`stay.snapshot`, `stay.propose`, `stay.confirm` and `session.end` when it answers, and keeps using
+localStorage when it does not. `app.info.durable.live` and the last line of the dev controls panel
+say which one is live (`durable: node` or `durable: local`), so a stale localStorage cannot stand in
+for a server that is down. There is no second process and no port to forward: the page's own origin
+answers `/durable/*`, which is what the CSP's `connect-src 'self'` allows. `?durable=<url>` points the
+page at another process, which needs that origin in the CSP.
 
 ## Bridge API
 
@@ -75,7 +89,7 @@ the page at a different service directly, which needs that origin in the CSP.
 - `bellbotNative.call(method, args)` → Promise; `bellbotNative.on(event, fn)`.
 - Guest verification attempts (three strikes, sticky `noMatch`, exactly-once) are declared in
   [BRIDGE.md](BRIDGE.md#guest-verification-attempts); `js/attempts.js` holds the rules, the dev backend only stores them.
-  Tests: `node --test src/web-app/js/attempts.test.mjs`.
+  The rules are exercised live by `tools/e2e.sh` at the repository root; there are no unit tests.
 
 ## Native vs web
 

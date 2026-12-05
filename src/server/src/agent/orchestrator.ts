@@ -21,6 +21,7 @@ import {
   type Conversation,
   type Extension,
   type ModelRef,
+  type Session,
   type Storage,
 } from "@earendil-works/pi-durable";
 import {
@@ -35,8 +36,9 @@ import {
 } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { config } from "../config.ts";
+import { KEERA_MODEL_IDS, LIVE_MODEL_ID, config, type Config } from "../config.ts";
 import { log } from "../log.ts";
+import { HOTEL, MapsError, placesForModel, routeForModel, type Maps, type TravelMode } from "../maps/google.ts";
 
 /* -------------------------------------------------------------------------------------- router */
 /* WayfinderRouter, verbatim from src/web-app/dev_server.py and WayfinderTools.swift. */
@@ -58,7 +60,11 @@ export const SELECTION_ERROR = "Apertus couldn’t select a tool. Try a place na
 const jsonFormInstruction = (): string =>
   "Reply with one JSON object with keys name and arguments. arguments is an object with one " +
   "string value named value, or an empty object for stay. Tools:\n" +
-  TOOLS.map(([name, description]) => `${name}: ${description}`).join("\n");
+  TOOLS.map(([name, description]) => `${name}: ${description}`).join("\n") +
+  // A 1.5B needs the shape shown, not described: without these it reads "Directions" as a ride.
+  "\nExamples: \"Directions to Basel SBB\" -> {\"name\":\"navigate\",\"arguments\":{\"value\":\"Basel SBB\"}}. " +
+  "\"Map of Marktplatz\" -> {\"name\":\"map\",\"arguments\":{\"value\":\"Marktplatz\"}}. " +
+  "\"Weather?\" -> {\"name\":\"clarify\",\"arguments\":{\"value\":\"Which place would you like to know about?\"}}.";
 
 const parametersFor = (name: string): object => {
   const field = {
@@ -118,12 +124,55 @@ const payloadHook = (patch: (model: Model<never>, payload: Record<string, unknow
     },
   });
 
-const routerPayload = (routeJsonForm: boolean) =>
+/**
+ * The router's answer shape, as a JSON schema. llama-server (b12977) turns \`response_format\` into a
+ * GBNF grammar, so the 1.5B cannot answer outside the WayfinderRouter's envelope. This is the
+ * scratch shim's schema, moved into the committed request: no proxy sits in front of the model.
+ */
+const routeReplySchema = {
+  type: "object",
+  properties: {
+    name: { type: "string", enum: TOOLS.map(([name]) => name) },
+    arguments: {
+      type: "object",
+      properties: { value: { type: "string" } },
+      required: [],
+      additionalProperties: false,
+    },
+  },
+  required: ["name", "arguments"],
+  additionalProperties: false,
+  // stay takes an empty arguments object; every other tool takes exactly one "value".
+  anyOf: [
+    {
+      properties: {
+        name: { enum: ["stay"] },
+        arguments: { type: "object", properties: {}, required: [], additionalProperties: false },
+      },
+    },
+    {
+      properties: {
+        name: { enum: ["map", "navigate", "nearby", "ride", "clarify"] },
+        arguments: {
+          type: "object",
+          properties: { value: { type: "string" } },
+          required: ["value"],
+          additionalProperties: false,
+        },
+      },
+    },
+  ],
+} as const;
+
+const routerPayload = (routeJsonForm: boolean, routeSchema: boolean) =>
   payloadHook((model, payload) => ({
     ...payload,
     temperature: 0,
     max_tokens: model.id.toLowerCase().includes("thinking") ? 2048 : 256,
     ...(routeJsonForm ? {} : { tool_choice: "required" }),
+    ...(routeJsonForm && routeSchema
+      ? { response_format: { type: "json_schema", json_schema: { name: "route", strict: true, schema: routeReplySchema } } }
+      : {}),
   }));
 
 /**
@@ -131,8 +180,9 @@ const routerPayload = (routeJsonForm: boolean) =>
  * booking, navigation, reservation, or store write. The page confirms and enacts the returned
  * `{ kind, value }`; the durable stay store remains behind its own interface.
  */
-export const conciergeExtension = (options: { routeJsonForm?: boolean } = {}): Extension => {
+export const conciergeExtension = (options: { routeJsonForm?: boolean; routeSchema?: boolean } = {}): Extension => {
   const routeJsonForm = options.routeJsonForm === true;
+  const routeSchema = options.routeSchema === true;
   return defineExtension({
     name: "concierge",
     sections: [
@@ -166,7 +216,7 @@ export const conciergeExtension = (options: { routeJsonForm?: boolean } = {}): E
         };
       },
     })),
-    hooks: [routerPayload(routeJsonForm)],
+    hooks: [routerPayload(routeJsonForm, routeSchema)],
   });
 };
 
@@ -194,23 +244,111 @@ const classifyExtension = (): Extension => defineExtension({
 });
 
 /* ------------------------------------------------------------------------------------- answer */
-export const HOTEL_FACTS = `Maison du Rhin, Marktplatz, Basel (demo hotel).
+export const HOTEL_FACTS = `${HOTEL.name} (demo hotel), at ${HOTEL.site}, ${HOTEL.address}, in the Dreispitz quarter on the southern edge of Basel.
 - Reception is staffed 24 hours; at night BellBot handles arrivals and keys.
+- The hotel team can be reached by phone on +41 61 000 00 00.
 - Breakfast: breakfast room, door on the left of the reception desk, 06:30-10:30 (weekends until 11:00).
 - Lifts on the right of the lobby; rooms 210-215 and the gym are along the corridor past the lifts.
 - Gym: open 24 hours with the room key. Lounge with seating by the night window.
 - Check-in from 15:00, check-out until 11:00. Wi-Fi: network "MaisonDuRhin-Guest", no password, sign-in page.
-- Basel SBB station: about 20 minutes on foot, or tram 8 or 11 from Marktplatz (about 8 minutes).`;
+- Trams 10 and 11 stop nearby (Dreispitz); for exact times and routes use the area tools.`;
 
 export const ANSWER_SYSTEM = "You are BellBot, the night concierge robot at Maison du Rhin in Basel. Answer the guest in their " +
   "language in at most three short spoken sentences, plain text, no lists or markdown. Use only these " +
   "hotel facts; if the answer isn't in them, say you'll ask reception. Never claim to have booked " +
   "anything.\n" + HOTEL_FACTS;
 
-const answerExtension = (): Extension => defineExtension({
+/**
+ * The guest's language, as speech recognition heard it. The page sends the two-letter code; the model is told
+ * to answer in it even when the words came out mixed. Kept as a reader so the section stays a
+ * single rendered string per turn, and reset after each answer.
+ */
+const LANGUAGE_NAMES: Readonly<Record<string, string>> = {
+  en: "English", de: "German", fr: "French", it: "Italian", es: "Spanish", pt: "Portuguese"
+};
+
+/** Added when the area tools are offered: Google Maps answers questions about the neighbourhood. */
+export const AREA_INSTRUCTION = "For questions about places, restaurants, shops, pharmacies, opening hours, sights, " +
+  "or how to get somewhere outside the hotel, call search_places or get_directions first and answer only from " +
+  "their results. Give the name, how far it is and one useful detail; never read out addresses in full, links " +
+  "or ratings counts. If a tool fails, say you couldn't check the map and offer to ask reception.";
+
+export const answerSystemFor = (lang: string | undefined, area = false): string => {
+  const name = lang === undefined ? undefined : LANGUAGE_NAMES[lang];
+  const base = area ? `${ANSWER_SYSTEM}\n${AREA_INSTRUCTION}` : ANSWER_SYSTEM;
+  return name === undefined ? base : base + "\nThe guest speaks " + name + ": answer in " + name + ".";
+};
+
+/** Tool rounds one answer may take: a search, then directions, then the spoken reply. */
+export const ANSWER_MAX_TURNS = 4;
+
+const toolText = (text: string, isError = false) => ({ output: [{ type: "text" as const, text }], ...(isError ? { isError: true } : {}) });
+
+const mapsFailure = (tool: string, error: unknown) => {
+  const message = error instanceof Error ? error.message : String(error);
+  log(`answer: ${tool} failed: ${message}`);
+  return toolText(error instanceof MapsError ? message : "The map service could not be reached.", true);
+};
+
+/**
+ * Read-only area tools over the hosted Google Maps Platform. They book nothing and write nothing, so
+ * a restart may rerun them (`replay: "safe"`): the worst case is a second identical lookup.
+ */
+export const areaTools = (maps: Maps) => [
+  defineTool({
+    name: "search_places",
+    description: "Search Google Maps for places near the hotel: a category (pharmacy, cafe, vegan restaurant, ATM) or a named place. Returns names, distance from the hotel, opening status and today's hours.",
+    parameters: {
+      type: "object",
+      properties: {
+        query: { type: "string", minLength: 1, maxLength: 120, description: "What to look for, e.g. 'pharmacy' or 'Kunstmuseum Basel'" },
+        open_now: { type: "boolean", description: "Only places open right now" },
+      },
+      required: ["query"],
+      additionalProperties: false,
+    },
+    replay: "safe",
+    execute: async (args: { query: string; open_now?: boolean }) => {
+      try {
+        return toolText(placesForModel(await maps.searchPlaces(args.query, { openNow: args.open_now === true, max: 5, detail: true })));
+      } catch (error) {
+        return mapsFailure("search_places", error);
+      }
+    },
+  }),
+  defineTool({
+    name: "get_directions",
+    description: "Directions from the hotel to a place via Google Maps, with travel time and steps. Use transit for trams and trains.",
+    parameters: {
+      type: "object",
+      properties: {
+        destination: { type: "string", minLength: 1, maxLength: 120, description: "Place name or address, e.g. 'Basel SBB'" },
+        mode: { type: "string", enum: ["walk", "transit", "drive", "bicycle"], description: "Default walk" },
+      },
+      required: ["destination"],
+      additionalProperties: false,
+    },
+    replay: "safe",
+    execute: async (args: { destination: string; mode?: TravelMode }) => {
+      try {
+        return toolText(routeForModel(await maps.directions({ query: args.destination }, { mode: args.mode ?? "walk" })));
+      } catch (error) {
+        return mapsFailure("get_directions", error);
+      }
+    },
+  }),
+];
+
+const answerExtension = (language: () => string | undefined, maps: Maps | undefined): Extension => defineExtension({
   name: "concierge-answer",
-  sections: [{ key: "concierge-answer", tag: false, render: () => ANSWER_SYSTEM }],
-  hooks: [payloadHook((_model, payload) => ({ ...payload, temperature: 0.3, max_tokens: 160 }))],
+  sections: [{ key: "concierge-answer", tag: false, render: () => answerSystemFor(language(), maps?.configured === true) }],
+  tools: maps?.configured ? areaTools(maps) : [],
+  // A tool call needs more room than a three-sentence reply; thinking models need room to think.
+  hooks: [payloadHook((model, payload) => ({
+    ...payload,
+    temperature: 0.3,
+    max_tokens: model.id.toLowerCase().includes("thinking") ? 2048 : maps?.configured ? 400 : 160,
+  }))],
 });
 
 /* ---------------------------------------------------------------------------------- harnessing */
@@ -251,25 +389,40 @@ export type Orchestrator = {
   /** `concierge.classify`: the stay-intent label, or null for the in-band `unknown` label. */
   classify(text: string, options?: Omit<TurnOptions, "reference">): Promise<string | null>;
   /** `concierge.answer`: a streamed free-form reply, chunk by chunk as the model writes it. */
-  answer(text: string, options: Omit<TurnOptions, "reference"> & { onChunk: (delta: string) => void }): Promise<void>;
+  answer(
+    text: string,
+    options: Omit<TurnOptions, "reference"> & { onChunk: (delta: string) => void; lang?: string }
+  ): Promise<void>;
+  /**
+   * The Harness's own Session, over the storage this orchestrator was opened on. The durable store
+   * reads and writes the same file through it, so there is one Session and one cache, not two.
+   */
+  readonly session: Session;
   /** Close the Harness, which seals its commits, joins its tasks, and closes the storage it was given. */
   close(): Promise<void>;
 };
 
 export type OrchestratorOptions = {
-  /** Test or host-supplied pi-ai collection. Production defaults to config.modelBaseUrl. */
+  /** Test or host-supplied pi-ai collection. Production defaults to endpointModels(cfg). */
   models?: unknown;
   routeJsonForm?: boolean;
+  /** Constrain the router reply with a JSON schema (the local model); llama-server honors it. */
+  routeSchema?: boolean;
+  /** The host's configuration; the process environment's otherwise. */
+  cfg?: Config;
+  /** Hosted Google Maps for the answer's area tools; without it (or its key) the tools are not offered. */
+  maps?: Maps;
 };
 
 const PROVIDER_ID = "bellbot-openai";
 
-const endpointModel = (id: string): Model<"openai-completions"> => ({
+const endpointModel = (cfg: Config, id: string): Model<"openai-completions"> => ({
   id,
   name: id,
   api: "openai-completions",
   provider: PROVIDER_ID,
-  baseUrl: config.modelBaseUrl,
+  // Read per request: the operator's saved key moves the endpoint to Keera without a restart.
+  get baseUrl(): string { return cfg.modelBaseUrl; },
   reasoning: id.toLowerCase().includes("thinking"),
   input: ["text"],
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -280,23 +433,34 @@ const endpointModel = (id: string): Model<"openai-completions"> => ({
 });
 
 /** The OpenAI-compatible catalog config names. A keyless local server receives only a placeholder. */
-export const endpointModels = (): Models => {
-  const ids = [...new Set(config.models.length > 0 ? config.models : [config.defaultModel])];
-  const key = config.modelApiKey || "bellbot-keyless-local";
+export const endpointModels = (cfg: Config = config): Models => {
+  // The ids the model routes may ask for. `routeModel` is in it on purpose: with DEV_ROUTE_MODEL
+  // unset it is the literal "route-model", which is what dev_server.py sent too.
+  // Both endpoint families are registered whichever one is live now, so saving a key mid-run can
+  // name a Keera id on the next request (and removing it can name the local one again).
+  const ids = [...new Set([
+    ...(cfg.models.length > 0 ? cfg.models : [cfg.defaultModel]),
+    ...KEERA_MODEL_IDS,
+    LIVE_MODEL_ID,
+    cfg.defaultModel,
+    cfg.routeModel,
+    cfg.answerModel,
+  ])];
   const provider = createProvider({
     id: PROVIDER_ID,
     name: "BellBot OpenAI-compatible endpoint",
-    baseUrl: config.modelBaseUrl,
+    baseUrl: cfg.modelBaseUrl,
     auth: {
       apiKey: {
         name: "LLM_API_KEY",
+        // Read per request: Operator setup in a browser can save a key while this process runs.
         resolve: async () => ({
-          auth: { apiKey: key },
-          source: config.modelApiKey ? "LLM_API_KEY" : "keyless local endpoint (placeholder)",
+          auth: { apiKey: cfg.modelApiKey || "bellbot-keyless-local" },
+          source: cfg.modelApiKey ? "LLM_API_KEY" : "keyless local endpoint (placeholder)",
         }),
       },
     },
-    models: ids.map(endpointModel),
+    models: ids.map((id) => endpointModel(cfg, id)),
     api: openAICompletionsApi(),
   });
   const models = createModels();
@@ -430,16 +594,20 @@ export const decodeRouteMessage = (message: AssistantMessage, model: string, nat
 
 /** Open the concierge over durable storage. `storage` closes with the Harness. */
 export const openOrchestrator = async (storage: Storage, options: OrchestratorOptions = {}): Promise<Orchestrator> => {
-  const routeJsonForm = options.routeJsonForm ?? config.routeJsonForm;
-  const router = conciergeExtension({ routeJsonForm });
+  const cfg = options.cfg ?? config;
+  const routeJsonForm = options.routeJsonForm ?? cfg.routeJsonForm;
+  const routeSchema = options.routeSchema ?? cfg.routeSchema;
+  const router = conciergeExtension({ routeJsonForm, routeSchema });
   const classifier = classifyExtension();
-  const answerer = answerExtension();
+  const answerer = answerExtension(() => answerLanguage, options.maps);
   const registry = createRegistry();
   registry.install(router);
   registry.install(classifier);
   registry.install(answerer);
 
   const listeners = new Map<string, Set<(delta: string) => void>>();
+  /** Set for the duration of one `answer()` turn; read by the answer extension's section. */
+  let answerLanguage: string | undefined;
   const emitChunk: ChunkEmitter = (sessionId, delta) => {
     if (sessionId === undefined) return;
     for (const listener of listeners.get(sessionId) ?? []) {
@@ -450,7 +618,7 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
       }
     }
   };
-  const configuredModels = (options.models as Models | undefined) ?? endpointModels();
+  const configuredModels = (options.models as Models | undefined) ?? endpointModels(cfg);
   const models = tappingModels(configuredModels, emitChunk);
   const harness = await Harness.open(storage, { models, registry }, BACKGROUND_CONTEXT);
   harness.resume();
@@ -464,8 +632,8 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
       throw new Error(`unknown model: ${modelId}`);
     }
     for (const provider of models.getProviders()) {
-      if (models.getModel(provider.id, config.defaultModel) !== undefined) {
-        return { provider: provider.id, modelId: config.defaultModel };
+      if (models.getModel(provider.id, cfg.defaultModel) !== undefined) {
+        return { provider: provider.id, modelId: cfg.defaultModel };
       }
     }
     const first = models.getProviders().flatMap((provider) => {
@@ -535,10 +703,11 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
    * before each turn, so no guest context from one call reaches the next and storage does not grow one
    * conversation per request.
    */
-  const singleTurn = async <T>(key: string, extension: Extension, model: ModelRef, turn: (conversation: Conversation) => Promise<T>): Promise<T> =>
+  const singleTurn = async <T>(key: string, extension: Extension, model: ModelRef, turn: (conversation: Conversation) => Promise<T>, maxTurns = 1): Promise<T> =>
     serialized(key, async () => {
-      const conversation = await conversationFor(key, { model, extensions: [extension], maxTurns: 1 });
-      await conversation.configure({ model }, ctx);
+      const conversation = await conversationFor(key, { model, extensions: [extension], maxTurns });
+      // maxTurns too: a conversation created before the area tools existed still holds maxTurns 1.
+      await conversation.configure({ model, maxTurns }, ctx);
       await conversation.reset(undefined, ctx);
       return await turn(conversation);
     });
@@ -549,6 +718,7 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
   };
 
   return {
+    session: harness,
     route: async (text, routeOptions = {}) => {
       assertOpen();
       const input = text.trim();
@@ -557,6 +727,9 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
       }
       const model = modelRef(routeOptions.model);
       const key = referenceKey(routeOptions.reference);
+      // The turn is a Harness submission, and this line is the proof of it: same requestId, same turn.
+      log(`concierge.route: harness turn reference=${routeOptions.reference ?? "default"} ` +
+        `requestId=${routeOptions.requestId ?? "(none)"} model=${model.modelId}`);
       return await serialized(key, async () => {
         const conversation = await conversationFor(key, {
           model,
@@ -608,22 +781,30 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
       const input = text.trim().slice(0, 1200);
       if (input === "") throw new Error("Enter a request.");
       const model = modelRef(answerOptions.model);
-      await singleTurn("u.answer", answerer, model, async (conversation) => {
-        // The provider identity is how the tap knows which answer's deltas these are; it survives a reset.
-        const provider = await harness.snapshot(ProviderDoc, conversation.id, ctx);
-        const sessionId = provider?.sessionId;
-        if (sessionId === undefined) throw new Error("the concierge conversation has no provider session");
-        const bucket = listeners.get(sessionId) ?? new Set<(delta: string) => void>();
-        bucket.add(answerOptions.onChunk);
-        listeners.set(sessionId, bucket);
-        try {
-          const settled = await submit(conversation, input, answerOptions.requestId);
-          if (settled.status !== "done") throw new Error("Keera couldn’t answer right now.");
-        } finally {
-          bucket.delete(answerOptions.onChunk);
-          if (bucket.size === 0) listeners.delete(sessionId);
-        }
-      });
+      // Two-letter code only, as the page sends it; anything else leaves the prompt as it was.
+      const lang = typeof answerOptions.lang === "string" ? answerOptions.lang.replace(/[^a-z]/g, "").slice(0, 2) : undefined;
+      answerLanguage = lang === "" ? undefined : lang;
+      try {
+        await singleTurn("u.answer", answerer, model, async (conversation) => {
+          // The provider identity is how the tap knows which answer's deltas these are; it survives a reset.
+          const provider = await harness.snapshot(ProviderDoc, conversation.id, ctx);
+          const sessionId = provider?.sessionId;
+          if (sessionId === undefined) throw new Error("the concierge conversation has no provider session");
+          const bucket = listeners.get(sessionId) ?? new Set<(delta: string) => void>();
+          bucket.add(answerOptions.onChunk);
+          listeners.set(sessionId, bucket);
+          try {
+            const settled = await submit(conversation, input, answerOptions.requestId);
+            if (settled.status !== "done") throw new Error("Keera couldn’t answer right now.");
+          } finally {
+            bucket.delete(answerOptions.onChunk);
+            if (bucket.size === 0) listeners.delete(sessionId);
+          }
+        }, options.maps?.configured ? ANSWER_MAX_TURNS : 1);
+      } finally {
+        // The next answer must not inherit this one's language.
+        answerLanguage = undefined;
+      }
     },
 
     close: async () => {

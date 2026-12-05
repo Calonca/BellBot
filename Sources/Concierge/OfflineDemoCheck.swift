@@ -35,6 +35,14 @@ enum OfflineDemoCheck {
                         throw CheckFailure("Unexpected action for the synthetic request “\(message)”.")
                     }
                 }
+                // The durable harness end to end on the device: JavaScriptCore without JIT, SQLite, the loopback
+                // model server and the grammar-constrained engine. A request with no explicit pattern reaches it.
+                let started = Date()
+                guard let chosen = try await ConciergeHarnessRoute.shared.route(
+                    "I would like to walk over to the Marktplatz", reference: "OFFLINE-CHECK", engine: engine, localModel: .mini) else {
+                    throw CheckFailure("The pi-durable harness turn did not produce a concierge proposal.")
+                }
+                steps.append("pi-durable harness: \(chosen.kind) “\(chosen.value)” in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
                 try BaselWalkingGuide.checkOfflineRoute()
                 steps.append("Basel SBB map and walk from Marktplatz, nearby cafés and EuroAirport Basel ride proposal passed.")
                 steps.append(try await ApertusFlowCheck.run(engine: engine))

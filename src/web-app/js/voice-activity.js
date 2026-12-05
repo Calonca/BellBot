@@ -50,7 +50,7 @@
     src.connect(node); node.connect(mute); mute.connect(ac.destination);
     const step = ac.sampleRate / RATE;
     const chunks = [];            // Float32Array frames of FRAME samples, in order
-    let frame = new Float32Array(FRAME), filled = 0, pos = 0, last = 0, stopped = false;
+    let frame = new Float32Array(FRAME), filled = 0, pos = 0, last = 0, stopped = false, base = 0;
     const ort = window.ort;
     let state = session && new ort.Tensor('float32', new Float32Array(2 * 128), [2, 1, 128]);
     // A fresh rate tensor per run: the worker takes ownership of (detaches) every input it is sent.
@@ -80,7 +80,7 @@
         frame[filled++] = a + (input[i + 1] - a) * t;
         if (filled === FRAME) {
           chunks.push(frame);
-          infer(frame, chunks.length * FRAME);
+          infer(frame, base + chunks.length * FRAME);
           frame = new Float32Array(FRAME);
           filled = 0;
         }
@@ -90,10 +90,18 @@
     };
     return {
       /** Samples recorded so far (16 kHz). */
-      samples: () => chunks.length * FRAME,
+      samples: () => base + chunks.length * FRAME,
+      /** Forgets all but the last `keep` samples: a barge-in keeps a few seconds of pre-roll, not the room. */
+      trim(keep) {
+        const drop = chunks.length - Math.max(0, Math.floor(keep / FRAME));
+        if (drop <= 0) return base;
+        chunks.splice(0, drop);
+        base += drop * FRAME;
+        return base;
+      },
       /** A 16-bit mono WAV of the samples from `from` to now. */
       wav(from) {
-        const start = Math.max(0, Math.floor((from || 0) / FRAME));
+        const start = Math.max(0, Math.min(chunks.length, Math.floor(((from || 0) - base) / FRAME)));
         const n = (chunks.length - start) * FRAME;
         const buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
         const str = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };

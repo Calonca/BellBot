@@ -10,8 +10,28 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Method } from "../bridge/contract.ts";
 import { BridgeError, type DurableState } from "../durable/store.ts";
 import { log } from "../log.ts";
+import { SelectionError, type Orchestrator } from "../agent/orchestrator.ts";
 
-export type Reply = { ok: true; result: unknown } | { ok: false; error: string };
+/**
+ * `requestId` is the exactly-once key of a `concierge.route` turn. The page sends one when it has
+ * it (a retried turn must be the same turn); when it does not, one is minted here and echoed in the
+ * reply, so the page can retry with it instead of starting a second turn.
+ */
+export const turnRequestId = (args: Record<string, unknown>): { id: string; minted: boolean } => {
+  const given = args.requestId;
+  if (typeof given === "string" && given.length > 0 && given.length <= 200) return { id: given, minted: false };
+  return { id: `turn-${crypto.randomUUID()}`, minted: true };
+};
+
+/** The concierge names, answered by the Harness and not by the store. */
+const CONCIERGE = new Set<string>(["concierge.route", "concierge.classify", "concierge.answer"]);
+
+export type Reply =
+  | { ok: true; result: unknown; requestId?: string; minted?: boolean }
+  | { ok: false; error: string; detail?: string };
+
+/** What a call is answered over: the durable store, and the Harness for the concierge names. */
+export type CallTargets = { readonly store: DurableState; readonly orchestrator?: Orchestrator };
 
 /** `src/web-durable/server.mjs`'s CORS: loopback origins only, because the page is served locally. */
 export const allowedOrigin = (origin: string | undefined): string | null => {
@@ -44,10 +64,56 @@ export const appInfo = (store: DurableState): Record<string, unknown> => ({
   durable: store.status()
 });
 
+/**
+ * The concierge names, one durable Harness turn each. `route` is the only one the page can replay:
+ * its reply carries the requestId that was used, minted when the caller did not send one.
+ */
+const conciergeCall = async (orchestrator: Orchestrator, method: string, args: Record<string, unknown>): Promise<Reply> => {
+  const text = typeof args.text === "string" ? args.text : "";
+  const model = typeof args.model === "string" && args.model.length > 0 ? args.model : undefined;
+  // The booking reference picks the durable router conversation, so a returning guest continues it.
+  const reference = typeof args.reference === "string" && args.reference.trim().length > 0 ? args.reference : undefined;
+  try {
+    if (method === "concierge.route") {
+      const { id, minted } = turnRequestId(args);
+      const action = await orchestrator.route(text, {
+        requestId: id,
+        ...(model === undefined ? {} : { model }),
+        ...(reference === undefined ? {} : { reference }),
+      });
+      return { ok: true, result: action, requestId: id, ...(minted ? { minted } : {}) };
+    }
+    if (method === "concierge.classify") {
+      const { id } = turnRequestId(args);
+      return { ok: true, result: { action: await orchestrator.classify(text, { requestId: id, ...(model === undefined ? {} : { model }) }) } };
+    }
+    let reply = "";
+    const lang = typeof args.lang === "string" ? args.lang : undefined;
+    await orchestrator.answer(text, {
+      onChunk: (delta) => {
+        reply += delta;
+      },
+      ...(model === undefined ? {} : { model }),
+      ...(lang === undefined ? {} : { lang }),
+    });
+    return { ok: true, result: { text: reply } };
+  } catch (error) {
+    if (error instanceof SelectionError) return { ok: false, error: error.message, detail: error.detail };
+    const message = error instanceof Error ? error.message : String(error);
+    log(`${method}: failed (${message})`);
+    return { ok: false, error: message };
+  }
+};
+
 /** `Unknown method <name>.`, as BRIDGE.md spells it and the store answers it. */
-export const dispatch = async (store: DurableState, method: unknown, args: unknown): Promise<Reply> => {
+export const dispatch = async (targets: CallTargets, method: unknown, args: unknown): Promise<Reply> => {
+  const { store, orchestrator } = targets;
   if (typeof method !== "string" || method.length === 0) return { ok: false, error: "A method is required." };
   const params = args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : {};
+  if (CONCIERGE.has(method)) {
+    if (orchestrator === undefined) return { ok: false, error: `Unknown method ${method}.` };
+    return await conciergeCall(orchestrator, method, params);
+  }
   try {
     const result = method === "app.info" ? appInfo(store) : await store.call(method as Method, params);
     return { ok: true, result };

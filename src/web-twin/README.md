@@ -24,18 +24,20 @@ Then open <http://localhost:8790/> (`--port` to change it).
 - The Keera key: `LLM_API_KEY` in the environment, or in the git-ignored `.env` at the repo root,
   or in the `.env` named by `LLM_ENV_FILE`. It stays in the server process: never sent to the browser, never logged.
 - Optional voice, open weights only (Kokoro for en/fr/it/es/pt, Piper for German, both CPU) and
-  push-to-talk (whisper.cpp + ffmpeg). Kokoro still needs paths (`twin.example.json` copied to the
-  git-ignored `twin.local.json`); whisper does not, when this server is reached through
-  `src/web-app/dev_server.py` — see "Whisper" below. Without a voice for the language: text only.
+  push-to-talk (whisper.cpp + ffmpeg, or Parakeet: `"stt": {"engine": "parakeet"}`). Kokoro needs paths
+  (`twin.example.json` copied to the git-ignored `twin.local.json`) or `python3 src/web-twin/voice_setup.py`
+  to provision it. The demo server (`src/server`) reaches this server's voices through `BELLBOT_TTS_URL`
+  and `BELLBOT_STT_URL` — see "Whisper" below. Without a voice for the language: text only.
   The browser's own voice (`speechSynthesis`) is never used.
 - Chrome or Firefox; the lobby needs WebGL.
-- Tests: `python3 -m unittest discover src/web-twin` (standard library, no key needed).
 - German: Kokoro has no German voice, so German is Piper's `de_DE-thorsten-medium` — see "German voice" below.
 
 ## Whisper
 
-The web app's dev server provisions whisper.cpp by itself on first use, so a fresh clone transcribes
-with no configuration file and no environment variables:
+The web app's demo server (`src/server`) no longer provisions whisper: it proxies `POST /api/stt`
+to `BELLBOT_STT_URL`, and expects that transcriber to be there. Provisioning whisper.cpp for it by
+hand, which is what this server's own `--voice` path always did, is `voice_setup.py`. The
+provisioning itself is unchanged:
 
 - downloads whisper.cpp v1.8.2 (sha256-pinned) and builds only `whisper-server` with cmake,
 - fetches the app's own pinned `ggml-tiny.en-q5_1.bin` into `Models/` — the same file and place as
@@ -45,10 +47,10 @@ with no configuration file and no environment variables:
 The whole first run is bounded at 30 minutes (`.build-voice` holds the source, the tarball and the
 binary, so later runs only check the cache). On a slow link it is the model download that takes the time.
 
-The download and build run in the background, so the server is usable immediately: `/api/dev/status`
-says `"stt": "preparing"` until it is done, then `true`, and `POST /api/stt` answers 503 with a human
-sentence while it is still preparing. To warm the cache without starting the server, run
-`python3 src/web-twin/voice_setup.py`.
+Run it once with `python3 src/web-twin/voice_setup.py`; it downloads, builds and caches under
+`.build-voice/`, provisions the live model too (below), and prints the paths. The `"preparing"` state, and the progress it reported, went with
+the deleted `src/web-app/dev_server.py`: the demo server answers `"stt": false` with the reason until
+`BELLBOT_STT_URL` names a running `whisper-server`.
 
 The one prerequisite set is honest: a C/C++ toolchain and `cmake` (`ffmpeg` is already needed to
 convert the browser's recording). Without them `/api/dev/status` reports `"stt": false` with the reason
@@ -56,8 +58,30 @@ in `"sttDetail"` — `cmake is not installed`, `no C/C++ compiler is installed`,
 `the compiler failed, see .build-voice/build.log` — and the page takes the guest's words by typing.
 
 `WHISPER_SERVER` and `WHISPER_MODEL` (environment or `twin.local.json`) are used as they are when both
-are set, and skip the provisioning. Running this server on its own, without the dev server, still needs
-them: `twin.example.json` stays valid but is no longer required for the web app.
+are set, and skip the provisioning. Running this server on its own needs them: `twin.example.json`
+stays valid, and the demo server reaches the same transcriber through `BELLBOT_STT_URL`.
+
+## Live LLM
+
+`ensure_llm()` does for the live model what `ensure_whisper()` does for speech recognition: pinned
+llama.cpp **b12977** for this OS/arch (the prebuilt release asset, sha256-pinned from the release;
+a source build with cmake where no asset is pinned) and the pinned **Apertus Mini 1.5B Instruct
+Q4_K_M** GGUF into `Models/` — 44 MB of binary, 980,773,984 bytes of weights, the same file and hash
+`scripts/prepare-model.sh` fetches for the iPad. Measured on this laptop: 74 s and 337 s for two
+first runs (the second on a slower link), 4.7 s for a later start — a hash check and a model load.
+
+`--serve-llm` provisions, then `exec`s `llama-server` on `127.0.0.1:8799` (streaming, prompt
+cache with `--cache-reuse 256`, one slot, 4096-token context, alias `apertus-mini-1.5b`). The demo
+server (`src/server`) starts it by itself when neither `LLM_BASE_URL` nor `LLM_API_KEY` is
+configured; run it here to try the endpoint alone:
+
+```sh
+python3 src/web-twin/voice_setup.py --serve-llm
+```
+
+A second invocation for the same port probes `/health` and exits instead of starting a rival.
+`BELLBOT_LLM_SERVER` and `BELLBOT_LLM_MODEL` are used as they are when both are set;
+`BELLBOT_LLM_PORT` moves the port.
 
 ## German voice
 

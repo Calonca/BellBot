@@ -14,21 +14,14 @@ logic is upstream's, not a reimplementation. Three things then decide whether it
 |---|---|---|
 | Platform | Does it open on iOS 17+ with JavaScriptCore (no JIT in an App Store app)? | `Harness.open` |
 | Model | Can an in-process llama.cpp engine drive a turn? | `CustomProvider` + `LocalModelServer` |
-| Contract | Exactly-once on a repeated `requestId`; clean reopen after a kill? | `testRepeatedRequestIDRunsTheTurnOnce`, `testReopenResumesWithoutReplayingWork` |
+| Contract | Exactly-once on a repeated `requestId`; clean reopen after a kill? | `tools/e2e.sh` (live, on the TypeScript server) |
 
 ## Run it
 
-On a Mac with full Xcode:
-
-```sh
-prototypes/pi-durable-probe/run.sh
-```
-
-On the device — the run that actually matters, because it is the only one without JIT:
-
-1. Open `prototypes/pi-durable-probe/Package.swift` in Xcode.
-2. Pick the `ProbeTests` scheme and the paired iPad as destination.
-3. Run the tests.
+There are no probe tests any more: `Tests/ProbeTests` was deleted at hackathon pace, and so was the
+`swift test` target. `run.sh` still builds the sources on a Mac, which is what would catch a
+Swift-level mistake in `ProbeCore`. The exactly-once claim it used to check is now covered live by
+`tools/e2e.sh` at the repository root, against the TypeScript server.
 
 ## The pin, and why it matters
 
@@ -92,11 +85,12 @@ mechanical ones are fixed — chord `Context`/`JsonValue` moved to subpath impor
 ```
 tsc --noEmit -p .          clean          (2.2 s)
 node build.mjs             3.40 MB bundle (0.5 s)
-node --test test/*.test.ts 3/3 pass       (+2 in port/commit-shim.test.ts, 5/5 total)
+node verify/route-surface.mjs 4/4 pass      (the port tests were deleted; the e2e is the live check)
 ```
 
-The two new tests drive a real 1.8.0 `Session` through the new commit shape, so the port is
-proven against the actual package, not against its types.
+The two port tests that drove a real 1.8.0 `Session` through the new commit shape were deleted
+with this change, so that particular proof is history: the patch stands, but its commit-shape
+coverage went with the tests.
 
 **What is not done, and cannot be done mechanically:**
 

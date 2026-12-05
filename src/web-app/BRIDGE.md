@@ -22,7 +22,7 @@ The contract between the web UI (`js/app.js`) and its two backends:
 
 ## Assets
 
-- The page loads `../render_lobby.png`: in the app bundle it sits at the root next to `web-app/`; `dev_server.py` maps `/render_lobby.png` to `src/robot-model/render_lobby.png`.
+- The page loads `../render_lobby.png`: in the app bundle it sits at the root next to `web-app/`; `src/server` maps `/render_lobby.png` to `src/robot-model/render_lobby.png`.
 
 ## Types
 
@@ -81,7 +81,7 @@ Downloads = {
 }                              // the default models the app fetches by itself; the guest sees one line,
                                // "Preparing Apertus v1.5 8B · 42%", while any of them is not ready
 Action = { kind: "map" | "navigate" | "nearby" | "ride" | "stay" | "clarify" | "reply", value: string }   // value "" for stay
-VoiceStatus = { state: "idle" | "recording" | "recorded" | "transcribing" | "preparingSpeech" | "speaking",
+VoiceStatus = { state: "idle" | "recording" | "standby" | "recorded" | "transcribing" | "preparingSpeech" | "speaking",
                 useHotelSpeech: bool, hotelSpeechAvailable: bool }
 ```
 
@@ -131,6 +131,9 @@ AttemptRecord = {
 | `face.preview` | `{ rect: { x, y, width, height, radius } \| null }` | – | Positions the native camera preview (`ScanPreview`) over the page, in CSS px = points of the web view. `null` hides it. Dev: positions the mock camera. |
 | `face.debugPreview` (native) | Same rect as `face.preview` | `{ status, faces }` | Places the arrival camera and its face boxes over the debug panel. A null rect detaches the view. The kiosk watcher owns the camera session. |
 | `face.recognize` | `{ rect }` (preview placement, as `face.preview`) | `{ status: 'recognized', reference, guestName, checkedIn, recognized: [{ reference, guestName, checkedIn }], unknown } \| { status: 'unknown' \| 'noFace', recognized: [], unknown } \| { status: 'paused' } \| { status: 'unavailable' \| 'noCamera', message }` | One look at every face in view (several at once), each matched on its own; `unknown` counts faces that match nobody. The page calls it about every 0.4 s while BellBot's face shows and holds no lock: a guest counts when matched in 2 of the last 5 looks, an unknown visitor likewise. Compares the face only with guests who enrolled for a stay; nothing is stored for a face that matches nobody. `checkedIn`: the stay is already open on this device. Native: TODO, returns `unavailable`. Dev: YuNet + SFace in the browser when `face-models/` is installed (`scripts/get-face-models.sh`), against embeddings saved with this browser's enrollments; else `unavailable` ("Recognition model not configured."). |
+| `gate.retryFace` | – | `GateState` | "Try again" on the failed-face-match screen: clears the checked-in stay's attempt record (including a sticky `noMatch`) and reopens the verify step. Hackathon override of the sticky rule below. |
+| `debug.guests` | – | `[{ reference, guestName, room, enrolled, hasFace, blocked, qualityFailures, attemptText, inSession, atGate }]` | Debug panel: every booking on the device and its enrollment/attempt state. |
+| `debug.reverify` | `{ reference }` | `{ returning: true }` | Debug panel: ends any visit, clears that stay's attempts and opens the returning-guest verify step for it. Rejects when the guest has no current enrollment. |
 | `face.recognizeStop` | – | – | Stops the recognition camera. |
 | `face.openRecognized` | `{ reference }` | – | Opens the session (emits `session.opened`) of the guest the last `face.recognize` reported, within 30 s; any other reference is refused. Native: TODO, rejects. |
 | `operator.demoIDCard` | `{ reference }` | `{ token, guestName, reference, expiresAt }` | The demo ID the operator hands a demo guest (shown as a QR card, printable). Issued when the guest is added; signed by the demo issuer. The guest scans it at step 3 of 4 (`arrival.scanID`; the browser's mock camera lists the issued cards). iPad: answered in the page (`js/demo-guests.js`). |
@@ -177,12 +180,12 @@ AttemptRecord = {
 | `voice.stop` | – | – | `WayfinderVoice.stop()` |
 | `voice.setHotelSpeech` | `{ on }` | `VoiceStatus` | `WayfinderVoice.useHotelSpeech` |
 | `native.present` | `{ screen: "operatorSetup" \| "modelTest" \| "voiceModels", model? }` | – | On iPad, presents the native operator form at arrival or the selected model test / voice bench during a guest session. The browser emulator uses its own operator form and test sheets. |
-| `operator.status` | – | `{ issuerInstalled, issuerStaged, eightBInstalled, eightBFile, keeraConfigured, speechHost, speechAddress, webUI }` | `SignedStayStore.issuer()`, `LocalEightBWeights`, `KeeraKeyStore.isConfigured()`, `HotelSpeechService.configured()` |
+| `operator.status` | – | `{ issuerInstalled, issuerStaged, eightBInstalled, eightBFile, keeraConfigured, speechHost, speechAddress, webUI }` | `SignedStayStore.issuer()`, `LocalEightBWeights`, `KeeraKeyStore.isConfigured()`, `HotelSpeechService.configured()`. Browser: `keeraConfigured` is the dev server's (`/api/dev/status`), never the key itself. |
 | `operator.chooseIssuerKey` | `{ staged: bool }` | `{ message }` | `SignedIssuerSetupSection.authorize` logic (picker or staged key, device-owner auth) |
 | `operator.importEightB` | – | – (progress as `operator.import`) | Document picker + `LocalEightBWeights.shared.install(from:)` |
 | `operator.cancelImport` | – | – | Cancel the import task |
-| `operator.saveKeeraKey` | `{ key }` | `{ message }` | Device-owner auth, `KeeraKeyStore.save`. The key is never sent back. |
-| `operator.removeKeeraKey` | – | `{ message }` | Device-owner auth, `KeeraKeyStore.remove` |
+| `operator.saveKeeraKey` | `{ key }` | `{ message }` | Device-owner auth, `KeeraKeyStore.save`. The key is never sent back. Browser: `POST /api/operator/keera-key` on the page's origin; the dev server writes the one `LLM_API_KEY=` line into the git-ignored repo-root `.env` (0600, other lines kept), keeps the rest of that file as it found it, and uses the new key from the next request, no restart. The server loads that same `.env` at start (`process.loadEnvFile`; process environment wins). 1–1024 bytes, no whitespace, loopback only. |
+| `operator.removeKeeraKey` | – | `{ message }` | Device-owner auth, `KeeraKeyStore.remove`. Browser: `POST /api/operator/keera-key {remove:true}` drops the line from that `.env`. |
 | `operator.saveSpeech` | `{ address, token }` | `{ message }` | Device-owner auth, `HotelSpeechService.save()` |
 | `operator.setWebUI` | `{ on }` | – | Writes the `BellBotWebUI` user default; `false` returns to the native SwiftUI root |
 | `lobby.document` | – | string | Reads the bundled robot-sim HTML for the same-origin lobby frame. |
@@ -195,7 +198,7 @@ AttemptRecord = {
 | `gate.state` | `GateState` | Any change of the scanner state (coalesce to one per run loop) |
 | `arrival.state` | `ArrivalState` | Any change of reservation, assessment or signed ID |
 | `session.opened` | `{ snapshot: Snapshot, guest: { guestName, bookingReference }, localOnly, sampleChat, demoGuest? }`, or for a visitor `{ snapshot: null, guest: null, visitor: true, localOnly, sampleChat: false }` | A verified stay, selfie stay or Alex Morgan sample chat opened. Browser: sample chat shows a "Chatting as Alex Morgan" dev pill, a demo guest (`demoGuest: true`) a "Demo guest · name" pill; and returns to the lobby when locked. |
-| `voice.state` | `VoiceStatus` | Voice state changes |
+| `voice.state` | `VoiceStatus` | Voice state changes. `standby`: the microphone is open and nothing is being recorded; a turn is abandoned only after a minute. |
 | `concierge.delta` | `{ text }` | While `concierge.answer` streams: the answer so far |
 | `voice.partial` | `{ text }` | While recording: the words heard so far (replaces the previous partial) |
 | `voice.endpoint` | iPad: `{ state: "recorded" }`, browser: `{}` | Ends a spoken turn after 400 ms of silence. On iPad the audio so far is ready for `voice.finish`; capture goes on for the resume window, so a guest who only drew breath can take the turn back. The hotel speech service path still ends a turn on its own 1.2 s of silence and has no resume window. |
@@ -225,14 +228,17 @@ AttemptRecord = {
   the Voice models sheet says so (the phrase filter then applies at any length). The iPad path is unchanged; it could adopt the same three steps:
   a VAD on the audio plane's frames instead of the level threshold in the TurnGate, trimming the
   leading silence before whisper, and the same segment and phrase filter on its transcripts.
-- **Durable variant (optional, `src/web-durable/`).** The dev backend may delegate the attempts
-  record and the stay ledger to a Node service that speaks this method table over HTTP
+- **Durable backend (`src/server`, same origin).** The dev backend delegates the attempts record
+  and the stay ledger to the server that serves the page, which speaks this method table over HTTP
   (`POST /durable/call {method, args}`). Same names, same payloads, with two additions: every
   delegated mutation also carries `requestId` (`face.begin`, `arrival.confirm`, `gate.startNewArrival`,
   `stay.confirm`, `session.end`), and because the sensor is in the browser `face.begin` accepts
   `{ reference, requestId, result? }` — without `result` it is `A.begin`, with it `A.record`. A service
   also needs the stay it is acting for, so `reference` is passed explicitly even where this table shows
-  no args. Extra args are ignored natively. See `src/web-durable/README.md` for what is and is not durable.
+  no args. Extra args are ignored natively. `concierge.route`, `concierge.classify` and
+  `concierge.answer` are the server's pi-durable Harness turns; `concierge.route` takes a `requestId`
+  and the reply repeats it (`requestId`, and a response header `X-Bellbot-Request-Id` on
+  `/api/dev/route`), so a retried turn is the same durable turn. See `src/server/README.md`.
 
 ## Lobby scene (robot-sim) and indoor wayfinding
 
@@ -274,6 +280,7 @@ On iPad, `lobby.document` supplies its HTML when the guest first selects Third p
 The page calls `kiosk.watch` with `{ enabled: boolean, checkIn: boolean }` as the screen changes. The foreground iPad watches for visitors on BellBot’s home and concierge screens. On check-in screens it can still detect a departure while the guest enters a booking code or reviews a stay. Document capture and explicit face verification have exclusive use of the camera.
 
 - `kiosk.status` carries `{ state: "starting" | "watching" | "paused" | "unavailable" }`. Guests can still start check-in manually when the arrival camera is unavailable.
+- `face.debugLabels` carries `{ faces: [{ label, matched, guestName?, reference?, score?, threshold?, enrolledFaces? }] }` about every 0.6 s while the debug panel is open (native) or per recognition look (dev): the closest enrolled guest per face in view.
 - `face.debugState` carries `{ status, faces }` for the arrival camera. When the status is `live`, `faces` is the number of detections. The iPad reports `noImage` when successive untracked frames have practically uniform near-black luma for one second. Blank frames cannot establish guest departure. The preview stays available and usable camera input restores `live`. Other states are `starting`, `paused`, `unavailable`, and browser-only `noModel`, where the webcam is available but detection is unavailable. The iPad renders frames and boxes natively.
 - `kiosk.arrival` carries `{ known: boolean }`. The native bridge ends the previous visit before publishing the new gate and arrival state. An unfamiliar visitor opens the Maison du Rhin booking-code screen automatically. The screen slides in from the right when motion is enabled. A recognized visitor sees the returning verification invitation. Recognizing the current guest keeps their session open.
 - `kiosk.departure` carries `{}` after the native bridge has ended the visit and reset its temporary guest state. The page clears its guest data and returns to full-screen BellBot. The iPad waits for approximately eight seconds of reliable, empty-scene observations. Camera interruptions suspend that decision. Leaving ends the visit while preserving the booking, enrollment and verification-attempt history.

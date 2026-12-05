@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
-"""Provision whisper.cpp for the dev server, so a fresh clone transcribes with no configuration.
+"""Provision whisper.cpp and the Kokoro guest voice for the dev server, so a fresh clone transcribes
+and speaks with no configuration.
 
     import voice_setup
     server, model, error = voice_setup.ensure_whisper(voice_setup.Progress())
+    python, model, voices, error = voice_setup.ensure_kokoro(voice_setup.Progress())
+
+ensure_kokoro() (see "Kokoro" below) does for the hotel voice what ensure_whisper() does for speech
+recognition: a venv under .build-voice/kokoro-venv with the pinned kokoro-onnx dependency set, and the
+two pinned weights in Models/. It needs python3 -m venv and a network, nothing to compile.
 
 What it does, in order:
   1. WHISPER_SERVER and WHISPER_MODEL, when both are set (environment, or twin.local.json, which
@@ -23,8 +29,10 @@ instead of a traceback.
 """
 import hashlib
 import os
+import platform
 import shutil
 import subprocess
+import sys
 import tarfile
 import threading
 import time
@@ -104,14 +112,14 @@ def _matches(path, expected):
         return False
 
 
-def _remaining(deadline):
+def _remaining(deadline, timeout=TIMEOUT, what="speech recognition setup"):
     left = deadline - time.monotonic()
     if left <= 0:
-        raise _SetupError("speech recognition setup took longer than %d s" % TIMEOUT)
+        raise _SetupError("%s took longer than %d s" % (what, timeout))
     return left
 
 
-def _download(url, dest, expected, progress, label, span, deadline):
+def _download(url, dest, expected, progress, label, span, deadline, what="speech recognition setup"):
     """Fetch url into dest, .part then rename, refusing anything whose sha256 is not the pinned one."""
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     part = dest + ".part"
@@ -123,7 +131,7 @@ def _download(url, dest, expected, progress, label, span, deadline):
             total = int(response.headers.get("Content-Length") or 0)
             done = 0
             while True:
-                _remaining(deadline)
+                _remaining(deadline, TIMEOUT, what)
                 block = response.read(1 << 20)
                 if not block:
                     break
@@ -308,11 +316,580 @@ def ensure_whisper(progress=None, cfg=None):
         return server, model, None
 
 
+# --------------------------------------------------------------------------------------- Kokoro
+#
+# The guest voice: Kokoro v1.0 int8 on the CPU through kokoro-onnx, the same model family the iPad app
+# ships (Kokoro-82M, Apache-2.0; the espeak-ng data it phonemizes with is GPL-3.0). The two weights are
+# the kokoro-onnx release assets its own README points at, which is what src/web-twin/kokoro_worker.py
+# loads. They are NOT the bytes pinned for the iPad in Sources/Concierge/VoiceBench/VoiceModelFiles.swift:
+# that export's voices.bin is 28,200,960 bytes with sha256 1c5a5b98…, this release's is 28,214,398 bytes
+# with a different hash, so the sha256 below is of what this repo actually downloads.
+KOKORO_ONNX = "0.4.7"
+KOKORO_VENV = os.path.join(CACHE, "kokoro-venv")
+KOKORO_MARKER = os.path.join(KOKORO_VENV, ".bellbot-kokoro-pins")
+KOKORO_INSTALL_LOG = os.path.join(CACHE, "kokoro-install.log")
+KOKORO_MODEL_NAME = "kokoro-v1.0.int8.onnx"
+KOKORO_MODEL_URL = ("https://github.com/thewh1teagle/kokoro-onnx/releases/download/"
+                    "model-files-v1.0/kokoro-v1.0.int8.onnx")
+KOKORO_MODEL_SIZE = 92361271
+KOKORO_MODEL_SHA256 = "6e742170d309016e5891a994e1ce1559c702a2ccd0075e67ef7157974f6406cb"
+KOKORO_VOICES_NAME = "voices-v1.0.bin"
+KOKORO_VOICES_URL = ("https://github.com/thewh1teagle/kokoro-onnx/releases/download/"
+                     "model-files-v1.0/voices-v1.0.bin")
+KOKORO_VOICES_SIZE = 28214398
+KOKORO_VOICES_SHA256 = "bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d"
+# kokoro-onnx 0.4.7 and its whole installed dependency set, pinned by version so pip's resolver has
+# nothing to decide. 0.4.7 is the newest release whose requires_python admits this host's Python 3.14
+# (0.4.8 and later cap at <3.14); onnxruntime 1.32.0 is the release with an aarch64 manylinux cp314
+# wheel, and espeakng-loader 0.2.4 ships an aarch64 wheel too. Captured from the working environment
+# with pip freeze, so it is the closure pip actually installed, not a guess.
+KOKORO_PINS = (
+    "kokoro-onnx==0.4.7",
+    "onnxruntime==1.32.0",
+    "numpy==2.5.5",
+    "espeakng-loader==0.2.4",
+    "phonemizer-fork==3.3.1",
+    "colorlog==6.9.0",
+    "attrs==26.1.0",
+    "dlinfo==2.0.0",
+    "joblib==1.6.0",
+    "segments==2.4.0",
+    "typing-extensions==4.16.0",
+    "babel==2.19.0",
+    "cloudpickle==3.1.3",
+    "csvw==4.2.0",
+    "flatbuffers==25.12.19",
+    "isodate==0.7.2",
+    "jsonschema==4.26.0",
+    "jsonschema-specifications==2025.9.1",
+    "language-tags==1.3.2",
+    "packaging==26.4",
+    "protobuf==7.36.2",
+    "pyparsing==3.3.3",
+    "python-dateutil==4.0.0",
+    "rdflib==7.6.0",
+    "referencing==0.37.0",
+    "regex==2026.12.2",
+    "rfc3986==1.5.0",
+    "rpds-py==2026.9.1",
+    "termcolor==3.3.0",
+    "tzdata==2026.6",
+    "uritemplate==4.2.0",
+)
+# venv creation, pip install and both downloads, all inside one deadline.
+KOKORO_TIMEOUT = 900
+
+_KOKORO_LOCK = threading.Lock()
+
+
+def kokoro_python(venv=None):
+    """The interpreter inside the provisioned venv (POSIX layout: this repo's hosts are macOS/Linux)."""
+    return os.path.join(venv or KOKORO_VENV, "bin", "python")
+
+
+def default_whisper():
+    """(server, model) where provisioning puts them, whether or not they exist yet.
+
+    The twin falls back to this when WHISPER_SERVER and WHISPER_MODEL are unset, exactly as it falls
+    back to default_kokoro(): the Python server that used to hand it these paths is gone (#99).
+    """
+    return (os.path.join(CACHE, "src", "build", "bin", "whisper-server"),
+            os.path.join(MODELS, "ggml-tiny.en-q5_1.bin"))
+
+
+def default_kokoro():
+    """(python, model, voices) where provisioning puts them, whether or not they exist yet."""
+    return (kokoro_python(), os.path.join(MODELS, KOKORO_MODEL_NAME),
+            os.path.join(MODELS, KOKORO_VOICES_NAME))
+
+
+def _pins_digest():
+    return hashlib.sha256("\n".join(KOKORO_PINS).encode()).hexdigest()
+
+
+def _sized(path, expected, size):
+    """True when path is the pinned file: same length and same sha256 (no hashing when the length is wrong)."""
+    try:
+        return os.path.isfile(path) and os.path.getsize(path) == size and _sha256(path) == expected
+    except OSError:
+        return False
+
+
+def _venv_ready():
+    """True when the venv below was installed from exactly the pins above: the marker is written last."""
+    python = kokoro_python()
+    try:
+        with open(KOKORO_MARKER) as f:
+            recorded = f.read().strip()
+    except OSError:
+        return False
+    return recorded == _pins_digest() and os.path.isfile(python) and os.access(python, os.X_OK)
+
+
+def _provision_venv(progress, deadline):
+    """Create the venv if it is missing, install the pinned set, then prove the worker's import works."""
+    python = kokoro_python()
+    if not os.path.isfile(python):
+        host = sys.executable or shutil.which("python3")
+        if not host:
+            raise _SetupError("python3 is not installed")
+        progress.update(phase="venv", percent=6, message="creating the Kokoro environment")
+        os.makedirs(CACHE, exist_ok=True)
+        try:
+            subprocess.run([host, "-m", "venv", KOKORO_VENV], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=_remaining(deadline, KOKORO_TIMEOUT, "the hotel voice setup"), check=True)
+        except _SetupError:
+            raise
+        except subprocess.TimeoutExpired:
+            raise _SetupError("creating the Kokoro environment took longer than %d s" % KOKORO_TIMEOUT) from None
+        except (subprocess.CalledProcessError, OSError):
+            raise _SetupError("python3 -m venv failed; is the venv module installed?") from None
+        if not os.path.isfile(python):
+            raise _SetupError("the Kokoro environment has no %s" % _rel(python))
+    progress.update(phase="install", percent=12, message="installing kokoro-onnx " + KOKORO_ONNX)
+    os.makedirs(CACHE, exist_ok=True)
+    command = [python, "-m", "pip", "install", "--disable-pip-version-check", "--no-input",
+               "--no-cache-dir"] + list(KOKORO_PINS)
+    with open(KOKORO_INSTALL_LOG, "wb") as log:
+        log.write(("$ " + " ".join(command) + "\n").encode())
+        log.flush()
+        try:
+            subprocess.run(command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                           timeout=_remaining(deadline, KOKORO_TIMEOUT, "the hotel voice setup"), check=True)
+        except _SetupError:
+            raise
+        except subprocess.TimeoutExpired:
+            raise _SetupError("installing the Kokoro environment took longer than %d s, see %s"
+                              % (KOKORO_TIMEOUT, _rel(KOKORO_INSTALL_LOG))) from None
+        except subprocess.CalledProcessError:
+            raise _SetupError("pip could not install the Kokoro environment, see %s" % _rel(KOKORO_INSTALL_LOG)) from None
+        except OSError as e:
+            raise _SetupError("could not run %s (%s)" % (_rel(python), e.strerror or e)) from None
+    progress.update(phase="install", percent=26, message="checking the Kokoro environment")
+    try:
+        probe = subprocess.run([python, "-c", "import kokoro_onnx, onnxruntime; print('ok')"],
+                               stdin=subprocess.DEVNULL, capture_output=True,
+                               timeout=_remaining(deadline, KOKORO_TIMEOUT, "the hotel voice setup"))
+    except _SetupError:
+        raise
+    except subprocess.TimeoutExpired:
+        raise _SetupError("checking the Kokoro environment took longer than %d s" % KOKORO_TIMEOUT) from None
+    except OSError as e:
+        raise _SetupError("could not run %s (%s)" % (_rel(python), e.strerror or e)) from None
+    if probe.returncode != 0:
+        with open(KOKORO_INSTALL_LOG, "ab") as log:
+            log.write(b"\n$ import kokoro_onnx, onnxruntime\n" + (probe.stderr or b"")[-2000:] + b"\n")
+        raise _SetupError("the Kokoro environment does not import onnxruntime, see %s"
+                          % _rel(KOKORO_INSTALL_LOG))
+    with open(KOKORO_MARKER, "w") as f:  # written last: its digest is what makes the fast path safe
+        f.write(_pins_digest() + "\n")
+    return python
+
+
+def ensure_kokoro(progress=None, cfg=None):
+    """Return (python, model, voices, error). error is None on success, a short sentence otherwise.
+
+    Precedence, the same shape as ensure_whisper():
+      1. KOKORO_PYTHON, KOKORO_MODEL and KOKORO_VOICES when set (environment, or twin.local.json,
+         which src/web-twin/server.py's load_config merges into cfg): used as they are, nothing is
+         downloaded. All three or none.
+      2. An already provisioned cache: the venv under .build-voice/, the weights in Models/. Both
+         git-ignored.
+      3. Otherwise it builds the venv, installs the pinned set, and downloads the two weights.
+
+    Safe to call repeatedly and from a thread: the work happens once, under a lock, and every step
+    either finds what is already there or leaves it in place.
+    """
+    progress = progress or Progress()
+    with _KOKORO_LOCK:
+        settings = cfg or {}
+        chosen = [(label, (settings.get(label) or os.environ.get(label) or "").strip())
+                  for label in ("KOKORO_PYTHON", "KOKORO_MODEL", "KOKORO_VOICES")]
+        if any(path for _, path in chosen):
+            # (a) an explicit choice: use it as it is, never download over it.
+            if not all(path for _, path in chosen):
+                return None, None, None, "set all of KOKORO_PYTHON, KOKORO_MODEL and KOKORO_VOICES, or none"
+            paths = [os.path.expanduser(path) for _, path in chosen]
+            for (label, _), path in zip(chosen, paths):
+                if not os.path.isfile(path):
+                    return None, None, None, "%s points to %s, which does not exist" % (label, path)
+            progress.update(phase="configured", percent=100,
+                            message="configured by KOKORO_PYTHON/KOKORO_MODEL/KOKORO_VOICES")
+            return paths[0], paths[1], paths[2], None
+
+        # (b) an already provisioned cache.
+        python, model, voices = default_kokoro()
+        if (_venv_ready() and _sized(model, KOKORO_MODEL_SHA256, KOKORO_MODEL_SIZE)
+                and _sized(voices, KOKORO_VOICES_SHA256, KOKORO_VOICES_SIZE)):
+            progress.update(phase="cached", percent=100, message="found in %s" % _rel(CACHE))
+            return python, model, voices, None
+
+        # (c) provision what is missing, within one deadline for the whole first run.
+        deadline = time.monotonic() + KOKORO_TIMEOUT
+        progress.update(phase="start", percent=3, message="preparing the hotel voice")
+        try:
+            os.makedirs(CACHE, exist_ok=True)
+            os.makedirs(MODELS, exist_ok=True)
+            if not _venv_ready():
+                _provision_venv(progress, deadline)
+            if _sized(model, KOKORO_MODEL_SHA256, KOKORO_MODEL_SIZE):
+                progress.update(percent=82, message="found " + KOKORO_MODEL_NAME)
+            else:
+                _download(KOKORO_MODEL_URL, model, KOKORO_MODEL_SHA256, progress,
+                          KOKORO_MODEL_NAME, (30, 82), deadline, "the hotel voice setup")
+                if not _sized(model, KOKORO_MODEL_SHA256, KOKORO_MODEL_SIZE):
+                    raise _SetupError("%s is not the pinned file" % KOKORO_MODEL_NAME)
+            if _sized(voices, KOKORO_VOICES_SHA256, KOKORO_VOICES_SIZE):
+                progress.update(percent=98)
+            else:
+                _download(KOKORO_VOICES_URL, voices, KOKORO_VOICES_SHA256, progress,
+                          KOKORO_VOICES_NAME, (82, 98), deadline, "the hotel voice setup")
+                if not _sized(voices, KOKORO_VOICES_SHA256, KOKORO_VOICES_SIZE):
+                    raise _SetupError("%s is not the pinned file" % KOKORO_VOICES_NAME)
+        except _SetupError as e:
+            progress.update(phase="failed", message=str(e))
+            return None, None, None, str(e)
+        except Exception as e:  # never a traceback in /api/dev/status
+            reason = "hotel voice setup failed (%s)" % e
+            progress.update(phase="failed", message=reason)
+            return None, None, None, reason
+        progress.update(phase="ready", percent=100, message="ready")
+        return python, model, voices, None
+
+
+# -------------------------------------------------------------------------------------- live LLM
+#
+# The live concierge model: Apertus Mini 1.5B Instruct, the same Q4_K_M GGUF the iPad app ships,
+# on llama.cpp's llama-server. It is OpenAI-compatible and streams natively, on 127.0.0.1:8799.
+# This is what answers the demo when no API key and no explicit LLM_BASE_URL are configured;
+# Keera stays the path for the 70B, and an explicit LLM_BASE_URL still wins (src/server/src/config.ts).
+#
+# Pinned exactly like the rest of this file, and like scripts/prepare-model.sh: the iPad's own GGUF
+# (same URL, same sha256), and llama.cpp b12977, the tag scripts/prepare-runtime.sh pins for the
+# XCFramework and the build that runs Apertus correctly (b9518 silently emitted empty output).
+LLAMA_VERSION = "b12977"
+LLAMA_RELEASE = "https://github.com/ggml-org/llama.cpp/releases/download/" + LLAMA_VERSION + "/"
+LLAMA_DIR = os.path.join(CACHE, "llama-" + LLAMA_VERSION)
+LLAMA_SERVER = "llama-server.exe" if os.name == "nt" else "llama-server"
+LLAMA_BUILD_LOG = os.path.join(CACHE, "llama-build.log")
+# Prebuilt server binaries: (asset, sha256, bytes). The digest is the release asset's own digest.
+LLAMA_ASSETS = {
+    ("linux", "x86_64"): ("llama-%s-bin-ubuntu-x64.tar.gz" % LLAMA_VERSION,
+                          "59087e9af2e630a53bc41949c297b69a34d8c2b5aa6b60e1aa1fe11804d0a76b", 23770604),
+    ("linux", "aarch64"): ("llama-%s-bin-ubuntu-arm64.tar.gz" % LLAMA_VERSION,
+                           "529eec8ca95e3efda5bfe0adc5d9b14ea034dfeb43d6916028f75e74aa071b8d", 19314037),
+    ("darwin", "arm64"): ("llama-%s-bin-macos-arm64.tar.gz" % LLAMA_VERSION,
+                          "3eca6041c3a4e1a42c56136c34b88c55f5dc52028b8947f3e688548de1d7b1c9", 17066377),
+    ("darwin", "x86_64"): ("llama-%s-bin-macos-x64.tar.gz" % LLAMA_VERSION,
+                           "3c8fd1a9910907f13bb47481499222bad2ad47d23772347cb1c16663ace83a0f", 12780508),
+}
+# Where no prebuilt asset exists, the same tag builds from source with cmake, as whisper does.
+LLAMA_SOURCE_URL = "https://codeload.github.com/ggml-org/llama.cpp/tar.gz/refs/tags/" + LLAMA_VERSION
+LLAMA_SOURCE_SHA256 = "1c4ba891dd2411e1f09cf1b3c914439a272a0aaffd13f7314a1e1aea1b1e2f8d"
+LLM_MODEL_NAME = "ApertusMini.gguf"
+LLM_MODEL_SIZE = 980773984
+LLM_MODEL_URL = ("https://huggingface.co/mradermacher/Apertus-v1.1-1.5B-Instruct-GGUF/resolve/"
+                 "cec44a8c27def2fad9785a3c6a8209f8d6fbda30/Apertus-v1.1-1.5B-Instruct.Q4_K_M.gguf")
+LLM_MODEL_SHA256 = "45adddbb065e6c6dd6f8e9153ba3b0fa3a376699117b60e064a08cfb8bd940de"
+LLM_ALIAS = "apertus-mini-1.5b"
+LLM_PORT = 8799
+# llama.cpp binary, the model, and the start of the server, all inside one deadline.
+LLM_TIMEOUT = 1800
+
+_LLM_LOCK = threading.Lock()
+
+
+def llm_base_url(port=None):
+    """The OpenAI-compatible endpoint the live model is served on, with or without it running."""
+    return "http://127.0.0.1:%d/v1" % (port or int(os.environ.get("BELLBOT_LLM_PORT") or LLM_PORT))
+
+
+def _llama_platform():
+    machine = platform.machine().lower()
+    machine = {"amd64": "x86_64", "x64": "x86_64", "aarch64": "aarch64", "arm64": "arm64"}.get(machine, machine)
+    system = "linux" if sys.platform.startswith("linux") else "darwin" if sys.platform == "darwin" else sys.platform
+    return system, machine
+
+
+def _find_llama_server(root):
+    """llama-server under root, at the archive root or one directory down."""
+    for name in (LLAMA_SERVER, "llama-server"):
+        direct = os.path.join(root, name)
+        if os.path.isfile(direct) and os.access(direct, os.X_OK):
+            return direct
+    for dirpath, _dirs, files in os.walk(root):
+        for name in (LLAMA_SERVER, "llama-server"):
+            if name in files:
+                path = os.path.join(dirpath, name)
+                if os.access(path, os.X_OK):
+                    return path
+    return None
+
+
+def default_llm():
+    """(server, model, base_url) where provisioning puts them, whether or not they exist yet."""
+    return (_find_llama_server(LLAMA_DIR) or os.path.join(LLAMA_DIR, LLAMA_SERVER),
+            os.path.join(MODELS, LLM_MODEL_NAME), llm_base_url())
+
+
+def _llama_members(archive):
+    """Release archives carry the libggml*.so symlinks llama-server loads from beside itself."""
+    for member in archive.getmembers():
+        name = member.name
+        if name.startswith("/") or ".." in name.split("/") or not (
+                member.isfile() or member.isdir() or member.issym() or member.islnk()):
+            raise _SetupError("the llama.cpp archive contains an unexpected path")
+        if member.issym() or member.islnk():
+            target = member.linkname
+            if target.startswith("/") or ".." in target.split("/"):
+                raise _SetupError("the llama.cpp archive contains a link outside it")
+        yield member
+
+
+def _extract_llama(archive, progress, deadline):
+    """Unpack a b12977 release into .build-voice/llama-b12977 atomically, libs beside the binary."""
+    _remaining(deadline, LLM_TIMEOUT, "the live model setup")
+    progress.update(phase="extract", percent=27, message="unpacking llama.cpp " + LLAMA_VERSION)
+    staging = LLAMA_DIR + ".part-%d" % os.getpid()
+    shutil.rmtree(staging, ignore_errors=True)
+    os.makedirs(staging)
+    try:
+        with tarfile.open(archive, "r:gz") as tar:
+            for member in _llama_members(tar):
+                _remaining(deadline, LLM_TIMEOUT, "the live model setup")
+                tar.extract(member, staging)
+        entries = [os.path.join(staging, entry) for entry in os.listdir(staging)]
+        inner = [entry for entry in entries if os.path.isdir(entry) and _find_llama_server(entry)]
+        root = inner[0] if len(inner) == 1 else staging
+        shutil.rmtree(LLAMA_DIR, ignore_errors=True)
+        os.replace(root, LLAMA_DIR)
+    except _SetupError:
+        raise
+    except (tarfile.TarError, OSError) as e:
+        raise _SetupError("could not unpack llama.cpp (%s)" % e) from None
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    if not _find_llama_server(LLAMA_DIR):
+        raise _SetupError("the llama.cpp archive did not contain llama-server")
+    progress.update(percent=32)
+
+
+def _build_llama(progress, deadline):
+    """No pinned prebuilt for this platform: build llama-server from the pinned source with cmake."""
+    if not shutil.which("cmake") or not any(shutil.which(c) for c in ("c++", "g++", "clang++", "cc")):
+        raise _SetupError("there is no pinned llama.cpp build for %s/%s; install cmake and a C++ compiler"
+                          % _llama_platform())
+    tarball = os.path.join(CACHE, "llama.cpp-%s.tar.gz" % LLAMA_VERSION)
+    if not _matches(tarball, LLAMA_SOURCE_SHA256):
+        _download(LLAMA_SOURCE_URL, tarball, LLAMA_SOURCE_SHA256, progress,
+                  "llama.cpp " + LLAMA_VERSION + " source", (3, 20), deadline, "the live model setup")
+    progress.update(phase="build", percent=22, message="building llama-server")
+    source = os.path.join(CACHE, "llama.cpp-" + LLAMA_VERSION)
+    if not os.path.isdir(source):
+        staging = source + ".part-%d" % os.getpid()
+        shutil.rmtree(staging, ignore_errors=True)
+        os.makedirs(staging)
+        try:
+            with tarfile.open(tarball, "r:gz") as tar:
+                for member in _llama_members(tar):
+                    _remaining(deadline, LLM_TIMEOUT, "the live model setup")
+                    tar.extract(member, staging)
+            roots = [os.path.join(staging, entry) for entry in os.listdir(staging)]
+            roots = [entry for entry in roots if os.path.isdir(entry)]
+            if len(roots) != 1:
+                raise _SetupError("the llama.cpp source archive did not unpack as expected")
+            os.replace(roots[0], source)
+        except _SetupError:
+            raise
+        except (tarfile.TarError, OSError) as e:
+            raise _SetupError("could not unpack llama.cpp (%s)" % e) from None
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+    configure = ["cmake", "-B", "build", "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF",
+                 "-DLLAMA_BUILD_SERVER=ON", "-DCMAKE_BUILD_TYPE=Release"]
+    build = ["cmake", "--build", "build", "--target", "llama-server", "-j", str(os.cpu_count() or 2)]
+    os.makedirs(CACHE, exist_ok=True)
+    with open(LLAMA_BUILD_LOG, "wb") as log:
+        for command, percent in ((configure, 24), (build, 70)):
+            log.write(("$ " + " ".join(command) + "\n").encode())
+            log.flush()
+            try:
+                subprocess.run(command, cwd=source, stdin=subprocess.DEVNULL, stdout=log,
+                               stderr=subprocess.STDOUT, timeout=_remaining(deadline, LLM_TIMEOUT, "the live model setup"),
+                               check=True)
+            except subprocess.TimeoutExpired:
+                raise _SetupError("the llama.cpp build took longer than %d s, see %s"
+                                  % (LLM_TIMEOUT, _rel(LLAMA_BUILD_LOG))) from None
+            except (subprocess.CalledProcessError, OSError):
+                raise _SetupError("the llama.cpp build failed, see %s" % _rel(LLAMA_BUILD_LOG)) from None
+            progress.update(percent=percent, message="building llama-server")
+    server = _find_llama_server(source)
+    if not server:
+        raise _SetupError("the llama.cpp build did not produce llama-server, see %s" % _rel(LLAMA_BUILD_LOG))
+    # Copy the whole bin directory: the binary loads libggml*.so from beside itself.
+    os.makedirs(LLAMA_DIR, exist_ok=True)
+    for entry in os.listdir(os.path.dirname(server)):
+        src = os.path.join(os.path.dirname(server), entry)
+        dst = os.path.join(LLAMA_DIR, entry)
+        if os.path.isfile(src) and not os.path.exists(dst):
+            shutil.copy2(src, dst)
+    return _find_llama_server(LLAMA_DIR)
+
+
+def ensure_llm(progress=None, cfg=None):
+    """Return (server, model, error). error is None on success, a short sentence otherwise.
+
+    Precedence, the same shape as ensure_whisper():
+      1. BELLBOT_LLM_SERVER and BELLBOT_LLM_MODEL when both are set (environment, or the twin's
+         merged settings): used as they are, nothing is downloaded.
+      2. An already provisioned cache: llama.cpp under .build-voice/, the GGUF in Models/. Both
+         git-ignored, and the model is the very file scripts/prepare-model.sh fetches.
+      3. Otherwise it downloads the pinned b12977 server for this OS/arch (or builds it from the
+         pinned source), then the pinned Apertus Mini GGUF.
+    """
+    progress = progress or Progress()
+    with _LLM_LOCK:
+        settings = cfg or {}
+        chooser = [(label, (settings.get(label) or os.environ.get(label) or "").strip())
+                   for label in ("BELLBOT_LLM_SERVER", "BELLBOT_LLM_MODEL")]
+        if any(path for _, path in chooser):
+            if not all(path for _, path in chooser):
+                return None, None, "set both BELLBOT_LLM_SERVER and BELLBOT_LLM_MODEL, or neither"
+            server, model = (os.path.expanduser(path) for _, path in chooser)
+            for label, path in zip(("BELLBOT_LLM_SERVER", "BELLBOT_LLM_MODEL"), (server, model)):
+                if not os.path.isfile(path):
+                    return None, None, "%s points to %s, which does not exist" % (label, path)
+            progress.update(phase="configured", percent=100,
+                            message="configured by BELLBOT_LLM_SERVER/BELLBOT_LLM_MODEL")
+            return server, model, None
+
+        model = os.path.join(MODELS, LLM_MODEL_NAME)
+        cached = _find_llama_server(LLAMA_DIR) if os.path.isdir(LLAMA_DIR) else None
+        if cached and _sized(model, LLM_MODEL_SHA256, LLM_MODEL_SIZE):
+            progress.update(phase="cached", percent=100, message="found in %s" % _rel(CACHE))
+            return cached, model, None
+
+        deadline = time.monotonic() + LLM_TIMEOUT
+        progress.update(phase="start", percent=3, message="preparing the live model")
+        try:
+            os.makedirs(CACHE, exist_ok=True)
+            os.makedirs(MODELS, exist_ok=True)
+            if cached:
+                server = cached
+            else:
+                asset = LLAMA_ASSETS.get(_llama_platform())
+                if asset:
+                    name, digest, size = asset
+                    archive = os.path.join(CACHE, name)
+                    if not (_sized(archive, digest, size)):
+                        _download(LLAMA_RELEASE + name, archive, digest, progress,
+                                  "llama.cpp " + LLAMA_VERSION, (3, 26), deadline, "the live model setup")
+                        if not _sized(archive, digest, size):
+                            raise _SetupError("%s is not the pinned file" % name)
+                    _extract_llama(archive, progress, deadline)
+                    server = _find_llama_server(LLAMA_DIR)
+                else:
+                    server = _build_llama(progress, deadline)
+            if _sized(model, LLM_MODEL_SHA256, LLM_MODEL_SIZE):
+                progress.update(percent=98, message="found " + LLM_MODEL_NAME)
+            else:
+                _download(LLM_MODEL_URL, model, LLM_MODEL_SHA256, progress,
+                          LLM_MODEL_NAME, (32, 98), deadline, "the live model setup")
+                if not _sized(model, LLM_MODEL_SHA256, LLM_MODEL_SIZE):
+                    raise _SetupError("%s is not the pinned file" % LLM_MODEL_NAME)
+        except _SetupError as e:
+            progress.update(phase="failed", message=str(e))
+            return None, None, str(e)
+        except Exception as e:  # never a traceback in /api/dev/status
+            reason = "live model setup failed (%s)" % e
+            progress.update(phase="failed", message=reason)
+            return None, None, reason
+        progress.update(phase="ready", percent=100, message="ready")
+        return server, model, None
+
+
+def _healthy(port, timeout=1.0):
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d/health" % port, timeout=timeout) as response:
+            return response.status == 200
+    except (OSError, ValueError):
+        return False
+
+
+def serve_llm(port=None):
+    """Provision the live model, then hand this process to llama-server (streaming, prompt cache)."""
+    port = int(port or os.environ.get("BELLBOT_LLM_PORT") or LLM_PORT)
+    if _healthy(port):
+        print("llama-server already answers on port %d" % port, flush=True)
+        return 0
+    os.makedirs(CACHE, exist_ok=True)
+    try:
+        import fcntl
+        lock = open(os.path.join(CACHE, "llama-server-%d.lock" % port), "w")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    except (ImportError, OSError):
+        lock = None
+    if _healthy(port):  # another invocation provisioned and started it while we waited
+        print("llama-server already answers on port %d" % port, flush=True)
+        return 0
+    progress = Progress().update(phase="start", message="preparing the live model")
+    result = {}
+
+    def provision():
+        result["value"] = ensure_llm(progress)
+
+    worker = threading.Thread(target=provision, name="llama-provision", daemon=True)
+    worker.start()
+    last = None
+    # Echo progress while the download runs, so the parent's log shows what "preparing" is doing.
+    while worker.is_alive():
+        worker.join(1.0)
+        snapshot = progress.snapshot()
+        if snapshot["message"] != last:
+            last = snapshot["message"]
+            print("llama-server: %s" % last, flush=True)
+    server, model, error = result.get("value", (None, None, "live model setup stopped"))
+    if error:
+        print("llama-server: %s" % error, file=sys.stderr, flush=True)
+        return 1
+    threads = max(2, min(8, os.cpu_count() or 4))
+    command = [server, "-m", model, "--host", "127.0.0.1", "--port", str(port),
+               "--alias", LLM_ALIAS, "-c", os.environ.get("BELLBOT_LLM_CONTEXT") or "4096",
+               "-t", str(threads), "-tb", str(threads), "-np", "1",
+               "--cache-prompt", "--cache-reuse", "256", "--no-webui"]
+    print("llama-server: %s" % " ".join(command), flush=True)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execv(server, command)
+
+
 if __name__ == "__main__":  # python3 src/web-twin/voice_setup.py: provision, and say where things landed
+    if "--serve-llm" in sys.argv:
+        port = None
+        if "--port" in sys.argv:
+            port = sys.argv[sys.argv.index("--port") + 1]
+        raise SystemExit(serve_llm(port))
     status = Progress()
     server_bin, model_file, failure = ensure_whisper(status)
     print(status.snapshot()["message"])
     print("server: %s" % (server_bin or "-"))
     print("model:  %s" % (model_file or "-"))
+    voice = Progress()
+    kokoro_python_bin, kokoro_model, kokoro_voices, kokoro_failure = ensure_kokoro(voice)
+    print("kokoro: %s" % voice.snapshot()["message"])
+    print("python: %s" % (kokoro_python_bin or "-"))
+    print("kokoro model:  %s" % (kokoro_model or "-"))
+    print("kokoro voices: %s" % (kokoro_voices or "-"))
     if failure:
         raise SystemExit("whisper setup failed: " + failure)
+    if kokoro_failure:
+        raise SystemExit("Kokoro setup failed: " + kokoro_failure)
+    live = Progress()
+    llm_server, llm_model, llm_failure = ensure_llm(live)
+    print("live model: %s" % live.snapshot()["message"])
+    print("llama-server: %s" % (llm_server or "-"))
+    print("live model:   %s" % (llm_model or "-"))
+    print("live url:     %s" % llm_base_url())
+    if llm_failure:
+        raise SystemExit("live model setup failed: " + llm_failure)

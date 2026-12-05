@@ -12,14 +12,14 @@
             developmentRegion = en;
             knownRegions = (en, Base);
             mainGroup = A00000000000000000000002;
-            packageReferences = (D00000000000000000000001);
+            packageReferences = (D00000000000000000000001, D00000000000000000000011);
             preferredProjectObjectVersion = 77;
             productRefGroup = A00000000000000000000006;
             projectDirPath = "";
             projectRoot = "";
             targets = (A00000000000000000000010, B00000000000000000000001);
         };
-        A00000000000000000000002 = { isa = PBXGroup; children = (A00000000000000000000003, A00000000000000000000004, B00000000000000000000002, A00000000000000000000007, A00000000000000000000008, A00000000000000000000030, A00000000000000000000040, A00000000000000000000041, A00000000000000000000031, A00000000000000000000035, A00000000000000000000037, A00000000000000000000039, C00000000000000000000001, C00000000000000000000003, A00000000000000000000006); sourceTree = "<group>"; };
+        A00000000000000000000002 = { isa = PBXGroup; children = (A00000000000000000000003, A00000000000000000000004, B00000000000000000000002, A00000000000000000000007, A00000000000000000000008, A00000000000000000000030, A00000000000000000000040, A00000000000000000000041, A00000000000000000000031, A00000000000000000000044, A00000000000000000000035, A00000000000000000000037, A00000000000000000000039, C00000000000000000000001, C00000000000000000000003, A00000000000000000000006); sourceTree = "<group>"; };
         A00000000000000000000003 = { isa = PBXFileSystemSynchronizedRootGroup; path = Sources/Concierge; sourceTree = SOURCE_ROOT; };
         A00000000000000000000004 = { isa = PBXFileSystemSynchronizedRootGroup; path = Sources/HotelCore; sourceTree = SOURCE_ROOT; };
         A00000000000000000000005 = { isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Concierge.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -34,6 +34,8 @@
         A00000000000000000000032 = { isa = PBXBuildFile; fileRef = A00000000000000000000030; };
         A00000000000000000000033 = { isa = PBXBuildFile; fileRef = A00000000000000000000030; settings = { ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy); }; };
         A00000000000000000000034 = { isa = PBXBuildFile; fileRef = A00000000000000000000031; };
+        A00000000000000000000044 = { isa = PBXFileReference; lastKnownFileType = file; path = "Models/ggml-silero-v5.1.2.bin"; sourceTree = SOURCE_ROOT; };
+        A00000000000000000000045 = { isa = PBXBuildFile; fileRef = A00000000000000000000044; };
         A00000000000000000000035 = { isa = PBXFileReference; lastKnownFileType = folder; path = "src/robot-sim"; sourceTree = SOURCE_ROOT; };
         A00000000000000000000036 = { isa = PBXBuildFile; fileRef = A00000000000000000000035; };
         A00000000000000000000037 = { isa = PBXFileReference; lastKnownFileType = image.png; path = "src/robot-model/render_lobby.png"; sourceTree = SOURCE_ROOT; };
@@ -56,14 +58,14 @@
             dependencies = ();
             fileSystemSynchronizedGroups = (A00000000000000000000003, A00000000000000000000004);
             name = Concierge;
-            packageProductDependencies = (D00000000000000000000002);
+            packageProductDependencies = (D00000000000000000000002, D00000000000000000000012);
             productName = Concierge;
             productReference = A00000000000000000000005;
             productType = "com.apple.product-type.application";
         };
         A00000000000000000000011 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (C00000000000000000000002); runOnlyForDeploymentPostprocessing = 0; };
-        A00000000000000000000012 = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000009, A00000000000000000000042, A00000000000000000000043, A00000000000000000000032, D00000000000000000000003); runOnlyForDeploymentPostprocessing = 0; };
-        A00000000000000000000013 = { isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (A0000000000000000000000B, A00000000000000000000034, A00000000000000000000036, A00000000000000000000038, A0000000000000000000003A, C00000000000000000000004); runOnlyForDeploymentPostprocessing = 0; };
+        A00000000000000000000012 = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000009, A00000000000000000000042, A00000000000000000000043, A00000000000000000000032, D00000000000000000000003, D00000000000000000000013); runOnlyForDeploymentPostprocessing = 0; };
+        A00000000000000000000013 = { isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (A0000000000000000000000B, A00000000000000000000034, A00000000000000000000045, A00000000000000000000036, A00000000000000000000038, A0000000000000000000003A, C00000000000000000000004); runOnlyForDeploymentPostprocessing = 0; };
         A00000000000000000000014 = { isa = PBXCopyFilesBuildPhase; buildActionMask = 2147483647; dstPath = ""; dstSubfolderSpec = 10; files = (A0000000000000000000000A, A00000000000000000000033); name = "Embed Frameworks"; runOnlyForDeploymentPostprocessing = 0; };
         A00000000000000000000020 = { isa = XCConfigurationList; buildConfigurations = (A00000000000000000000022, A00000000000000000000023); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
         A00000000000000000000021 = { isa = XCConfigurationList; buildConfigurations = (A00000000000000000000024, A00000000000000000000025); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
@@ -75,6 +77,9 @@
         D00000000000000000000001 = { isa = XCRemoteSwiftPackageReference; repositoryURL = "https://github.com/googlemaps/ios-maps-sdk"; requirement = { kind = exactVersion; version = 11.4.0; }; };
         D00000000000000000000002 = { isa = XCSwiftPackageProductDependency; package = D00000000000000000000001; productName = GoogleMaps; };
         D00000000000000000000003 = { isa = PBXBuildFile; productRef = D00000000000000000000002; };
+        D00000000000000000000011 = { isa = XCLocalSwiftPackageReference; relativePath = "prototypes/pi-durable-ipad"; };
+        D00000000000000000000012 = { isa = XCSwiftPackageProductDependency; package = D00000000000000000000011; productName = ConciergeHarness; };
+        D00000000000000000000013 = { isa = PBXBuildFile; productRef = D00000000000000000000012; };
         B00000000000000000000001 = {
             isa = PBXNativeTarget;
             name = CheckInUITests;
