@@ -1423,6 +1423,7 @@
     'That’s not my stay': ['Non è il mio soggiorno', 'Das ist nicht mein Aufenthalt', 'Ce n’est pas mon séjour'],
     'Use a different booking': ['Usa un’altra prenotazione', 'Andere Buchung verwenden', 'Utiliser une autre réservation'],
     'Scan my ID': ['Scansiona il mio documento', 'Meinen Ausweis scannen', 'Scanner ma pièce d’identité'],
+    'Skip, use a demo ID': ['Salta, usa un documento demo', 'Überspringen, Demo-Ausweis verwenden', 'Passer, utiliser une pièce de démo'],
     'Scan your demo ID': ['Scansiona il documento demo', 'Demo-Ausweis scannen', 'Scanner la pièce de démo'],
     'Check demo ID': ['Controlla il documento demo', 'Demo-Ausweis prüfen', 'Vérifier la pièce de démo'],
     'Guest check-in': ['Check-in ospiti', 'Gäste-Check-in', 'Enregistrement'],
@@ -1581,10 +1582,11 @@
     const { reservation: room, check, signedID, stagedIDAvailable, photoSideRead, demoGuest } = S.arrival;
     const change = guideLink('Use a different booking', 'startOver', 'changeBooking');
     const savedDemoID = demoGuest && N.backend === 'native';
-    const scanLabel = savedDemoID ? 'Check demo ID' : demoGuest ? 'Scan your demo ID' : 'Scan my ID';
-    const scan = guideAction(scanLabel, savedDemoID ? 'id-card' : 'scan', 'passportScan', 'scanID');
-    // A demo guest can also scan a real (mock) ID card: OCR + Apertus check it, and the face is matched to its portrait.
-    const scanCard = guideLink('Scan an ID card instead', 'scanIDCard', 'passportScanCard');
+    // Every check-in: scanning the ID is the main button, skipping with a dummy (demo) ID the backup.
+    // On the iPad a demo stay scans its card with the camera (scanIDCard); its saved demo ID is the skip.
+    const scanAct = savedDemoID ? 'scanIDCard' : 'scanID';
+    const scan = guideAction('Scan my ID', 'scan', 'passportScan', scanAct);
+    const skip = guideLink('Skip, use a demo ID', 'skipID', 'passportSkip');
     if (!room) {
       return guidedScreen({ key: 'reference', step: 1, title: 'What’s your booking code?', speech: 'Welcome to Basel. What’s your booking code? You can find it in your confirmation.',
         caption: vci ? vciHeardCopy().caption : 'Welcome to Basel. You can find the code in your confirmation.',
@@ -1609,19 +1611,18 @@
     if (check.state === 'failed') {
       return guidedScreen({ key: 'unavailable', step: 3, title: photoSideRead ? 'Photo read. Booking check incomplete.' : 'I couldn’t finish the check.',
         speech: photoSideRead ? 'I read your photo. Please ask the operator for help with the booking check.' : 'I couldn’t finish the check. Please follow the instructions on screen.',
-        caption: check.message, actions: guideAction('Try again', 'rotate-cw', 'passportRetry', 'rescan') + guideLink('Call the hotel', 'help') });
+        caption: check.message, actions: guideAction('Try again', 'rotate-cw', 'passportRetry', 'rescan') + skip + guideLink('Call the hotel', 'help') });
     }
     if (check.state === 'assessed' && !check.eligible) {
       return guidedScreen({ key: 'mismatch', step: 3, title: 'Let’s try that again.', headingId: 'passportVerdict',
         speech: 'I couldn’t match that ID with this booking. Scan another ID or change the booking.',
         caption: 'I couldn’t match that ID with this booking. Is there another ID you’d like to use?',
-        actions: guideAction('Scan another ID', 'scan', 'passportChooseAnother', 'scanID') + change });
+        actions: guideAction('Scan another ID', 'scan', 'passportChooseAnother', scanAct) + skip + change });
     }
     if (check.state === 'assessed' && !signedID) {
       return guidedScreen({ key: 'portrait', step: 3, title: 'One more thing.', speech: 'Please add your hotel-signed ID so I can verify your portrait.',
         caption: 'Please add your hotel-signed ID so I can verify your portrait.',
-        actions: (S.arrival.demoGuest ? scan : guideAction('Choose signed ID', 'id-card', 'signedIDImport', 'chooseID'))
-          + (stagedIDAvailable ? guideLink('Use the ID on this iPad', 'stagedID', 'signedIDFromUSB') : '') });
+        actions: scan + skip });
     }
     if (check.state === 'assessed') {
       return guidedScreen({ key: 'idChecked', step: 3, title: 'Your ID matches your booking.', headingId: 'passportVerdict',
@@ -1633,18 +1634,9 @@
     const opening = S.arrivalPending?.method === 'arrival.scanID'
       ? `<p class="guide-working" role="status"><span class="spinner small"></span>${savedDemoID ? 'Checking the saved demo ID…' : N.backend === 'native' ? 'Opening the ID camera…' : 'Opening the demo scanner…'}</p>`
       : '';
-    if (savedDemoID) {
-      return guidedScreen({ key: 'identify', step: 3, title: 'Check your demo ID.', speech: 'Use the demo ID saved on this iPad for your booking.',
-        caption: 'Use the demo ID saved on this iPad for your booking, or scan an ID card.', body: opening, actions: scan + scanCard + change });
-    }
-    if (demoGuest) {
-      return guidedScreen({ key: 'identify', step: 3, title: 'Scan your demo ID.', speech: 'Please scan the demo ID the hotel gave you.',
-        caption: `Booking ${room.reference} is a demo stay. Scan the demo ID the hotel gave you; BellBot then compares it with your face.`,
-        body: opening, actions: scan + (N.backend === 'native' ? scanCard : '') + change });
-    }
     return guidedScreen({ key: 'identify', step: 3, title: 'Scan your ID.', speech: 'Show the photo side of your ID or the photo page of your passport.',
-      caption: 'I only need the photo side of your ID or the photo page of your passport. Keep the portrait and all four corners in view.',
-      body: opening, actions: scan + guideLink('Choose a signed ID instead', 'chooseID', 'signedIDImport') + change });
+      caption: 'I only need the photo side of your ID or the photo page of your passport. Keep the portrait and all four corners in view. No ID with you? Skip and use a demo ID.',
+      body: opening, actions: scan + skip + change });
   }
 
   /* ------------------------------------------------------------ home: BellBot's face, recognizing who stands there
@@ -4683,6 +4675,14 @@
       case 'scanID': return runArrival('arrival.scanID', { spokenGuidance: !vci && window.CheckInVoice.enabled, autoCapture: !!vci });
       case 'scanIDCard': return runArrival('arrival.scanID', { camera: true, spokenGuidance: !vci && window.CheckInVoice.enabled, autoCapture: !!vci });
       case 'chooseID': return runArrival('arrival.chooseSignedID');
+      // The backup on every ID step: a dummy ID instead of a scan. A demo stay on the iPad uses the demo ID it issued
+      // (no camera); otherwise the signed demo ID on this iPad, else a signed ID file.
+      case 'skipID': {
+        const a = S.arrival || {};
+        if (N.backend === 'native' && a.demoGuest) return runArrival('arrival.scanID', {});
+        if (a.stagedIDAvailable) return runArrival('arrival.presentStagedID');
+        return runArrival('arrival.chooseSignedID');
+      }
       case 'stagedID': return runArrival('arrival.presentStagedID');
       case 'rescan': return runArrival('arrival.rescan');
       case 'startOver':
