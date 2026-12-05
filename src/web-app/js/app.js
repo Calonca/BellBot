@@ -2222,6 +2222,8 @@
     if (!vci) return;
     const sayKey = key === 'stay' ? 'stay:' + (S.arrival.reservation?.reference || '') : key;
     if (!force && vci.said === sayKey) return;
+    // A re-ask at the booking step (not found, unclear) already asked for the code: not the step's prompt again on top.
+    if (!force && key === 'reference' && ['notFound', 'notFound2', 'missName', 'unclear'].includes(vci.said)) return;
     const text = vciCopy(key);
     if (!text) return;
     vci.said = sayKey;
