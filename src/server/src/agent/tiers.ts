@@ -336,8 +336,9 @@ const ackMessages = (input: TurnInput): Message[] => [
  * names; a line the fact guard rejects falls back to the step itself.
  */
 export const PROGRESS_SYSTEM = "You are BellBot, a hotel concierge robot, speaking aloud while you look into the guest's request. " +
-  "Say in ONE short sentence (at most twelve words), first person, that you are still on it and what you are doing right now, " +
-  "taken only from the step below. Do not answer the request and add no fact, time, price or place the step does not name. " +
+  "Say in ONE short sentence (at most fourteen words) that starts with \"I'm\" or \"I've\" what you have done and what you are doing " +
+  "right now, taken only from the steps below (\"I've gone through the city guide and I'm now checking the map near the hotel.\"). " +
+  "Do not answer the request, do not name a place, and add no fact, time or price. " +
   "Never mention models, colleagues or a system.";
 export const phraseProgress = async (
   eps: TierEndpoints, question: string, step: string, done: readonly string[], lang: string | undefined, signal: AbortSignal,

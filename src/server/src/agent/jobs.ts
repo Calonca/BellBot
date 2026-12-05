@@ -43,6 +43,9 @@ import { HOTEL, placesForModel, type Maps } from "../maps/google.ts";
 /* ------------------------------------------------------------------------------------ prompt */
 /** Where the hotel is, said once: maps/google.ts HOTEL is the only source. */
 export const HOTEL_WHERE = `${HOTEL.name}, at ${HOTEL.site}, ${HOTEL.address}, in the Dreispitz quarter of Basel`;
+/** The guest hears BellBot say it: never "BellBot suggests". */
+const FIRST_PERSON = "Write it exactly as BellBot will say it aloud to the guest: first person (I, we) and \"you\" for the guest. Never write " +
+  "\"BellBot\" or speak of BellBot in the third person, and never mention a model, a tool or a system. ";
 const JOB_RULES = "Answer in at most four short spoken sentences, plain text, no lists or markdown. " +
   "Never say you booked, ordered or reserved anything: rides and bookings are offered separately by the kiosk.";
 /** The default, for a thinking model that takes no tools: code gathered the facts before it runs. */
@@ -52,14 +55,20 @@ export const JOB_SYSTEM_FACTS =
   "The message gives you the facts the hotel has verified: the hotel's own facts, places from its city guide with " +
   "walking times and directions, and the guest's booking when there is one. Those are the only facts you may state. " +
   "Name only places that appear in them, and never state an opening hour, a time, a price or a phone number that is " +
-  "not in them. When the facts do not cover something, say so or say it is worth checking. " + JOB_RULES;
+  "not in them. When the facts do not cover something, say so or say it is worth checking. " + FIRST_PERSON + JOB_RULES;
 /** The fallback (plain 70B), which looks the facts up itself through the tools. */
 export const JOB_SYSTEM_TOOLS = (facts: string): string =>
   `You are the planning mind behind BellBot, the night concierge robot at ${HOTEL_WHERE}. ` +
   "BellBot told the guest it is looking into their question; your final reply is spoken next, in BellBot's voice. " +
   "Use the tools to look up the hotel's facts, places in the city guide, walking routes and the guest's booking " +
   "before you answer. Name only places a tool returned, and never state an opening hour, a time, a price or a " +
-  "phone number unless a tool returned it. " + JOB_RULES + "\n" + facts;
+  "phone number unless a tool returned it. " + FIRST_PERSON + JOB_RULES + "\n" + facts;
+
+/** A third-person slip turned back into BellBot's own voice: "BellBot suggests" becomes "I suggest". */
+export const firstPerson = (text: string): string => text
+  .replace(/\bBellBot is\b/g, "I am").replace(/\bBellBot has\b/g, "I have").replace(/\bBellBot was\b/g, "I was")
+  .replace(/\bBellBot (?:would |will |can )?(\p{Ll}+?)(?:s)?\b(?=\s)/gu, (_m, verb: string) => `I ${verb}`)
+  .replace(/\bBellBot['’]s\b/g, "my").replace(/(^|[.!?]\s+)my\b/g, "$1My");
 
 /* ------------------------------------------------------------------------------- documents */
 export type JobStatus = "running" | "done" | "failed" | "cancelled" | "interrupted";
@@ -584,7 +593,7 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
           const entry = await conversation.commit((tx) => tx.entry(AssistantEntry, settled.answer as never), ctx);
           const message = entry?.model?.[0];
           const { answer: raw, reasoningChars } = stripReasoning(answerText(message?.role === "assistant" ? message : undefined));
-          const guarded = guardFacts(spoken(raw), now.verified, now.question, guideNames);
+          const guarded = guardFacts(firstPerson(spoken(raw)), now.verified, now.question, guideNames);
           log(`jobs: ${id} answered by ${now.model} (reasoning ${reasoningChars} chars, ${raw.length} chars answer, ${guarded.dropped.length} dropped${guarded.places.length ? `, unknown places ${JSON.stringify(guarded.places)}` : ""})`);
           if (guarded.dropped.length > 0) log(`jobs: ${id} dropped: ${JSON.stringify(guarded.dropped).slice(0, 400)}`);
           if (raw === "" && !usedFallback) { log(`jobs: ${id} reasoning never closed; no answer`); }
