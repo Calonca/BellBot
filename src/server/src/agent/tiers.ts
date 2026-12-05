@@ -25,7 +25,7 @@
  */
 import { HOTEL_FACTS } from "./orchestrator.ts";
 import { bookingPrompt, type BookingInput } from "./booking.ts";
-import { guardFacts, type JobStatus, type JobView, type Jobs } from "./jobs.ts";
+import { HOTEL_WHERE, guardFacts, type JobStatus, type JobView, type Jobs } from "./jobs.ts";
 import { log } from "../log.ts";
 /* ------------------------------------------------------------------------------------ prompts */
 const LANGUAGE_NAMES: Readonly<Record<string, string>> = {
@@ -59,7 +59,7 @@ export const LIVE_DELEGATED = "\nThe full answer to this message is being prepar
   "names the topic of THIS question in three to six of the guest's own words and then says: let me look into that. " +
   "State no facts and do not answer it yourself.";
 
-export const BIG_SYSTEM = "You are the planning mind behind BellBot, the night concierge robot at Maison du Rhin, Marktplatz, Basel. " +
+export const BIG_SYSTEM = `You are the planning mind behind BellBot, the night concierge robot at ${HOTEL_WHERE}. ` +
   "BellBot told the guest it is looking into their question; your reply is spoken next, in BellBot's voice. " +
   "Answer in at most four short spoken sentences, plain text, no lists or markdown. " +
   "You may use general knowledge of Basel; say when opening hours or prices are worth checking. " +
