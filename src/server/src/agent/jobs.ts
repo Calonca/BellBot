@@ -696,19 +696,23 @@ export const META_LEAK = new RegExp([
   String.raw`\b(l'utente (sta chiedendo|chiede|ha chiesto|vuole)|l'ospite (sta chiedendo|chiede|ha chiesto)|devo (fornire|rispondere|dire|scrivere|verificare)|le istruzioni (dicono|indicano)|secondo le istruzioni|puoi usare (gli strumenti|lo strumento)|pu[òo] usare (gli strumenti|lo strumento)|usa (gli strumenti|lo strumento))\b`,
   // French: "l'utilisateur demande…", "je dois fournir…", "vous pouvez utiliser les outils".
   String.raw`\b(l'utilisateur (demande|a demand[ée]|veut|est en train)|le client (demande|a demand[ée])|je dois (fournir|r[ée]pondre|dire|[ée]crire|v[ée]rifier)|les instructions (disent|indiquent)|selon les instructions|vous pouvez utiliser (les )?outils?|utilisez (les )?outils?)\b`,
+  // A fact sheet or a plan for one, anywhere in the sentence ("Let me gather the key facts: - Location: …").
+  String.raw`\b(?:key|main|important|the|hotel)\s+facts?\s*[:\uFF1A]|\b(?:fakten|fatti|faits|informations?|informazioni)\s*[:\uFF1A]|\s[-•*–]\s*(?:location|posizione|lokation|lage|address|adresse|indirizzo|name|nome|nom|öffnungszeiten|hours)\s*[:\uFF1A]|(?:^|[\s.;!?])(?:location|posizione|lokation|lage|adresse|address|hours|öffnungszeiten)\s*[:\uFF1A]`,
 ].join("|"), "i");
 /**
  * A "label: value" dump read aloud ("Name: Maison du Rhin - Location: FHNW…", "Key facts about the hotel: - Location: …",
  * "Informazioni principali: - Posizione: …"): a fact sheet, never a spoken sentence, whatever language it is written in.
  */
+// A label's colon, never the colon inside a clock time ("17:00", "23:00").
+const LABEL_COLON = String.raw`[:\uFF1A](?!\d)`;
 export const LABEL_DUMP = new RegExp([
-  String.raw`^\s*(?:(?:key|main|hotel|important)\s+)?(?:facts?|info(?:rmation)?s?|details?|data|answer|reply|response|name|location|address|summary)\b[^.!?]{0,40}[:\uFF1A]`,
-  String.raw`^\s*(?:wichtige|die wichtigsten|fakten|haupt|informationen|angaben|details|antwort|name|lage|adresse)\b[^.!?]{0,40}[:\uFF1A]`,
-  String.raw`^\s*(?:informazioni|dati|fatti|dettagli|risposta|nome|posizione|indirizzo)\b[^.!?]{0,40}[:\uFF1A]`,
-  String.raw`^\s*(?:informations?|donn[ée]es|faits|d[ée]tails|r[ée]ponse|nom|adresse|situation)\b[^.!?]{0,40}[:\uFF1A]`,
-  // Bulleted fact lists, and a line that is mostly "label: value" pairs.
+  String.raw`^\s*(?:(?:key|main|hotel|important)\s+)?(?:facts?|info(?:rmation)?s?|details?|data|answer|reply|response|name|location|address|summary)\b[^.!?]{0,40}` + LABEL_COLON,
+  String.raw`^\s*(?:wichtige|die wichtigsten|fakten|haupt|informationen|angaben|details|antwort|name|lage|adresse)\b[^.!?]{0,40}` + LABEL_COLON,
+  String.raw`^\s*(?:informazioni|dati|fatti|dettagli|risposta|nome|posizione|indirizzo)\b[^.!?]{0,40}` + LABEL_COLON,
+  String.raw`^\s*(?:informations?|donn[ée]es|faits|d[ée]tails|r[ée]ponse|nom|adresse|situation)\b[^.!?]{0,40}` + LABEL_COLON,
+  // Bulleted fact lists, and a line that is mostly "label: value" pairs (clock times are not labels).
   String.raw`^\s*[-•*–]\s`,
-  String.raw`^(?:[^:]{1,24}[:\uFF1A][^.!?]{0,60}){2,}`,
+  String.raw`^(?:(?:[^:]|:(?=\d)|(?<=\d):){1,24}` + LABEL_COLON + String.raw`[^.!?]{0,60}){2,}`,
 ].join("|"), "iu");
 /** A street address or a Swiss postcode: "Freilager-Platz 1", "Hutgasse 15", "4142 Münchenstein". */
 const ADDRESS = /\b[\p{L}-]*(?:strasse|straße|gasse|platz|weg|graben|berg|ring|allee|street|road|avenue|rue|via)\s+\d{1,4}[a-z]?\b|\b(?:at|on)\s+number\s+\d{1,4}\b|\b[1-9]\d{3}\s+\p{Lu}[\p{L}-]+/giu;
