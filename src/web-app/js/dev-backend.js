@@ -1560,9 +1560,20 @@
       emit('audio.state', { state: ctx.state, rate: ctx.sampleRate });
       ctx.onstatechange = () => { traceEvent('audio.ctx', { state: ctx.state, rate: ctx.sampleRate }); ctxState = ctx.state; emit('audio.state', { state: ctx.state, rate: ctx.sampleRate }); };
     }
-    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+    if (ctx.state === 'suspended') {
+      ctx.resume().catch(() => {});
+      // No gesture needed: Chromium lets a page that is capturing (camera or microphone) start its audio, so
+      // captureUnlocksAudio() resumes this once the arrival camera opens. A touch is only a fallback.
+      document.addEventListener('pointerdown', () => { if (ctx && ctx.state === 'suspended') ctx.resume().catch(() => {}); }, { capture: true, passive: true, once: true });
+      document.addEventListener('keydown', () => { if (ctx && ctx.state === 'suspended') ctx.resume().catch(() => {}); }, { capture: true, once: true });
+    }
     return ctx;
   }
+  // Chromium's autoplay policy exempts a document that is capturing: once getUserMedia has resolved, a
+  // suspended AudioContext resumes and new ones start running, with no user activation (measured in Helium
+  // --headless=new without --autoplay-policy, 2026-12-05; it stays allowed after the stream stops). The
+  // arrival camera opens at load, so the reply voice is ready before anyone stands there.
+  function captureUnlocksAudio() { try { const c = audioContext(); if (c.state === 'suspended') c.resume().catch(() => {}); } catch (e) {} }
   /* Dev capture: a ScriptProcessor tap on the reply's gain nodes collects what was actually played (up to
      10 s per reply) and POSTs it, plus the first raw /api/tts WAV of that reply, to /api/dev/audio, which
      writes .build-voice/audio-debug/reply-<stamp>-<turnId>.played.wav and .raw.wav (git-ignored). The guest's own
@@ -1813,7 +1824,7 @@
       // so the ready bar is complete in the same breath as the microphone (never Listening before it).
       emit('speech.ready', { warm: true, stt: server.sttWarm || 'unknown', tts: server.ttsWarm || 'unknown', llm: server.llm, sttWarmMs: server.sttWarmMs, ttsWarmMs: server.ttsWarmMs });
       emit('mic.state', { state: 'asking' });
-      try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } }); }
+      try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } }); captureUnlocksAudio(); }
       catch (e) {
         rec = null;
         micOk = false;
@@ -2480,6 +2491,7 @@ function lookSignals(faces, video, matched) {
     debugCamera('starting');
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480, facingMode: 'user' } });
+      captureUnlocksAudio();
       if (generation !== cameraVersion) {
         stream.getTracks().forEach((track) => track.stop());
         return false;
@@ -2525,7 +2537,8 @@ function lookSignals(faces, video, matched) {
       const ref = recognizer.as.ref;
       if (--recognizer.as.looks <= 0) recognizer.as = null;
       const r = recognized(ref);
-      return { ...r, recognized: [{ reference: r.reference, guestName: r.guestName, checkedIn: r.checkedIn }], unknown: 0 };
+      // The simulated guest stands in front of the kiosk looking at it: presence as a real look reports it.
+      return { ...r, recognized: [{ reference: r.reference, guestName: r.guestName, checkedIn: r.checkedIn }], unknown: 0, faces: 1, facing: true, near: true };
     }
     if (!(await recognizeCamera(generation))) {
       if (generation === cameraVersion) debugCamera('unavailable');
@@ -2549,7 +2562,7 @@ function lookSignals(faces, video, matched) {
     if (!faces.length) {
       recognizer.look = { at: Date.now(), faces: 0, facing: false, near: false, known: false };
       debugCamera('live', faces);
-      return { status: 'noFace', recognized: [], unknown: 0 };
+      return { status: 'noFace', recognized: [], unknown: 0, faces: 0, facing: false, near: false };
     }
     const enrolled = Object.entries(records()).filter(([, r]) => r && r.embedding && r.expiresAt > Date.now());
     const seen = new Map();
@@ -2573,8 +2586,12 @@ function lookSignals(faces, video, matched) {
     recognizer.look = { at: Date.now(), ...lookSignals(faces, recognizer.video, seen.size) };
     debugCamera('live', faces);
     const list = [...seen.values()].map((r) => ({ reference: r.reference, guestName: r.guestName, checkedIn: r.checkedIn }));
+    // The presence the page arms its microphone with: a face in view, and whether the closest one is
+    // turned to the screen. The signals the segment triage already reads (facing, near); nothing new measured.
+    const presence = { faces: faces.length, facing: !!recognizer.look.facing, near: !!recognizer.look.near };
     const first = list[0];
-    return first ? { status: 'recognized', ...first, recognized: list, unknown } : { status: 'unknown', recognized: [], unknown };
+    return first ? { status: 'recognized', ...first, recognized: list, unknown, ...presence }
+      : { status: 'unknown', recognized: [], unknown, ...presence };
   }
 
   /* ------------------------------------------------------------ mock camera at the face.preview rect */

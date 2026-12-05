@@ -255,10 +255,10 @@
      with reply heard:0. Four labelled gates, each filled by its own event; the listening line appears
      only when all four are true. The estimates are the measured cold starts: speech recognition 3.1 s
      (sttWarmMs), the reply voice 2.0-2.7 s (ttsWarmMs), the model under 1 s (much longer while a local
-     model prepares), the microphone on the guest's first touch. */
+     model prepares), the microphone on the first face in front of the camera. */
   const READY_ORDER = ['speech', 'voice', 'model', 'mic'];
   const READY_LABEL = { speech: 'Speech recognition', voice: 'Voice', model: 'Language model', mic: 'Microphone' };
-  const READY_WAIT = { speech: 'loading the recogniser', voice: 'loading the reply voice', model: 'reaching the model', mic: 'touch the screen to allow it' };
+  const READY_WAIT = { speech: 'loading the recogniser', voice: 'loading the reply voice', model: 'reaching the model', mic: 'waiting for someone in front of the camera' };
   const READY_TIMEOUT = { speech: 30000, voice: 25000, model: 45000, mic: Infinity };
   S.ready = {
     t0: performance.now(), known: false, ready: false, allTraced: false, tts: false, audio: false,
@@ -298,7 +298,9 @@
   }
   function refreshReady() {
     const r = S.ready;
-    applyGate('voice', r.tts && r.audio, { note: !r.tts ? READY_WAIT.voice : !r.audio ? 'touch the screen to start the audio' : '' });
+    // The sound starts once the arrival camera is open (a capturing page may play without a gesture,
+    // src/web-app/README.md). Nobody is asked to tap.
+    applyGate('voice', r.tts && r.audio, { note: !r.tts ? READY_WAIT.voice : !r.audio ? 'starts with the camera' : '' });
     const all = READY_ORDER.every((k) => r.gates[k].done);
     if (all && !r.ready) {
       r.ready = true;
@@ -1549,6 +1551,10 @@
           showKioskStatus();
         }
         if (r && r.status !== 'paused' && !off) {
+          // Presence, from the same look: a face in view, and "looking" when it is turned to the screen
+          // (YuNet keypoints, dev-backend lookSignals). A passer-by is present but not looking; they do
+          // not open the microphone, and a guest who glances away keeps it: only leaving closes it.
+          presenceLook(typeof r.faces === 'number' ? r.faces : (r.status === 'recognized' || r.status === 'unknown' ? 1 : 0), r.facing !== false);
           const guests = r.recognized || (r.status === 'recognized' ? [r] : []);
           const unknown = r.unknown !== undefined ? r.unknown : (r.status === 'unknown' ? 1 : 0);
           // Any face after an empty look: react on this look, not after the 2-of-5 identity vote.
@@ -3885,7 +3891,7 @@
   N.on('kiosk.status', ({ state }) => { kioskState = state; showKioskStatus(); });
   N.on('kiosk.departure', kioskDeparture);
   // A face just came into view (the first tracked camera frame, before any identity match): BellBot reacts now.
-  N.on('presence.state', (p) => { if (p && p.present) avatarReact('arrive'); });
+  N.on('presence.state', (p) => { if (p && p.present) avatarReact('arrive'); presenceLook(p && p.present ? (p.faces || 1) : 0, true); });
   // The guest's face left the camera (0.4 s) or came back: BellBot looks around for them, then lights up.
   N.on('face.inView', (p) => avatarReact(p && p.inView ? 'arrive' : 'lost'));
   N.on('kiosk.arrival', ({ known, guestName }) => {
@@ -4107,9 +4113,50 @@
     e.preventDefault();
     act(home ? 'askBellBot' : 'voice'); // the mic button's own action: start, finish, or stop a reply in progress
   }
-  // The guest screen always listens. The first gesture anywhere arms the microphone — the browser
-  // will not open one without one — so there is no Talk button to press: on BellBot's face the same
-  // gesture opens the visitor chat, which starts listening, and a live chat goes to standby.
+  /* ------------------------------------------------------------ presence: the guest is the gesture
+     The screen is a kiosk: whoever stands in front of it is talking to BellBot, and nobody reads a
+     "touch to allow the microphone" line at a kiosk (owner, 2026-12-05). The camera already looks every
+     400 ms (recognizeLoop), so the look itself arms the microphone: a face turned to the screen opens the
+     visitor chat, which starts listening, and a live chat goes from idle to listening. Nobody in view
+     for PRESENCE_MS and the microphone goes back to idle, stream closed: the same 8 s the departure
+     uses, so the two never disagree about who is standing there.
+     The gesture path stays as the fallback for a browser that does refuse the microphone or the sound
+     before any gesture (README: the kiosk launch flag); it is never what the guest is asked for. */
+  const PRESENCE_MS = 8000;
+  let presentAt = 0, armedAt = 0, goneTimer = 0;
+  // One presence signal from two sources: the browser's own look (face.recognize every 0.4 s, with facing)
+  // and the iPad's presence.state (KioskFaceWatcher, first tracked face; no facing, so present = looking).
+  function presenceLook(faces, facing) {
+    if (faces > 0) {
+      clearTimeout(goneTimer); goneTimer = 0;
+      if (facing) { presentAt = performance.now(); presenceArms(); }
+      else if (!presentAt) presentAt = performance.now();
+    } else if (presentAt && !goneTimer) {
+      goneTimer = setTimeout(() => { goneTimer = 0; presentAt = 0; presenceGone(); }, Math.max(0, PRESENCE_MS - (performance.now() - presentAt)));
+    }
+  }
+  function presenceArms() {
+    if (S.devSheet || S.screen === 'gate' || S.screen === 'arrival' || S.screen === 'setup') return;
+    const home = S.screen === 'home' && !S.session && visitorChat();
+    // One session is opened, then the chat is up and this branch is not taken again; a failed open is
+    // retried after 15 s, never every look.
+    if (home) { if (Date.now() - armedAt > 15000) { armedAt = Date.now(); openVisitor(); } return; }
+    if (!S.chat || S.screen !== 'concierge') return;
+    if (S.chat.voice.state !== 'idle' || S.chat.working || S.chat.audio) return;
+    if (Date.now() - armedAt < 3000) return; // one attempt per few looks: never a voice.start storm
+    armedAt = Date.now();
+    traceUi('ui.presence', { arm: true, mic: 'idle' });
+    call('voice.start').then(render).catch(() => {});
+  }
+  // Nobody in front of the camera: the microphone closes (voice.stop stops the stream) and the chat says
+  // so in its own line. A turn in flight is never cut: the guest may be in the middle of it.
+  function presenceGone() {
+    armedAt = 0;
+    if (!S.chat || S.screen !== 'concierge' || S.chat.working || S.chat.audio) return;
+    if (!['idle', 'recording', 'standby'].includes(S.chat.voice.state)) return;
+    traceUi('ui.presence', { arm: false, mic: S.chat.voice.state, ms: PRESENCE_MS });
+    call('voice.stop').catch(() => {});
+  }
   let armedByGesture = false;
   function armOnGesture(e) {
     if (armedByGesture) return;
