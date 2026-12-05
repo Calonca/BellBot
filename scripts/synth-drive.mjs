@@ -71,6 +71,13 @@ const scenarios = {
     de: ['Guten Abend, ich brauche ein Taxi', 'Actually I would like to go to Basel', 'Wie sagt man Frühstück?'],
     fr: ['Bonsoir, il me faut un taxi', 'In realtà vorrei andare a Basilea', 'Come si dice colazione?'],
   },
+  // The hotel facts (breakfast, the bar, reception, the tram) and one fact the sheet does not have (a pool).
+  hotel: {
+    en: ['What time is breakfast, and is it included?', 'Until when is the bar open?', 'Is reception open all night?', 'Which tram goes from the hotel to Basel SBB?', 'Is there a swimming pool?'],
+    it: ["A che ora è la colazione, ed è inclusa?", 'Fino a che ora è aperto il bar?', 'La reception è aperta tutta la notte?', "Quale tram va dall'hotel a Basel SBB?", "C'è una piscina?"],
+    de: ['Wann gibt es Frühstück, und ist es inklusive?', 'Bis wann ist die Bar offen?', 'Ist die Rezeption die ganze Nacht besetzt?', 'Welches Tram fährt vom Hotel zum Bahnhof SBB?', 'Gibt es ein Schwimmbad?'],
+    fr: ["À quelle heure est le petit-déjeuner, et est-il inclus ?", "Jusqu'à quelle heure le bar est-il ouvert ?", 'La réception est-elle ouverte toute la nuit ?', "Quel tram va de l'hôtel à Bâle SBB ?", 'Il y a une piscine ?'],
+  },
   barge: {
     en: ['Tell me about the hotel', 'Wait, no, what time is checkout?'],
     it: ["Raccontami dell'hotel", 'Aspetta, no, a che ora è il check-out?'],
