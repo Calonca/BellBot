@@ -1146,8 +1146,10 @@
   // The screen always listens: once the guest has touched the page the microphone stays armed, and
   // after a reply it rests in standby instead of going dark. There is no Talk button to press.
   let armed = false;
+  // Called when a reply ends: its state is still 'speaking' (or 'preparingSpeech' when nothing played), so
+  // requiring 'idle' left the page speaking forever after every reply, deaf to a new turn until a barge-in.
   async function restVoice() {
-    if (!armed || voice.state !== 'idle') return;
+    if (!armed || !['idle', 'speaking', 'preparingSpeech'].includes(voice.state)) return;
     if (voice.useHotelSpeech && ctl.offline) return;
     try {
       await voiceStart();
