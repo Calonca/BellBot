@@ -79,7 +79,7 @@ struct WayfinderRouter {
         let candidates: [(String, Tool, String)] = [
             ("see their hotel reservation", .stay, #"\b(reservation|booking|my stay|my room)\b"#),
             ("find a place on the map", .map, #"\b(map|locate|where is|find|show me)\b"#),
-            ("get walking directions", .navigate, #"\b(directions?|walk|walking|route|navigate|how (can|do) I get to)\b"#),
+            ("get walking directions", .navigate, #"\b(directions?|walk|walking|route|navigate|how (can|do) I get to|(go|going|get|travel|drive) to|how far)\b"#),
             ("find nearby places", .nearby, #"\b(nearby|near me|near the hotel|around here|nearest|closest)\b"#),
             ("book a car ride", .ride, #"\b(ride|taxi|cab|car|chauffeur|driver)\b"#)
         ]
