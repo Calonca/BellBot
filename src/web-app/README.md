@@ -76,6 +76,30 @@ The iPad app's screens as a web page: develop in any browser, run on the iPad in
 - Live places, directions, the map and BellBot's area answers run on OpenStreetMap by default, with no key (`MAPS_PROVIDER=osm`): places from Nominatim, with OSM opening hours (`src/server/src/maps/osm.ts`, `opening-hours.ts`); walking, cycling and driving routes from OSRM on the FOSSGIS servers; trams, buses and trains from the Swiss open timetable API (transport.opendata.ch); map tiles from OpenStreetMap, fetched by the server (`maps/tiles.ts`). These public services ask for light use: the server caches every answer and spaces Nominatim calls one a second. To self-host, point `MAPS_NOMINATIM_URL`, `MAPS_OSRM_URL`, `MAPS_TRANSIT_URL` or `MAPS_TILE_URL` at your own instances; `MAPS_USER_AGENT` names the client. The hotel's location is FHNW Campus Dreispitz (`src/server/src/maps/google.ts`, `HOTEL`).
 - To use Google instead, set `MAPS_PROVIDER=google` and `GOOGLE_MAPS_SERVER_KEY` in the repo-root `.env` (a key restricted to **Places API (New)** and **Routes API**; the page never sees it). The server keeps every SKU under Google's free monthly cap (`src/server/src/maps/budget.ts`; counts in `src/server/maps-usage.json`): Text Search Pro 4,000, Text Search Enterprise 800, Compute Routes Essentials 8,000; override with `MAPS_CAP_*`. The map itself stays on OpenStreetMap tiles.
 
+## Camera director
+
+In the browser demo the view follows what BellBot's screen shows (`VIEW_FOR` and `director` in `js/app.js`). One table maps the screen kind to a view; nothing else picks a view.
+
+| Screen kind (`directorKind()`) | View |
+|---|---|
+| `lobby` (BellBot's face: idle, greeting) | `lobby3d` |
+| `concierge` (the chat: small talk, captions in the HUD) | `lobby3d` |
+| `arrival` (check-in steps: stay, ID, face) | `screen2d` |
+| `dash` (the stay after check-in) | `screen2d` |
+| `sheet` (stay or booking review, car ride review, map, places, history) | `screen2d` |
+| `indoor:offer` (floor plan, "Take me there") | `screen2d` |
+| `indoor:walking` (walking to reception, show the way, to the key desk) | `follow3d` |
+| `indoor:arrived` ("Here is…", "Your key for room 214") | `screen2d` |
+| `key:printing` (the desk encoder writes the card) | `follow3d` |
+| `key:ready` (key status) | `screen2d` |
+| `setup` (operator form) | no change |
+
+- States: `lobby3d | zoomingIn | screen2d | zoomingOut | follow3d`. `screen2d`: the camera dollies into the tablet (800 ms, ease in-out) and a still of the screen crossfades into the 2D Robot screen; the reverse flies out. `follow3d` flies out without the observer shot, so the escort keeps its framing (`flyTo('follow')` in robot-sim). Reduced motion cuts.
+- Only the screen and the open sheet count: chat lines, captions, progress and the HUD never move the camera. A new kind must hold 300 ms and a view holds at least 1.5 s.
+- Manual override: tapping the switch (or the tablet in 3D) wins until the screen kind changes. `?view=` counts as the operator's choice for the first screen; `?director=off` disables it.
+- iPad: off. The device is the robot screen (2D only).
+- Every transition is traced as `ui.director` `{from, to, why, kind}`; `--phase checkin --frames <dir>` films each one (8 frames over ~1.2 s).
+
 ## Check voice in a browser
 
 `scripts/check-browser-voice.mjs` drives the real page in a Chromium-family browser with a fake microphone that plays a WAV, and checks what the app did with it:

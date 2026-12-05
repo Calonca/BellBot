@@ -28,6 +28,19 @@ async function runCase({ playwright, executablePath, origin, args, name, wavs, l
   page.on('pageerror', (e) => errors.push(e.message));
   let clicks = 0;
   await page.exposeFunction('__click', () => { clicks++; });
+  // --frames <dir>: every camera director transition (ui.director) is filmed, 8 frames over ~1.2 s.
+  const director = [];
+  let filming = Promise.resolve();
+  await page.exposeFunction('__director', (p) => {
+    const n = director.push(p);
+    if (!args.frames || args.frames === true) return;
+    filming = filming.then(async () => {
+      for (let i = 0; i < 8; i++) {
+        await page.screenshot({ path: `${args.frames}/${name}-${vw}x${vh}-t${String(n).padStart(2, '0')}-${p.to}-${p.why.replace(/[^a-z0-9]+/gi, '_')}-f${i}.png` }).catch(() => {});
+        await page.waitForTimeout(110);
+      }
+    });
+  });
   await page.addInitScript(() => {
     document.addEventListener('click', (e) => { if (e.isTrusted) window.__click(); }, true);
     window.__ev = [];
@@ -35,7 +48,8 @@ async function runCase({ playwright, executablePath, origin, args, name, wavs, l
     const keep = /^(checkin\.|ui\.route|tts\.start|stt\.result|concierge\.checkin)/;
     const hook = () => {
       if (!window.bellbotTraceSubscribe) return setTimeout(hook, 50);
-      window.bellbotTraceSubscribe((n, p) => { if (keep.test(n) && !(n === 'stt.result' && p.partial)) window.__ev.push({ t: Math.round(performance.now() - t0), name: n, p }); });
+      window.bellbotTraceSubscribe((n, p) => {
+        if (n === 'ui.director') window.__director({ t: Math.round(performance.now() - t0), ...p }); if (keep.test(n) && !(n === 'stt.result' && p.partial)) window.__ev.push({ t: Math.round(performance.now() - t0), name: n, p }); });
     };
     hook();
     const fetch0 = window.fetch.bind(window);
@@ -115,6 +129,9 @@ async function runCase({ playwright, executablePath, origin, args, name, wavs, l
     r.done = await waitFor(() => has((e) => e.name === 'checkin.done' || (e.name === 'tts.start' && /room key|printed/i.test(e.p.text || ''))), 40000);
     await page.waitForTimeout(2500); await shot('5-done');
   }
+  if (args.frames) { await page.waitForTimeout(+args.after || 30000); await shot('6-after'); }
+  await filming;
+  r.director = director.map((d) => `${d.from}>${d.to}(${d.why})@${(d.t / 1000).toFixed(1)}`);
   const all = await evs();
   const enterAt = all.find((e) => e.name === 'checkin.enter')?.t ?? Infinity;
   const doneAt = all.find((e) => e.name === 'checkin.done')?.t ?? Infinity;
@@ -147,7 +164,7 @@ export async function runCheckin({ playwright, executablePath, origin, args }) {
     const r = await runCase({ playwright, executablePath, origin, args, name, wavs, lines });
     rows.push(r);
     if (!r.ok) failed++;
-    if (!args.json) console.log(`${r.ok ? 'ok  ' : 'FAIL'} ${name.padEnd(5)} view=${r.view} lang=${r.lang} entered=${r.entered} found=${r.found} id=${r.id} face=${r.face} done=${r.done} clicks=${r.clicks} cloud=${r.cloudDuringSteps} | steps ${r.steps.join(' ')} | heard ${JSON.stringify(r.heard)}${r.errors.length ? ' | errors ' + r.errors.join(' | ') : ''}`);
+    if (!args.json) console.log(`${r.ok ? 'ok  ' : 'FAIL'} ${name.padEnd(5)} view=${r.view} lang=${r.lang} entered=${r.entered} found=${r.found} id=${r.id} face=${r.face} done=${r.done} clicks=${r.clicks} cloud=${r.cloudDuringSteps} | steps ${r.steps.join(' ')} | heard ${JSON.stringify(r.heard)}${r.director.length ? ' | director ' + r.director.join(' ') : ''}${r.errors.length ? ' | errors ' + r.errors.join(' | ') : ''}`);
   }
   if (args.json) console.log(JSON.stringify(rows, null, 1));
   console.log(failed ? `${failed} of ${rows.length} check-in walks failed` : `all ${rows.length} check-in walks ok`);

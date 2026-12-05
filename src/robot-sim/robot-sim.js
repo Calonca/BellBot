@@ -1838,9 +1838,10 @@ function flyTo(target, ms, fromScreen) {
   leaveTablet();
   if (fromScreen) { const p = screenPose({ focus: cam.focus, az: 0, el: 0, dist: 0 }); cam.az = p.az; cam.el = p.el; cam.dist = p.dist; }
   if (target === 'observer') observerShot();
+  else if (target === 'follow') { cam.hold = null; cam.userUntil = 0; }   // keep the escort: the guest stays where it walks
   const reduced = REDUCED || !(ms > 0);
-  fly = { target, t0: performance.now(), ms: reduced ? 0 : ms, from: { focus: cam.focus.clone(), az: cam.az, el: cam.el, dist: cam.dist }, alpha0: target === 'observer' && fromScreen ? 0 : guestAlpha };
-  if (fly.target === 'observer' && fromScreen) setGuestAlpha(0);
+  fly = { target, t0: performance.now(), ms: reduced ? 0 : ms, from: { focus: cam.focus.clone(), az: cam.az, el: cam.el, dist: cam.dist }, alpha0: target !== 'screen' && fromScreen ? 0 : guestAlpha };
+  if (fly.target !== 'screen' && fromScreen) setGuestAlpha(0);
 }
 function updateFly() {
   const k = fly.ms ? clamp((performance.now() - fly.t0) / fly.ms, 0, 1) : 1;
@@ -1857,7 +1858,7 @@ function updateFly() {
   cam.dist = fly.from.dist + (flyEnd.dist - fly.from.dist) * e;
   const alpha = fly.target === 'screen' ? fly.alpha0 * (1 - clamp(k * 1.6, 0, 1)) : fly.alpha0 + (1 - fly.alpha0) * clamp(k * 1.3, 0, 1);
   if (alpha !== guestAlpha) setGuestAlpha(alpha);
-  if (k >= 1 && fly.target === 'observer') fly = null;   // the screen target holds until the next call
+  if (k >= 1 && fly.target !== 'screen') fly = null;   // the screen target holds until the next call
 }
 function updateCamera(dt) {
   if (fly) updateFly();
@@ -2255,7 +2256,7 @@ window.bellbot = {
       `fromScreen` starts the flight at the screen. The guest fades out toward the screen and in toward the observer. */
   /** A transparent canvas (from the host page, above its DOM screen) for what stands in front of BellBot's screen; null stops it. */
   frontCanvas: (canvas) => useFrontCanvas(canvas),
-  flyTo: (target, ms, fromScreen) => flyTo(target === 'screen' ? 'screen' : 'observer', +ms || 0, !!fromScreen),
+  flyTo: (target, ms, fromScreen) => flyTo(target === 'screen' || target === 'follow' ? target : 'observer', +ms || 0, !!fromScreen),
   /** BellBot's screen in this page's CSS px: corners [top-left, top-right, bottom-right, bottom-left], and whether it faces the camera. */
   screenCorners: () => screenCorners(),
   /** Lead the guest to a place (escort). Resolves true on arrival. Emits `pose` while moving, then `arrived`. */
