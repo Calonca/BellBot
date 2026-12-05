@@ -1055,6 +1055,8 @@
     const run = { text: '', sentences: [], spoken: 0, speaker: null, done: false, ctrl, firstCut: false, turnId };
     const switched = langSwitch;
     langSwitch = null;
+    const alt = heardAlt;
+    heardAlt = '';
     answerAt = performance.now();
     deltaFirst = false;
     answerRun = run;
@@ -1068,7 +1070,7 @@
     // last spoke, how loud the room was. The server triages "was this said to me?" with them (agent/tiers.ts).
     const segment = segmentSignals();
     // A switch the speech recognition proposed goes with its old language: the server's decision model confirms or keeps it.
-    const body = { tiers: true, text, history: (history || []).slice(-6), lang: guestLang, ...(switched && switched.to === guestLang ? { langFrom: switched.from } : {}), known: knownAnswers.slice(-3), duringReply: replyActive(), ...(booking ? { booking, reference: booking.reference } : {}), ...(keyState ? { keyState } : {}),
+    const body = { tiers: true, text, history: (history || []).slice(-6), lang: guestLang, ...(switched && switched.to === guestLang ? { langFrom: switched.from, ...(switched.unsure ? { langSure: false } : {}) } : {}), ...(alt ? { heardAlt: alt } : {}), known: knownAnswers.slice(-3), duringReply: replyActive(), ...(booking ? { booking, reference: booking.reference } : {}), ...(keyState ? { keyState } : {}),
       ...(indoor && indoor.place ? { indoor: { place: String(indoor.place), name: String(indoor.name || indoor.place) } } : {}),
       ...(screen && screen.kind ? { screen: { kind: String(screen.kind), value: String(screen.value || ''), waiting: !!screen.waiting } } : {}),
       ...(segment ? { segment } : {}), ...(interrupted ? { interrupted } : {}), ...(interruptedTurnId ? { interruptedTurnId } : {}), ...(pendingJob ? { job: pendingJob } : {}), ...(liveJobs.length ? { jobs: liveJobs.slice() } : {}), pageDelivers: true,
@@ -2191,9 +2193,17 @@
         if (res && res.ok && res.language && res.language !== guestLang) {
           traceEvent('voice.language', { from: guestLang, to: nextLang, heard: res.language, words: spokenText(res.text).split(/\s+/).filter(Boolean).length, engine: res.engine, by: res.by || 'words', lid: res.lid || null, sure: res.sure, kept: nextLang === guestLang });
         }
+        // An unsure voice in another of the hotel's languages is proposed too, never applied: a noisy German "Wo ist mein
+        // Zimmer?" came back as "Wo ist mein Sima?" with language ID unsure, so the session stayed English and the guest
+        // was asked again in English. The server's decision model settles the proposal; with no verdict the session stays.
+        const unsure = nextLang === guestLang && res && res.ok && res.sure === false && SWISS_LANGS.has(res.language) &&
+          res.language !== guestLang && !!spokenText(res.text).trim();
+        const proposed = unsure ? res.language : nextLang;
+        // What the other decoder wrote (the 0.6B before the German re-decode): the decision model reads both hypotheses.
+        heardAlt = res && res.ok && res.first && spokenText(res.first).trim() !== spokenText(res.text).trim() ? String(res.first).slice(0, 200) : '';
         // A switch is provisional until the turn is triaged: side talk or noise never moves the session (#243).
-        langSwitch = nextLang !== guestLang ? { from: guestLang, to: nextLang } : null;
-        guestLang = nextLang;
+        langSwitch = proposed !== guestLang ? { from: guestLang, to: proposed, ...(unsure ? { unsure: true } : {}) } : null;
+        guestLang = proposed;
         if (current !== voiceAttempt) fail('Cancelled.');
         // The dev server's own sentence (still preparing, or why whisper is missing) beats a guess.
         if (!res.ok) { voiceStop(); fail(res.error || 'The microphone couldn’t record. Try again or type your message.'); }
@@ -2256,6 +2266,8 @@
   let guestLang = 'en';
   // The language switch the last transcribed turn made, undone when the server triages that turn as side or noise.
   let langSwitch = null;
+  // The other decoder's text for the last transcribed turn, when it differs: sent once with that turn.
+  let heardAlt = '';
   // Only Switzerland's languages (German, French, Italian; Romansh isn't in Whisper) plus English, the hotel's
   // default. Anything else Whisper thinks it heard is transcribed again in the guest's current language.
   const SWISS_LANGS = new Set(['de', 'fr', 'it', 'en']);
