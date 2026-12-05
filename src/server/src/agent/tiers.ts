@@ -21,7 +21,7 @@
  * conversation serializes turns (a pending delegation would block the next live reply).
  */
 import { HOTEL_FACTS } from "./orchestrator.ts";
-import { UPSELL_LIVE, bookingFor, bookingForModel, type BookingInput } from "./booking.ts";
+import { bookingPrompt, type BookingInput } from "./booking.ts";
 import { guardFacts, type JobStatus, type JobView, type Jobs } from "./jobs.ts";
 /* ------------------------------------------------------------------------------------ prompts */
 const LANGUAGE_NAMES: Readonly<Record<string, string>> = {
@@ -319,7 +319,7 @@ const jobLine = (job: JobView): string => {
 
 const liveSystem = (input: TurnInput, delegated: boolean, job: JobView | undefined, cancelled: boolean, askedUpdate: boolean): string => {
   let system = LIVE_SYSTEM + inLanguage(input.lang);
-  if (input.booking || input.reference) system += "\nThe guest's booking:\n" + bookingForModel(bookingFor(input.booking ?? { reference: input.reference })) + "\n" + UPSELL_LIVE;
+  system += "\n" + bookingPrompt(input.booking ?? (input.reference ? { reference: input.reference } : undefined));
   const known = (input.known ?? []).slice(-3).map((k) => k.trim().slice(0, 600)).filter(Boolean);
   if (known.length > 0) system += "\nAnswers you already gave this guest (known facts, state them as such):\n- " + known.join("\n- ");
   if (input.interrupted && input.interrupted.spoken.trim()) {

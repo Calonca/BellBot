@@ -39,7 +39,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { KEERA_MODEL_IDS, LIVE_MODEL_ID, config, type Config } from "../config.ts";
 import { delegateExtension, delegateFactsExtension, openJobs, type JobDeps, type Jobs } from "./jobs.ts";
 import { log } from "../log.ts";
-import { UPSELL_INSTRUCTION, bookingTool, type BookingInput } from "./booking.ts";
+import { bookingPrompt, type BookingInput } from "./booking.ts";
 import { HOTEL, MapsError, placesForModel, routeForModel, type Maps, type Place, type Route, type TravelMode } from "../maps/google.ts";
 
 /* -------------------------------------------------------------------------------------- router */
@@ -276,9 +276,10 @@ export const AREA_INSTRUCTION = "You do not know routes, tram lines, travel time
   "their results. Give the name, how far it is and one useful detail; never read out addresses in full, links " +
   "or ratings counts. If a tool fails, say you couldn't check the map and offer to ask reception.";
 
-export const answerSystemFor = (lang: string | undefined, area = false): string => {
+export const answerSystemFor = (lang: string | undefined, area = false, booking?: BookingInput): string => {
   const name = lang === undefined ? undefined : LANGUAGE_NAMES[lang];
-  const base = `${area ? `${ANSWER_SYSTEM}\n${AREA_INSTRUCTION}` : ANSWER_SYSTEM}\n${UPSELL_INSTRUCTION}`;
+  // The booking itself, not a tool to fetch it: Apertus skipped get_booking and invented rooms and prices.
+  const base = `${area ? `${ANSWER_SYSTEM}\n${AREA_INSTRUCTION}` : ANSWER_SYSTEM}\n${bookingPrompt(booking)}`;
   return name === undefined ? base : base + "\nThe guest speaks " + name + ": answer in " + name + ".";
 };
 
@@ -360,8 +361,8 @@ export const areaTools = (maps: Maps, found: (finding: AreaSuggestions) => void 
 
 const answerExtension = (language: () => string | undefined, maps: Maps | undefined, found: (finding: AreaSuggestions) => void, booking: () => BookingInput | undefined): Extension => defineExtension({
   name: "concierge-answer",
-  sections: [{ key: "concierge-answer", tag: false, render: () => answerSystemFor(language(), maps?.configured === true) }],
-  tools: [bookingTool(booking), ...(maps?.configured ? areaTools(maps, found) : [])],
+  sections: [{ key: "concierge-answer", tag: false, render: () => answerSystemFor(language(), maps?.configured === true, booking()) }],
+  tools: maps?.configured ? areaTools(maps, found) : [],
   // A tool call needs more room than a three-sentence reply; thinking models need room to think.
   hooks: [payloadHook((model, payload) => ({
     ...payload,
@@ -415,7 +416,7 @@ export type Orchestrator = {
     options: Omit<TurnOptions, "reference"> & {
       onChunk: (delta: string) => void;
       lang?: string;
-      /** The guest's booking as the page knows it; missing details are generated from the reference. */
+      /** The guest's booking as the page knows it; missing details are generated from the reference. None: a visitor. */
       booking?: BookingInput;
       /** Places and routes the area tools found, once the reply is complete; not called when none ran. */
       onSuggestions?: (suggestions: AreaSuggestions) => void;
