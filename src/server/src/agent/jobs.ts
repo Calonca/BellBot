@@ -275,11 +275,14 @@ const NAME = /(?<![\p{L}'’])\p{Lu}[\p{L}'’-]+(?:\s+(?:(?:am|an|im|der|des|de
 /** Names that are not claims about a place the guest could walk to. */
 const COMMON_NAMES = new Set(("basel bale switzerland swiss rhine rhein kleinbasel grossbasel old town marktplatz bellbot maison du rhin " +
   "reception hotel lobby breakfast wi-fi sbb tram christmas december january february march april may june july august september " +
-  "october november monday tuesday wednesday thursday friday saturday sunday english german french italian").split(" "));
+  "october november monday tuesday wednesday thursday friday saturday sunday english german french italian " +
+  // Countries and regions are not venues a guest walks to: the guard is about places to go.
+  "france germany italy austria europe alsace black forest").split(" "));
 /** Sentence-opening words that are capitalised only because they open a sentence. */
 const OPENERS = new Set(("start begin then next after afterwards finally for if you your the a an end enjoy head walk take visit return " +
   "stroll explore cross try both or and from in on at this that it its kids children grab finish wrap round continue stop follow " +
-  "climb make spend have let when while there here is are we our i good great perfect also just with to by as so").split(" "));
+  "climb make spend have let when while there here is are we our i good great perfect also just with to by as so " +
+  "i’ll i'll i’m i'm i’d i'd we’ll we'll you’ll you'll it’s it's let’s let's ill im id well youll its lets").split(" "));
 export const GUARD_LINE = "Opening hours and prices are worth checking before you go.";
 export const PLACE_LINE = "I only suggest places from the hotel's own city guide.";
 
@@ -302,7 +305,7 @@ export const unknownPlaces = (sentence: string, source: string, places: readonly
     if (opening && words.length === 1 && match[0].split(/\s+/).length === 1) continue;
     const name = words.join(" ");
     const n = norm(name);
-    const parts = n.split(" ").filter((w) => w && !COMMON_NAMES.has(w) && !OPENERS.has(w) && !["am", "an", "im", "der", "des", "de", "du", "la", "le", "von", "st"].includes(w));
+    const parts = n.split(" ").filter((w) => w.length > 2 && !COMMON_NAMES.has(w) && !OPENERS.has(w) && !["am", "an", "im", "der", "des", "de", "du", "la", "le", "von", "st"].includes(w));
     if (parts.length === 0) continue;
     if (source.includes(n)) continue;
     if (parts.some((w) => PLACE_NOUNS.has(w))) {
@@ -363,6 +366,7 @@ export const stripReasoning = (text: string): { answer: string; reasoningChars: 
 };
 /** What a voice cannot read: markdown emphasis, LaTeX boxes, list markers. */
 const spoken = (text: string): string => text
+  .replace(/^\s*(?:BellBot|Concierge|Assistant)\s*:\s*/i, "")
   .replace(/\\boxed\{([^}]*)\}/g, "$1").replace(/\\[()[\]]/g, "")
   .replace(/\*\*|__|`/g, "").replace(/^\s*[-*•]\s+/gm, "").replace(/\s+/g, " ").trim();
 

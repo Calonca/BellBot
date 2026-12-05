@@ -118,7 +118,14 @@ if (mode === "live") {
 } else if (mode === "turn") {
   const liveEp = EPS[process.env.BENCH_LIVE ?? "keera-8b"];
   const decisionEp = EPS[process.env.BENCH_DECISION ?? "keera-8b"];
-  const bigEp = EPS[process.env.BENCH_BIG ?? "keera-70b"];
+  // Tier 3 is the server's durable jobs, opened here on a throwaway SQLite file (big model from config).
+  const { mkdtempSync } = await import("node:fs");
+  const path = await import("node:path");
+  const { createApp } = await import("../src/server/src/app.ts");
+  const { config } = await import("../src/server/src/config.ts");
+  const dir = mkdtempSync(path.join(process.env.TMPDIR ?? "/data/tmp", "bb-turn-bench-"));
+  const app = await createApp({ cfg: Object.create(config, { storePath: { value: path.join(dir, "store.sqlite") } }) });
+  const orch = app.orchestrator;
   const chat = SET.filter((s) => localRoute(s.text).kind === "chat");
   const rows = [];
   await streamChat(liveEp, [{ role: "user", content: "Hi" }], { maxTokens: 1 }).next().catch(() => {});
@@ -126,10 +133,10 @@ if (mode === "live") {
     const t0 = performance.now();
     const ctrl = new AbortController();
     let liveText = "", bigText = "", decision;
-    const t = await runTurn({ live: liveEp, decision: decisionEp, big: bigEp, bigFirstTokenMs: 6000, bigTotalMs: 20000 },
+    const t = await runTurn({ live: liveEp, decision: decisionEp, jobs: orch.jobs },
       { text: item.text, signal: ctrl.signal }, (e) => {
         if (e.t === "d") liveText += e.text;
-        if (e.t === "b") bigText += e.text;
+        if (e.t === "r") bigText += e.text;
         if (e.t === "decision") decision = e;
       });
     const bigFirstClause = bigText ? undefined : undefined;
@@ -139,11 +146,12 @@ if (mode === "live") {
   const f = (k) => rows.map((r) => r.t[k]);
   const before = rows.filter((r) => r.t.decisionBeforeFirstToken).length;
   const delegated = rows.filter((r) => r.decision?.decision === "delegate");
-  console.log(`\n## turn: live=${process.env.BENCH_LIVE ?? "keera-8b"} decision=${process.env.BENCH_DECISION ?? "keera-8b"} big=${process.env.BENCH_BIG ?? "keera-70b"}, ${rows.length} chat turns`);
+  console.log(`\n## turn: live=${process.env.BENCH_LIVE ?? "keera-8b"} decision=${process.env.BENCH_DECISION ?? "keera-8b"} big=${config.bigModel ?? "config"} (durable), ${rows.length} chat turns`);
   console.log(`live first token p50 ${med(f("firstTokenMs"))} p90 ${pct(f("firstTokenMs"), 0.9)} · first clause p50 ${med(f("firstClauseMs"))} p90 ${pct(f("firstClauseMs"), 0.9)} · decision p50 ${med(rows.map((r) => r.decision?.ms))} p90 ${pct(rows.map((r) => r.decision?.ms), 0.9)} ms`);
   console.log(`decision before live first token: ${before}/${rows.length} · by rules ${rows.filter((r) => r.decision?.by === "rules").length}, model ${rows.filter((r) => r.decision?.by === "model").length}, live ${rows.filter((r) => r.decision?.by === "live").length}`);
-  console.log(`delegated ${delegated.length}: big first token p50 ${med(delegated.map((r) => r.t.bigFirstTokenMs))} p90 ${pct(delegated.map((r) => r.t.bigFirstTokenMs), 0.9)} · big done p50 ${med(delegated.map((r) => r.t.bigDoneMs))} p90 ${pct(delegated.map((r) => r.t.bigDoneMs), 0.9)} ms`);
-  for (const r of rows) console.log(`- ${r.item.text} [${r.decision?.decision}/${r.decision?.by} @${r.decision?.ms}${r.t.decisionBeforeFirstToken ? " pre" : ""}] live ${r.t.firstTokenMs}/${r.t.firstClauseMs} ms: ${r.liveText.trim().replace(/\s+/g, " ")}${r.bigText ? ` || big ${r.t.bigFirstTokenMs}/${r.t.bigDoneMs} ms: ${r.bigText.trim().replace(/\s+/g, " ").slice(0, 160)}` : ""}`);
+  console.log(`delegated ${delegated.length}: job done p50 ${med(delegated.map((r) => r.t.jobDoneMs))} p90 ${pct(delegated.map((r) => r.t.jobDoneMs), 0.9)} · answer first spoken token p50 ${med(delegated.map((r) => r.t.deliverFirstTokenMs))} p90 ${pct(delegated.map((r) => r.t.deliverFirstTokenMs), 0.9)} ms · statuses ${delegated.map((r) => r.t.jobStatus).join(",")}`);
+  for (const r of rows) console.log(`- ${r.item.text} [${r.decision?.decision}/${r.decision?.by} @${r.decision?.ms}${r.t.decisionBeforeFirstToken ? " pre" : ""}] live ${r.t.firstTokenMs}/${r.t.firstClauseMs} ms: ${r.liveText.trim().replace(/\s+/g, " ")}${r.bigText ? ` || job ${r.t.jobDoneMs}/${r.t.deliverFirstTokenMs} ms: ${r.bigText.trim().replace(/\s+/g, " ").slice(0, 160)}` : ""}`);
+  await app.close();
 } else if (mode === "http") {
   const base = (process.argv[3] ?? "http://127.0.0.1:8791").replace(/\/+$/, "");
   const chat = SET.filter((s) => localRoute(s.text).kind === "chat");

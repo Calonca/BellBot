@@ -285,11 +285,11 @@ const liveSystem = (input: TurnInput, delegated: boolean, job: JobView | undefin
   if (cancelled) system += "\nThe guest asked you to stop looking into their earlier question; you have stopped. Acknowledge it in a few words.";
   else if (job !== undefined && askedUpdate) {
     system += job.status === "done"
-      ? `\nThe guest asks for an update. Your colleague has finished. Tell them this answer, keeping its facts and adding none: ${job.answer}`
+      ? `\nThe guest asks for an update. You have the answer now. Tell them this answer, keeping its facts and adding none: ${job.answer}`
       : job.status === "running"
-        ? `\nThe guest asks for an update. Your colleague is still on it${job.progress.length ? ` (${job.progress[job.progress.length - 1]?.text.toLowerCase()})` : ""}. Say so in one sentence and that the answer is coming.`
-        : "\nThe guest asks for an update. Your colleague could not finish; say reception can help.";
-  } else if (job !== undefined) system += `\nYour colleague's work for this guest: ${jobLine(job)}.`;
+        ? `\nThe guest asks for an update. You are still working on it${job.progress.length ? ` (${job.progress[job.progress.length - 1]?.text.toLowerCase()})` : ""}. Say so in one sentence and that the answer is coming.`
+        : "\nThe guest asks for an update. You could not finish it; say reception can help.";
+  } else if (job !== undefined) system += `\nYour earlier work for this guest: ${jobLine(job)}.`;
   if (delegated) system += LIVE_DELEGATED;
   return system;
 };
@@ -300,8 +300,9 @@ const liveSystem = (input: TurnInput, delegated: boolean, job: JobView | undefin
  */
 export const deliver = async (
   eps: TierEndpoints, job: JobView, lang: string | undefined, signal: AbortSignal,
-  emit: (event: TurnEvent) => void,
+  emit: (event: TurnEvent) => void, asLive = false,
 ): Promise<{ text: string; firstTokenMs?: number; doneMs: number }> => {
+  const say = (text: string): void => emit(asLive ? { t: "d", text } : { t: "r", id: job.id, text });
   const t0 = performance.now();
   let text = "";
   let firstTokenMs: number | undefined;
@@ -315,11 +316,11 @@ export const deliver = async (
     ], { maxTokens: 200, temperature: 0.2, signal })) {
       firstTokenMs ??= Math.round(performance.now() - t0);
       text += delta;
-      emit({ t: "r", id: job.id, text: delta });
+      say(delta);
     }
   } catch {
     // The live model failed: the job's own (guarded) answer is spoken as it is.
-    if (!signal.aborted && text === "") { text = job.answer; emit({ t: "r", id: job.id, text }); }
+    if (!signal.aborted && text === "") { text = job.answer; say(text); }
   }
   return { text, ...(firstTokenMs === undefined ? {} : { firstTokenMs }), doneMs: Math.round(performance.now() - t0) };
 };
@@ -393,21 +394,20 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
 
   const follow = async (id: string): Promise<void> => {
     const jobs = eps.jobs as Jobs;
-    let seen = 0;
     let settledView: JobView | undefined;
     await new Promise<void>((resolve) => {
       let partial: NodeJS.Timeout | undefined;
       const finish = (): void => { clearTimeout(partial); stop(); input.signal.removeEventListener("abort", finish); resolve(); };
       const onView = (view: JobView): void => {
-        for (const p of view.progress.slice(Math.max(0, seen - (view.progress.length >= 5 ? 0 : 0)))) {
-          if (p.at <= (seenAt ?? 0)) continue;
-          seenAt = p.at;
+        for (const p of view.progress) {
+          const key = `${p.at}:${p.text}`;
+          if (seenKeys.has(key)) continue;
+          seenKeys.add(key);
           emit({ t: "progress", id, text: p.text, ms: since() });
         }
-        seen = view.progress.length;
         if (view.status !== "running") { settledView = view; finish(); }
       };
-      let seenAt: number | undefined;
+      const seenKeys = new Set<string>();
       const stop = jobs.watch(id, onView);
       input.signal.addEventListener("abort", finish, { once: true });
       partial = setTimeout(() => {
@@ -441,10 +441,25 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
 
   // Tier 1: always, now.
   let liveText = "";
-  try {
+  if (askedUpdate && job !== undefined && !cancelled) {
+    // "Any update?": the 8B ignored the job state it was handed ("no further updates"), so the update is
+    // not left to it. Done: Tier 1 restates the job's answer under the grounded deliver prompt. Running or
+    // failed: a code-written line from the job's own progress.
+    if (job.status === "done") {
+      const spoken = await deliver(eps, job, input.lang, input.signal, emit, true);
+      liveText = spoken.text;
+      if (spoken.firstTokenMs !== undefined) timings.firstTokenMs = spoken.firstTokenMs;
+    } else {
+      liveText = job.status === "running" ? holdLine(job.progress[job.progress.length - 1]?.text) + " The answer is coming."
+        : job.status === "cancelled" ? "I stopped looking into that, as you asked. Shall I start again?" : DELEGATE_FALLBACK;
+      timings.firstTokenMs = since();
+      emit({ t: "d", text: liveText });
+    }
+    timings.firstClauseMs = timings.firstTokenMs;
+  } else try {
     for await (const delta of streamChat(eps.live, [
       { role: "system", content: liveSystem(input, ruled === "delegate", job, cancelled, askedUpdate) }, ...history, { role: "user", content: input.text },
-    ], { maxTokens: 90, signal: input.signal })) {
+    ], { maxTokens: askedUpdate && job?.status === "done" ? 220 : 90, signal: input.signal })) {
       timings.firstTokenMs ??= since();
       liveText += delta;
       if (timings.firstClauseMs === undefined && CLAUSE_END.test(liveText)) timings.firstClauseMs = since();
@@ -458,7 +473,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
 
   await decision;
   // Tier 1 said it would look into it and nothing else delegated: keep its word.
-  if (!input.signal.aborted && !cancelled && LOOKING_INTO.test(liveText) && (decided === undefined || decided.decision === "none")) {
+  if (!input.signal.aborted && !cancelled && !askedUpdate && LOOKING_INTO.test(liveText) && (decided === undefined || decided.decision === "none")) {
     decided = undefined;
     announce({ decision: "delegate", value: "", by: "live", ms: since() });
   }
