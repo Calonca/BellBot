@@ -77,14 +77,15 @@
   viewBar.addEventListener('click', (e) => {
     const b = e.target.closest('button');
     if (!b) return;
-    if (b.dataset.view) setView(b.dataset.view);
+    if (b.dataset.view) { director.manual(b.dataset.view); setView(b.dataset.view); }
     else if (b.dataset.zoom) { zoomed = !zoomed; sceneCall(zoomed ? 'focusTablet' : 'observe'); renderViewBar(); }
   });
   // Robot screen ⇄ third person: the camera flies out of BellBot's screen (filling the window) to the
   // observer shot, or back in; a still copy of the screen cross-fades so nothing jumps.
-  const FLY_MS = +new URLSearchParams(location.search).get('flyMs') || 900; // ?flyMs= slows it down for checks
+  const FLY_MS = +new URLSearchParams(location.search).get('flyMs') || 800; // ?flyMs= slows it down for checks
   let flight = null; // { target, timer }
-  function setView(v, immediate = false) {
+  // shot: where a 3D view lands, 'observer' (the guest in front of BellBot) or 'follow' (keep the escort framed).
+  function setView(v, immediate = false, shot = 'observer') {
     sceneStatus.textContent = '';
     S.pendingView = null;
     if (v === '3d' && !S.sceneReady) {
@@ -99,7 +100,7 @@
     if (S.view === v) {
       S.pendingView = null;
       // clicked again mid-flight (back toward the view we are still in): fly back out
-      if (v === '3d' && animate) sceneCall('flyTo', 'observer', FLY_MS);
+      if (v === '3d' && animate) sceneCall('flyTo', shot, FLY_MS);
       renderViewBar();
       return;
     }
@@ -110,12 +111,12 @@
     }
     if (!animate) {
       switchView(v);
-      applyView();
+      applyView(false, shot);
       return;
     }
     if (v === '3d') {
       sceneCall('resume');
-      sceneCall('flyTo', 'observer', FLY_MS, true); // starts with the screen fitted to the window, then flies out
+      sceneCall('flyTo', shot, FLY_MS, true); // starts with the screen fitted to the window, then flies out
       switchView('3d');
     } else {
       flight = { target: '2d', timer: 0 };
@@ -148,16 +149,91 @@
     if (S.view !== '3d' || !tablet || !tablet.root.contains(e.target)) return;
     e.preventDefault();
     e.stopPropagation();
+    director.manual('2d');
     setView('2d');
   }, true);
-  function applyView(quiet) {
+  function applyView(quiet, shot = 'observer') {
     lobby.classList.toggle('view-2d', S.view === '2d');
     lobby.classList.toggle('view-3d', S.view === '3d');
     renderViewBar();
     if (!S.sceneReady || quiet) return;
     sceneCall('draw', S.view === '3d');
-    if (S.view === '3d') { sceneCall('resume'); sceneCall('observe'); } else sceneCall('pause');
+    if (S.view === '3d') { sceneCall('resume'); if (shot === 'observer') sceneCall('observe'); } else sceneCall('pause');
   }
+
+  /* ------------------------------------------------------------ camera director */
+  /* One table maps what BellBot's screen shows to a view (README "Camera director"). The kind comes from the
+     screen and the open sheet only: chat lines, captions, progress and the HUD never move the camera.
+     screen2d: the camera dollies into the tablet and ends in the Robot screen view. lobby3d: the observer shot
+     with the HUD. follow3d: the lobby while BellBot drives, the scene camera framing the escort. null: no change. */
+  const VIEW_FOR = {
+    lobby: 'lobby3d',            // BellBot's face: idle, greeting
+    concierge: 'lobby3d',        // the chat: small talk (captions in the HUD)
+    arrival: 'screen2d',         // check-in steps: stay, ID, face
+    dash: 'screen2d',            // the stay after check-in
+    sheet: 'screen2d',           // stay or booking review, car ride review, maps, places, history
+    'indoor:offer': 'screen2d',  // the floor plan, "Take me there"
+    'indoor:walking': 'follow3d',// walking to reception, show the way, going to the key desk
+    'indoor:arrived': 'screen2d',// "Here is…", "Your key for room 214"
+    'key:printing': 'follow3d',  // the desk encoder writes the card
+    'key:ready': 'screen2d',     // key status
+    setup: null,                 // operator form: leave the view alone
+  };
+  function directorKind() {
+    const sc = uiScreen().screen, sh = uiSheet(), c = S.screen === 'concierge' ? S.chat : null;
+    if (sc === 'setup') return { kind: 'setup', major: 'setup' };
+    if (sh.kind === 'indoor') return { kind: 'indoor:' + sh.state, major: 'indoor:' + sh.state + ':' + sh.value };
+    if (sh.kind) return { kind: 'sheet', major: 'sheet:' + sh.kind };
+    if (c && c.key) return { kind: 'key:' + (c.key.state === 'printing' ? 'printing' : 'ready'), major: 'key:' + c.key.state };
+    return { kind: sc, major: sc };
+  }
+  const director = (() => {
+    const SETTLE_MS = 300, DWELL_MS = 1500; // a kind must hold 300 ms; a view holds at least 1.5 s
+    const off = N.backend === 'native' || new URLSearchParams(location.search).get('director') === 'off';
+    let state = null; // set on the first update (S is not built yet): lobby3d | zoomingIn | screen2d | zoomingOut | follow3d
+    let major = null, override = null, settle = 0, since = 0, flyTimer = 0;
+    const explicit = new URLSearchParams(location.search).get('view'); // ?view= is the operator's choice for the first screen
+    const trace = (to, why) => uiTrace('ui.director', { from: state, to, why, kind: directorKind().kind });
+    function enter(s) { state = s; since = Date.now(); }
+    function go(target, why) {
+      clearTimeout(flyTimer);
+      const want2d = target === 'screen2d';
+      if (want2d === (S.view === '2d') && !S.pendingView) {
+        if (state !== target) { trace(target, why); enter(target); }
+        return;
+      }
+      trace(target, why);
+      enter(want2d ? 'zoomingIn' : 'zoomingOut');
+      setView(want2d ? '2d' : '3d', false, target === 'follow3d' ? 'follow' : 'observer');
+      flyTimer = setTimeout(() => enter(target), REDUCED ? 0 : FLY_MS + 60);
+    }
+    function decide() {
+      settle = 0;
+      const k = directorKind(), target = VIEW_FOR[k.kind];
+      if (k.major !== major) { major = k.major; override = null; }
+      if (override || !target) return;
+      if (state === 'zoomingIn' || state === 'zoomingOut') { settle = setTimeout(decide, FLY_MS); return; }
+      const want = target, have = state;
+      if (want === have) return;
+      const wait = DWELL_MS - (Date.now() - since);
+      if (wait > 0) { settle = setTimeout(decide, wait); return; }
+      go(want, k.kind);
+    }
+    return {
+      get state() { return state; },
+      update() {
+        if (off) return;
+        const k = directorKind();
+        if (major === null) { major = k.major; state = S.view === '2d' ? 'screen2d' : 'lobby3d'; if (explicit) override = { view: explicit }; }
+        if (k.major === major && (override || VIEW_FOR[k.kind] === state)) return;
+        clearTimeout(settle);
+        settle = setTimeout(decide, SETTLE_MS);
+      },
+      // The guest or operator chose a view: keep it until the screen shows something else.
+      manual(v) { override = { view: v }; clearTimeout(settle); clearTimeout(flyTimer); trace(v === '2d' ? 'screen2d' : 'lobby3d', 'manual'); enter(v === '2d' ? 'screen2d' : 'lobby3d'); },
+    };
+  })();
+  window.bellbotDirector = director;
   // 3D: map the live screen (a 768×512 DOM element) onto the robot screen's projected corners every frame.
   // The guest's screen is laid out once at the robot screen's aspect (512:342), sized from the window so
   // text stays readable; only window resizes change it, never the view switch.
@@ -984,6 +1060,7 @@
     mirrorMood();
     traceUI();
     renderHud();
+    director.update();
   }
 
   /* ------------------------------------------------------------ UI trace: what is on screen */
