@@ -2614,12 +2614,12 @@
   const mapMatches = (m) => (m.places?.status === 'ready' && m.places.stops.length ? m.places.stops : G.results(m.action.value || ''));
   const mapMode = (m) => m.action.mode || 'walk';
   /** The server route for `stop`, fetched once per stop and mode. */
-  function routeState(m, stop) {
-    const key = `${stop.id}|${mapMode(m)}`;
+  function routeState(m, stop, mode = mapMode(m)) {
+    const key = `${stop.id}|${mode}`;
     m.routes ||= {};
     if (!m.routes[key]) {
       const entry = m.routes[key] = { status: 'loading' };
-      serverPost('/api/maps/route', { placeId: stop.placeId, name: stop.name, mode: mapMode(m) })
+      serverPost('/api/maps/route', { placeId: stop.placeId, name: stop.name, mode })
         .then((data) => Object.assign(entry, { status: 'ready', data: data.route }))
         .catch((e) => Object.assign(entry, { status: 'failed', error: e.message }))
         .finally(() => { if (S.chat?.map === m) render(); });
@@ -2627,6 +2627,21 @@
     return m.routes[key];
   }
   const MODE_WORD = { walk: 'Walk', transit: 'By tram and train', drive: 'Drive', bicycle: 'Cycle' };
+  /* Over about 20 minutes on foot the sheet leads with the tram: once the walk is known to be long, it fetches the
+     transit route and opens on Transit when that route really rides something. With no connection, the walk stays and
+     the sheet offers the hotel car (the ride booking, carEditor). A mode the guest picked is never changed. */
+  const LONG_WALK_S = 20 * 60;
+  function leadWithTransit(m, stop) {
+    if (m.modePicked) return;
+    const walk = m.routes?.[`${stop.id}|walk`];
+    if (mapMode(m) !== 'walk' || walk?.status !== 'ready' || !(walk.data.seconds > LONG_WALK_S)) return;
+    const t = routeState(m, stop, 'transit');
+    if (t.status === 'loading') return;
+    const rides = t.status === 'ready' && t.data.steps.some((s) => s.transit) && !(t.data.seconds >= walk.data.seconds);
+    if (rides) { m.action = { ...m.action, mode: 'transit' }; m.ledTransit = walk.data; } else m.longWalk = walk.data;
+  }
+  const longWalkNote = (walk) => `<div class="gm-ride"><p>${icon('footprints')}<span>On foot it is ${esc(routeTime(walk))} (${esc(walk.distance)}). A taxi or the hotel car is quicker.</span></p>
+      <button class="gm-btn primary" data-act="gmRide">${icon('car')}Arrange a car</button></div>`;
 
   /* Map suggestions under an answer. The server appends them to the reply after U+001E only when
      the guest asked about the area (a Maps tool ran); a tap opens the Places sheet already filled, so it
@@ -2785,6 +2800,7 @@
   };
 
   function gmRoutePanel(m, stop) {
+    leadWithTransit(m, stop);
     const mode = mapMode(m);
     const st = routeState(m, stop);
     const r = st.status === 'ready' ? st.data : null;
@@ -2804,7 +2820,9 @@
       m.speech = answer || (m.said && m.saidRoute === `${stop.id}|${mode}` ? m.said : spokenRoute(r, stop));
       body = `<div class="gm-summary"><p><b class="gm-big">${esc(routeTime(r))}</b><span class="gm-dist">${esc(r.distance)}</span></p>
           <span class="gm-sub">${esc(MODE_WORD[r.mode] || 'Walk')} from ${esc(G.originName)}${when.arrive ? ` · ${r.mode === 'transit' && when.leave ? `leave ${esc(when.leave)}, ` : ''}arrive around ${esc(when.arrive)}` : ''}</span>
-          ${rides ? `<div class="gm-rides">${rides}</div>` : ''}</div>
+          ${rides ? `<div class="gm-rides">${rides}</div>` : ''}
+          ${mode === 'transit' && m.ledTransit ? `<span class="gm-sub">On foot it is ${esc(routeTime(m.ledTransit))} (${esc(m.ledTransit.distance)}), so the tram comes first.</span>` : ''}</div>
+        ${mode === 'walk' && m.longWalk ? longWalkNote(m.longWalk) : ''}
         ${answer ? '' : saidBubble(m.speech)}
         <div class="gm-actions"><a class="gm-btn primary" href="${esc(r.mapsUri)}" target="_blank" rel="noopener noreferrer">${icon(r.mode === 'transit' && opens !== 'Google Maps' ? 'clock' : 'navigation')}${r.mode === 'transit' && opens !== 'Google Maps' ? 'Open the timetable' : `Open in ${esc(opens)}`}</a></div>
         ${qr ? `<div class="gm-phone">${qr}<div><b>Take these directions with you</b><span class="gm-sub">Point your phone camera here. The ${r.mode === 'transit' ? 'connection' : 'route'} opens in ${esc(opens)} on your phone.</span></div></div>` : ''}
@@ -2856,6 +2874,7 @@
     const matches = m.places?.status === 'loading' ? [] : found;
     const selected = matches.length ? picked : undefined;
     const routing = !!selected?.live && (m.walking || m.action.kind === 'navigate');
+    if (routing) leadWithTransit(m, selected);
     const st = routing ? routeState(m, selected) : null;
     const r = st?.status === 'ready' ? st.data : null;
     // What the map shows; the post-render hook draws it over the map tiles.
@@ -3804,7 +3823,8 @@
         });
       case 'walk': c.map.walking = true; return render();
       case 'gmDirections': c.map.selection = el.dataset.id; c.map.walking = true; return render();
-      case 'gmMode': c.map.action = { ...c.map.action, mode: el.dataset.mode }; return render();
+      case 'gmMode': c.map.action = { ...c.map.action, mode: el.dataset.mode }; c.map.modePicked = true; return render();
+      case 'gmRide': { const place = c.map?.places?.stops?.find((s) => s.id === c.map.selection)?.name || c.map?.action?.value || ''; c.map = null; return openSheet({ kind: 'carEditor', place }); }
       case 'gmRead': if (isPlayback()) return cancelChat(); return c.map.speech ? play(c.map.speech) : undefined;
       case 'gmBack': c.map.walking = false; c.map.action = { ...c.map.action, kind: 'nearby' }; return render();
       // dashboard + reservation sheet
