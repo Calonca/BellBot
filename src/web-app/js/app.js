@@ -2983,6 +2983,8 @@
     if (!ln) { ln = { ...line(false, ''), jobId: p.id }; c.lines.push(ln); }
     // A late progress line never replaces the answer.
     if (p.progress && ln.answered) return;
+    // The answer is the next turn: when the conversation moved on, it comes after what was said since.
+    if (!p.progress && !ln.answered && c.lines[c.lines.length - 1] !== ln) { c.lines.splice(c.lines.indexOf(ln), 1); c.lines.push(ln); }
     if (!p.progress) ln.answered = true;
     ln.text = String(p.text || '');
     ln.pending = !!p.progress;
