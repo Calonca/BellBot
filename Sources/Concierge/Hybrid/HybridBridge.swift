@@ -70,6 +70,10 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     var localOnly: Bool { disposableDirectory != nil }
     private var proposals = [String: ReservationProposal]()
     private(set) var selection = BellBotModel.localDefault
+    /// A model the hosted server runs on our GPUs (DeepSeek on Daytona B300s). Set: route and classify
+    /// go to the server with this id. The default whenever the server is configured.
+    private var serverModel: String? = HotelServer.configured() != nil ? HybridBridge.gpuModelID : nil
+    static let gpuModelID = "deepseek-v4.1-flash"
     /// Set only when the operator picks a model in the web UI; until then the session follows
     /// `DefaultModels.selection`, so a finished download switches the concierge by itself.
     private var choseModel = false
@@ -463,8 +467,13 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         case "models.list": return models()
         case "models.downloads": return defaultModelDownloads()
         case "models.select":
-            if let model = model(string(args["id"])) {
+            let id = string(args["id"])
+            if id.hasPrefix("server:") {
+                serverModel = String(id.dropFirst(7))
+                choseModel = true
+            } else if let model = model(id) {
                 selection = model
+                serverModel = nil
                 choseModel = true
             }
             return nil
@@ -833,7 +842,15 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
                          "cloud": true, "available": !offline,
                          "pickerLabel": cloud.label + (offline ? " · Cloud offline" : " · Keera cloud")])
         }
-        return ["models": rows, "selected": modelID(selection), "refreshing": catalog.refreshing,
+        if !localOnly, HotelServer.configured() != nil {
+            // Ours, on the hosted server's GPU endpoint: listed first after the on-device models.
+            let at = rows.firstIndex { $0["cloud"] as? Bool == true } ?? rows.count
+            rows.insert(["id": "server:" + Self.gpuModelID, "name": "DeepSeek V4.1 Flash", "short": "DeepSeek",
+                         "label": "DeepSeek V4.1 Flash", "cloud": true, "available": !offline,
+                         "pickerLabel": "DeepSeek V4.1 Flash" + (offline ? " · Cloud offline" : " · GPU")], at: at)
+        }
+        let selected = (!localOnly ? serverModel : nil).map { "server:" + $0 } ?? modelID(selection)
+        return ["models": rows, "selected": selected, "refreshing": catalog.refreshing,
                 "error": catalog.error.map { $0 as Any } ?? NSNull(), "forcedOffline": offline,
                 "memory": MemoryDiagnostics.shortSummary()]
     }
@@ -932,8 +949,23 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         inferenceID = nil
     }
 
+    /// The server model this turn runs on, if any: the page's choice, else the session's.
+    private func serverModelFor(_ args: [String: Any]) -> String? {
+        guard !localOnly, !BellBotModel.forcedOffline, HotelServer.configured() != nil else { return nil }
+        let named = string(args["model"])
+        if named.hasPrefix("server:") { return String(named.dropFirst(7)) }
+        return named.isEmpty ? serverModel : nil
+    }
+
     private func route(_ args: [String: Any]) async throws -> [String: Any] {
         guard store != nil else { throw HybridFailure("The guest session has ended.") }
+        if let gpu = serverModelFor(args), let server = HotelServer.configured() {
+            let reply = try await server.post("/api/dev/route", body: ["text": string(args["text"]), "model": gpu]) as? [String: Any] ?? [:]
+            guard reply["ok"] as? Bool == true, let action = reply["action"] as? [String: Any] else {
+                throw HybridFailure(reply["error"] as? String ?? "The GPU model couldn’t answer right now.")
+            }
+            return ["kind": action["kind"] as? String ?? "reply", "value": action["value"] as? String ?? ""]
+        }
         let chosen = model(string(args["model"])) ?? selection
         let text = string(args["text"])
         let history = (args["history"] as? [[String: Any]] ?? []).suffix(6).map {
@@ -967,6 +999,10 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
 
     private func classify(_ args: [String: Any]) async throws -> [String: Any] {
         guard store != nil else { throw HybridFailure("The guest session has ended.") }
+        if let gpu = serverModelFor(args), let server = HotelServer.configured() {
+            let reply = try await server.post("/api/dev/classify", body: ["text": string(args["text"]), "model": gpu]) as? [String: Any] ?? [:]
+            return ["action": reply["action"] ?? NSNull()]
+        }
         let chosen = model(string(args["model"])) ?? selection
         let text = string(args["text"])
         let engine = engine
