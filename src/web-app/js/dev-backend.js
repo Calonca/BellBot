@@ -898,18 +898,22 @@
     try { speechSynthesis.cancel(); } catch (e) { /* none */ }
   }
   const micAlive = () => rec && !rec.typed && rec.stream && rec.stream.active && rec.capture;
-  window.bellbotVoiceDebug = () => ({ state: voice.state, rec: !!rec, active: !!(rec && rec.stream && rec.stream.active), samples: rec && rec.capture ? rec.capture.samples() : -1, spoke: !!(rec && rec.spoke), playback: !!playback, ducked: !!ducked, attempt: voiceAttempt });
+  // Debug hooks exist only with ?debug or while the debug panel is open, never as globals on the guest page.
+  const DEBUG_URL = new URLSearchParams(location.search).has('debug');
+  const BARGE_ENERGY = new URLSearchParams(location.search).get('bargeEnergy') !== '0'; // ?bargeEnergy=0: Silero-only, for A/B
+  const debugOn = () => DEBUG_URL || !!document.querySelector('#cameraDebug[open]');
+  if (DEBUG_URL) window.bellbotVoiceDebug = () => ({ state: voice.state, rec: !!rec, active: !!(rec && rec.stream && rec.stream.active), samples: rec && rec.capture ? rec.capture.samples() : -1, spoke: !!(rec && rec.spoke), playback: !!playback, ducked: !!ducked, attempt: voiceAttempt });
   // Barge-in in two steps: the reply goes silent on the first voiced frames (about 64 ms of speech),
   // and only 250 ms of speech makes it an interruption. A cough or a breath un-ducks it where it was.
   let ducked = null;
   const mark = (name, detail) => { try { performance.mark('bb:' + name, { detail }); } catch (e) { /* old WebKit */ } };
-  function duckPlayback() {
+  function duckPlayback(by = 'voice') {
     if (ducked || !playback) return;
     const a = playback.audio ? playback.audio() : null;
     ducked = { audio: null, synth: false };
     if (a && !a.paused) { a.pause(); ducked.audio = a; }
     else { try { if (speechSynthesis.speaking) { speechSynthesis.pause(); ducked.synth = true; } } catch (e) { /* none */ } }
-    mark('barge-stop');
+    mark('barge-stop', { by });
   }
   function unduckPlayback() {
     if (!ducked) return;
@@ -1071,16 +1075,28 @@
         if (voicedMs >= 250) { voicedMs = 0; bargeIn(); seenState = 'recording'; spoke = true; quietSince = performance.now(); loudSince = 0; }
       } else if ((unvoicedMs += 32) >= 200) { voicedMs = 0; unduckPlayback(); }
     };
+    // The loudness jump: the reply pauses when the microphone jumps 15 dB over its quiet floor for two
+    // buffers (about 42 ms), before Silero has a verdict; Silero un-ducks it 200 ms later if nobody speaks.
+    let floorDb = -60, jumps = 0;
+    const onLevel = (rms) => {
+      const db = 20 * Math.log10(rms + 1e-7);
+      const live = r === rec && r.stream === stream;
+      const duplex = live && playback && ['preparingSpeech', 'speaking'].includes(voice.state);
+      if (db > floorDb + 15 && db > -45) jumps++;
+      else { jumps = 0; floorDb += (db - floorDb) * (db < floorDb ? 0.3 : 0.02); }
+      if (BARGE_ENERGY && duplex && r.vad && jumps >= 2 && !ducked) { unvoicedMs = 0; duckPlayback('energy'); }
+    };
     r.capture = window.BellBotVAD.capture(stream, ({ prob, end }) => {
       if (r.vad && prob !== null) {
         bargeFrame(prob);
         gate(prob > 0.5, prob < 0.35, 32, end);
-        // The last 300 frames, for the latency harness and the iPad web inspector.
+        // The last 300 frames, for the latency harness and the iPad web inspector (debug only).
+        if (!debugOn()) return;
         const tr = window.bellbotVadTrace || (window.bellbotVadTrace = []);
         tr.push([Math.round(performance.now()), Math.round(prob * 100), voice.state, spoke ? 1 : 0, quiet, r === rec ? 1 : 0]);
         if (tr.length > 300) tr.shift();
       }
-    });
+    }, onLevel);
     const timer = setInterval(() => {
       an.getFloatTimeDomainData(buf);
       let sum = 0;
