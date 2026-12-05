@@ -155,7 +155,10 @@ await page.addInitScript(() => {
   setInterval(hook, 100);
 });
 
-await page.goto(origin + '/web-app/?tablet=1&view=2d', { waitUntil: 'load' }); // the page polls: never network-idle
+// --novad: the Silero model is missing (as on a checkout without face-models), so the loudness gate runs the turn.
+if (args.novad) await page.route('**/silero_vad.onnx', (route) => route.fulfill({ status: 404, body: '' }));
+// "load", not "networkidle": the page posts its voice trace every 500 ms, so the network is never idle.
+await page.goto(origin + '/web-app/?tablet=1&view=2d', { waitUntil: 'load' });
 await page.waitForTimeout(2000);
 report.permissionBefore = await page.evaluate(async () => {
   try { return (await navigator.permissions.query({ name: 'microphone' })).state; } catch (e) { return 'unknown'; }
