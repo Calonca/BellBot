@@ -16,6 +16,7 @@ import { log } from "./log.ts";
 import { createGateway, type Gateway } from "./model/gateway.ts";
 import { startLocalLlm, type LocalLlm } from "./model/local-llm.ts";
 import { modelRoutes } from "./model/routes.ts";
+import { operatorRoutes } from "./operator/routes.ts";
 import type { WebRoots } from "./http/static.ts";
 import { openOrchestrator, type Orchestrator } from "./agent/orchestrator.ts";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
@@ -50,7 +51,11 @@ export const createApp = async (options: AppOptions = {}): Promise<App> => {
   const store = DurableStore.over(orchestrator.session, cfg.storePath);
   const gateway = createGateway(cfg);
   const localLlm = startLocalLlm(cfg);
-  const routes = modelRoutes({ gateway, store, cfg, roots: servedRoots, orchestrator, localLlm });
+  // The operator's own routes (the browser's Keera key) answer beside the model routes: one origin.
+  const routes = [
+    ...modelRoutes({ gateway, store, cfg, roots: servedRoots, orchestrator, localLlm }),
+    ...operatorRoutes(cfg),
+  ];
 
   let running: Started | undefined;
   let closing = false;

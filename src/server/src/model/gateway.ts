@@ -64,7 +64,8 @@ const modelEntry = (cfg: Config, id: string): Model<"openai-completions"> => ({
   name: id,
   api: "openai-completions",
   provider: PROVIDER_ID,
-  baseUrl: cfg.modelBaseUrl,
+  // Read per request: a key saved in Operator setup moves the endpoint to Keera without a restart.
+  get baseUrl(): string { return cfg.modelBaseUrl; },
   input: ["text"],
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   contextWindow: 128_000,
@@ -167,7 +168,8 @@ export type Gateway = {
 
 export const createGateway = (cfg: Config = config): Gateway => {
   const models = createModels();
-  const key = cfg.modelApiKey;
+  // Read per request, not captured: the operator can save a key while this process runs.
+  const key = (): string => cfg.modelApiKey;
   const provider = createProvider<"openai-completions">({
     id: PROVIDER_ID,
     name: "BellBot models",
@@ -178,8 +180,8 @@ export const createGateway = (cfg: Config = config): Gateway => {
       apiKey: {
         name: "BellBot model endpoint",
         resolve: async () => ({
-          auth: { apiKey: key || "unused" },
-          source: key ? "LLM_API_KEY" : "keyless"
+          auth: { apiKey: key() || "unused" },
+          source: key() ? "LLM_API_KEY" : "keyless"
         })
       }
     }
@@ -193,7 +195,7 @@ export const createGateway = (cfg: Config = config): Gateway => {
   };
 
   const headers = (): Record<string, string> =>
-    key ? { Authorization: "Bearer " + key, "Content-Type": "application/json" } : { "Content-Type": "application/json" };
+    key() ? { Authorization: "Bearer " + key(), "Content-Type": "application/json" } : { "Content-Type": "application/json" };
 
   const chat = async (request: ChatRequest): Promise<RawReply> => {
     const model = modelFor(request.model);
@@ -232,7 +234,7 @@ export const createGateway = (cfg: Config = config): Gateway => {
     let response: Response;
     try {
       response = await fetch(cfg.modelBaseUrl + "/models", {
-        headers: key ? { Authorization: "Bearer " + key } : {},
+        headers: key() ? { Authorization: "Bearer " + key() } : {},
         signal: AbortSignal.timeout(15_000)
       });
     } catch (error) {

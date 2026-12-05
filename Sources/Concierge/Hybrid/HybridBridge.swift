@@ -92,6 +92,10 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             if followed { self.emit("models.state", self.models()) }
         }
         scanner.objectWillChange.sink { [weak self] _ in self?.scheduleGateState() }.store(in: &observers)
+        WayfinderRouter.report = { [weak self] detail in
+            print("[route]", detail)
+            Task { @MainActor in self?.emit("debug.route", ["detail": detail]) }
+        }
         kioskWatcher.onLabels = { [weak self] faces in
             guard let self, self.kioskPageReady else { return }
             self.emit("face.debugLabels", ["faces": faces])

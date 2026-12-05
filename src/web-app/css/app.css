@@ -444,6 +444,7 @@ button.dev-badge { pointer-events: auto; opacity: 1; cursor: pointer; border: 0;
 /* top row: camera state on the left, the Check in capsule (big, top right) */
 .home-top { position: absolute; top: 22px; left: 28px; right: 24px; display: flex; align-items: center; gap: 12px; }
 .home-top .grow { flex: 1; }
+.home-top .model-capsule { pointer-events: auto; min-height: 64px; padding: 0 24px; font-size: 18px; }
 .home-bar { position: absolute; left: 0; right: 0; bottom: 48px; display: flex; justify-content: center; }
 .camera-on { display: inline-flex; align-items: center; gap: 6px; font: 500 12px/1 var(--sans); color: rgba(255, 255, 255, .55); }
 .camera-on i { width: 7px; height: 7px; border-radius: 50%; background: #5ee6a8; }

@@ -180,12 +180,12 @@ AttemptRecord = {
 | `voice.stop` | – | – | `WayfinderVoice.stop()` |
 | `voice.setHotelSpeech` | `{ on }` | `VoiceStatus` | `WayfinderVoice.useHotelSpeech` |
 | `native.present` | `{ screen: "operatorSetup" \| "modelTest" \| "voiceModels", model? }` | – | On iPad, presents the native operator form at arrival or the selected model test / voice bench during a guest session. The browser emulator uses its own operator form and test sheets. |
-| `operator.status` | – | `{ issuerInstalled, issuerStaged, eightBInstalled, eightBFile, keeraConfigured, speechHost, speechAddress, webUI }` | `SignedStayStore.issuer()`, `LocalEightBWeights`, `KeeraKeyStore.isConfigured()`, `HotelSpeechService.configured()` |
+| `operator.status` | – | `{ issuerInstalled, issuerStaged, eightBInstalled, eightBFile, keeraConfigured, speechHost, speechAddress, webUI }` | `SignedStayStore.issuer()`, `LocalEightBWeights`, `KeeraKeyStore.isConfigured()`, `HotelSpeechService.configured()`. Browser: `keeraConfigured` is the dev server's (`/api/dev/status`), never the key itself. |
 | `operator.chooseIssuerKey` | `{ staged: bool }` | `{ message }` | `SignedIssuerSetupSection.authorize` logic (picker or staged key, device-owner auth) |
 | `operator.importEightB` | – | – (progress as `operator.import`) | Document picker + `LocalEightBWeights.shared.install(from:)` |
 | `operator.cancelImport` | – | – | Cancel the import task |
-| `operator.saveKeeraKey` | `{ key }` | `{ message }` | Device-owner auth, `KeeraKeyStore.save`. The key is never sent back. |
-| `operator.removeKeeraKey` | – | `{ message }` | Device-owner auth, `KeeraKeyStore.remove` |
+| `operator.saveKeeraKey` | `{ key }` | `{ message }` | Device-owner auth, `KeeraKeyStore.save`. The key is never sent back. Browser: `POST /api/operator/keera-key` on the page's origin; the dev server writes the one `LLM_API_KEY=` line into the git-ignored repo-root `.env` (0600, other lines kept), keeps the rest of that file as it found it, and uses the new key from the next request, no restart. The server loads that same `.env` at start (`process.loadEnvFile`; process environment wins). 1–1024 bytes, no whitespace, loopback only. |
+| `operator.removeKeeraKey` | – | `{ message }` | Device-owner auth, `KeeraKeyStore.remove`. Browser: `POST /api/operator/keera-key {remove:true}` drops the line from that `.env`. |
 | `operator.saveSpeech` | `{ address, token }` | `{ message }` | Device-owner auth, `HotelSpeechService.save()` |
 | `operator.setWebUI` | `{ on }` | – | Writes the `BellBotWebUI` user default; `false` returns to the native SwiftUI root |
 | `lobby.document` | – | string | Reads the bundled robot-sim HTML for the same-origin lobby frame. |

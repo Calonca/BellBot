@@ -230,6 +230,8 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
       llm: state === "preparing" ? "preparing" : state !== "failed",
       llmDetail: state === "failed" ? localLlm.detail() : state === "preparing" ? localLlm.detail() : "",
       llmUrl: cfg.modelBaseUrl,
+      // The one bit the page may know about the key: whether the dev server holds one.
+      keeraConfigured: cfg.modelApiKey !== "",
       tts: cfg.ttsUrl !== undefined,
       stt: cfg.sttUrl !== undefined,
       sttDetail: cfg.sttUrl === undefined ? "speech recognition is not available" : "",

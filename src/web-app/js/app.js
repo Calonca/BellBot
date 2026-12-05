@@ -134,6 +134,8 @@
   // Third person view: BellBot's screen is for looking at, not using. A click on it is not passed to the app;
   // it flies the camera into the screen (Robot screen view), where the guest UI is usable.
   document.addEventListener('click', (e) => {
+    // Operator setup is a form: its clicks belong to the form (Save key), not to the camera.
+    if (S.screen === 'setup') return;
     if (S.view !== '3d' || !tablet || !tablet.root.contains(e.target)) return;
     e.preventDefault();
     e.stopPropagation();
@@ -425,6 +427,7 @@
   N.on('voice.partial', (p) => { audio.partial = String(p?.text || ''); renderAudioDebug(); });
   N.on('voice.endpoint', (p) => audioLog('endpoint', p?.state || ''));
   N.on('voice.resumed', () => audioLog('resumed', 'guest kept talking'));
+  N.on('debug.route', (p) => { const d = String(p?.detail || ''); audioLog('route', d, /failed/.test(d)); console.log('[route]', d); });
   N.on('voice.level', (p) => {
     audio.level = Math.max(0, Math.min(1, Number(p?.level) || 0));
     audio.peak = Math.max(audio.level, audio.peak * 0.97);
@@ -1028,10 +1031,19 @@
     // the browser runs its own recognition camera; on the iPad the arrival watcher reports through kioskStatus
     const camText = S.camera === 'noModel' ? 'No face model' : S.camera === 'unavailable' ? 'Camera off' : 'Camera on';
     const dot = N.backend === 'dev' ? `<span class="camera-on ${S.camera && S.camera !== 'active' ? 'off' : ''}" id="cameraOn"><i></i>${camText}</span>` : '';
+    // The model capsule sits beside Check in, so the operator can switch models before a guest opens a chat.
+    if (!S.models) loadHomeModels();
     // Check in sits top right; anyone (no booking needed) can ask BellBot from the big mic at the bottom.
-    return `${line}<div class="home-top">${dot}<span class="grow"></span>
+    return `${line}<div class="home-top">${dot}<span class="grow"></span>${modelControl(false)}
       <button class="capsule home-checkin ${S.recognize.invite ? 'invite' : ''}" data-act="goCheckIn" id="homeCheckIn">${icon('key-round')}Check in</button></div>
       ${ask ? `<div class="home-bar"><div class="voice"><div class="voice-state" id="homeListen"><i></i>Listening — say hello whenever you are ready</div></div></div>` : ''}`;
+  }
+  let homeModelsLoading = false;
+  function loadHomeModels() {
+    if (homeModelsLoading) return;
+    homeModelsLoading = true;
+    call('models.list').then((m) => { if (m && !S.models) { S.models = m; render(); } })
+      .catch(() => {}).finally(() => { homeModelsLoading = false; });
   }
   // Visitor chat: hotel info and wayfinding without a stay. Shown only when the backend says it has it (app.info).
   const visitorChat = () => !!S.info.visitorChat;
@@ -2180,11 +2192,11 @@
       `Choose ${esc(st.eightBFile || 'apertus-v1.5-8b-text-q4_k_m.gguf')} from Files.`);
     const tests = group('Model tests', rowEl(`<button class="btn-plain" data-act="present" data-screen="modelTest" ${s.importing || busy ? 'disabled' : ''}>Choose a model to test</button>`));
     const keera = group('Keera API key',
-      (st.keeraConfigured === undefined || st.keeraConfigured === null ? '' : rowEl(`${icon(st.keeraConfigured ? 'key-round' : 'key')}<span>${st.keeraConfigured ? (dev ? 'Key held by the dev server' : 'Key saved on this iPad') : 'No key configured'}</span>`))
-      + rowEl(`<input class="text-input" type="password" id="keeraKey" placeholder="Enter a new API key" autocomplete="off" autocapitalize="none" spellcheck="false" ${busy || dev ? 'disabled' : ''}>`)
-      + rowEl(`<button class="btn-plain" data-act="saveKey" ${busy || dev ? 'disabled' : ''}>${st.keeraConfigured ? 'Replace key' : 'Save key'}</button>`)
-      + (st.keeraConfigured && !dev ? rowEl(`<button class="btn-danger" data-act="askRemoveKey" ${busy ? 'disabled' : ''}>Remove key</button>`) : ''),
-      dev ? 'In a browser the key stays in the dev server (LLM_API_KEY or the git-ignored .env). It never reaches the page.' : '');
+      (st.keeraConfigured === undefined || st.keeraConfigured === null ? '' : rowEl(`${icon(st.keeraConfigured ? 'key-round' : 'key')}<span>${st.keeraConfigured ? (dev ? 'Key saved on the dev server' : 'Key saved on this iPad') : 'No key configured'}</span>`))
+      + rowEl(`<input class="text-input" type="password" id="keeraKey" placeholder="Enter a new API key" autocomplete="off" autocapitalize="none" spellcheck="false" ${busy ? 'disabled' : ''}>`)
+      + rowEl(`<button class="btn-plain" data-act="saveKey" ${busy ? 'disabled' : ''}>${st.keeraConfigured ? 'Replace key' : 'Save key'}</button>`)
+      + (st.keeraConfigured ? rowEl(`<button class="btn-danger" data-act="askRemoveKey" ${busy ? 'disabled' : ''}>Remove key</button>`) : ''),
+      dev ? 'The key is saved on the dev server, in the git-ignored .env at the repository root (mode 0600, other lines kept), and never returns to the page. The server loads that .env at start and uses a new key from the next request, without a restart.' : '');
     const speech = group('Hotel speech service',
       (st.speechHost ? rowEl(`${icon('audio-waveform')}<span>Saved service · ${esc(st.speechHost)}</span>`) : '')
       + rowEl(`<input class="text-input" id="speechAddress" placeholder="HTTPS service address" inputmode="url" autocapitalize="none" spellcheck="false" value="${esc(s.speechAddress)}" ${busy || dev ? 'disabled' : ''}>`)
@@ -2430,8 +2442,10 @@
   // will not open one without one — so there is no Talk button to press: on BellBot's face the same
   // gesture opens the visitor chat, which starts listening, and a live chat goes to standby.
   let armedByGesture = false;
-  function armOnGesture() {
+  function armOnGesture(e) {
     if (armedByGesture) return;
+    // Switching models is the operator's gesture, not a guest saying hello.
+    if (e && e.target && e.target.closest && e.target.closest('.model-capsule, .menu-layer, [data-act="pickModel"], [data-act="refreshModels"], [data-act="present"]')) return;
     if (S.devSheet || S.screen === 'gate' || S.screen === 'arrival' || S.screen === 'setup') return;
     const home = S.screen === 'home' && !S.session && visitorChat();
     if (!home && !(S.chat && S.screen === 'concierge')) return;

@@ -1,4 +1,5 @@
 /** Everything the server reads from the environment, in one place. */
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -17,7 +18,12 @@ export type Config = {
   readonly storePath: string;
 
   /* ---- models: an OpenAI-compatible endpoint, the same shape dev_server.py talked to ---- */
+  /** The endpoint right now: explicit, Keera when a key exists, otherwise the local model. */
   readonly modelBaseUrl: string;
+  /**
+   * The key, read live: Operator setup in a browser saves one into the .env and the running process
+   * uses it on the next request (`config.modelApiKey` is a getter over the module's mutable value).
+   */
   readonly modelApiKey: string;
   /** No key, no explicit endpoint, no explicit live URL: provision and start the local Apertus Mini. */
   readonly localLlm: boolean;
@@ -48,8 +54,14 @@ const env = (name: string): string | undefined => {
 };
 
 const KEERA_BASE = "https://gateway.keera.ch/api/v1";
+export const LIVE_MODEL_ID = "apertus-mini-1.5b";
 const LOCAL_LLM_URL = "http://127.0.0.1:8799/v1";
-const LOCAL_LLM_MODEL = "apertus-mini-1.5b";
+export const KEERA_MODEL_IDS = [
+  "apertus-v1-5-8b",
+  "apertus-v1-5-70b",
+  "apertus-v1-5-8b-thinking",
+  "apertus-v1-5-70b-thinking",
+] as const;
 
 const number = (name: string, fallback: number): number => {
   const raw = env(name);
@@ -61,44 +73,46 @@ const number = (name: string, fallback: number): number => {
 const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
 
 /**
+ * The git-ignored `.env` at the repository root: the deployment file the operator's script writes
+ * (LLM_API_KEY, LLM_BASE_URL) and the live units load through `EnvironmentFile=`. A plain
+ * `node src/server/src/index.ts` reads it here, with Node's own parser (`KEY=value` lines,
+ * `#` comments, optional quotes), so the file the operator writes is the file this process reads.
+ *
+ * Process environment wins: `loadEnvFile` never overwrites a variable that is already set, so
+ * `LLM_API_KEY=... node ...` stays the override.
+ */
+const envFile = env("LLM_ENV_FILE") ?? env("BELLBOT_ENV_FILE") ?? path.join(repoRoot, ".env");
+if (existsSync(envFile)) process.loadEnvFile(envFile);
+
+/**
+ * The key is mutable on purpose (Operator setup, in a browser) and read through a getter, so the
+ * gateway and the orchestrator read the same value this process has *now*, not the one it started
+ * with. Nothing logs it and no route returns it.
+ */
+let modelApiKey = env("LLM_API_KEY") ?? "";
+
+/**
  * The model endpoint, in the order that keeps every existing setup working:
  *   1. an explicit `LLM_BASE_URL` (the live demo, `tools/e2e.sh`, a gateway) wins;
  *   2. `LLM_API_KEY` means Keera, whose 70B stays the delegation path;
  *   3. neither: the local Apertus Mini, which this server provisions and starts.
  * `BELLBOT_LIVE_LLM_URL` names the local endpoint without turning provisioning off.
  */
-const liveLlm = (() => {
-  const explicit = env("LLM_BASE_URL");
-  const key = env("LLM_API_KEY");
-  const liveUrl = (env("BELLBOT_LIVE_LLM_URL") ?? LOCAL_LLM_URL).replace(/\/+$/, "");
-  const local = explicit === undefined && key === undefined;
-  return {
-    base: (explicit ?? (local ? liveUrl : KEERA_BASE)).replace(/\/+$/, ""),
-    local,
-    liveUrl,
-    // Only the default endpoint is ours to start: another URL means someone else runs it.
-    start: local && env("BELLBOT_LIVE_LLM_URL") === undefined,
-    key: key ?? ""
-  };
-})();
+const configuredBase = env("LLM_BASE_URL");
+const explicitBase = configuredBase === undefined ? undefined : configuredBase.replace(/\/+$/, "");
+const liveUrl = (env("BELLBOT_LIVE_LLM_URL") ?? LOCAL_LLM_URL).replace(/\/+$/, "");
+/** Which endpoint the getters below answer with; a saved key moves it, and removing it moves back. */
+let keeraMode = modelApiKey !== "";
+/** Only the default local endpoint is ours to start: another URL means someone else runs it. */
+const startLocalLlm = explicitBase === undefined && env("BELLBOT_LIVE_LLM_URL") === undefined && !keeraMode;
+/** The mode a route table was opened in decides JSON form and schema; those cannot change mid-open. */
+const localStart = explicitBase === undefined && !keeraMode;
 
-const liveLlmSettings = () => ({
-  modelBaseUrl: liveLlm.base,
-  modelApiKey: liveLlm.key,
-  // A teammate with no key gets the local model as the only offer, and the router asks it for JSON:
-  // the 1.5B answers the route schema reliably where native tool calls are a coin flip.
-  localLlm: liveLlm.start,
-  liveLlmUrl: liveLlm.liveUrl,
-  liveLlmPort: number("BELLBOT_LLM_PORT", 8799),
-  routeSchema: liveLlm.local && env("BELLBOT_ROUTE_SCHEMA") !== "0",
-  defaultModel: env("BELLBOT_DEFAULT_MODEL") ?? (liveLlm.local ? LOCAL_LLM_MODEL : "apertus-v1-5-70b"),
-  models: (env("BELLBOT_MODELS") ?? (liveLlm.local
-    ? LOCAL_LLM_MODEL
-    : "apertus-v1-5-8b,apertus-v1-5-70b,apertus-v1-5-8b-thinking,apertus-v1-5-70b-thinking"))
-    .split(",").map((id) => id.trim()).filter(Boolean),
-  routeJsonForm: env("DEV_ROUTE_JSON") === "1" || (liveLlm.local && env("DEV_ROUTE_JSON") === undefined),
-  answerModel: env("BELLBOT_ANSWER_MODEL") ?? (liveLlm.local ? LOCAL_LLM_MODEL : "apertus-v1-5-70b")
-});
+/** Swap the running key. Called by /api/operator/keera-key after the .env is written. */
+export const setModelApiKey = (value: string): void => {
+  modelApiKey = value;
+  if (explicitBase === undefined) keeraMode = value !== "";
+};
 
 export const config: Config = {
   webRoot: env("BELLBOT_WEB_ROOT") ?? path.join(repoRoot, "src/web-app"),
@@ -109,8 +123,34 @@ export const config: Config = {
   port: number("BELLBOT_PORT", 8791),
   storePath: env("BELLBOT_DURABLE_STORE") ?? path.join(repoRoot, "src/server/bellbot.sqlite"),
 
-  ...liveLlmSettings(),
+  get modelBaseUrl(): string {
+    if (explicitBase !== undefined) return explicitBase;
+    return keeraMode ? KEERA_BASE : liveUrl;
+  },
+  get modelApiKey(): string {
+    return modelApiKey;
+  },
+  get localLlm(): boolean {
+    return startLocalLlm;
+  },
+  liveLlmUrl: liveUrl,
+  liveLlmPort: number("BELLBOT_LLM_PORT", 8799),
+  routeSchema: localStart && env("BELLBOT_ROUTE_SCHEMA") !== "0",
+  get defaultModel(): string {
+    return env("BELLBOT_DEFAULT_MODEL") ?? (keeraMode ? "apertus-v1-5-70b" : LIVE_MODEL_ID);
+  },
+  get models(): readonly string[] {
+    const configured = env("BELLBOT_MODELS");
+    // A keyless clone offers only the local model; the picker does not list endpoints it lacks.
+    const fallback = keeraMode ? KEERA_MODEL_IDS.join(",") : LIVE_MODEL_ID;
+    return (configured ?? fallback).split(",").map((id) => id.trim()).filter(Boolean);
+  },
+  // A teammate with no key gets the JSON form for the 1.5B: it reads the route reliably there.
+  routeJsonForm: env("DEV_ROUTE_JSON") === "1" || (localStart && env("DEV_ROUTE_JSON") === undefined),
   routeModel: env("DEV_ROUTE_MODEL") ?? "route-model",
+  get answerModel(): string {
+    return env("BELLBOT_ANSWER_MODEL") ?? (keeraMode ? "apertus-v1-5-70b" : LIVE_MODEL_ID);
+  },
 
   ttsUrl: env("BELLBOT_TTS_URL"),
   sttUrl: env("BELLBOT_STT_URL")

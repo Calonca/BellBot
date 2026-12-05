@@ -36,7 +36,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { config, type Config } from "../config.ts";
+import { KEERA_MODEL_IDS, LIVE_MODEL_ID, config, type Config } from "../config.ts";
 import { log } from "../log.ts";
 
 /* -------------------------------------------------------------------------------------- router */
@@ -344,7 +344,8 @@ const endpointModel = (cfg: Config, id: string): Model<"openai-completions"> => 
   name: id,
   api: "openai-completions",
   provider: PROVIDER_ID,
-  baseUrl: cfg.modelBaseUrl,
+  // Read per request: the operator's saved key moves the endpoint to Keera without a restart.
+  get baseUrl(): string { return cfg.modelBaseUrl; },
   reasoning: id.toLowerCase().includes("thinking"),
   input: ["text"],
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -358,13 +359,16 @@ const endpointModel = (cfg: Config, id: string): Model<"openai-completions"> => 
 export const endpointModels = (cfg: Config = config): Models => {
   // The ids the model routes may ask for. `routeModel` is in it on purpose: with DEV_ROUTE_MODEL
   // unset it is the literal "route-model", which is what dev_server.py sent too.
+  // Both endpoint families are registered whichever one is live now, so saving a key mid-run can
+  // name a Keera id on the next request (and removing it can name the local one again).
   const ids = [...new Set([
     ...(cfg.models.length > 0 ? cfg.models : [cfg.defaultModel]),
+    ...KEERA_MODEL_IDS,
+    LIVE_MODEL_ID,
     cfg.defaultModel,
     cfg.routeModel,
     cfg.answerModel,
   ])];
-  const key = cfg.modelApiKey || "bellbot-keyless-local";
   const provider = createProvider({
     id: PROVIDER_ID,
     name: "BellBot OpenAI-compatible endpoint",
@@ -372,8 +376,9 @@ export const endpointModels = (cfg: Config = config): Models => {
     auth: {
       apiKey: {
         name: "LLM_API_KEY",
+        // Read per request: Operator setup in a browser can save a key while this process runs.
         resolve: async () => ({
-          auth: { apiKey: key },
+          auth: { apiKey: cfg.modelApiKey || "bellbot-keyless-local" },
           source: cfg.modelApiKey ? "LLM_API_KEY" : "keyless local endpoint (placeholder)",
         }),
       },
