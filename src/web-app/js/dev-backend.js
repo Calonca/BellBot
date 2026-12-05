@@ -1189,7 +1189,9 @@
     r.sent = r.capture.samples();
     traceEvent("stt.partial.send", { samples: r.sent });
     try {
-      const res = await transcribeSwiss(r.capture.wav(r.from));
+      // A partial only needs the last few seconds: re-sending the whole turn grows without bound on an
+      // always-open microphone (it once passed the server's 1 MiB body limit and every request failed).
+      const res = await transcribeSwiss(r.capture.wav(Math.max(r.from, r.sent - 8 * 16000)));
       const words = res.ok ? heardWords(res, r) : '';
       if (r === rec && voice.state === 'recording' && words) emit('voice.partial', { text: words });
     } catch (e) { /* the final transcript still runs */ }
@@ -1327,7 +1329,8 @@
     } else {
       // The stream and its meter stay open: the guest may interrupt the reply this turn starts. The
       // words of this turn are taken now, before the buffer is trimmed for the next one.
-      const turnWav = r.capture.wav(r.from);
+      // At most the last 28 s: a turn is capped at 30 s, and a stale start must never make an unbounded upload.
+      const turnWav = r.capture.wav(Math.max(r.from, r.capture.samples() - 28 * 16000));
       r.sent = 0;
       if (current !== voiceAttempt) fail('Cancelled.');
       if (!r.spoke) {
