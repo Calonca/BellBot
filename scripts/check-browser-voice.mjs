@@ -46,6 +46,10 @@
 //   checkin     the ML-2048 check-in by voice with zero clicks, in the 3D lobby, in ?view=2d and from a recognised
 //               guest's chat; every step must run on page rules (scripts/voice-checkin-phase.mjs; no --wav needed;
 //               --cases 3d,2d,guest, --shots <dir>, --intent "I check in.").
+//   presence    people coming and going in front of the camera (a scripted face scene, the page's own loop):
+//               A arrives and is greeted once, stays with no repeat, leaves and the mic closes, B is greeted,
+//               A joins B, a known guest and a stranger arrive together (scripts/presence-phase.mjs; no --wav
+//               needed; --cases 2d,3d, --shots <dir>, --trace).
 // Every phase fails if a Talk button (#guestVoice / data-act="voice") is ever rendered.
 //
 // Exit code 0 when the chosen phase's expectations hold, 1 otherwise. --json prints the report only.
@@ -59,12 +63,12 @@ const args = Object.fromEntries(process.argv.slice(2).reduce((acc, a, i, all) =>
 const port = String(args.port || '8791');
 const phase = String(args.phase || 'e2e');
 const wav = args.wav && existsSync(args.wav) ? String(args.wav) : null;
-if (!wav && phase !== 'latency' && phase !== 'handoff' && phase !== 'language' && phase !== 'checkin') {
+if (!wav && phase !== 'latency' && phase !== 'handoff' && phase !== 'language' && phase !== 'checkin' && phase !== 'presence') {
   console.error('check-browser-voice: pass --wav <mono 16 kHz wav>; see the header for a fixture.');
   process.exit(2);
 }
-if (!['permission', 'refusal', 'capture', 'resume', 'silence', 'e2e', 'duplex', 'latency', 'handoff', 'language', 'checkin'].includes(phase)) {
-  console.error('check-browser-voice: --phase must be permission, refusal, capture, resume, silence, e2e, duplex, latency, handoff, language or checkin.');
+if (!['permission', 'refusal', 'capture', 'resume', 'silence', 'e2e', 'duplex', 'latency', 'handoff', 'language', 'checkin', 'presence'].includes(phase)) {
+  console.error('check-browser-voice: --phase must be permission, refusal, capture, resume, silence, e2e, duplex, latency, handoff, language, checkin or presence.');
   process.exit(2);
 }
 
@@ -96,6 +100,11 @@ if (phase === 'checkin') {
   // The ML-2048 check-in by voice with zero clicks: 3D, 2D and a recognised guest's chat.
   const { runCheckin } = await import('./voice-checkin-phase.mjs');
   process.exit(await runCheckin({ playwright, executablePath, origin, args }));
+}
+if (phase === 'presence') {
+  // People coming and going: one greeting per presence, the newcomer greeted, the mic follows the room.
+  const { runPresence } = await import('./presence-phase.mjs');
+  process.exit(await runPresence({ playwright, executablePath, origin, args }));
 }
 if (phase === 'handoff') {
   // The live model's acknowledgement, the job's waiting lines and its answer through the one speech queue.
