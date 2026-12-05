@@ -2195,7 +2195,7 @@
       + rowEl(`<input class="text-input" type="password" id="keeraKey" placeholder="Enter a new API key" autocomplete="off" autocapitalize="none" spellcheck="false" ${busy ? 'disabled' : ''}>`)
       + rowEl(`<button class="btn-plain" data-act="saveKey" ${busy ? 'disabled' : ''}>${st.keeraConfigured ? 'Replace key' : 'Save key'}</button>`)
       + (st.keeraConfigured ? rowEl(`<button class="btn-danger" data-act="askRemoveKey" ${busy ? 'disabled' : ''}>Remove key</button>`) : ''),
-      dev ? 'The key is saved on the dev server (the git-ignored .env, mode 0600) and never returns to the page. It is used from the next request, without a restart.' : '');
+      dev ? 'The key is saved on the dev server, in the git-ignored .env at the repository root (mode 0600, other lines kept), and never returns to the page. The server loads that .env at start and uses a new key from the next request, without a restart.' : '');
     const speech = group('Hotel speech service',
       (st.speechHost ? rowEl(`${icon('audio-waveform')}<span>Saved service · ${esc(st.speechHost)}</span>`) : '')
       + rowEl(`<input class="text-input" id="speechAddress" placeholder="HTTPS service address" inputmode="url" autocapitalize="none" spellcheck="false" value="${esc(s.speechAddress)}" ${busy || dev ? 'disabled' : ''}>`)
