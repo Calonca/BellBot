@@ -7,7 +7,7 @@
 //   guest  a recognised guest's chat is open (Alex Morgan) when the guest asks to check in
 // A case passes when the page enters the check-in, finds the booking, opens the ID camera, reaches the face step
 // and issues the key, with no trusted click and no /api/dev/answer call after the check-in started (every step is
-// a page rule). --shots <dir> keeps a screenshot per step. --intent overrides the first line.
+// a page rule). --viewport WxH (default 1305x1022). --shots <dir> keeps a screenshot per step. --intent overrides the first line.
 // --lang it|de|fr: the same walk in that language (synthesised guest lines; the booking found by name in Italian).
 const LANG_LINES = {
   en: ['I would like to check in.', 'M L two zero four eight.', "Yes, that's me."],
@@ -20,7 +20,8 @@ const LINES = (intent, lang = 'en') => { const l = [...(LANG_LINES[lang] || LANG
 async function runCase({ playwright, executablePath, origin, args, name, wavs, lines }) {
   const browser = await playwright.chromium.launch({ executablePath, headless: true, args: ['--no-sandbox', '--autoplay-policy=no-user-gesture-required',
     '--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
-  const context = await browser.newContext({ viewport: { width: 1305, height: 1022 } });
+  const [vw, vh] = String(args.viewport && args.viewport !== true ? args.viewport : '1305x1022').split('x').map(Number);
+  const context = await browser.newContext({ viewport: { width: vw || 1305, height: vh || 1022 } });
   await context.grantPermissions(['microphone', 'camera'], { origin });
   const page = await context.newPage();
   const errors = [];
