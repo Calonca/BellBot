@@ -1431,7 +1431,9 @@
     try {
       // Apertus writes a free answer (streamed) while it also picks an action; open questions get the answer.
       // The iPad's router supplies its final reply. The browser backend also streams a separate answer.
-      const answer = N.backend === 'dev' ? call('concierge.answer', { text, history }).catch((e) => ({ error: e })) : null;
+      const answer = N.backend === 'dev' ? call('concierge.answer', { text, history }).catch((e) => ({ error: e }))
+        // On the iPad the hosted server answers open questions, with its Google Maps tools.
+        : viaNative() && mapsLive() ? serverPost('/api/dev/answer', { text, history }, 30000).catch((e) => ({ error: e })) : null;
       const action = await call('concierge.route', { text, history, model: S.models && S.models.selected });
       if (token !== c.token) return;
       const indoor = indoorTarget(action, text);
@@ -1448,7 +1450,7 @@
         c.streamLine = null;
         if (token !== c.token) return;
         ln.text = res.error || !res.text ? (action.value || ln.text || 'I’m here. Ask me for directions, a ride, or your stay.') : res.text;
-        if (res.error && readAloud) play(ln.text);
+        if ((res.error || N.backend === 'native') && readAloud) play(ln.text);
       } else {
         if (answer) call('concierge.dropAnswer').catch(() => {});
         respond(action);
@@ -1967,20 +1969,27 @@
   const toStop = (p) => ({ id: p.id, placeId: p.id, live: true, name: p.name, category: p.category, icon: mapIcon(p.category),
     location: p.location, meters: p.meters, minutes: Math.max(1, Math.round(p.meters / 75)), address: p.address,
     openNow: p.openNow, mapsUri: p.mapsUri, directions: [] });
-  const mapsLive = () => /^https?:$/.test(location.protocol) && navigator.onLine && !localOnly()
+  // The iPad loads this page from its bundle (file:), so it reaches the hosted server through the native
+  // bridge (server.post, token in the Keychain); a browser served by the server calls it on its own origin.
+  const viaNative = () => N.backend === 'native' && S.info.server === true;
+  async function serverPost(path, body, timeout = 12000) {
+    const data = viaNative() ? await call('server.post', { path, body })
+      : await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+        signal: AbortSignal.timeout(timeout) }).then((r) => r.json());
+    if (!data || data.ok === false) throw new Error(data?.error || 'The BellBot server is unavailable.');
+    return data;
+  }
+  const mapsLive = () => (/^https?:$/.test(location.protocol) || viaNative()) && navigator.onLine && !localOnly()
     && !(S.models?.forcedOffline ?? S.info.forcedOffline);
   let mapsConfig;
-  const mapsConfigured = () => (mapsConfig ||= fetch('/api/maps/config', { cache: 'no-store' })
-    .then((r) => r.json()).catch(() => ({ places: false })));
+  const mapsConfigured = () => (viaNative() ? Promise.resolve({ places: true })
+    : (mapsConfig ||= fetch('/api/maps/config', { cache: 'no-store' }).then((r) => r.json()).catch(() => ({ places: false }))));
   async function loadLivePlaces(m) {
     if (!mapsLive() || !(await mapsConfigured()).places) return;
     m.places = { status: 'loading', stops: [] };
     render();
     try {
-      const r = await fetch('/api/maps/places', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: m.action.value || '' }), signal: AbortSignal.timeout(10000) });
-      const data = await r.json();
-      if (!data.ok) throw new Error(data.error || 'Google Maps is unavailable.');
+      const data = await serverPost('/api/maps/places', { query: m.action.value || '' }, 10000);
       m.places = { status: 'ready', stops: data.places.map(toStop) };
     } catch (e) {
       m.places = { status: 'failed', stops: [], error: e.message };
@@ -1995,10 +2004,8 @@
     m.routes ||= {};
     if (!m.routes[key]) {
       const entry = m.routes[key] = { status: 'loading' };
-      fetch('/api/maps/route', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ placeId: stop.placeId, name: stop.name, mode: mapMode(m) }), signal: AbortSignal.timeout(12000) })
-        .then((r) => r.json())
-        .then((data) => { if (!data.ok) throw new Error(data.error || 'No route found.'); Object.assign(entry, { status: 'ready', data: data.route }); })
+      serverPost('/api/maps/route', { placeId: stop.placeId, name: stop.name, mode: mapMode(m) })
+        .then((data) => Object.assign(entry, { status: 'ready', data: data.route }))
         .catch((e) => Object.assign(entry, { status: 'failed', error: e.message }))
         .finally(() => { if (S.chat?.map === m) render(); });
     }
@@ -2068,7 +2075,7 @@
       <div class="sheet-body" data-keep-scroll="map"><div style="display:flex;flex-direction:column;gap:14px">
         <h1 class="large-title">${matches[0]?.live ? 'Around the hotel' : 'Central Basel'}</h1>
         <div class="caption secondary" style="display:flex;justify-content:space-between"><span style="display:inline-flex;gap:6px;align-items:center">${icon('map')}${mapLabel}</span>${live ? '' : '<span>Schematic · North up</span>'}</div>
-        <div ${online ? 'id="googleMapSlot"' : ''}>${live ? '' : plan}</div>
+        <div ${online ? 'id="googleMapSlot"' : ''}>${live || matches[0]?.live ? '' : plan}</div>
         ${details}</div></div></div></div>`;
   }
 

@@ -276,7 +276,14 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         case "app.info":
             return ["backend": "native", "localOnly": false, "forcedOffline": BellBotModel.forcedOffline,
                     "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
-                    "openTablet": ProcessInfo.processInfo.environment["CONCIERGE_FLOW_CHECK"] != nil] as [String: Any]
+                    "openTablet": ProcessInfo.processInfo.environment["CONCIERGE_FLOW_CHECK"] != nil,
+                    // The hosted server (live Google Maps, area answers); the page calls it through server.post.
+                    "server": HotelServer.configured() != nil && !localOnly && !BellBotModel.forcedOffline] as [String: Any]
+        case "server.post":
+            guard !localOnly, !BellBotModel.forcedOffline, let server = HotelServer.configured() else {
+                throw HybridFailure("The BellBot server is not configured on this iPad.")
+            }
+            return try await server.post(string(args["path"]), body: args["body"] as? [String: Any] ?? [:])
         case "gate.load": return gateState()
         case "gate.retry":
             scanner.retryGuestRecord()

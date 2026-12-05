@@ -18,6 +18,11 @@ export type Config = {
    */
   readonly mapsServerKey: string;
   readonly host: string;
+  /**
+   * When set (`BELLBOT_ACCESS_TOKEN`), every `/api/*` and `/durable/*` request must carry
+   * `X-BellBot-Authorization: Bearer <token>`: the hosted server is on a public URL. Unset on a laptop.
+   */
+  readonly accessToken: string;
   readonly port: number;
   /** The SQLite file the durable store owns. */
   readonly storePath: string;
@@ -126,6 +131,7 @@ export const config: Config = {
   mapsBrowserKey: env("GOOGLE_MAPS_BROWSER_KEY") ?? "",
   mapsServerKey: env("GOOGLE_MAPS_SERVER_KEY") ?? env("GOOGLE_MAPS_API_KEY") ?? "",
   host: env("BELLBOT_HOST") ?? "127.0.0.1",
+  accessToken: env("BELLBOT_ACCESS_TOKEN") ?? "",
   port: number("BELLBOT_PORT", 8791),
   storePath: env("BELLBOT_DURABLE_STORE") ?? path.join(repoRoot, "src/server/bellbot.sqlite"),
 

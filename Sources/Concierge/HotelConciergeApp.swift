@@ -4,7 +4,7 @@ import UIKit
 @main
 struct HotelConciergeApp: App {
     @Environment(\.scenePhase) private var phase
-    private let bootstrapError = [KeeraKeyStore.bootstrapError, HotelSpeechService.bootstrapError].compactMap { $0 }.first
+    private let bootstrapError = [KeeraKeyStore.bootstrapError, HotelSpeechService.bootstrapError, HotelServer.bootstrapError].compactMap { $0 }.first
     private let engine = ApertusEngine()
     private static let testID = ProcessInfo.processInfo.environment["BELLBOT_LOCAL_8B_TEST_ID"].flatMap(UUID.init(uuidString:))
     @State private var showingModelTest = testID != nil

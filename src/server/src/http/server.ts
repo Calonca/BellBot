@@ -5,6 +5,7 @@
  * JSON helper, and a static file reader that refuses to escape the web root.
  */
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { createHash, timingSafeEqual } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { config, roots } from "../config.ts";
 import { log } from "../log.ts";
@@ -53,6 +54,16 @@ const rawBody = (request: IncomingMessage, limit = 1 << 20): Promise<Buffer> =>
 const body = async (request: IncomingMessage, limit = 1 << 20): Promise<string> =>
   (await rawBody(request, limit)).toString("utf8");
 
+const digest = (value: string): Buffer => createHash("sha256").update(value).digest();
+
+/** The hosted server's gate: `X-BellBot-Authorization: Bearer <BELLBOT_ACCESS_TOKEN>`, compared in constant time. */
+const authorized = (request: IncomingMessage, token: string): boolean => {
+  if (!token) return true;
+  const header = request.headers["x-bellbot-authorization"];
+  const presented = typeof header === "string" ? header.replace(/^Bearer\s+/i, "") : "";
+  return timingSafeEqual(digest(presented), digest(token));
+};
+
 export type Started = { readonly url: string; readonly close: () => Promise<void> };
 
 export const start = async <Ctx>(
@@ -65,6 +76,12 @@ export const start = async <Ctx>(
     const started = Date.now();
     const url = new URL(request.url ?? "/", "http://localhost");
     try {
+      if ((url.pathname.startsWith("/api/") || url.pathname.startsWith("/durable/")) && request.method !== "OPTIONS" &&
+          !authorized(request, config.accessToken)) {
+        json(response, { ok: false, error: "unauthorized" }, 401);
+        log(`${request.method} ${url.pathname} 401`);
+        return;
+      }
       const route = table.get(`${request.method} ${url.pathname}`);
       if (route) {
         const method = request.method === "POST" ? "POST" : "GET";
