@@ -2149,9 +2149,23 @@
       }
     }
     if (current !== voiceAttempt) fail('Cancelled.');
-    if (r.typed) { rec = null; voiceStop(); }
+    if (r.typed) { rec = null; voiceStop(); return text && text.trim() ? { text: text.trim() } : { text: '', noSpeech: true }; }
     else { freshRecorder(r); setVoice('idle'); } // the live mic keeps listening: the reply can be interrupted
-    if (!text || !text.trim()) fail('No speech was recognized. Try again or type your message.');
+    if (!text || !text.trim()) {
+      // The microphone heard speech but recognition wrote nothing (a quiet "Hello?", a broken word): the
+      // guest is never left in silence — one re-prompt in the session language, at most once in a run of
+      // empty turns (15 s), so a noisy corner cannot loop it. A typed empty sheet stays quiet.
+      if (performance.now() - lastRepromptAt > 15000) {
+        lastRepromptAt = performance.now();
+        const say = SAY_AGAIN_IN_PAGE[guestLang] || SAY_AGAIN_IN_PAGE.en;
+        traceEvent('voice.reprompt', { lang: guestLang });
+        const speaker = streamSpeaker({});
+        speaker.push(say);
+        speaker.end();
+        speaker.finished.catch(() => {});
+      }
+      return { text: '', noSpeech: true };
+    }
     return { text: text.trim() };
   }
   // The mic stand-in: lives outside #app so the UI's re-renders keep the text.
@@ -2172,6 +2186,13 @@
       setTimeout(() => input.focus(), 0);
     });
   }
+  // The one re-prompt for speech that was heard but not recognized, in the session language (the server's
+  // SAY_AGAIN_IN in agent/tiers.ts). Spoken once per run of empty turns, never silence.
+  const SAY_AGAIN_IN_PAGE = {
+    en: 'Sorry, could you say that again?', fr: 'Pardon, pouvez-vous répéter ?',
+    it: 'Scusi, può ripetere?', de: 'Entschuldigung, können Sie das wiederholen?',
+  };
+  let lastRepromptAt = 0;
   // Languages heard and spoken: Whisper detects the guest's language; the dev server speaks the languages it
   // lists in ttsLangs, all with open voices (Kokoro; Piper for German). Without one the reply stays text only.
   let guestLang = 'en';
