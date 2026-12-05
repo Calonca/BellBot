@@ -371,6 +371,7 @@ final class ConversationAudioPlane {
         do {
             try engine.start()
         } catch {
+            HybridBridge.logFailure("audio.engineStart", error)
             // A voice-processing engine that will not start (a reply's rewiring, a route change, memory held by
             // the local model): rebuild it plainly and try once more, so the guest is still heard and answered.
             if tapped { engine.inputNode.removeTap(onBus: 0) }
@@ -604,6 +605,7 @@ final class ConversationAudioPlane {
         do {
             try route(format)
         } catch {
+            HybridBridge.logFailure("audio.route", error)
             // The engine stopped under the reply (rewiring with echo cancellation on): restart the plane once.
             stop()
             try start()
