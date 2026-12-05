@@ -2,8 +2,9 @@
    A turn reads left to right — mic, STT, decision, live reply, TTS, speaker — with the thinking model as a
    branch under the live reply. Each arrow carries a small chip with the words it moves, and runs while its
    request is in flight. The panel opens up to most of the screen for it. */
-#cameraDebug[open][data-voice-flow] { width: min(1200px, calc(100vw - 24px)); max-height: calc(100vh - 24px); }
-.voice-flow { padding: 0 16px 14px; color: #c6d9d2; font: 500 13px/1.35 var(--sans); }
+#cameraDebug[open][data-voice-flow] { width: min(1200px, calc(100vw - 24px)); max-height: calc(100dvh - var(--debug-bottom, 12px) - 12px); }
+/* The layout follows the panel's own width (it narrows beside the map sheet), not the window's. */
+.voice-flow { container: vflow / inline-size; padding: 0 16px 14px; color: #c6d9d2; font: 500 13px/1.35 var(--sans); }
 .vf-top { display: flex; align-items: center; gap: 10px; margin: 2px 0 10px; }
 .vf-title { margin: 0; font: 700 12px/1.2 var(--sans); letter-spacing: .08em; text-transform: uppercase; color: #8fa39d; }
 .vf-decision { margin-left: auto; padding: 3px 9px; border: 1px solid #35665a; border-radius: 999px; font: 700 12px/1.3 var(--mono); color: #b9cac4; }
@@ -174,4 +175,24 @@
   .vf-node[data-state="active"], .vf-return span[data-on] { animation: none; }
   .vf-edge[data-on] i, .vf-edge[data-on] .vf-bubble, .vf-step .vf-spin { animation: none; }
 }
-@media (max-width: 900px) { .vf-body { grid-template-columns: 1fr; } .vf-chat { display: none; } }
+/* Narrower panels (iPad landscape, or docked beside the map sheet): shorter arrows and conversation first,
+   then the conversation under the diagram, then a two-column diagram without arrows. Nothing overlaps,
+   and the conversation always stays and scrolls. */
+@container vflow (max-width: 1165px) {
+  .vf-body { grid-template-columns: minmax(0, 1fr) 260px; }
+  .vf-grid { grid-template-columns: 82px 30px 82px 30px 122px 30px minmax(168px, 1fr) 30px 78px 30px 94px; }
+}
+@container vflow (max-width: 1069px) {
+  .vf-body { grid-template-columns: minmax(0, 1fr); }
+  .vf-chat { max-height: min(320px, 45vh); }
+}
+@container vflow (max-width: 799px) {
+  .vf-grid {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-rows: none; grid-auto-rows: auto; row-gap: 8px; column-gap: 8px;
+    grid-template-areas: "mic stt" "t2 t2" "chips chips" "t1 t3" "tts spk";
+  }
+  .vf-col, .vf-vert { display: none; }
+  .vf-chat { max-height: min(360px, 50vh); }
+  .vf-tag { width: 58px; }
+}
