@@ -254,6 +254,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
                 replyHandler(["ok": true, "result": result], nil)
             } catch {
                 replyHandler(["ok": false, "error": error.localizedDescription], nil)
+                Self.logFailure(method, error)
             }
         }
     }
@@ -1078,3 +1079,19 @@ final class HybridLobbyRelay: NSObject, @preconcurrency WKScriptMessageHandler {
     }
 }
 #endif
+
+extension HybridBridge {
+    /// Every failed bridge call, with its error domain and code, in Documents/bridge-errors.log: readable over USB.
+    nonisolated static func logFailure(_ method: String, _ error: Error) {
+        let ns = error as NSError
+        var line = "\(Date()) \(method) \(ns.domain) \(ns.code) \(ns.localizedDescription)"
+        if let under = ns.userInfo[NSUnderlyingErrorKey] as? NSError { line += " | underlying \(under.domain) \(under.code)" }
+        line += " | " + MemoryDiagnostics.shortSummary() + "\n"
+        let url = URL.documentsDirectory.appendingPathComponent("bridge-errors.log")
+        if let handle = try? FileHandle(forWritingTo: url) {
+            handle.seekToEndOfFile(); handle.write(Data(line.utf8)); try? handle.close()
+        } else {
+            try? Data(line.utf8).write(to: url)
+        }
+    }
+}

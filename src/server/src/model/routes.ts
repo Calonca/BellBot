@@ -250,7 +250,9 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     const prev = openUtterance;
     const continues = prev !== undefined && !prev.ignored && Date.now() - prev.at < RESUME_WINDOW_MS &&
       (cutReply ? cutReply.spoken.trim() === "" : !prev.liveDone);
-    const parts = continues ? [...prev.parts, said].slice(-6) : [said];
+    // Capped at the immediately previous unanswered words: a chain of cut replies must not re-join the same earlier
+    // text again and again ("Which is like America. … Which is like America. …").
+    const parts = continues ? [prev.parts[prev.parts.length - 1] as string, said] : [said];
     if (continues) {
       text = parts.join(" ").slice(-1200);
       // The earlier fragments and the replies nobody heard leave the history: the joined text replaces them.

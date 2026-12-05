@@ -96,7 +96,7 @@ export const DECISION_SYSTEM = "You triage one speech segment heard by a hotel c
   "unclear = said to BellBot, but the words are a broken speech transcript: a garbled run of words or a fragment of a sentence " +
   "(\"Put it first time.\", \"And the of the\"). A fluent sentence is never unclear, however odd its subject. Never delegate these.\n" +
   "Worked examples: \"can you hear me?\" is none; \"What did I say in the last message?\" is none; \"Could you say that again?\" is none; " +
-  "\"Put it first time.\" is unclear; \"plan our evening, dinner then a museum, and explain why\" is delegate; \"[segment faces=2 facing=no] yeah people have Revolut so they can just use it\" is side, because not one word is for BellBot; developers talking about the system are side: \"We ship this\", \"So maybe it's not built yet\", \"which I guess we are solving\", \"in the backlog so\", \"Better than the crackling for sure\", \"the latency is still too high\" are all side; \"Yes, you should use the tool, you should delegate the thinking in this case\" is none, never delegate, because it asks nothing about Basel or the hotel.\n" +
+  "\"Put it first time.\" is unclear; \"plan our evening, dinner then a museum, and explain why\" is delegate; concrete requests in any language are delegate, even when phrased casually: \"puoi guardarmi i ristoranti vicini con il rating più alto di cucina americana\" is delegate, \"mi consigli un bar carino qui intorno?\" is delegate, \"vous pouvez me trouver les meilleurs restaurants près d'ici ?\" is delegate, \"je cherche un musée pour demain\" is delegate, \"gibt es ein gutes Restaurant in der Nähe?\" is delegate; a short answer to BellBot's own question (BellBot asked \"Che tipo di cucina cerchi?\", the guest says \"americana\") continues that request and is delegate, never side; \"[segment faces=2 facing=no] yeah people have Revolut so they can just use it\" is side, because not one word is for BellBot; developers talking about the system are side: \"We ship this\", \"So maybe it's not built yet\", \"which I guess we are solving\", \"in the backlog so\", \"Better than the crackling for sure\", \"the latency is still too high\" are all side; \"Yes, you should use the tool, you should delegate the thinking in this case\" is none, never delegate, because it asks nothing about Basel or the hotel.\n" +
   "value = the place, category or destination for map, navigate, nearby and ride; empty otherwise. Reply with JSON only.";
 
 export const DECISIONS = ["none", "delegate", "unclear", "side", "noise", "map", "navigate", "nearby", "ride", "stay", "followup", "status"] as const;
@@ -142,7 +142,7 @@ export const DECISION_SCHEMA = {
 export const DELEGATE_FALLBACK = "I couldn't put a good answer together just now. Reception can help you with that.";
 
 /* ---------------------------------------------------------------------------- tier 2 rules */
-export type Decided = { decision: Decision; value: string; by: "rules" | "model" | "live" | "fallback"; ms: number; job?: string };
+export type Decided = { decision: Decision; value: string; by: "rules" | "model" | "live" | "live-promise" | "fallback"; ms: number; job?: string };
 
 const HOTEL_FACT = /\b(breakfast|wi-?fi|wireless|internet|password|check-?in|check-?out|checkout|gym|lift|elevator|reception|lounge|room \d{3}|key|towel|luggage|parking|pool|spa|sauna|laundry|minibar|pillow|where are you|address|surname)\b/i;
 const SMALL_TALK = /^(hi|hello|hey|hallo|gr[üu]ezi|bonjour|ciao|good (morning|afternoon|evening|night)|thanks?|thank you|merci|danke|ok(ay)?|cool|great|nice|bye|goodbye|see you|how are you|how('s| is) it going|how are things|who are you|what('s| is) your (name|surname|job)|where are you( from| located| based)?|where (is|are) (the hotel|this|it)|what can you do|are you (a robot|real|human|there|listening|awake)|yes|no|sure|((can|do) you (still )?(hear|heard|see|understand) me|you (there|ok\b))|hello[?.!]*$)/i;
@@ -155,7 +155,13 @@ export const isRecall = (text: string): boolean => RECALL.test(text);
 export const LIVE_PINNED = "\nAnswer this yourself from the hotel facts. Never say you will look into it. If the facts do not have it, " +
   "say reception can help; for their room or booking, answer from their booking below.";
 /** Tier 1's own words for "this needs work": a live line that says it makes the turn a delegation. */
-export const LOOKING_INTO = /\b(let me (look (into|that up|it up)|check(?! with (reception|the front desk))|find (you|out)|look up|see what)|look(ing)? into (that|it|this|the|your))\b/i;
+export const LOOKING_INTO = new RegExp([
+  String.raw`\b(let me (look (into|that up|it up)|check(?! with (reception|the front desk))|find (you|out)|look up|see what)|look(ing)? into (that|it|this|the|your|\w+)|i('ll| will) (look|check|find|search|get back)|i('m| am) (looking|checking|searching)( (for|into|up))?)\b`,
+  // Italian, French, German: "cercherò", "controllo", "verifico", "je vais chercher", "ich schaue nach".
+  String.raw`\b(cercher[òo]|controller[òo]|verificher[òo]|guarder[òo]|sto cercando|ora cerco|adesso cerco|controllo(?! con la reception)|verifico|do un'occhiata|vado a vedere)`,
+  String.raw`\b(je vais (chercher|v[ée]rifier|regarder|trouver)|je cherche|je regarde|laissez-moi (chercher|v[ée]rifier|regarder))`,
+  String.raw`\b(ich schaue|ich sehe nach|ich suche|ich pr[üu]fe|ich werde (nachsehen|suchen|pr[üu]fen|schauen)|lass(en sie)? mich (nachsehen|suchen|schauen))`,
+].join("|"), "i");
 
 /** The guest's language, and their own room and stay: Tier 1 and code answer these, never Tier 3. */
 const LANGUAGE = /\b(speak|language|languages|english|german|deutsch|french|fran[cç]ais|italian|italiano|spanish|espa[nñ]ol|translate)\b/i;
@@ -163,10 +169,48 @@ const ROOM_STAY = /\b(my room|which room|what room|room number|my booking|my res
 /** A hotel fact, a language or a room/stay question: pinned to Tier 1 and code; nothing may delegate it. */
 export const staysLocal = (text: string): boolean => HOTEL_FACT.test(text) || LANGUAGE.test(text) || ROOM_STAY.test(text);
 
+/** A place category to search for, in English, Italian, French and German. */
+const PLACE_CATEGORY = /\b(restaurants?|ristorant[ei]|trattori[ae]|pizzeri[ae]|osteri[ae]|caf[ée]s?|bars?|pubs?|museums?|muse[io]|mus[ée]es?|shops?|negozi|boutiques?|gesch[äa]ft\w*|bakery|panifici\w*|boulangeri\w*|b[äa]ckerei\w*|places? to eat|somewhere to eat|dove mangiare|o[ùu] manger|wo (man )?essen|food|cibo|essen|bouffe|cuisine|cucina|k[üu]che|ristorazione|gaststätte\w*|lokal\w*)\b/i;
+/** A search, a quality bar or a recommendation, in English, Italian, French and German. */
+const SEARCH_ASK = /\b(nearby|near (here|me|the hotel)|around here|in the area|closest|nearest|vicin\w*|nei dintorni|in zona|della zona|qui intorno|pr[èe]s d'ici|[àa] proximit[ée]|dans le quartier|autour|in der n[äa]he|hier in der|umgebung|best|top|highest|rated|rating|reviews?|migliori?|recensioni|valutazion\w*|voti|meilleur\w*|avis|not[ée]s?|beste\w*|bewertung\w*|empfehl\w*|recommend\w*|suggest\w*|consigli\w*|suggeri\w*|conseill\w*|sugg[ée]r\w*|find|look for|search|cerca\w*|trova\w*|guarda\w*|cherche\w*|trouve\w*|such\w*|finde\w*|american|americana?|italian[ao]?|chinese|cinese|japanese|giappones[ei]|indian[ao]?|thai|vegetarian[ao]?|vegan[ao]?|halal|kebab|sushi|burger)\b/i;
+/** A recommendation or a plan asked for in Italian, French or German (English is NEEDS_THINKING). */
+const NEEDS_THINKING_INTL = /\b(consigli\w*|suggeri\w*|raccomand\w*|pianific\w*|programma|itinerario|cosa (posso|possiamo) (fare|vedere)|conseill\w*|recommand\w*|que (faire|visiter)|planifi\w*|empfehl\w*|was (kann|k[öo]nnen) (ich|wir) (machen|unternehmen|sehen)|planen|ausflug)\b/i;
+/** A concrete search, plan or recommendation: a job for the big model, whatever the decision model thinks. */
+export const concreteRequest = (text: string): boolean =>
+  !META_TALK.test(text) && ((PLACE_CATEGORY.test(text) && SEARCH_ASK.test(text)) || NEEDS_THINKING_INTL.test(text) ||
+    /\b(rating|recensioni|bewertung\w*|avis)\b/i.test(text));
+
+/** The guest's most recent concrete request in the recent history, newest first. */
+export const lastConcreteAsk = (history: readonly Message[]): string | undefined =>
+  [...history].reverse().find((m) => m.role === "user" && concreteRequest(m.content))?.content;
+const NOT_A_SLOT = /^(no|non|nein|nope|grazie|merci|danke|niente|nothing|rien|nichts|va bene|d'accord|alles klar)\b/i;
+/**
+ * A short answer to BellBot's own question fills a slot of the guest's earlier request: BellBot asked "Che tipo di
+ * cucina cerchi?" and the guest says "americana". That is the same request, never side talk: the combined text.
+ */
+export const slotFill = (text: string, history: readonly Message[]): string | undefined => {
+  const last = history[history.length - 1];
+  const t = text.trim();
+  if (!last || last.role !== "assistant" || !/\?\s*$/.test(last.content.trim())) return undefined;
+  if (t.split(/\s+/).length > 10 || isRecall(t) || META_TALK.test(t) || SMALL_TALK.test(t) || NOT_A_SLOT.test(t)) return undefined;
+  const ask = lastConcreteAsk(history);
+  return ask === undefined || norm(ask) === norm(t) ? undefined : `${ask.trim()} ${t}`.slice(-600);
+};
+const norm = (s: string): string => s.toLowerCase().replace(/\s+/g, " ").trim();
+/** What a live promise should look up: the guest's words, or their earlier concrete request plus these words. */
+export const promiseQuestion = (text: string, history: readonly Message[]): string => {
+  if (concreteRequest(text)) return text;
+  const ask = lastConcreteAsk(history);
+  return ask === undefined ? text : `${ask.trim()} ${text.trim()}`.slice(-600);
+};
+
 /** Zero-latency first pass over the chat bucket. `undefined` means: ask the decision model. */
 export const ruleDecision = (text: string): "none" | "delegate" | undefined => {
   const t = text.trim();
-  if (staysLocal(t) || isRecall(t)) return "none";
+  if (isRecall(t)) return "none";
+  // "Italian food nearby" names a language but asks a search: the search wins over the language pin.
+  if (concreteRequest(t) && !HOTEL_FACT.test(t) && !ROOM_STAY.test(t)) return "delegate";
+  if (staysLocal(t)) return "none";
   if (NEEDS_THINKING.test(t) && !META_TALK.test(t)) return "delegate";
   if (HOTEL_FACT.test(t)) return "none";
   if (SMALL_TALK.test(t) && t.split(/\s+/).length <= 8) return "none";
@@ -737,6 +781,9 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
   // The guest heard only part of the last reply: the history says what was actually said.
   const history = (input.history ?? []).slice(-4).map((m, i, all) =>
     input.interrupted && i === all.length - 1 && m.role === "assistant" ? { ...m, content: `${input.interrupted.spoken.trim()} —` } : m);
+  // A short answer to BellBot's own question continues the earlier request: the job gets the combined words.
+  const filled = slotFill(input.text, history);
+  let jobQuestion = filled ?? input.text;
 
   // The pending job first: "never mind" cancels it, anything else reads it for the live prompt.
   // Every job the guest still has is read (a commit-free snapshot each, ~0.1 ms): the routing targets.
@@ -765,11 +812,11 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
   // Tier 2, the zero-latency half: a rule known before Tier 1 starts shapes its first clause. A rule never
   // delegates while the addressee is in doubt (two faces, none turned to the kiosk): two people talking to each
   // other must not start a 70B job on one phrase, so the model decides inside the window instead.
-  const ruledByRule = cancelled || askedUpdate || followUp ? "none" : ruleDecision(input.text);
+  const ruledByRule = cancelled || askedUpdate || followUp ? "none" : filled !== undefined ? "delegate" : ruleDecision(input.text);
   // A filler or a half sentence is no message yet ("and um", "that's the"): noise, so nothing is said.
   const early = cancelled || askedUpdate || followUp ? undefined : triageEarly(input.text, input.segment);
   const ruled = early !== undefined ? undefined : ruledByRule === "delegate" && addresseeInDoubt(input.segment) ? undefined : ruledByRule;
-  const pinned = !cancelled && !askedUpdate && !followUp && staysLocal(input.text);
+  const pinned = !cancelled && !askedUpdate && !followUp && ruledByRule !== "delegate" && staysLocal(input.text);
   let decided: Decided | undefined;
   let following: Promise<void> | undefined;
   // A side talk or a noise segment is never answered: Tier 1 is aborted before a word plays, no job runs.
@@ -819,7 +866,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
     // A new request is a new job beside the running ones (several can be alive); corrections are follow-ups.
     const action = "started" as const;
     const started = await eps.jobs.start({
-      question: input.text, history, ...(input.lang ? { lang: input.lang } : {}), ...(input.reference ? { reference: input.reference } : {}),
+      question: jobQuestion, history, ...(input.lang ? { lang: input.lang } : {}), ...(input.reference ? { reference: input.reference } : {}),
     });
     id = started.id;
     timings.jobAdmitMs = Math.round(performance.now() - a0);
@@ -982,7 +1029,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
         if (liveError === "" && !signal.aborted) liveError = error instanceof Error ? error.message : String(error);
       }
     };
-    const primary = stream(ruled === "delegate" ? ackMessages(input) : [
+    const primary = stream(ruled === "delegate" ? ackMessages({ ...input, text: jobQuestion }) : [
       { role: "system", content: liveSystem(input, false, job, cancelled, askedUpdate) + (pinned ? LIVE_PINNED : "") }, ...history, { role: "user", content: input.text },
     ], liveCtrl.signal);
     if (!open) {
@@ -1016,7 +1063,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
         await primary;
         pending.length = 0;
         open = true;
-        await stream(ackMessages(input), input.signal);
+        await stream(ackMessages({ ...input, text: jobQuestion }), input.signal);
       } else {
         // "unclear" is advisory now: Tier 1 already answers a garbled transcript with "say that again" when it
         // reads one, and the decision model no longer overrules a fluent sentence.
@@ -1044,10 +1091,12 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
     emit({ t: "ignored", reason: ignored, ms: since() });
     return timings;
   }
-  // Tier 1 said it would look into it and nothing else delegated: keep its word.
-  if (!input.signal.aborted && !cancelled && !askedUpdate && !followUp && route === undefined && !pinned && !META_TALK.test(input.text) && LOOKING_INTO.test(liveText) && (decided === undefined || decided.decision === "none")) {
+  // Tier 1 promised a lookup ("I'm looking into", "cercherò", "je vais chercher") and nothing else delegated: keep its
+  // word with a real job on the guest's request, never an empty promise.
+  if (!input.signal.aborted && !cancelled && !askedUpdate && !followUp && route === undefined && !pinned && !META_TALK.test(input.text) && LOOKING_INTO.test(liveText) && (decided === undefined || decided.decision === "none" || decided.decision === "unclear")) {
     decided = undefined;
-    announce({ decision: "delegate", value: "", by: "live", ms: since() });
+    jobQuestion = promiseQuestion(input.text, history);
+    announce({ decision: "delegate", value: "", by: "live-promise", ms: since() });
   }
   if (decided === undefined) announce({ decision: "none", value: "", by: "fallback", ms: since() });
   await following;
