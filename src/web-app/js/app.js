@@ -253,6 +253,20 @@
   }
 
   const debugPanel = document.getElementById('cameraDebug');
+  // Folded for the demo; ?debug=1 or ?audiodebug=1 (how the team works) opens it. The summary unfolds it either way.
+  if (/[?&](debug|audiodebug)\b/.test(location.search)) debugPanel.open = true;
+  /* An open panel never covers the map sheet: the sheet gives up the strip the panel sits in (body.debug-docked). */
+  function dockDebug() {
+    const overlay = document.querySelector('.overlay:has(> .sheet.gm)');
+    let room = 0;
+    if (overlay && !debugPanel.hidden && debugPanel.open) {
+      const o = overlay.getBoundingClientRect(), p = debugPanel.getBoundingClientRect();
+      if (p.width > 0 && p.left < o.right && p.top < o.bottom && p.bottom > o.top) room = Math.ceil(o.right - p.left + 12);
+    }
+    document.body.classList.toggle('debug-docked', room > 16);
+    if (room > 16) document.body.style.setProperty('--debug-dock', room + 'px');
+  }
+  debugPanel.addEventListener('toggle', dockDebug);
   const debugViewport = document.getElementById('cameraDebugViewport');
   const debugStatus = document.getElementById('cameraDebugStatus');
   const debugLabels = { starting: 'Starting camera…', paused: 'Camera paused',
@@ -505,7 +519,7 @@
   setInterval(renderAudioDebug, 500);
   debugPanel.addEventListener('toggle', () => { if (debugTab === 'audio') { refreshVoiceStatus(); renderAudioLog(); } });
   debugPanel.addEventListener('toggle', placeDebugPreview);
-  const debugLayout = new ResizeObserver(placeDebugPreview);
+  const debugLayout = new ResizeObserver(() => { placeDebugPreview(); dockDebug(); });
   debugLayout.observe(debugViewport);
   debugLayout.observe(debugPanel);
   window.addEventListener('resize', placeDebugPreview);
@@ -534,6 +548,7 @@
     debugPanel.hidden = !enabled || !!(S.sheet || S.menu || S.dialog || S.devSheet ||
       S.showingOptions || S.showingHelp || S.confirmingReset || S.chat?.showingEditor || S.chat?.showingHistory);
     placeDebugPreview();
+    dockDebug();
     const checkIn = S.screen === 'gate';
     if (enabled === kioskWanted && checkIn === kioskCheckIn) return;
     watchVersion++;
