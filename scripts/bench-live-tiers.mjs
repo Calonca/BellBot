@@ -158,7 +158,7 @@ if (mode === "live") {
   const rows = [];
   for (const item of chat) {
     const t0 = performance.now();
-    const r = await fetch(`${base}/api/dev/answer`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: item.text, lang: "en" }) });
+    const r = await fetch(`${base}/api/dev/answer`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ tiers: true, text: item.text, lang: "en" }) });
     const ndjson = (r.headers.get("content-type") ?? "").includes("ndjson");
     const dec = new TextDecoder();
     let firstByte, firstClause, liveDone, bigStart, bigClause, bigDone, live = "", big = "", buf = "";

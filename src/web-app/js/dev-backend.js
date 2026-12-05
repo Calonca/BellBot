@@ -864,7 +864,7 @@
     const live = new Promise((res, rej) => { liveDone = res; liveFailed = rej; });
     const interrupted = lastReply && lastReply.truncated && !lastReply.sent ? { spoken: lastReply.spoken, unsaid: lastReply.unsaid } : null;
     if (interrupted) lastReply.sent = true;
-    const body = { text, history: (history || []).slice(-6), lang: guestLang, known: knownAnswers.slice(-3), duringReply: replyActive(),
+    const body = { tiers: true, text, history: (history || []).slice(-6), lang: guestLang, known: knownAnswers.slice(-3), duringReply: replyActive(),
       ...(interrupted ? { interrupted } : {}), ...(pendingJob ? { job: pendingJob } : {}) };
     (async () => {
       let r;

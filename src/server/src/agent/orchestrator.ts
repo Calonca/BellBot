@@ -631,7 +631,7 @@ export const openOrchestrator = async (storage: Storage, options: OrchestratorOp
   registry.install(classifier);
   registry.install(answerer);
   // Tier 3: one conversation per delegation, on this Harness (agent/jobs.ts).
-  const jobDeps: JobDeps = { facts: HOTEL_FACTS, webRoot: cfg.webRoot, changed: () => {} };
+  const jobDeps: JobDeps = { facts: HOTEL_FACTS, webRoot: cfg.webRoot, changed: () => {}, ...(options.maps ? { maps: options.maps } : {}) };
   const delegate = delegateExtension(jobDeps);
   const delegateFacts = delegateFactsExtension();
   registry.install(delegate);

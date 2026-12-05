@@ -13,7 +13,7 @@ async function turn(label, text, { job, stopWhen, extra = {} } = {}) {
   const ctrl = new AbortController();
   const out = { live: "", spoken: "", events: [], job: job ?? null };
   console.log(`\n## ${label}: "${text}"${job ? ` (pending ${job})` : ""}`);
-  const r = await fetch(`${base}/api/dev/answer`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text, job, ...extra }), signal: ctrl.signal });
+  const r = await fetch(`${base}/api/dev/answer`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ tiers: true, text, job, ...extra }), signal: ctrl.signal });
   const reader = r.body.getReader();
   const dec = new TextDecoder();
   let buf = "", firstD;

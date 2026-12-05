@@ -38,6 +38,7 @@ type Settled = { status: "done"; answer?: unknown; detail?: unknown } | { status
 import type { Context } from "@earendil-works/chord/context";
 import type { Config } from "../config.ts";
 import { log } from "../log.ts";
+import { placesForModel, type Maps } from "../maps/google.ts";
 
 /* ------------------------------------------------------------------------------------ prompt */
 const JOB_RULES = "Answer in at most four short spoken sentences, plain text, no lists or markdown. " +
@@ -130,6 +131,8 @@ export type JobDeps = {
   readBooking?: (reference: string) => Promise<unknown>;
   /** Told after every committed change of a job, for the page's stream. */
   changed: (conversationId: number) => void;
+  /** Hosted Google Maps (main's area tools): live places near the hotel join the gathered facts. */
+  maps?: Maps;
 };
 
 const STATUS_FOR: Record<string, string> = {
@@ -137,6 +140,7 @@ const STATUS_FOR: Record<string, string> = {
   places: "Looking through the city guide",
   walking_route: "Working out the walking routes",
   booking: "Reading your booking",
+  maps: "Checking the map near the hotel",
 };
 
 /** The thinking model's agent: the prompt section only. No tools, so no tools or tool_choice are sent. */
@@ -168,6 +172,20 @@ export const gatherFacts = async (
   await step(STATUS_FOR.walking_route as string);
   const routes = [...found].sort((a, b) => a.meters - b.meters).slice(0, 6);
   parts.push("Walking routes from the hotel:\n" + routes.map((s) => `- ${s.name}: ${s.minutes} min (${s.meters} m). ${s.directions.join(" ")}`).join("\n"));
+  const live: string[] = [];
+  if (deps.maps?.configured) {
+    await step(STATUS_FOR.maps as string);
+    try {
+      const results = await Promise.race([
+        deps.maps.searchPlaces(question.slice(0, 120), { max: 5, detail: true }),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("maps timeout")), 4000)),
+      ]);
+      live.push(...results.map((p) => p.name));
+      parts.push("Live places from Google Maps near the hotel (names, distance, opening status as Google reports it):\n" + placesForModel(results));
+    } catch {
+      parts.push("The live map could not be checked.");
+    }
+  }
   if (reference && deps.readBooking) {
     await step(STATUS_FOR.booking as string);
     try {
@@ -176,7 +194,7 @@ export const gatherFacts = async (
       parts.push("The guest's booking could not be read.");
     }
   }
-  return { text: parts.join("\n\n"), places: found.map((s) => s.name) };
+  return { text: parts.join("\n\n"), places: [...found.map((s) => s.name), ...live] };
 };
 
 export const delegateExtension = (deps: JobDeps): Extension => {

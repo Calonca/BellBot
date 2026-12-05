@@ -193,6 +193,9 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
       return;
     }
     const lang = typeof body.lang === "string" ? body.lang.replace(/[^a-z]/g, "").slice(0, 2) || undefined : undefined;
+    // Plain-text callers (the iPad's HotelServer, which reads the body as one string) keep the
+    // one-shot answer with main's Google Maps area tools. The browser page asks for the tiers.
+    if (body.tiers !== true) return legacyAnswer(text, lang, response);
     const history = (Array.isArray(body.history) ? body.history : []).filter(isRecord).slice(-4).map((h) => ({
       role: h.guest ? "user" as const : "assistant" as const, content: String(h.text ?? "").slice(0, 600),
     })).filter((h) => h.content);
@@ -219,6 +222,27 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     } catch (error) {
       log("answer:", error instanceof Error ? error.message : String(error));
     }
+    response.end();
+  };
+
+  /** The one-shot plain-text answer (orchestrator.answer), as main had it, for callers that read plain text. */
+  const legacyAnswer = async (text: string, lang: string | undefined, response: ServerResponse): Promise<void> => {
+    let streaming = false;
+    const startStream = (): void => {
+      if (streaming) return;
+      streaming = true;
+      response.writeHead(200, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", Connection: "close" });
+    };
+    try {
+      await orchestrator.answer(text, { lang, onChunk: (delta) => { startStream(); response.write(delta); } });
+    } catch (error) {
+      if (!streaming) {
+        json(response, { ok: false, error: error instanceof Error ? error.message : ANSWER_FAILED }, 502);
+        return;
+      }
+      log("answer stream:", error instanceof Error ? error.message : String(error));
+    }
+    startStream();
     response.end();
   };
 
