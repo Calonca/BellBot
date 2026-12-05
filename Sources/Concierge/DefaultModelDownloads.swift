@@ -64,9 +64,9 @@ enum DefaultModels {
         detail: "Apertus v1.5 8B fine-tuned for BellBot (IQ4_XS).",
         files: [RemoteFile(repo: "PENDING_HF_ACCOUNT/apertus-v1.5-8b-bellbot-GGUF",
                            revision: "main",
-                           path: "apertus-v1.5-8b-bellbot-del-iq4_xs.gguf",
+                           path: "apertus-v1.5-8b-bellbot-del2-iq4_xs.gguf",
                            size: 4_464_458_656,
-                           sha256: "b6b7ea54a907d904d50ae4d5ad54f8d043aef3fe40593fd676039e484a207c0f")],
+                           sha256: "13e3a18f383a0e62ad7954136f456f4b15104aa5a1c2b9ce1a3fc8b55bcda191")],
         placement: .file(LocalApertusModel.tunedEightBModelURL))
 
     /// The guest voice: the Kokoro v1.0 int8 files `VoiceBenchWorker.synthesizeGuestReply` speaks with

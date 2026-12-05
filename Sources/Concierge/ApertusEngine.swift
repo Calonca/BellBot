@@ -21,7 +21,7 @@ enum LocalApertusModel: Hashable, Sendable {
 
     static let tunedEightBModelURL = URL.applicationSupportDirectory
         .appendingPathComponent("ApertusWeights", isDirectory: true)
-        .appendingPathComponent("apertus-v1.5-8b-bellbot-del-iq4_xs.gguf")
+        .appendingPathComponent("apertus-v1.5-8b-bellbot-del2-iq4_xs.gguf")
 
     /// Both 8B files share the architecture, chat template and load settings.
     var isEightB: Bool { self != .mini }
