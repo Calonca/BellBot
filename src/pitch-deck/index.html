@@ -1,0 +1,581 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BellBot: can a robot verify its guest?</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400..800&family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+:root{
+  --night:#070B16;--panel:#0D1727;--panel2:#111E33;--line:#203350;
+  --ink:#EAF3F6;--dim:#93A8B5;--cyan:#5CF0FF;--teal:#19C9B6;--amber:#FFB877;--rose:#FF8FA8;
+  --display:'Bricolage Grotesque',system-ui,sans-serif;--body:'IBM Plex Sans',system-ui,sans-serif;--mono:'JetBrains Mono',ui-monospace,monospace;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;background:var(--night);color:var(--ink);font-family:var(--body);overflow:hidden}
+#lobby{position:fixed;inset:0;width:100vw;height:100vh;border:0;display:block;background:#0a1020}
+#stage{position:fixed;left:0;top:0;width:1920px;height:1280px;transform-origin:0 0;perspective:2400px;overflow:hidden;visibility:hidden;z-index:2;background:radial-gradient(ellipse at 70% 0%,rgba(92,240,255,.13),rgba(7,11,22,0) 55%),radial-gradient(ellipse at 0% 100%,rgba(25,201,182,.10),rgba(7,11,22,0) 50%),repeating-linear-gradient(0deg,rgba(92,240,255,.035) 0 1px,transparent 1px 64px),repeating-linear-gradient(90deg,rgba(92,240,255,.035) 0 1px,transparent 1px 64px),#070B16}
+.tbar{position:absolute;left:128px;right:128px;top:48px;display:flex;justify-content:space-between;align-items:center;font-family:var(--mono);font-size:20px;letter-spacing:.14em;color:var(--dim);z-index:3}
+.tbar b{display:inline-block;width:12px;height:12px;border-radius:50%;background:var(--cyan);box-shadow:0 0 14px var(--cyan);margin-right:14px}
+.slide{position:absolute;inset:0;padding:150px 128px 120px;display:flex;flex-direction:column;opacity:0;visibility:hidden;
+  transform:translateZ(-500px) rotateY(18deg);transform-origin:50% 50%;transition:opacity .7s ease,transform .9s cubic-bezier(.2,.8,.2,1),visibility 0s linear .9s;pointer-events:none}
+.slide.past{transform:translateZ(-500px) rotateY(-18deg)}
+.slide.active{opacity:1;visibility:visible;transform:none;transition:opacity .7s ease .1s,transform .9s cubic-bezier(.2,.8,.2,1),visibility 0s;pointer-events:auto}
+.slide .in{opacity:0;transform:translateY(28px) translateZ(0);transition:opacity .7s ease,transform .8s cubic-bezier(.2,.8,.2,1)}
+.slide.active .in{opacity:1;transform:none;transition-delay:calc(.25s + var(--d,0) * .11s)}
+
+h1,h2,h3{font-family:var(--display);letter-spacing:-.025em;line-height:1.02}
+h1{font-size:136px;font-weight:800}
+h2{font-size:80px;font-weight:750}
+h3{font-size:34px;font-weight:700;line-height:1.15}
+p{font-size:28px;line-height:1.45}
+.eyebrow{font-family:var(--mono);font-size:22px;letter-spacing:.16em;text-transform:uppercase;color:var(--cyan);margin-bottom:28px;display:flex;align-items:center;gap:16px}
+.eyebrow::before{content:"";width:40px;height:2px;background:currentColor}
+.lede{font-size:34px;color:var(--dim);max-width:900px;line-height:1.4}
+.hl{color:var(--cyan);text-shadow:0 0 40px rgba(92,240,255,.45)}
+.amber{color:var(--amber)}
+.mono{font-family:var(--mono)}
+.glass{background:linear-gradient(160deg,rgba(17,30,51,.82),rgba(9,16,29,.78));border:1.5px solid rgba(92,240,255,.16);border-radius:28px;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+  box-shadow:0 1px 0 rgba(255,255,255,.07) inset,0 30px 60px rgba(0,0,0,.45),0 90px 160px rgba(0,0,0,.35)}
+.spacer{flex:1}
+
+/* cover */
+.cover-text{width:900px;flex:1;display:flex;flex-direction:column;justify-content:center}
+.cover-text h1{margin-bottom:40px}
+.chips{display:flex;gap:14px;margin-top:52px;flex-wrap:wrap}
+.chip{font-family:var(--mono);font-size:22px;padding:12px 22px;border:1.5px solid var(--line);border-radius:999px;background:rgba(13,23,39,.6)}
+.chip b{color:var(--cyan);font-weight:600}
+
+/* story */
+.clock{font-family:var(--display);font-weight:800;font-size:300px;line-height:.9;letter-spacing:-.05em;background:linear-gradient(180deg,#EAF3F6,#5CF0FF 120%);-webkit-background-clip:text;background-clip:text;color:transparent}
+.story{display:grid;grid-template-columns:1fr 1fr 1fr;gap:28px;margin-top:auto}
+.story .glass{padding:36px}
+.story .t{font-family:var(--mono);font-size:22px;color:var(--amber);margin-bottom:14px}
+.story p{color:var(--dim);font-size:26px}
+.story h3{margin-bottom:10px}
+
+/* thesis */
+.thesis{flex:1;display:flex;flex-direction:column;justify-content:center;gap:6px}
+.thesis h1{font-size:150px}
+.thesis .ghost{color:transparent;-webkit-text-stroke:2px rgba(234,243,246,.55)}
+
+/* flow */
+.rail{margin-top:auto;display:flex;gap:22px;transform:perspective(2200px) rotateX(16deg);transform-origin:50% 100%;transform-style:preserve-3d}
+.step{flex:1;padding:34px 30px;display:flex;flex-direction:column;gap:14px;min-height:330px;position:relative}
+.step .n{font-family:var(--mono);font-size:22px;color:var(--dim)}
+.step p{font-size:24px;color:var(--dim)}
+.step .who{margin-top:auto;font-family:var(--mono);font-size:21px;color:var(--amber)}
+.step.hot{border-color:var(--cyan);box-shadow:0 0 0 1px rgba(92,240,255,.5),0 0 80px rgba(92,240,255,.25),0 40px 90px rgba(0,0,0,.5);transform:translateZ(60px)}
+.step.hot .n{color:var(--cyan)}
+.step.hot::after{content:attr(data-flag);position:absolute;top:-18px;left:28px;font-family:var(--mono);font-size:16px;letter-spacing:.12em;background:var(--cyan);color:var(--night);padding:6px 12px;border-radius:999px}
+.band{margin-top:34px;display:flex;align-items:center;gap:18px;font-family:var(--mono);font-size:22px;color:var(--cyan)}
+.band i{flex:1;height:3px;border-radius:2px;background:linear-gradient(90deg,var(--cyan),rgba(92,240,255,0))}
+
+/* verdict */
+.split{flex:1;display:grid;grid-template-columns:1fr 820px;gap:72px;align-items:center}
+.term{padding:0;overflow:hidden;transform:perspective(2000px) rotateY(-12deg) rotateX(4deg);transform-origin:100% 50%}
+.term .bar{display:flex;gap:10px;padding:20px 26px;border-bottom:1px solid var(--line)}
+.term .bar span{width:14px;height:14px;border-radius:50%;background:var(--line)}
+.term .bar em{margin-left:auto;font-family:var(--mono);font-style:normal;font-size:18px;color:var(--dim)}
+.term pre{font-family:var(--mono);font-size:27px;line-height:1.7;padding:34px 38px;white-space:pre-wrap;color:var(--ink)}
+.term .k{color:var(--dim)}.term .v{color:var(--cyan)}.term .q{color:var(--amber)}
+.ticks{display:flex;flex-direction:column;gap:22px;margin-top:44px}
+.ticks div{display:flex;gap:18px;align-items:baseline;font-size:28px}
+.ticks b{font-family:var(--mono);color:var(--cyan);font-size:24px;min-width:40px}
+.ticks span{color:var(--dim)}
+
+/* routes */
+.routes{margin-top:56px;display:flex;flex-direction:column;gap:18px}
+.route{display:grid;grid-template-columns:760px 70px 1fr;align-items:center;padding:30px 40px}
+.route .if{font-size:28px}
+.route .ar{font-family:var(--mono);font-size:40px;color:var(--dim)}
+.route .to{display:flex;align-items:baseline;gap:22px}
+.route code{font-family:var(--mono);font-size:32px;font-weight:600}
+.route .to span{font-size:24px;color:var(--dim)}
+.route.go code{color:var(--cyan)}.route.desk code{color:var(--amber)}.route.no code{color:var(--rose)}
+.route.go{border-left:6px solid var(--cyan)}.route.desk{border-left:6px solid var(--amber)}.route.no{border-left:6px solid var(--rose)}
+.rule{margin-top:auto;display:flex;gap:28px}
+.rule .glass{flex:1;padding:28px 34px;display:flex;gap:22px;align-items:center}
+.rule .big{font-family:var(--display);font-size:64px;font-weight:800;color:var(--amber);line-height:1}
+.rule p{font-size:24px;color:var(--dim)}
+.rule p b{color:var(--ink);font-weight:600}
+
+/* where */
+.cols{margin-top:auto;display:grid;grid-template-columns:1.2fr 1fr 1fr;gap:26px;align-items:end;transform-style:preserve-3d}
+.col{padding:40px 36px;display:flex;flex-direction:column;gap:18px}
+.col .tag{font-family:var(--mono);font-size:20px;letter-spacing:.08em;color:var(--dim);text-transform:uppercase}
+.col ul{list-style:none;display:flex;flex-direction:column;gap:12px}
+.col li{font-size:25px;color:var(--dim);padding-left:30px;position:relative}
+.col li::before{content:"";position:absolute;left:0;top:14px;width:12px;height:2px;background:var(--line)}
+.col .jobs{margin-top:10px;padding-top:20px;border-top:1px solid var(--line);font-family:var(--mono);font-size:21px;color:var(--amber)}
+.col.pick{min-height:520px;border-color:rgba(92,240,255,.55);box-shadow:0 0 90px rgba(92,240,255,.18),0 40px 90px rgba(0,0,0,.5);transform:translateZ(50px)}
+.col.pick .tag{color:var(--cyan)}
+.col.pick li::before{background:var(--cyan)}
+
+/* voice */
+.timeline{margin-top:auto;position:relative;height:460px}
+.axis{position:absolute;left:0;right:0;bottom:60px;height:2px;background:var(--line)}
+.tick{position:absolute;bottom:20px;white-space:nowrap;font-family:var(--mono);font-size:20px;color:var(--dim);transform:translateX(-50%)}
+.lane{position:absolute;height:84px;border-radius:20px;display:flex;align-items:center;padding:0 28px;gap:18px;font-size:24px;white-space:nowrap}
+.lane b{font-family:var(--mono);font-size:20px;font-weight:600;letter-spacing:.06em}
+.lane span{color:var(--dim)}
+.l0{left:0;width:100%;bottom:96px;background:rgba(25,201,182,.08);border:1.5px dashed rgba(25,201,182,.45)}
+.l0 b{color:var(--teal)}
+.l1{left:0;width:24%;bottom:200px;background:rgba(92,240,255,.16);border:1.5px solid rgba(92,240,255,.7);box-shadow:0 0 50px rgba(92,240,255,.25)}
+.l1 b{color:var(--cyan)}
+.l2{left:10%;width:30%;bottom:300px;background:rgba(255,184,119,.1);border:1.5px solid rgba(255,184,119,.55)}
+.l2 b{color:var(--amber)}
+.l3{left:22%;width:78%;bottom:390px;height:70px;background:rgba(147,168,181,.08);border:1.5px solid var(--line)}
+.l3 b{color:var(--ink)}
+@keyframes sweep{from{transform:scaleX(0)}to{transform:scaleX(1)}}
+.slide.active .lane{transform-origin:0 50%;animation:sweep .9s cubic-bezier(.2,.8,.2,1) both;animation-delay:calc(.5s + var(--d,0) * .18s)}
+
+/* numbers */
+.nums{flex:1;display:grid;grid-template-columns:repeat(4,1fr);gap:28px;align-items:center}
+.num{padding:44px 36px;display:flex;flex-direction:column;gap:14px;min-height:380px}
+.num .v{font-family:var(--display);font-weight:800;font-size:112px;line-height:.95;letter-spacing:-.04em}
+.num .u{font-family:var(--display);font-weight:700;font-size:40px;color:var(--cyan)}
+.num p{font-size:24px;color:var(--dim);margin-top:auto}
+
+/* honest */
+.todo{margin-top:auto;display:grid;grid-template-columns:1fr 1fr;gap:24px}
+.todo .glass{padding:34px 38px;display:flex;gap:24px;align-items:flex-start}
+.todo .box{width:34px;height:34px;border:2px solid var(--amber);border-radius:8px;flex:none;margin-top:4px}
+.todo h3{font-size:30px;margin-bottom:8px}
+.todo p{font-size:24px;color:var(--dim)}
+
+/* close */
+.close{flex:1;display:flex;flex-direction:column;justify-content:center;width:980px}
+.close h1{font-size:150px;margin-bottom:36px}
+
+
+/* depth */
+.depth-left{width:800px;flex:1;display:flex;flex-direction:column;justify-content:center}
+.how{display:flex;flex-direction:column;gap:26px;margin-top:48px}
+.how div{display:flex;gap:22px;align-items:flex-start}
+.how b{font-family:var(--mono);font-size:22px;color:var(--night);background:var(--cyan);border-radius:999px;min-width:44px;height:44px;display:grid;place-items:center;flex:none}
+.how p{font-size:27px}
+.how span{color:var(--dim)}
+.demo-label{position:absolute;top:880px;margin-left:-210px;text-align:center;width:420px}
+.demo-label h3{font-size:30px}
+.demo-label p{font-size:22px;color:var(--dim);margin-top:6px}
+.demo-label .pass{color:var(--cyan)}.demo-label .fail{color:var(--rose)}
+.demo-label .tagline{font-family:var(--mono);font-size:18px;letter-spacing:.12em;text-transform:uppercase;margin-bottom:10px}
+
+/* any sensor */
+.core{margin-top:52px;padding:30px 40px;display:flex;align-items:center;gap:28px;border-color:rgba(92,240,255,.5);box-shadow:0 0 90px rgba(92,240,255,.15),0 30px 70px rgba(0,0,0,.45)}
+.core h3{white-space:nowrap}
+.core .chips{margin-top:0}
+.core .chip{font-size:20px;padding:10px 18px}
+.bus{width:1664px;height:90px;display:block}
+.bus path{fill:none;stroke:rgba(92,240,255,.55);stroke-width:2.5;stroke-dasharray:8 10;animation:flow 1.2s linear infinite}
+@keyframes flow{to{stroke-dashoffset:-36}}
+.adapters{display:grid;grid-template-columns:repeat(3,1fr);gap:26px;transform:perspective(2200px) rotateX(12deg);transform-origin:50% 0}
+.adapter{padding:34px 34px 30px;display:flex;flex-direction:column;gap:14px}
+.adapter .tag{font-family:var(--mono);font-size:19px;letter-spacing:.1em;text-transform:uppercase;color:var(--dim)}
+.adapter ul{list-style:none;display:flex;flex-direction:column;gap:8px}
+.adapter li{font-size:24px;color:var(--dim)}
+.adapter code{margin-top:8px;font-family:var(--mono);font-size:19px;color:var(--amber);background:rgba(255,184,119,.08);border:1px solid rgba(255,184,119,.25);border-radius:10px;padding:8px 12px;align-self:flex-start}
+.adapter.now{border-color:rgba(92,240,255,.5)}
+.adapter.now .tag{color:var(--cyan)}
+.recal{margin-top:auto;font-family:var(--mono);font-size:21px;color:var(--amber);display:flex;gap:14px;align-items:center}
+.recal::before{content:"";width:12px;height:12px;border-radius:50%;background:var(--amber);box-shadow:0 0 16px var(--amber)}
+
+/* robot face on the tablet */
+.rface{position:absolute;right:170px;top:330px;width:620px;height:520px}
+.rface .eye{position:absolute;top:60px;width:150px;height:210px;border-radius:50%;background:#5CF0FF;box-shadow:0 0 50px rgba(92,240,255,.85),0 0 120px rgba(92,240,255,.45);animation:blink 5s infinite}
+.rface .eye::after{content:"";position:absolute;left:84px;top:36px;width:40px;height:40px;border-radius:50%;background:#F4FEFF}
+.rface .l{left:110px}.rface .r{right:110px}
+.rface .cheek{position:absolute;top:300px;width:120px;height:80px;border-radius:50%;background:radial-gradient(closest-side,rgba(255,110,150,.55),rgba(255,110,150,0))}
+.rface .cl{left:60px}.rface .cr{right:60px}
+.rface .mouth{position:absolute;left:250px;top:330px;width:120px;height:22px;border-radius:12px;background:#5CF0FF;box-shadow:0 0 30px rgba(92,240,255,.8)}
+.rface.smile .mouth{top:300px;height:70px;background:none;border:22px solid #5CF0FF;border-top:none;border-left-color:transparent;border-right-color:transparent;border-radius:0 0 120px 120px;box-shadow:none;width:200px;left:210px;filter:drop-shadow(0 0 16px rgba(92,240,255,.8))}
+@keyframes blink{0%,46%,50%,100%{transform:scaleY(1)}48%{transform:scaleY(.08)}}
+
+/* chrome */
+#hud{position:absolute;left:0;right:0;bottom:0;height:6px;background:rgba(92,240,255,.08);z-index:5}
+#hud i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--teal),var(--cyan));box-shadow:0 0 18px var(--cyan);transition:width .6s cubic-bezier(.2,.8,.2,1)}
+#notes{position:fixed;left:50%;bottom:44px;transform:translateX(-50%);width:min(900px,90vw);padding:18px 24px;border-radius:16px;background:rgba(7,11,22,.92);border:1px solid var(--line);font-size:17px;line-height:1.5;color:var(--ink);display:none;z-index:6}
+#notes.on{display:block}
+#hint{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);font-family:var(--mono);font-size:12px;color:var(--dim);letter-spacing:.1em;opacity:.8;transition:opacity 1s;z-index:5}
+aside{display:none}
+#intro{position:fixed;left:6vw;bottom:12vh;z-index:3;max-width:44vw;pointer-events:none;transition:opacity .8s ease,transform .8s ease}
+#intro.off{opacity:0;transform:translateY(20px)}
+#intro .k{font-family:var(--mono);font-size:clamp(11px,1vw,15px);letter-spacing:.18em;color:var(--cyan);text-transform:uppercase;margin-bottom:1.2vw}
+#intro h1{font-size:clamp(40px,6.4vw,120px);text-shadow:0 10px 60px rgba(0,0,0,.6)}
+#intro p{font-size:clamp(15px,1.5vw,26px);color:#c8d6de;margin-top:1.2vw;text-shadow:0 4px 30px rgba(0,0,0,.8)}
+#intro .go{display:inline-block;margin-top:2vw;font-family:var(--mono);font-size:clamp(11px,.9vw,14px);letter-spacing:.14em;padding:.8em 1.4em;border:1px solid rgba(92,240,255,.5);border-radius:999px;color:var(--cyan);background:rgba(7,11,22,.55)}
+.depth-canvas{position:absolute;left:940px;top:230px;width:940px;height:760px}
+.policy{margin-top:auto;font-family:var(--mono);font-size:22px;padding:22px 30px;display:flex;gap:26px;align-items:center;flex-wrap:wrap}
+.policy b{color:var(--cyan);font-weight:600}
+.policy em{font-style:normal;color:var(--dim)}
+</style>
+</head>
+<body>
+<iframe id="lobby" src="lobby/index.html?embed=1" title="BellBot in the hotel lobby"></iframe>
+<div id="intro"><p class="k">Hack Apertus Basel · Maison du Rhin, Basel</p><h1>Meet <span class="hl">BellBot.</span></h1><p>A hotel robot that checks guests in, and knows them when they come back.</p><span class="go">PRESS → TO STEP UP TO THE TABLET</span></div>
+<div id="stage">
+<div class="tbar"><span><b></b>BELLBOT · GUEST SERVICES</span><span id="count"></span></div>
+
+<!-- 1 -->
+<section class="slide" data-bot="3.05,-0.05,0,-0.32,listening,1">
+  <div class="rface in" style="--d:3" aria-hidden="true"><span class="eye l"></span><span class="eye r"></span><span class="cheek cl"></span><span class="cheek cr"></span><span class="mouth"></span></div>
+  <div class="cover-text">
+    <p class="eyebrow in" style="--d:0">Hack Apertus Basel · Helbling challenge</p>
+    <h1 class="in" style="--d:1">Can a robot verify its <span class="hl">guest?</span></h1>
+    <p class="lede in" style="--d:2">BellBot checks guests in and recognises them after hours. One iPad. Apertus makes the call.</p>
+    <div class="chips in" style="--d:3"><span class="chip"><b>Apertus v1.5 8B</b> on-device</span><span class="chip">TrueDepth face</span><span class="chip">0 bytes of ID in the cloud</span></div>
+  </div>
+  <aside>Open on the challenge’s own question. Let the robot sit there for a beat. Then: one iPad, Apertus deciding, nothing in the cloud.</aside>
+</section>
+
+<!-- 2 -->
+<section class="slide" data-bot="4.2,1.75,-1,-0.5,sorry,0.55">
+  <p class="eyebrow in" style="--d:0">The moment that matters</p>
+  <div class="clock in" style="--d:1">23:40</div>
+  <p class="lede in" style="--d:2">A guest comes back. The desk is empty. Who opens the door?</p>
+  <div class="story">
+    <div class="glass in" style="--d:3"><p class="t">14:05 · Arrival</p><h3>Checks in by day</h3><p>Booking, passport, face.</p></div>
+    <div class="glass in" style="--d:4"><p class="t">23:40 · Return</p><h3>Desk is closed</h3><p>No staff to recognise them.</p></div>
+    <div class="glass in" style="--d:5"><p class="t">The ask</p><h3>Verify, privately</h3><p>Few false accepts. No data leaks.</p></div>
+  </div>
+  <aside>This is the scene from Helbling’s brief. A robot has to say yes to the right person and no to everyone else, with nobody watching.</aside>
+</section>
+
+<!-- 3 -->
+<section class="slide" data-bot="0,-6,-6,0,listening,0.4">
+  <p class="eyebrow in" style="--d:0">Our answer in one line</p>
+  <div class="thesis">
+    <h1 class="in" style="--d:1">Apertus <span class="hl">judges.</span></h1>
+    <h1 class="in ghost" style="--d:2">Code checks.</h1>
+    <h1 class="in" style="--d:3">Nothing leaves the iPad.</h1>
+  </div>
+  <aside>The line to remember. The model makes the one judgement call. Plain code checks everything that can be checked exactly. Identity data never leaves the device.</aside>
+</section>
+
+<!-- 4 -->
+<section class="slide" data-bot="4.35,2.05,-1,-0.4,thinking,0.42">
+  <p class="eyebrow in" style="--d:0">Check-in, start to finish</p>
+  <h2 class="in" style="--d:1">Five steps. <span class="hl">Zero network calls.</span></h2>
+  <div class="rail">
+    <div class="step glass in" style="--d:2"><span class="n">01</span><h3>Find the booking</h3><p>Looked up in the bundled directory</p><span class="who">Local data</span></div>
+    <div class="step glass in" style="--d:3"><span class="n">02</span><h3>Scan the ID</h3><p>Apple Vision reads the page</p><span class="who">Apple Vision</span></div>
+    <div class="step glass in" style="--d:4"><span class="n">03</span><h3>Check the facts</h3><p>Check digits, dates, name order</p><span class="who">Plain code</span></div>
+    <div class="step glass hot in" data-flag="THE ONLY MODEL CALL" style="--d:5"><span class="n">04</span><h3>Judge the evidence</h3><p>Verdict, reasons, one question</p><span class="who">Apertus 8B</span></div>
+    <div class="step glass in" style="--d:6"><span class="n">05</span><h3>Match the face</h3><p>Depth scan vs signed portrait</p><span class="who">TrueDepth</span></div>
+  </div>
+  <div class="band in" style="--d:7">ALL ON THE iPAD · RETURN VISITS REPEAT STEP 05 ONLY <i></i></div>
+  <aside>Left to right. Only step four uses a model, and it only sees facts the code already checked, so it can’t invent a passport number.</aside>
+</section>
+
+<!-- 5 -->
+<section class="slide" data-bot="0,-6,-6,0,thinking,0.4">
+  <div class="split">
+    <div>
+      <p class="eyebrow in" style="--d:0">Where Apertus earns its place</p>
+      <h2 class="in" style="--d:1">A verdict it<br><span class="hl">can’t invent</span></h2>
+      <div class="ticks">
+        <div class="in" style="--d:2"><b>01</b><p>Sees only facts code already checked <span>· no raw pixels</span></p></div>
+        <div class="in" style="--d:3"><b>02</b><p>A grammar fixes the answer’s shape <span>· nothing else parses</span></p></div>
+        <div class="in" style="--d:4"><b>03</b><p>Code’s reason codes win <span>· the model’s are advisory</span></p></div>
+      </div>
+    </div>
+    <div class="glass term in" style="--d:2">
+      <div class="bar"><span></span><span></span><span></span><em>apertus-v1.5-8b · on iPad · 3–6 s</em></div>
+<pre><span class="k">verdict:</span>  <span class="v">needsReview</span>
+<span class="k">issues:</span>   <span class="v">docNumberMismatch</span>
+<span class="k">question:</span> <span class="q">“This ID number doesn’t match
+          your booking. Do you have
+          the one you booked with?”</span></pre>
+    </div>
+  </div>
+  <aside>The model gets three lines to say: verdict, issues, one question for the guest. Grammar-constrained decoding means it literally can’t output anything else. That’s the core AI task the Basel rules ask Apertus to do.</aside>
+</section>
+
+<!-- 6 -->
+<section class="slide" data-bot="4.35,2.05,-1,-0.4,happy,0.42">
+  <p class="eyebrow in" style="--d:0">Decision map</p>
+  <h2 class="in" style="--d:1">Every verdict has a route</h2>
+  <div class="routes">
+    <div class="route go glass in" style="--d:2"><p class="if">All checks pass · consistent · face match</p><span class="ar">→</span><div class="to"><code>checkedIn</code><span>no staff needed</span></div></div>
+    <div class="route desk glass in" style="--d:3"><p class="if">Explainable gap · face inconclusive</p><span class="ar">→</span><div class="to"><code>escalateToDesk</code><span>a human decides</span></div></div>
+    <div class="route no glass in" style="--d:4"><p class="if">Bad check digit · conflict · face noMatch</p><span class="ar">→</span><div class="to"><code>refuse</code><span>reason given</span></div></div>
+  </div>
+  <div class="rule">
+    <div class="glass in" style="--d:5"><span class="big">3</span><p><b>Three strikes, then the desk.</b> Bad light or a turned head is a retry, never a no.</p></div>
+    <div class="glass in" style="--d:6"><span class="big">∞</span><p><b>A clear noMatch is sticky.</b> No retry, so no brute force.</p></div>
+  </div>
+  <aside>Unsure means a human, never a yes. We’d rather turn away a real guest than let the wrong one in. Quality is judged before the score, so a blurry frame can never produce a no.</aside>
+</section>
+
+
+<!-- depth: why -->
+<section class="slide" data-bot="0,-6,-6,0,listening,0.4" data-demo="depth">
+  <div class="depth-left">
+    <p class="eyebrow in" style="--d:0">Why depth, not a photo</p>
+    <h2 class="in" style="--d:1">A photo is flat.<br><span class="hl">A face isn’t.</span></h2>
+    <div class="how">
+      <div class="in" style="--d:2"><b>1</b><p>The TrueDepth camera projects <b style="all:unset;color:var(--cyan)">30,000+ invisible infrared dots</b> <span>onto the face</span></p></div>
+      <div class="in" style="--d:3"><b>2</b><p>An infrared camera reads how the dots shift <span>→ a depth map, even in the dark</span></p></div>
+      <div class="in" style="--d:4"><b>3</b><p>A print or a phone screen reads as <span class="amber">one flat plane</span> <span>and fails</span></p></div>
+    </div>
+  </div>
+  <canvas class="depth-canvas" width="1410" height="1140" aria-label="A real face as a dot cloud with depth, next to a flat photo of it"></canvas>
+  <div class="demo-label in" style="--d:5;left:1180px;top:1010px"><p class="tagline pass">Real face · pass</p><h3>Nose, eyes, cheeks</h3><p>every point at its own depth</p></div>
+  <div class="demo-label in" style="--d:6;left:1650px;top:1010px"><p class="tagline fail">Photo or screen · fail</p><h3>One flat sheet</h3><p>turn it and it becomes a line</p></div>
+  <aside>Watch the two dot clouds turn. On the left, a real face: the nose sticks out, the eyes sit back, so the dots spread in depth. On the right, the same face as a photo or a phone screen: every dot at one depth, so seen from the side it collapses to a line. TrueDepth works in infrared, so it measures shape, not colour, and works in a dark lobby.</aside>
+</section>
+
+<!-- depth: how we check -->
+<section class="slide" data-bot="4.35,2.05,-1,-0.4,thinking,0.42">
+  <p class="eyebrow in" style="--d:0">How BellBot checks a face</p>
+  <h2 class="in" style="--d:1">Five gates. <span class="hl">A photo fails at two.</span></h2>
+  <div class="rail">
+    <div class="step glass in" style="--d:2"><span class="n">01</span><h3>One face</h3><p>Exactly one tracked face, or no scan</p><span class="who">ARKit</span></div>
+    <div class="step glass hot in" data-flag="A PHOTO CAN’T DO THIS" style="--d:3"><span class="n">02</span><h3>Turn your head</h3><p>To one side and back, in real 3D</p><span class="who">Liveness</span></div>
+    <div class="step glass hot in" data-flag="A SCREEN READS FLAT" style="--d:4"><span class="n">03</span><h3>12 depth samples</h3><p>Must agree with each other, or restart</p><span class="who">TrueDepth</span></div>
+    <div class="step glass in" style="--d:5"><span class="n">04</span><h3>Shape, not a picture</h3><p>100 face points, scaled for distance and pose</p><span class="who">Template</span></div>
+    <div class="step glass in" style="--d:6"><span class="n">05</span><h3>Compare</h3><p>To the enrolled shape, per frame and on average</p><span class="who">Match</span></div>
+  </div>
+  <div class="band in" style="--d:7">STORED AS GEOMETRY IN THE DEVICE KEYCHAIN · NEVER AS A PHOTO <i></i></div>
+  <aside>The head turn is the liveness check: a flat photo can’t rotate like a head. The twelve samples have to agree with each other, so a wobbling print or a video fails. We keep the shape of 100 face points, normalised so distance and pose don’t matter, and that geometry stays in the iPad’s Keychain. It can’t be turned back into a photo. Honest caveat: thresholds are set but false-accept and false-reject rates are not measured yet, and a 3D mask is a harder attack we haven’t tested.</aside>
+</section>
+
+<!-- depth: any hardware -->
+<section class="slide" data-bot="4.35,2.05,-1,-0.4,happy,0.42">
+  <p class="eyebrow in" style="--d:0">Hardware-specific, by design</p>
+  <h2 class="in" style="--d:1">Same check. <span class="hl">Any depth camera.</span></h2>
+  <div class="core glass in" style="--d:2"><h3>BellBot core</h3><div class="chips"><span class="chip">head-turn liveness</span><span class="chip">12-sample agreement</span><span class="chip">shape template</span><span class="chip">Apertus verdict</span><span class="chip">routes</span></div></div>
+  <svg class="bus in" style="--d:3" viewBox="0 0 1664 90" aria-label="The core connects to three sensor adapters"><path d="M832 0 V30 H269 V90"/><path d="M832 0 V90"/><path d="M832 0 V30 H1395 V90"/></svg>
+  <div class="adapters">
+    <div class="adapter glass now in" style="--d:4"><span class="tag">iPad · today</span><h3>TrueDepth</h3><ul><li>Structured infrared light</li><li>Face mesh from ARKit</li></ul><code>ARFaceTrackingConfiguration</code></div>
+    <div class="adapter glass in" style="--d:5"><span class="tag">temi V2 · next</span><h3>ToF depth camera</h3><ul><li>30 fps · up to 5 m · 90° view</li><li>Android adapter, Kotlin</li></ul><code>com.robotemi.sdk</code></div>
+    <div class="adapter glass in" style="--d:6"><span class="tag">Any robot</span><h3>Vendor depth SDK</h3><ul><li>RealSense, Orbbec and others</li><li>One adapter per sensor</li></ul><code>DepthSensor adapter</code></div>
+  </div>
+  <p class="recal in" style="--d:7">Thresholds are recalibrated, and error rates re-measured, for every sensor</p>
+  <aside>The rules live in one core: liveness, sample agreement, the shape template, the Apertus verdict and the routes. Only the sensor adapter is hardware-specific. On the iPad that’s ARKit and TrueDepth. On a temi V2 robot it would be an Android adapter built with the temi Android SDK, reading its time-of-flight depth camera; if the SDK doesn’t expose raw depth frames we’d read them through Android’s camera APIs. ToF and structured light measure depth differently, so every new sensor gets its own calibration and its own measured error rates.</aside>
+</section>
+
+<!-- 7 -->
+<section class="slide" data-bot="0,0,0,0,listening,1">
+  <p class="eyebrow in" style="--d:0">The hotel decides where data goes</p>
+  <h2 class="in" style="--d:1">Sensitive stays on the device.<br><span class="hl">The rest can travel.</span></h2>
+  <div class="cols" style="margin-top:56px">
+    <div class="col glass pick in" style="--d:2"><span class="tag">On the iPad · never leaves</span><h3>Identity</h3><ul><li>Passport images and fields</li><li>Face templates</li><li>Voice audio</li><li>Identity verdicts</li></ul><span class="jobs">Apertus 8B · Apple Vision · TrueDepth</span></div>
+    <div class="col glass in" style="--d:3"><span class="tag">Private cloud · Swiss or own</span><h3>The stay</h3><ul><li>Booking and checkout questions</li><li>Rides and requests</li><li>Offers for this guest</li></ul><span class="jobs">Keera 70B · Swiss DeepSeek</span></div>
+    <div class="col glass in" style="--d:4"><span class="tag">Public API · nothing personal</span><h3>The city</h3><ul><li>Directions and cafés</li><li>Opening hours</li><li>Small talk</li></ul><span class="jobs">Any fast model</span></div>
+  </div>
+  <div class="policy glass in" style="--d:5"><span><b>identity</b> → device</span><span><b>stay</b> → private cloud</span><span><b>general</b> → any API</span><em>Set by each hotel · unsure? the stricter route wins</em></div>
+  <aside>The hotel sets the policy, not the model. Anything that identifies a guest, the passport, the face, the voice, never leaves the iPad. Questions about the stay can go to a private cloud the hotel trusts: a Swiss-hosted model or its own server. Questions that carry nothing personal, like directions to a café, can use any fast API. And when a request is ambiguous, it takes the stricter route. This is the policy design; on the iPad today it maps to the model switch: local Apertus, Keera, or our GPU.</aside>
+</section>
+
+<!-- 8 -->
+<section class="slide" data-bot="4.35,2.05,-1,-0.4,speaking,0.42">
+  <p class="eyebrow in" style="--d:0">The voice</p>
+  <h2 class="in" style="--d:1">Never silent while it thinks</h2>
+  <p class="lede in" style="--d:2;margin-top:20px">A small model holds the floor. Big models work behind it.</p>
+  <div class="timeline">
+    <div class="lane l3" style="--d:3"><b>TIER 3</b><span>8B · 70B · DeepSeek · background job, cancellable</span></div>
+    <div class="lane l2" style="--d:2"><b>TIER 2</b><span>picks the tool</span></div>
+    <div class="lane l1" style="--d:1"><b>TIER 1</b><span>“Let me check”</span></div>
+    <div class="lane l0" style="--d:0"><b>TIER 0</b><span>always listening · guest can interrupt any time · Parakeet speech-to-text, 25 languages</span></div>
+    <div class="axis"></div>
+    <span class="tick" style="left:2%">0 s</span><span class="tick" style="left:24%">~0.4 s first words</span><span class="tick" style="left:40%">tool chosen</span><span class="tick" style="left:93%">~2 s budget</span>
+  </div>
+  <aside>Like the realtime voice systems, the audio path never waits on a model. Mini answers in about 400 ms, a grammar picks the tool, the big model runs in the background. Code confirms bookings, never the model.</aside>
+</section>
+
+<!-- 9 -->
+<section class="slide" data-bot="0,-6,-6,0,happy,0.4">
+  <p class="eyebrow in" style="--d:0">By the numbers</p>
+  <h2 class="in" style="--d:1">Built for one iPad</h2>
+  <div class="nums">
+    <div class="num glass in" style="--d:2"><span class="v">0</span><span class="u">bytes</span><p>of document, face or audio sent to a cloud AI</p></div>
+    <div class="num glass in" style="--d:3"><span class="v">0.4</span><span class="u">seconds</span><p>to the robot’s first spoken reply (target)</p></div>
+    <div class="num glass in" style="--d:4"><span class="v">3–6</span><span class="u">seconds</span><p>for Apertus 8B to judge a document</p></div>
+    <div class="num glass in" style="--d:5"><span class="v">25</span><span class="u">languages</span><p>heard on-device, answered in the guest’s own</p></div>
+  </div>
+  <aside>The 3–6 s is measured on an M1 Pro with the same llama.cpp build. The 400 ms is our design target, not yet timed on the demo iPad.</aside>
+</section>
+
+<!-- 10 -->
+<section class="slide" data-bot="4.35,2.05,-1,-0.4,thinking,0.42">
+  <p class="eyebrow in" style="--d:0">Honest next steps</p>
+  <h2 class="in" style="--d:1">What we measure next</h2>
+  <div class="todo">
+    <div class="glass in" style="--d:2"><span class="box"></span><div><h3>False accepts and rejects</h3><p>30+ consenting people, thresholds fixed before testing</p></div></div>
+    <div class="glass in" style="--d:3"><span class="box"></span><div><h3>Photo and screen attacks</h3><p>Printed and on-screen faces must fail the depth check</p></div></div>
+    <div class="glass in" style="--d:4"><span class="box"></span><div><h3>Voice latency on the iPad</h3><p>End of speech to first audio, warm and cold</p></div></div>
+    <div class="glass in" style="--d:5"><span class="box"></span><div><h3>Apertus vs a plain baseline</h3><p>Labelled records that agree, conflict or are incomplete</p></div></div>
+  </div>
+  <aside>Judges reward rigour. We say what isn’t measured yet and exactly how we will measure it. Document authenticity, like NFC chip reads, is out of scope.</aside>
+</section>
+
+<!-- 11 -->
+<section class="slide" data-bot="3.05,-0.05,0,-0.32,happy,1">
+  <div class="rface smile in" style="--d:3" aria-hidden="true"><span class="eye l"></span><span class="eye r"></span><span class="cheek cl"></span><span class="cheek cr"></span><span class="mouth"></span></div>
+  <div class="close">
+    <p class="eyebrow in" style="--d:0">BellBot</p>
+    <h1 class="in" style="--d:1">The right guest. <span class="hl">Every time.</span></h1>
+    <p class="lede in" style="--d:2">Apertus on the device, code for the facts, a human when it’s unsure.</p>
+    <div class="chips in" style="--d:3"><span class="chip">[Team name]</span><span class="chip">github.com/Calonca/BellBot</span></div>
+  </div>
+  <aside>Close on the promise. Then hand over to the live demo on the iPad.</aside>
+</section>
+
+<div id="hud"><i></i></div>
+</div>
+<div id="notes"></div>
+<div id="hint">← → NAVIGATE · L LOBBY VIEW · N NOTES · F FULLSCREEN</div>
+
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js"}}</script>
+<script type="module">
+import * as THREE from 'three';
+const W = 1920, H = 1280;
+const stage = document.getElementById('stage'), lobby = document.getElementById('lobby');
+const intro = document.getElementById('intro'), hint = document.getElementById('hint');
+const slides = [...document.querySelectorAll('.slide')];
+const hud = document.querySelector('#hud i'), count = document.getElementById('count'), notes = document.getElementById('notes');
+const N = slides.length;
+let idx = -1, peek = false, bot = null;
+
+// ---------- map the 1920x1280 slide layer onto BellBot's screen (four corners -> CSS matrix3d)
+const quad = ([[x0, y0], [x1, y1], [x2, y2], [x3, y3]]) => {
+  const dx1 = x1 - x2, dx2 = x3 - x2, dx3 = x0 - x1 + x2 - x3, dy1 = y1 - y2, dy2 = y3 - y2, dy3 = y0 - y1 + y2 - y3;
+  let a, b, c = x0, d, e, f = y0, g = 0, h = 0;
+  if (Math.abs(dx3) < 1e-9 && Math.abs(dy3) < 1e-9) { a = x1 - x0; b = x3 - x0; d = y1 - y0; e = y3 - y0; }
+  else { const det = dx1 * dy2 - dx2 * dy1; g = (dx3 * dy2 - dx2 * dy3) / det; h = (dx1 * dy3 - dx3 * dy1) / det;
+    a = x1 - x0 + g * x1; b = x3 - x0 + h * x3; d = y1 - y0 + g * y1; e = y3 - y0 + h * y3; }
+  a /= W; d /= W; g /= W; b /= H; e /= H; h /= H;
+  return `matrix3d(${a},${d},0,${g},${b},${e},0,${h},0,0,1,0,${c},${f},0,1)`;
+};
+const place = () => {
+  const sc = bot.screenCorners();
+  if (!sc || !sc.facing) { stage.style.visibility = 'hidden'; return; }
+  stage.style.visibility = 'visible';
+  stage.style.transform = quad(sc.corners);
+};
+
+// ---------- slides
+const faceFor = { listening: 'listen', thinking: 'think', speaking: 'speak', happy: 'happy', sorry: 'sorry' };
+const toScreen = () => bot?.flyTo('screen', 2600, false);
+const toLobby = () => { bot?.flyTo('observer', 2400, false); setTimeout(() => bot?.showGuest(true), 50); };
+const go = n => {
+  const prev = idx;
+  idx = Math.max(-1, Math.min(N, n));
+  const inSlides = idx >= 0 && idx < N;
+  slides.forEach((s, i) => { s.classList.toggle('active', i === Math.min(Math.max(idx, 0), N - 1)); s.classList.toggle('past', i < idx); });
+  intro.classList.toggle('off', idx !== -1);
+  if (inSlides && (prev < 0 || prev >= N || peek)) { peek = false; toScreen(); }
+  if (!inSlides && prev >= 0 && prev < N) toLobby();
+  if (idx === N) { bot?.face('happy'); bot?.say('Welcome back. You’re verified, and your room is ready.', 4); }
+  const cur = slides[Math.min(Math.max(idx, 0), N - 1)];
+  const face = faceFor[cur.dataset.bot.split(',')[4]];
+  if (inSlides && face) bot?.face(face);
+  hud.style.width = `${Math.max(0, Math.min(idx + 1, N)) / N * 100}%`;
+  count.textContent = `${String(Math.min(Math.max(idx + 1, 1), N)).padStart(2, '0')} / ${String(N).padStart(2, '0')}`;
+  notes.textContent = inSlides ? (cur.querySelector('aside')?.textContent ?? '') : (idx < 0 ? 'Open in the lobby. Let BellBot be seen in its place of work, then step up to the tablet.' : 'Back in the lobby: the robot greets the verified guest. Hand over to the live demo.');
+  depth.active = inSlides && cur.dataset.demo === 'depth';
+  history.replaceState(null, '', idx < 0 ? '#' : `#${idx + 1}`);
+};
+const onKey = e => {
+  const k = e.key;
+  if (['ArrowRight','ArrowDown','PageDown',' ','Enter'].includes(k)) { e.preventDefault(); go(idx + 1); }
+  else if (['ArrowLeft','ArrowUp','PageUp','Backspace'].includes(k)) { e.preventDefault(); go(idx - 1); }
+  else if (k === 'Home') go(-1); else if (k === 'End') go(N - 1);
+  else if (k.toLowerCase() === 'l' && idx >= 0 && idx < N) { peek = !peek; peek ? toLobby() : toScreen(); }
+  else if (k.toLowerCase() === 'n') notes.classList.toggle('on');
+  else if (k.toLowerCase() === 'f') document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+  else return;
+  hint.style.opacity = 0;
+};
+addEventListener('keydown', onKey);
+stage.addEventListener('click', e => go(idx + (e.clientX > innerWidth / 3 ? 1 : -1)));
+intro.style.pointerEvents = 'none';
+let tx = null;
+addEventListener('touchstart', e => tx = e.touches[0].clientX, { passive: true });
+addEventListener('touchend', e => { if (tx === null) return; const dx = e.changedTouches[0].clientX - tx; if (Math.abs(dx) > 40) go(idx + (dx < 0 ? 1 : -1)); tx = null; });
+
+lobby.addEventListener('load', () => {
+  const w = lobby.contentWindow;
+  const boot = () => {
+    if (!w.bellbot) return setTimeout(boot, 50);
+    bot = w.bellbot;
+    w.addEventListener('keydown', onKey);
+    w.document.addEventListener('dblclick', () => go(idx + 1));
+    bot.onFrame(place);
+    const start = parseInt(location.hash.slice(1));
+    if (start >= 1) { idx = -1; go(start - 1); bot.flyTo('screen', 0, false); }
+    else { bot.observe(); setTimeout(() => bot.say('Good evening! Welcome to Maison du Rhin.', 4), 1200); go(-1); }
+  };
+  boot();
+});
+setTimeout(() => hint.style.opacity = 0, 7000);
+
+// ---------- depth demo: a real face as a dot cloud next to the same face as a flat photo
+const depth = { active: false };
+{
+  const canvas = document.querySelector('.depth-canvas');
+  const r = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true });
+  r.setPixelRatio(1); r.setSize(canvas.width, canvas.height, false);
+  const sc = new THREE.Scene(), cam = new THREE.PerspectiveCamera(32, canvas.width / canvas.height, 0.1, 50); cam.position.set(0, 0, 7.6);
+  const dotTex = (() => { const c = document.createElement('canvas'); c.width = c.height = 64; const g = c.getContext('2d'); const gr = g.createRadialGradient(32,32,0,32,32,32);
+    gr.addColorStop(0,'rgba(255,255,255,1)'); gr.addColorStop(.35,'rgba(255,255,255,.55)'); gr.addColorStop(1,'rgba(255,255,255,0)'); g.fillStyle = gr; g.fillRect(0,0,64,64); return new THREE.CanvasTexture(c); })();
+  const G = (x, y, cx, cy, sx, sy) => Math.exp(-((x-cx)**2/(2*sx*sx) + (y-cy)**2/(2*sy*sy)));
+  // half-width of the head at height y: wide at the temples, narrowing to the jaw and chin
+  const halfW = y => y > 0.1 ? 0.8 * Math.sqrt(Math.max(0, 1 - ((y - 0.1) / 1.15) ** 2)) : 0.8 - 0.32 * Math.pow(Math.min(1, (0.1 - y) / 1.15), 1.6);
+  const inside = (x, y) => y > -1.08 && y < 1.22 && Math.abs(x) < halfW(y) * (y < -0.85 ? Math.sqrt(Math.max(0, 1 - ((-0.85 - y) / 0.23) ** 2)) : 1);
+  const height = (x, y) => {
+    const w = halfW(y), u = Math.min(1, Math.abs(x) / Math.max(w, 1e-3));
+    let z = 0.62 * Math.pow(1 - u * u, 0.5) * (y > 0.9 ? Math.sqrt(Math.max(0, 1 - ((y - 0.9) / 0.32) ** 2)) : 1);
+    for (const sx of [-1, 1]) {
+      z -= 0.20 * G(x, y, sx*0.31, 0.16, 0.15, 0.09);   // eye sockets
+      z += 0.07 * G(x, y, sx*0.31, 0.15, 0.075, 0.05);  // eyeballs
+      z += 0.06 * G(x, y, sx*0.44, -0.12, 0.15, 0.12);  // cheekbones
+      z -= 0.05 * G(x, y, sx*0.68, 0.25, 0.08, 0.2);    // temples
+      z += 0.04 * G(x, y, sx*0.11, -0.36, 0.05, 0.035); // nostril wings
+    }
+    z += 0.09 * G(x, y, 0, 0.33, 0.42, 0.06);             // brow ridge
+    z += 0.27 * G(x, y, 0, -0.08, 0.05, 0.2);             // nose bridge
+    z += 0.13 * G(x, y, 0, -0.3, 0.08, 0.07);             // nose tip
+    z -= 0.04 * G(x, y, 0, -0.44, 0.045, 0.03);           // groove under the nose
+    z += 0.07 * G(x, y, 0, -0.52, 0.2, 0.035);            // upper lip
+    z += 0.08 * G(x, y, 0, -0.63, 0.17, 0.04);            // lower lip
+    z -= 0.05 * G(x, y, 0, -0.575, 0.2, 0.012);           // mouth line
+    z -= 0.03 * G(x, y, 0, -0.73, 0.15, 0.03);            // under the lip
+    z += 0.08 * G(x, y, 0, -0.88, 0.17, 0.09);            // chin
+    return z;
+  };
+  const L = new THREE.Vector3(-0.45, 0.55, 0.75).normalize(), nrm = new THREE.Vector3();
+  const fp = [], fc = [], pp = [], pc = [];
+  const tint = new THREE.Color(0xb8faff), amb = new THREE.Color(0xffd2a6), e = 0.01;
+  for (let gy = 1.22; gy > -1.1; gy -= 0.02) for (let gx = -0.82; gx < 0.82; gx += 0.02) {
+    const x = gx + (Math.random() - 0.5) * 0.012, y = gy + (Math.random() - 0.5) * 0.012;
+    if (!inside(x, y)) continue;
+    const z = height(x, y);
+    nrm.set(-(height(x + e, y) - height(x - e, y)) / (2 * e), -(height(x, y + e) - height(x, y - e)) / (2 * e), 1).normalize();
+    const lit = 0.18 + 1.0 * Math.pow(Math.max(0, nrm.dot(L)), 1.4);
+    fp.push(x, y, z); fc.push(tint.r * lit, tint.g * lit, tint.b * lit);
+    pp.push(x, y, 0); pc.push(amb.r * lit, amb.g * lit, amb.b * lit);   // the same face, printed flat
+  }
+  const cloud = (p, c) => { const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(p, 3)); g.setAttribute('color', new THREE.Float32BufferAttribute(c, 3));
+    return new THREE.Points(g, new THREE.PointsMaterial({ size: 0.05, map: dotTex, vertexColors: true, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending })); };
+  const faceC = cloud(fp, fc), flatC = cloud(pp, pc);
+  faceC.position.set(-1.3, 0.1, 0); flatC.position.set(1.3, 0.1, 0); faceC.scale.setScalar(1.15); flatC.scale.setScalar(1.15);
+  const scan = new THREE.Mesh(new THREE.PlaneGeometry(5.4, 0.014), new THREE.MeshBasicMaterial({ color: 0x5cf0ff, transparent: true, opacity: .55, depthWrite: false, blending: THREE.AdditiveBlending }));
+  scan.position.z = 0.9; sc.add(faceC, flatC, scan);
+  const clock = new THREE.Clock();
+  const loop = () => {
+    requestAnimationFrame(loop);
+    if (!depth.active) return;
+    const t = clock.getElapsedTime() + (window.__depthT || 0), swing = Math.sin(t * 0.55) * 1.1;
+    faceC.rotation.y = flatC.rotation.y = swing;
+    scan.position.y = 0.15 + Math.sin(t * 1.3) * 1.35;
+    r.render(sc, cam);
+  };
+  loop();
+}
+</script>
+</body>
+</html>

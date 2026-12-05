@@ -4,7 +4,7 @@
     python convert.py
 
 Detector: PaddlePaddle/PP-OCRv5_mobile_det_onnx (inference.onnx), fixed 1×3×1024×1024, BGR, ImageNet mean/std.
-Recognizer: en_PP-OCRv5_mobile_rec (monkt/paddleocr-onnx languages/english/rec.onnx), fixed 1×3×48×1280, (x/127.5 − 1).
+Recognizers: latin_PP-OCRv5_mobile_rec (accented names) and en_PP-OCRv5_mobile_rec (digits, MRZ); both from (monkt/paddleocr-onnx languages/english/rec.onnx), fixed 1×3×48×1280, (x/127.5 − 1).
 Shapes are fixed because traced reshapes bake the trace shape; the Swift reader letterboxes and pads.
 """
 import urllib.request, onnx, torch, numpy as np, coremltools as ct, onnxruntime as ort
@@ -14,6 +14,7 @@ from onnx2torch import convert
 SOURCES = {
     'det.onnx': 'https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_det_onnx/resolve/main/inference.onnx',
     'rec.onnx': 'https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/english/rec.onnx',
+    'latin_rec.onnx': 'https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/latin/rec.onnx',
 }
 
 def fold_constants_and_pads(path):
@@ -49,3 +50,4 @@ def to_coreml(src, dst, shape):
 for name, url in SOURCES.items(): urllib.request.urlretrieve(url, name)
 to_coreml('det.onnx', 'PPOCRv5Det.mlpackage', (1, 3, 1024, 1024))
 to_coreml('rec.onnx', 'PPOCRv5Rec.mlpackage', (1, 3, 48, 1280))
+to_coreml('latin_rec.onnx', 'PPOCRv5LatinRec.mlpackage', (1, 3, 48, 1280))

@@ -154,7 +154,7 @@ enum SpecimenPassportOCR {
 
     private static func fieldText(_ crop: CGImage, field: Field, adjustment: Double?) throws -> String {
         guard let adjustment else {
-            guard let line = try PaddleTextReader.readLine(crop), line.confidence >= 0.5 else {
+            guard let line = try (field.isName ? PaddleTextReader.readName(crop) : PaddleTextReader.readLine(crop, script: .english)), line.confidence >= 0.5 else {
                 throw field.name == "watermark" ? PassportMRZ.ReadError.specimenRequired : .unreadable
             }
             return line.string.trimmingCharacters(in: .whitespaces)
@@ -185,7 +185,7 @@ enum SpecimenPassportOCR {
         for i in 0..<(w*h) { data[i] = data[i] > threshold ? 255 : 0 }
         guard let binary = canvas.makeImage() else { throw PassportMRZ.ReadError.unreadable }
         // Each crop holds one line: recognize it whole, so binarization specks never become words.
-        guard let line = try PaddleTextReader.readLine(binary), line.confidence >= 0.5 else {
+        guard let line = try (field.isName ? PaddleTextReader.readName(binary) : PaddleTextReader.readLine(binary, script: .english)), line.confidence >= 0.5 else {
             log.notice("Unreadable card field: \(field.name, privacy: .public)")
             throw field.name == "watermark" ? PassportMRZ.ReadError.specimenRequired : .unreadable
         }

@@ -22,13 +22,24 @@ struct ReadLine {
 enum PaddleTextReader {
     enum Failure: Error { case modelMissing(String), unreadable }
 
+    /// Latin reads accented names (é, ü, ø, ß, ł …). English is steadier on digits and MRZ filler.
+    enum Script: CaseIterable {
+        case latin, english
+        var model: String { self == .latin ? "PPOCRv5LatinRec" : "PPOCRv5Rec" }
+        var dictionary: String { self == .latin ? "ppocrv5_latin_dict" : "ppocrv5_en_dict" }
+    }
+
     private static let detSide = 1024
     private static let recHeight = 48, recWidth = 1280, recStride = 8
 
+    private struct Recognizer {
+        let model: MLModel
+        let alphabet: [String]
+    }
+
     private struct Models {
         let det: MLModel
-        let rec: MLModel
-        let alphabet: [String]
+        let rec: [Script: Recognizer]
     }
 
     private static let lock = NSLock()
@@ -47,15 +58,18 @@ enum PaddleTextReader {
         }
         let configuration = MLModelConfiguration()
         configuration.computeUnits = .all
-        let dictURL = Bundle.main.url(forResource: "ppocrv5_en_dict", withExtension: "txt")
-            ?? URL(fileURLWithPath: ProcessInfo.processInfo.environment["PPOCR_MODELS"] ?? "Models/TextRecognition")
-                .appendingPathComponent("ppocrv5_en_dict.txt")
-        guard let dict = try? String(contentsOf: dictURL, encoding: .utf8) else { throw Failure.modelMissing("ppocrv5_en_dict") }
-        // Class 0 is the CTC blank; the last class is a space.
-        let alphabet = [""] + dict.components(separatedBy: "\n").filter { !$0.isEmpty } + [" "]
-        let models = Models(det: try MLModel(contentsOf: locate("PPOCRv5Det"), configuration: configuration),
-                            rec: try MLModel(contentsOf: locate("PPOCRv5Rec"), configuration: configuration),
-                            alphabet: alphabet)
+        var rec: [Script: Recognizer] = [:]
+        for script in Script.allCases {
+            let dictURL = Bundle.main.url(forResource: script.dictionary, withExtension: "txt")
+                ?? URL(fileURLWithPath: ProcessInfo.processInfo.environment["PPOCR_MODELS"] ?? "Models/TextRecognition")
+                    .appendingPathComponent("\(script.dictionary).txt")
+            guard let dict = try? String(contentsOf: dictURL, encoding: .utf8) else { throw Failure.modelMissing(script.dictionary) }
+            // Class 0 is the CTC blank; the last class is a space.
+            let alphabet = [""] + dict.components(separatedBy: "\n").filter { !$0.isEmpty } + [" "]
+            rec[script] = Recognizer(model: try MLModel(contentsOf: locate(script.model), configuration: configuration),
+                                     alphabet: alphabet)
+        }
+        let models = Models(det: try MLModel(contentsOf: locate("PPOCRv5Det"), configuration: configuration), rec: rec)
         loaded = models
         return models
     }
@@ -67,7 +81,11 @@ enum PaddleTextReader {
         let boxes = try detect(image, model: models.det)
         let w = CGFloat(image.width), h = CGFloat(image.height)
         return try boxes.compactMap { box in
-            guard let line = try recognize(image, box: box, models: models), !line.text.isEmpty else { return nil }
+            guard var line = try recognize(image, box: box, with: models.rec[.latin]!), !line.text.isEmpty else { return nil }
+            // A machine-readable zone line: the English model keeps O/0 and I/1 apart there.
+            if line.text.contains("<"), let english = try recognize(image, box: box, with: models.rec[.english]!) {
+                line = english
+            }
             // Pixel boxes have a top-left origin; flip to Vision's bottom-left normalized space.
             func normalized(_ r: CGRect) -> CGRect {
                 CGRect(x: r.minX / w, y: 1 - r.maxY / h, width: r.width / w, height: r.height / h)
@@ -78,10 +96,28 @@ enum PaddleTextReader {
     }
 
     /// Reads an image that holds a single line of text, such as one field cropped from a card.
-    static func readLine(_ image: CGImage) throws -> (string: String, confidence: Float)? {
+    static func readLine(_ image: CGImage, script: Script = .latin) throws -> (string: String, confidence: Float)? {
         lock.lock(); defer { lock.unlock() }
         let box = CGRect(x: 0, y: 0, width: image.width, height: image.height)
-        return try recognize(image, box: box, models: models()).map { ($0.text, $0.confidence) }
+        return try recognize(image, box: box, with: models().rec[script]!).map { ($0.text, $0.confidence) }
+    }
+
+    /// Reads a single-line name with both models. When they agree apart from accents, the Latin
+    /// reading keeps its accents; when they disagree on the letters themselves, English wins: it
+    /// is steadier on plain capitals, and the Latin model can add a letter at a crop edge.
+    static func readName(_ image: CGImage) throws -> (string: String, confidence: Float)? {
+        let latin = try readLine(image, script: .latin), english = try readLine(image, script: .english)
+        guard let latin else { return english }
+        guard let english else { return latin }
+        return skeleton(latin.string) == skeleton(english.string) ? latin : english
+    }
+
+    /// Letters without accents, so "Søren", "Soren" and "SOREN" compare equal. ß folds with the
+    /// B the English model reads in its place.
+    private static func skeleton(_ text: String) -> String {
+        let plain: [Character: String] = ["ø": "o", "ł": "l", "đ": "d", "ß": "b", "æ": "ae", "œ": "oe", "ı": "i"]
+        return text.lowercased().folding(options: .diacriticInsensitive, locale: nil)
+            .map { plain[$0] ?? String($0) }.joined()
     }
 
     /// Text regions only, normalized with a bottom-left origin.
@@ -192,7 +228,7 @@ enum PaddleTextReader {
 
     // MARK: Recognition (SVTR + CTC)
 
-    private static func recognize(_ image: CGImage, box: CGRect, models: Models)
+    private static func recognize(_ image: CGImage, box: CGRect, with models: Recognizer)
         throws -> (text: String, confidence: Float, characters: [CGRect])? {
         let resized = min(recWidth, max(recStride, Int((CGFloat(recHeight) * box.width / box.height).rounded())))
         // PaddleOCR pads the right with zeros after normalization, i.e. mid-gray.
@@ -207,7 +243,7 @@ enum PaddleTextReader {
                 buffer[2*plane + i] = Float(pixels[i*4]) / 127.5 - 1
             }
         }
-        let output = try models.rec.prediction(from: MLDictionaryFeatureProvider(dictionary: ["x": input]))
+        let output = try models.model.prediction(from: MLDictionaryFeatureProvider(dictionary: ["x": input]))
         guard let logits = output.featureValue(for: "y")?.multiArrayValue else { return nil }
         let steps = logits.shape[1].intValue, classes = logits.shape[2].intValue
         let stepStride = logits.strides[1].intValue, classStride = logits.strides[2].intValue
