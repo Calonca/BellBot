@@ -21,6 +21,7 @@ import { applyCors, dispatch, refusedOrigin, turnRequestId, type CallTargets } f
 import { json, type Route } from "../http/server.ts";
 import { webVersion, type WebRoots } from "../http/static.ts";
 import { GatewayError, MODEL_ID, type Gateway, type RawReply } from "../model/gateway.ts";
+import type { LocalLlm } from "./local-llm.ts";
 import { SelectionError, type Orchestrator } from "../agent/orchestrator.ts";
 
 /** The guest-facing rejection, re-exported: it is the router's text wherever it is read. */
@@ -40,6 +41,8 @@ export type RouteDeps = {
   readonly roots: WebRoots;
   /** The concierge. `route`/`classify`/`answer` are its Harness turns, not hand-built requests. */
   readonly orchestrator: Orchestrator;
+  /** The local live model this server provisions and starts (external endpoint: state "external"). */
+  readonly localLlm: LocalLlm;
 };
 
 /** Proxy one request to an optional service, keeping its status, type and body. */
@@ -116,7 +119,7 @@ export const bridgeRoutes = (store: DurableState, orchestrator?: Orchestrator): 
   ];
 };
 
-export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator }: RouteDeps): Route<unknown>[] => {
+export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm }: RouteDeps): Route<unknown>[] => {
   /** `/api/dev/route`: one durable Harness turn per (reference, requestId). */
   const route = async (body: unknown, _request: IncomingMessage, response: ServerResponse): Promise<unknown> => {
     const request = isRecord(body) ? body : {};
@@ -220,16 +223,22 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator }: RouteD
     }
   };
 
-  const status = async (): Promise<unknown> => ({
-    llm: true, // keyless is allowed: the endpoint decides, not a missing key
-    // The one bit the page may know about the key: whether the dev server holds one.
-    keeraConfigured: cfg.modelApiKey !== "",
-    tts: cfg.ttsUrl !== undefined,
-    stt: cfg.sttUrl !== undefined,
-    sttDetail: cfg.sttUrl === undefined ? "speech recognition is not available" : "",
-    models: [...cfg.models],
-    defaultModel: cfg.defaultModel
-  });
+  const status = async (): Promise<unknown> => {
+    const state = localLlm.state();
+    return {
+      // "preparing" is a string on purpose, exactly like tts/stt: only true means ready.
+      llm: state === "preparing" ? "preparing" : state !== "failed",
+      llmDetail: state === "failed" ? localLlm.detail() : state === "preparing" ? localLlm.detail() : "",
+      llmUrl: cfg.modelBaseUrl,
+      // The one bit the page may know about the key: whether the dev server holds one.
+      keeraConfigured: cfg.modelApiKey !== "",
+      tts: cfg.ttsUrl !== undefined,
+      stt: cfg.sttUrl !== undefined,
+      sttDetail: cfg.sttUrl === undefined ? "speech recognition is not available" : "",
+      models: [...cfg.models],
+      defaultModel: cfg.defaultModel
+    };
+  };
 
   const testModel = async (body: unknown): Promise<unknown> => {
     const request = isRecord(body) ? body : {};

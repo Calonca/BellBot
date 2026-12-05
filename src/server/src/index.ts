@@ -18,6 +18,7 @@ log(`bellbot-server on ${server.url}  web root ${app.cfg.webRoot}`);
 log(`  durable store  ${app.cfg.storePath}  pi-durable ${app.store.status().piDurable}  owns ${app.store.status().owns.join(", ")}`);
 log(`  concierge      Harness over the same session: route/classify/answer`);
 log(`  model endpoint ${app.cfg.modelBaseUrl}  key ${app.cfg.modelApiKey ? "set" : "MISSING (keyless allowed)"}`);
+if (app.cfg.localLlm) log(`  live model     provisioned and started here on ${app.localLlm.url}`);
 log(`  models         ${app.gateway.list().join(", ")}`);
 
 let closing = false;

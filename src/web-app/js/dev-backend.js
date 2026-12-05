@@ -60,6 +60,15 @@
     return { kind: 'chat', value: '' };
   }
   const ready = fetch('/api/dev/status').then((r) => r.json()).then((s) => { server = s; }).catch(() => {});
+  // A keyless clone prepares the live model while the page loads, and whisper may still be warming:
+  // the copy fetched at load can say "preparing". Only true ever means ready.
+  async function watchPreparing() {
+    if (server.llm !== 'preparing' && server.stt !== 'preparing' && server.tts !== 'preparing') return;
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+    await serverStatus();
+    watchPreparing();
+  }
+  ready.then(watchPreparing);
   // /api/dev/status again. The dev server prepares whisper in the background, so the copy fetched at
   // load can still say "preparing" when the guest finally speaks.
   async function serverStatus() {
@@ -742,7 +751,7 @@
   // One place decides the twin's default model, mirroring DefaultModels.selection in the app:
   // the 8B is the declared default, and the browser runs it only once the simulated download lands.
   // A configured Keera model stands in for it only because a browser cannot run an on-device one.
-  const defaultSessionModel = () => (!localOnly && server.llm && catalog.includes(server.defaultModel))
+  const defaultSessionModel = () => (!localOnly && server.llm === true && catalog.includes(server.defaultModel))
     ? 'cloud:' + server.defaultModel
     : 'local:eightB';
   function downloadsState() {
@@ -789,7 +798,9 @@
   async function conciergeAnswer({ text, history }) {
     if (ctl.offline || localOnly) fail(OFFLINE);
     await ready;
-    if (!server.llm) fail('Enter a valid Keera API key.');
+    if (server.llm !== true) await serverStatus();
+    if (server.llm === 'preparing') fail('BellBot is still starting its local model. Try again in a moment.');
+    if (server.llm !== true) fail('Enter a valid Keera API key.');
     const ctrl = new AbortController();
     aborts.add(ctrl);
     const run = { text: '', sentences: [], spoken: 0, speaker: null, done: false, ctrl };
@@ -1601,7 +1612,7 @@
       box.querySelector('#dcArrivalHint').textContent = !kioskWatching ? 'Arrival detection paused.' : !enrolled ? 'Check in and enroll a demo guest to simulate recognition.' : '';
       const d = durableBackend();
       const where = d.state === 'up' ? `node · pi-durable ${d.piDurable} · ${d.store}` : d.state === 'probing' ? 'probing…' : `local — ${d.url} unreachable`;
-      box.querySelector('#dcStatus').textContent = `Server: Apertus ${server.llm ? 'on' : 'off (no key)'} · Kokoro ${server.tts ? 'on' : 'off'} · whisper ${server.stt ? 'on' : 'off'}\ndurable: ${where}`;
+      box.querySelector('#dcStatus').textContent = `Server: Apertus ${server.llm === true ? 'on' : server.llm === 'preparing' ? 'preparing' : 'off (no key)'} · Kokoro ${server.tts === true ? 'on' : server.tts === 'preparing' ? 'preparing' : 'off'} · whisper ${server.stt === true ? 'on' : server.stt === 'preparing' ? 'preparing' : 'off'}\ndurable: ${where}`;
       box.querySelector('#dcStatus').style.whiteSpace = 'pre-wrap';
     };
     refreshPanel = status;
@@ -1867,7 +1878,7 @@
       await ready;
       // The key lives on the server: the only thing the page learns is whether one is configured.
       const s = await serverStatus();
-      return { issuerInstalled: true, issuerStaged: false, eightBInstalled: downloads.ready, eightBNote: 'Not used in the browser (Apertus runs on Keera).', eightBFile: 'apertus-v1.5-8b-text-q4_k_m.gguf', keeraConfigured: !!s.keeraConfigured, speechHost: s.tts ? 'dev server (Kokoro, whisper)' : null, speechAddress: '', webUI: true };
+      return { issuerInstalled: true, issuerStaged: false, eightBInstalled: downloads.ready, eightBNote: 'Not used in the browser (Apertus runs on the server endpoint).', eightBFile: 'apertus-v1.5-8b-text-q4_k_m.gguf', keeraConfigured: !!s.keeraConfigured, speechHost: s.tts ? 'dev server (Kokoro, whisper)' : null, speechAddress: '', webUI: true };
     },
     'operator.chooseIssuerKey': () => ({ message: 'The browser uses a built-in demo issuer. Hotel public key installed.' }),
     'operator.importEightB': () => fail('The offline 8B model runs only on the iPad. In a browser, Apertus runs on Keera through the dev server.'),

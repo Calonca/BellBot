@@ -24,7 +24,16 @@ cd src/server && pnpm install && node src/index.ts     # http://127.0.0.1:8791
 
 Open <http://127.0.0.1:8791/>, add `?tablet=1` to start on the guest tablet. Camera, TrueDepth,
 passport scanning and local Apertus stay on the iPad; the browser fakes the sensors and uses the
-model endpoint named by `LLM_BASE_URL`. [Server layout, routes and checks](src/server/README.md) ·
+model endpoint named by `LLM_BASE_URL`.
+
+The first start provisions the **live model** by itself, with no key: pinned llama.cpp b12977 and
+Apertus Mini 1.5B Instruct Q4_K_M (the iPad's own GGUF, 980,773,984 bytes, sha256-pinned) into the
+git-ignored `.build-voice/` and `Models/`, then serves it on `http://127.0.0.1:8799/v1`. Expect about
+1 GB and one to six minutes on the first run (measured: 74 s on a fast link, 337 s on a slow one),
+and about 5 s on later starts (cache hit plus model load, nothing downloaded). While it prepares,
+`/api/dev/status` answers `"llm": "preparing"`; then `true`. An `LLM_API_KEY` keeps Keera as the
+endpoint (the 70B delegation path) and an explicit `LLM_BASE_URL` still wins; `BELLBOT_LIVE_LLM_URL`
+names another local endpoint. [Server layout, routes and checks](src/server/README.md) ·
 [Web UI](src/web-app/README.md)
 
 ## Try the local concierge on a Mac

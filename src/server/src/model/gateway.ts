@@ -64,7 +64,8 @@ const modelEntry = (cfg: Config, id: string): Model<"openai-completions"> => ({
   name: id,
   api: "openai-completions",
   provider: PROVIDER_ID,
-  baseUrl: cfg.modelBaseUrl,
+  // Read per request: a key saved in Operator setup moves the endpoint to Keera without a restart.
+  get baseUrl(): string { return cfg.modelBaseUrl; },
   input: ["text"],
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   contextWindow: 128_000,

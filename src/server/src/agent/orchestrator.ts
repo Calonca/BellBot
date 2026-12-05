@@ -36,7 +36,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { config, type Config } from "../config.ts";
+import { KEERA_MODEL_IDS, LIVE_MODEL_ID, config, type Config } from "../config.ts";
 import { log } from "../log.ts";
 
 /* -------------------------------------------------------------------------------------- router */
@@ -59,7 +59,11 @@ export const SELECTION_ERROR = "Apertus couldn’t select a tool. Try a place na
 const jsonFormInstruction = (): string =>
   "Reply with one JSON object with keys name and arguments. arguments is an object with one " +
   "string value named value, or an empty object for stay. Tools:\n" +
-  TOOLS.map(([name, description]) => `${name}: ${description}`).join("\n");
+  TOOLS.map(([name, description]) => `${name}: ${description}`).join("\n") +
+  // A 1.5B needs the shape shown, not described: without these it reads "Directions" as a ride.
+  "\nExamples: \"Directions to Basel SBB\" -> {\"name\":\"navigate\",\"arguments\":{\"value\":\"Basel SBB\"}}. " +
+  "\"Map of Marktplatz\" -> {\"name\":\"map\",\"arguments\":{\"value\":\"Marktplatz\"}}. " +
+  "\"Weather?\" -> {\"name\":\"clarify\",\"arguments\":{\"value\":\"Which place would you like to know about?\"}}.";
 
 const parametersFor = (name: string): object => {
   const field = {
@@ -119,12 +123,55 @@ const payloadHook = (patch: (model: Model<never>, payload: Record<string, unknow
     },
   });
 
-const routerPayload = (routeJsonForm: boolean) =>
+/**
+ * The router's answer shape, as a JSON schema. llama-server (b12977) turns \`response_format\` into a
+ * GBNF grammar, so the 1.5B cannot answer outside the WayfinderRouter's envelope. This is the
+ * scratch shim's schema, moved into the committed request: no proxy sits in front of the model.
+ */
+const routeReplySchema = {
+  type: "object",
+  properties: {
+    name: { type: "string", enum: TOOLS.map(([name]) => name) },
+    arguments: {
+      type: "object",
+      properties: { value: { type: "string" } },
+      required: [],
+      additionalProperties: false,
+    },
+  },
+  required: ["name", "arguments"],
+  additionalProperties: false,
+  // stay takes an empty arguments object; every other tool takes exactly one "value".
+  anyOf: [
+    {
+      properties: {
+        name: { enum: ["stay"] },
+        arguments: { type: "object", properties: {}, required: [], additionalProperties: false },
+      },
+    },
+    {
+      properties: {
+        name: { enum: ["map", "navigate", "nearby", "ride", "clarify"] },
+        arguments: {
+          type: "object",
+          properties: { value: { type: "string" } },
+          required: ["value"],
+          additionalProperties: false,
+        },
+      },
+    },
+  ],
+} as const;
+
+const routerPayload = (routeJsonForm: boolean, routeSchema: boolean) =>
   payloadHook((model, payload) => ({
     ...payload,
     temperature: 0,
     max_tokens: model.id.toLowerCase().includes("thinking") ? 2048 : 256,
     ...(routeJsonForm ? {} : { tool_choice: "required" }),
+    ...(routeJsonForm && routeSchema
+      ? { response_format: { type: "json_schema", json_schema: { name: "route", strict: true, schema: routeReplySchema } } }
+      : {}),
   }));
 
 /**
@@ -132,8 +179,9 @@ const routerPayload = (routeJsonForm: boolean) =>
  * booking, navigation, reservation, or store write. The page confirms and enacts the returned
  * `{ kind, value }`; the durable stay store remains behind its own interface.
  */
-export const conciergeExtension = (options: { routeJsonForm?: boolean } = {}): Extension => {
+export const conciergeExtension = (options: { routeJsonForm?: boolean; routeSchema?: boolean } = {}): Extension => {
   const routeJsonForm = options.routeJsonForm === true;
+  const routeSchema = options.routeSchema === true;
   return defineExtension({
     name: "concierge",
     sections: [
@@ -167,7 +215,7 @@ export const conciergeExtension = (options: { routeJsonForm?: boolean } = {}): E
         };
       },
     })),
-    hooks: [routerPayload(routeJsonForm)],
+    hooks: [routerPayload(routeJsonForm, routeSchema)],
   });
 };
 
@@ -283,6 +331,8 @@ export type OrchestratorOptions = {
   /** Test or host-supplied pi-ai collection. Production defaults to endpointModels(cfg). */
   models?: unknown;
   routeJsonForm?: boolean;
+  /** Constrain the router reply with a JSON schema (the local model); llama-server honors it. */
+  routeSchema?: boolean;
   /** The host's configuration; the process environment's otherwise. */
   cfg?: Config;
 };
@@ -294,7 +344,8 @@ const endpointModel = (cfg: Config, id: string): Model<"openai-completions"> => 
   name: id,
   api: "openai-completions",
   provider: PROVIDER_ID,
-  baseUrl: cfg.modelBaseUrl,
+  // Read per request: the operator's saved key moves the endpoint to Keera without a restart.
+  get baseUrl(): string { return cfg.modelBaseUrl; },
   reasoning: id.toLowerCase().includes("thinking"),
   input: ["text"],
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -308,8 +359,12 @@ const endpointModel = (cfg: Config, id: string): Model<"openai-completions"> => 
 export const endpointModels = (cfg: Config = config): Models => {
   // The ids the model routes may ask for. `routeModel` is in it on purpose: with DEV_ROUTE_MODEL
   // unset it is the literal "route-model", which is what dev_server.py sent too.
+  // Both endpoint families are registered whichever one is live now, so saving a key mid-run can
+  // name a Keera id on the next request (and removing it can name the local one again).
   const ids = [...new Set([
     ...(cfg.models.length > 0 ? cfg.models : [cfg.defaultModel]),
+    ...KEERA_MODEL_IDS,
+    LIVE_MODEL_ID,
     cfg.defaultModel,
     cfg.routeModel,
     cfg.answerModel,
@@ -464,7 +519,8 @@ export const decodeRouteMessage = (message: AssistantMessage, model: string, nat
 export const openOrchestrator = async (storage: Storage, options: OrchestratorOptions = {}): Promise<Orchestrator> => {
   const cfg = options.cfg ?? config;
   const routeJsonForm = options.routeJsonForm ?? cfg.routeJsonForm;
-  const router = conciergeExtension({ routeJsonForm });
+  const routeSchema = options.routeSchema ?? cfg.routeSchema;
+  const router = conciergeExtension({ routeJsonForm, routeSchema });
   const classifier = classifyExtension();
   const answerer = answerExtension(() => answerLanguage);
   const registry = createRegistry();

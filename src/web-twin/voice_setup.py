@@ -29,6 +29,7 @@ instead of a traceback.
 """
 import hashlib
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -557,7 +558,318 @@ def ensure_kokoro(progress=None, cfg=None):
         return python, model, voices, None
 
 
+# -------------------------------------------------------------------------------------- live LLM
+#
+# The live concierge model: Apertus Mini 1.5B Instruct, the same Q4_K_M GGUF the iPad app ships,
+# on llama.cpp's llama-server. It is OpenAI-compatible and streams natively, on 127.0.0.1:8799.
+# This is what answers the demo when no API key and no explicit LLM_BASE_URL are configured;
+# Keera stays the path for the 70B, and an explicit LLM_BASE_URL still wins (src/server/src/config.ts).
+#
+# Pinned exactly like the rest of this file, and like scripts/prepare-model.sh: the iPad's own GGUF
+# (same URL, same sha256), and llama.cpp b12977, the tag scripts/prepare-runtime.sh pins for the
+# XCFramework and the build that runs Apertus correctly (b9518 silently emitted empty output).
+LLAMA_VERSION = "b12977"
+LLAMA_RELEASE = "https://github.com/ggml-org/llama.cpp/releases/download/" + LLAMA_VERSION + "/"
+LLAMA_DIR = os.path.join(CACHE, "llama-" + LLAMA_VERSION)
+LLAMA_SERVER = "llama-server.exe" if os.name == "nt" else "llama-server"
+LLAMA_BUILD_LOG = os.path.join(CACHE, "llama-build.log")
+# Prebuilt server binaries: (asset, sha256, bytes). The digest is the release asset's own digest.
+LLAMA_ASSETS = {
+    ("linux", "x86_64"): ("llama-%s-bin-ubuntu-x64.tar.gz" % LLAMA_VERSION,
+                          "59087e9af2e630a53bc41949c297b69a34d8c2b5aa6b60e1aa1fe11804d0a76b", 23770604),
+    ("linux", "aarch64"): ("llama-%s-bin-ubuntu-arm64.tar.gz" % LLAMA_VERSION,
+                           "529eec8ca95e3efda5bfe0adc5d9b14ea034dfeb43d6916028f75e74aa071b8d", 19314037),
+    ("darwin", "arm64"): ("llama-%s-bin-macos-arm64.tar.gz" % LLAMA_VERSION,
+                          "3eca6041c3a4e1a42c56136c34b88c55f5dc52028b8947f3e688548de1d7b1c9", 17066377),
+    ("darwin", "x86_64"): ("llama-%s-bin-macos-x64.tar.gz" % LLAMA_VERSION,
+                           "3c8fd1a9910907f13bb47481499222bad2ad47d23772347cb1c16663ace83a0f", 12780508),
+}
+# Where no prebuilt asset exists, the same tag builds from source with cmake, as whisper does.
+LLAMA_SOURCE_URL = "https://codeload.github.com/ggml-org/llama.cpp/tar.gz/refs/tags/" + LLAMA_VERSION
+LLAMA_SOURCE_SHA256 = "1c4ba891dd2411e1f09cf1b3c914439a272a0aaffd13f7314a1e1aea1b1e2f8d"
+LLM_MODEL_NAME = "ApertusMini.gguf"
+LLM_MODEL_SIZE = 980773984
+LLM_MODEL_URL = ("https://huggingface.co/mradermacher/Apertus-v1.1-1.5B-Instruct-GGUF/resolve/"
+                 "cec44a8c27def2fad9785a3c6a8209f8d6fbda30/Apertus-v1.1-1.5B-Instruct.Q4_K_M.gguf")
+LLM_MODEL_SHA256 = "45adddbb065e6c6dd6f8e9153ba3b0fa3a376699117b60e064a08cfb8bd940de"
+LLM_ALIAS = "apertus-mini-1.5b"
+LLM_PORT = 8799
+# llama.cpp binary, the model, and the start of the server, all inside one deadline.
+LLM_TIMEOUT = 1800
+
+_LLM_LOCK = threading.Lock()
+
+
+def llm_base_url(port=None):
+    """The OpenAI-compatible endpoint the live model is served on, with or without it running."""
+    return "http://127.0.0.1:%d/v1" % (port or int(os.environ.get("BELLBOT_LLM_PORT") or LLM_PORT))
+
+
+def _llama_platform():
+    machine = platform.machine().lower()
+    machine = {"amd64": "x86_64", "x64": "x86_64", "aarch64": "aarch64", "arm64": "arm64"}.get(machine, machine)
+    system = "linux" if sys.platform.startswith("linux") else "darwin" if sys.platform == "darwin" else sys.platform
+    return system, machine
+
+
+def _find_llama_server(root):
+    """llama-server under root, at the archive root or one directory down."""
+    for name in (LLAMA_SERVER, "llama-server"):
+        direct = os.path.join(root, name)
+        if os.path.isfile(direct) and os.access(direct, os.X_OK):
+            return direct
+    for dirpath, _dirs, files in os.walk(root):
+        for name in (LLAMA_SERVER, "llama-server"):
+            if name in files:
+                path = os.path.join(dirpath, name)
+                if os.access(path, os.X_OK):
+                    return path
+    return None
+
+
+def default_llm():
+    """(server, model, base_url) where provisioning puts them, whether or not they exist yet."""
+    return (_find_llama_server(LLAMA_DIR) or os.path.join(LLAMA_DIR, LLAMA_SERVER),
+            os.path.join(MODELS, LLM_MODEL_NAME), llm_base_url())
+
+
+def _llama_members(archive):
+    """Release archives carry the libggml*.so symlinks llama-server loads from beside itself."""
+    for member in archive.getmembers():
+        name = member.name
+        if name.startswith("/") or ".." in name.split("/") or not (
+                member.isfile() or member.isdir() or member.issym() or member.islnk()):
+            raise _SetupError("the llama.cpp archive contains an unexpected path")
+        if member.issym() or member.islnk():
+            target = member.linkname
+            if target.startswith("/") or ".." in target.split("/"):
+                raise _SetupError("the llama.cpp archive contains a link outside it")
+        yield member
+
+
+def _extract_llama(archive, progress, deadline):
+    """Unpack a b12977 release into .build-voice/llama-b12977 atomically, libs beside the binary."""
+    _remaining(deadline, LLM_TIMEOUT, "the live model setup")
+    progress.update(phase="extract", percent=27, message="unpacking llama.cpp " + LLAMA_VERSION)
+    staging = LLAMA_DIR + ".part-%d" % os.getpid()
+    shutil.rmtree(staging, ignore_errors=True)
+    os.makedirs(staging)
+    try:
+        with tarfile.open(archive, "r:gz") as tar:
+            for member in _llama_members(tar):
+                _remaining(deadline, LLM_TIMEOUT, "the live model setup")
+                tar.extract(member, staging)
+        entries = [os.path.join(staging, entry) for entry in os.listdir(staging)]
+        inner = [entry for entry in entries if os.path.isdir(entry) and _find_llama_server(entry)]
+        root = inner[0] if len(inner) == 1 else staging
+        shutil.rmtree(LLAMA_DIR, ignore_errors=True)
+        os.replace(root, LLAMA_DIR)
+    except _SetupError:
+        raise
+    except (tarfile.TarError, OSError) as e:
+        raise _SetupError("could not unpack llama.cpp (%s)" % e) from None
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    if not _find_llama_server(LLAMA_DIR):
+        raise _SetupError("the llama.cpp archive did not contain llama-server")
+    progress.update(percent=32)
+
+
+def _build_llama(progress, deadline):
+    """No pinned prebuilt for this platform: build llama-server from the pinned source with cmake."""
+    if not shutil.which("cmake") or not any(shutil.which(c) for c in ("c++", "g++", "clang++", "cc")):
+        raise _SetupError("there is no pinned llama.cpp build for %s/%s; install cmake and a C++ compiler"
+                          % _llama_platform())
+    tarball = os.path.join(CACHE, "llama.cpp-%s.tar.gz" % LLAMA_VERSION)
+    if not _matches(tarball, LLAMA_SOURCE_SHA256):
+        _download(LLAMA_SOURCE_URL, tarball, LLAMA_SOURCE_SHA256, progress,
+                  "llama.cpp " + LLAMA_VERSION + " source", (3, 20), deadline, "the live model setup")
+    progress.update(phase="build", percent=22, message="building llama-server")
+    source = os.path.join(CACHE, "llama.cpp-" + LLAMA_VERSION)
+    if not os.path.isdir(source):
+        staging = source + ".part-%d" % os.getpid()
+        shutil.rmtree(staging, ignore_errors=True)
+        os.makedirs(staging)
+        try:
+            with tarfile.open(tarball, "r:gz") as tar:
+                for member in _llama_members(tar):
+                    _remaining(deadline, LLM_TIMEOUT, "the live model setup")
+                    tar.extract(member, staging)
+            roots = [os.path.join(staging, entry) for entry in os.listdir(staging)]
+            roots = [entry for entry in roots if os.path.isdir(entry)]
+            if len(roots) != 1:
+                raise _SetupError("the llama.cpp source archive did not unpack as expected")
+            os.replace(roots[0], source)
+        except _SetupError:
+            raise
+        except (tarfile.TarError, OSError) as e:
+            raise _SetupError("could not unpack llama.cpp (%s)" % e) from None
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+    configure = ["cmake", "-B", "build", "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF",
+                 "-DLLAMA_BUILD_SERVER=ON", "-DCMAKE_BUILD_TYPE=Release"]
+    build = ["cmake", "--build", "build", "--target", "llama-server", "-j", str(os.cpu_count() or 2)]
+    os.makedirs(CACHE, exist_ok=True)
+    with open(LLAMA_BUILD_LOG, "wb") as log:
+        for command, percent in ((configure, 24), (build, 70)):
+            log.write(("$ " + " ".join(command) + "\n").encode())
+            log.flush()
+            try:
+                subprocess.run(command, cwd=source, stdin=subprocess.DEVNULL, stdout=log,
+                               stderr=subprocess.STDOUT, timeout=_remaining(deadline, LLM_TIMEOUT, "the live model setup"),
+                               check=True)
+            except subprocess.TimeoutExpired:
+                raise _SetupError("the llama.cpp build took longer than %d s, see %s"
+                                  % (LLM_TIMEOUT, _rel(LLAMA_BUILD_LOG))) from None
+            except (subprocess.CalledProcessError, OSError):
+                raise _SetupError("the llama.cpp build failed, see %s" % _rel(LLAMA_BUILD_LOG)) from None
+            progress.update(percent=percent, message="building llama-server")
+    server = _find_llama_server(source)
+    if not server:
+        raise _SetupError("the llama.cpp build did not produce llama-server, see %s" % _rel(LLAMA_BUILD_LOG))
+    # Copy the whole bin directory: the binary loads libggml*.so from beside itself.
+    os.makedirs(LLAMA_DIR, exist_ok=True)
+    for entry in os.listdir(os.path.dirname(server)):
+        src = os.path.join(os.path.dirname(server), entry)
+        dst = os.path.join(LLAMA_DIR, entry)
+        if os.path.isfile(src) and not os.path.exists(dst):
+            shutil.copy2(src, dst)
+    return _find_llama_server(LLAMA_DIR)
+
+
+def ensure_llm(progress=None, cfg=None):
+    """Return (server, model, error). error is None on success, a short sentence otherwise.
+
+    Precedence, the same shape as ensure_whisper():
+      1. BELLBOT_LLM_SERVER and BELLBOT_LLM_MODEL when both are set (environment, or the twin's
+         merged settings): used as they are, nothing is downloaded.
+      2. An already provisioned cache: llama.cpp under .build-voice/, the GGUF in Models/. Both
+         git-ignored, and the model is the very file scripts/prepare-model.sh fetches.
+      3. Otherwise it downloads the pinned b12977 server for this OS/arch (or builds it from the
+         pinned source), then the pinned Apertus Mini GGUF.
+    """
+    progress = progress or Progress()
+    with _LLM_LOCK:
+        settings = cfg or {}
+        chooser = [(label, (settings.get(label) or os.environ.get(label) or "").strip())
+                   for label in ("BELLBOT_LLM_SERVER", "BELLBOT_LLM_MODEL")]
+        if any(path for _, path in chooser):
+            if not all(path for _, path in chooser):
+                return None, None, "set both BELLBOT_LLM_SERVER and BELLBOT_LLM_MODEL, or neither"
+            server, model = (os.path.expanduser(path) for _, path in chooser)
+            for label, path in zip(("BELLBOT_LLM_SERVER", "BELLBOT_LLM_MODEL"), (server, model)):
+                if not os.path.isfile(path):
+                    return None, None, "%s points to %s, which does not exist" % (label, path)
+            progress.update(phase="configured", percent=100,
+                            message="configured by BELLBOT_LLM_SERVER/BELLBOT_LLM_MODEL")
+            return server, model, None
+
+        model = os.path.join(MODELS, LLM_MODEL_NAME)
+        cached = _find_llama_server(LLAMA_DIR) if os.path.isdir(LLAMA_DIR) else None
+        if cached and _sized(model, LLM_MODEL_SHA256, LLM_MODEL_SIZE):
+            progress.update(phase="cached", percent=100, message="found in %s" % _rel(CACHE))
+            return cached, model, None
+
+        deadline = time.monotonic() + LLM_TIMEOUT
+        progress.update(phase="start", percent=3, message="preparing the live model")
+        try:
+            os.makedirs(CACHE, exist_ok=True)
+            os.makedirs(MODELS, exist_ok=True)
+            if cached:
+                server = cached
+            else:
+                asset = LLAMA_ASSETS.get(_llama_platform())
+                if asset:
+                    name, digest, size = asset
+                    archive = os.path.join(CACHE, name)
+                    if not (_sized(archive, digest, size)):
+                        _download(LLAMA_RELEASE + name, archive, digest, progress,
+                                  "llama.cpp " + LLAMA_VERSION, (3, 26), deadline, "the live model setup")
+                        if not _sized(archive, digest, size):
+                            raise _SetupError("%s is not the pinned file" % name)
+                    _extract_llama(archive, progress, deadline)
+                    server = _find_llama_server(LLAMA_DIR)
+                else:
+                    server = _build_llama(progress, deadline)
+            if _sized(model, LLM_MODEL_SHA256, LLM_MODEL_SIZE):
+                progress.update(percent=98, message="found " + LLM_MODEL_NAME)
+            else:
+                _download(LLM_MODEL_URL, model, LLM_MODEL_SHA256, progress,
+                          LLM_MODEL_NAME, (32, 98), deadline, "the live model setup")
+                if not _sized(model, LLM_MODEL_SHA256, LLM_MODEL_SIZE):
+                    raise _SetupError("%s is not the pinned file" % LLM_MODEL_NAME)
+        except _SetupError as e:
+            progress.update(phase="failed", message=str(e))
+            return None, None, str(e)
+        except Exception as e:  # never a traceback in /api/dev/status
+            reason = "live model setup failed (%s)" % e
+            progress.update(phase="failed", message=reason)
+            return None, None, reason
+        progress.update(phase="ready", percent=100, message="ready")
+        return server, model, None
+
+
+def _healthy(port, timeout=1.0):
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d/health" % port, timeout=timeout) as response:
+            return response.status == 200
+    except (OSError, ValueError):
+        return False
+
+
+def serve_llm(port=None):
+    """Provision the live model, then hand this process to llama-server (streaming, prompt cache)."""
+    port = int(port or os.environ.get("BELLBOT_LLM_PORT") or LLM_PORT)
+    if _healthy(port):
+        print("llama-server already answers on port %d" % port, flush=True)
+        return 0
+    os.makedirs(CACHE, exist_ok=True)
+    try:
+        import fcntl
+        lock = open(os.path.join(CACHE, "llama-server-%d.lock" % port), "w")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    except (ImportError, OSError):
+        lock = None
+    if _healthy(port):  # another invocation provisioned and started it while we waited
+        print("llama-server already answers on port %d" % port, flush=True)
+        return 0
+    progress = Progress().update(phase="start", message="preparing the live model")
+    result = {}
+
+    def provision():
+        result["value"] = ensure_llm(progress)
+
+    worker = threading.Thread(target=provision, name="llama-provision", daemon=True)
+    worker.start()
+    last = None
+    # Echo progress while the download runs, so the parent's log shows what "preparing" is doing.
+    while worker.is_alive():
+        worker.join(1.0)
+        snapshot = progress.snapshot()
+        if snapshot["message"] != last:
+            last = snapshot["message"]
+            print("llama-server: %s" % last, flush=True)
+    server, model, error = result.get("value", (None, None, "live model setup stopped"))
+    if error:
+        print("llama-server: %s" % error, file=sys.stderr, flush=True)
+        return 1
+    threads = max(2, min(8, os.cpu_count() or 4))
+    command = [server, "-m", model, "--host", "127.0.0.1", "--port", str(port),
+               "--alias", LLM_ALIAS, "-c", os.environ.get("BELLBOT_LLM_CONTEXT") or "4096",
+               "-t", str(threads), "-tb", str(threads), "-np", "1",
+               "--cache-prompt", "--cache-reuse", "256", "--no-webui"]
+    print("llama-server: %s" % " ".join(command), flush=True)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execv(server, command)
+
+
 if __name__ == "__main__":  # python3 src/web-twin/voice_setup.py: provision, and say where things landed
+    if "--serve-llm" in sys.argv:
+        port = None
+        if "--port" in sys.argv:
+            port = sys.argv[sys.argv.index("--port") + 1]
+        raise SystemExit(serve_llm(port))
     status = Progress()
     server_bin, model_file, failure = ensure_whisper(status)
     print(status.snapshot()["message"])
@@ -573,3 +885,11 @@ if __name__ == "__main__":  # python3 src/web-twin/voice_setup.py: provision, an
         raise SystemExit("whisper setup failed: " + failure)
     if kokoro_failure:
         raise SystemExit("Kokoro setup failed: " + kokoro_failure)
+    live = Progress()
+    llm_server, llm_model, llm_failure = ensure_llm(live)
+    print("live model: %s" % live.snapshot()["message"])
+    print("llama-server: %s" % (llm_server or "-"))
+    print("live model:   %s" % (llm_model or "-"))
+    print("live url:     %s" % llm_base_url())
+    if llm_failure:
+        raise SystemExit("live model setup failed: " + llm_failure)
