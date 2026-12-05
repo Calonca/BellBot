@@ -280,7 +280,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     // Token deltas are not traced one by one; the turn's live and spoken text close it.
     const turn = `turn-${++turnSeq}`;
     let liveText = "", spokenText = "";
-    trace("turn.start", { turn, text, ...(job ? { job } : {}), ...(jobs.length ? { jobs } : {}), duringReply: body.duringReply === true, interrupted: cutReply !== undefined, ...(continues ? { joined: parts.length, said } : {}), ...(segment ? { segment } : {}) });
+    trace("turn.start", { turn, text, ...(lang ? { lang } : {}), ...(job ? { job } : {}), ...(jobs.length ? { jobs } : {}), duringReply: body.duringReply === true, interrupted: cutReply !== undefined, ...(continues ? { joined: parts.length, said } : {}), ...(segment ? { segment } : {}) });
     // `joined`/`interrupted` ride the first event so the page's flow view can label the guest's turn.
     const emit = (event: TurnEvent & { joined?: number; interrupted?: boolean }): void => {
       if (event.t === "d") liveText += event.text;

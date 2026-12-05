@@ -1234,6 +1234,7 @@
     if (r.capture.trim) r.capture.trim(0);
     r.sent = 0;
     r.from = 0;
+    r.partialLang = '';
     r.spoke = false;
     r.speechMs = 0;
     r.startedAt = performance.now();
@@ -1570,8 +1571,11 @@
     try {
       // A partial only needs the last few seconds: re-sending the whole turn grows without bound on an
       // always-open microphone (it once passed the server's 1 MiB body limit and every request failed).
-      const res = await transcribeSwiss(r.capture.wav(Math.max(r.from, r.sent - 8 * 16000)), true);
+      const res = await transcribeSwiss(r.capture.wav(Math.max(r.from, r.sent - 8 * 16000)), true, r.partialLang);
       const words = res.ok ? heardWords(res, r) : '';
+      // The language this turn is being spoken in, from its partials: the final transcript is decoded with it as
+      // the hint, so a French turn in an English session goes to the multilingual model, not the English one.
+      if (words && SWISS_LANGS.has(res.language) && words.split(/\s+/).length >= 2) r.partialLang = res.language;
       if (r === rec && voice.state === 'recording' && words) emit('voice.partial', { text: words });
     } catch (e) { /* the final transcript still runs */ }
     r.busy = false;
@@ -1813,7 +1817,7 @@
         if (current !== voiceAttempt) fail('Cancelled.');
       } else {
         let res;
-        try { res = await transcribeSwiss(turnWav); } catch (e) { res = { ok: false }; }
+        try { res = await transcribeSwiss(turnWav, false, r.partialLang); } catch (e) { res = { ok: false }; }
         mark('stt-final', { text: res && res.text });
         // The guest's language, as speech recognition heard it: the answer and BellBot's voice follow it.
         // Parakeet reports none of its own (#134), so a turn with no language leaves the last one in place.
@@ -1821,9 +1825,14 @@
         // "en", so the words decide there and the reply, and its voice, follow the guest.
         const heard = res && res.ok ? guessLang(spokenText(res.text)) : '';
         const lang = heard || (res && SWISS_LANGS.has(res.language) ? res.language : '');
-        if (lang && spokenText(res.text) && lang !== guestLang) {
-          traceEvent('voice.language', { from: guestLang, to: lang, engine: res.engine, by: heard ? 'words' : 'stt' });
-          guestLang = lang;
+        // Hysteresis: the session language is sticky. One short word ("Hello?", "Okay", "Mm-hmm", "Merci") does not
+        // switch it (one "Hello?" flipped a French session to English); a turn of three words or more does, or two
+        // when the words themselves name the language. The first turn of a session switches on any signal.
+        const nWords = spokenText(res && res.text).split(/\s+/).filter(Boolean).length;
+        if (lang && nWords && lang !== guestLang) {
+          const sure = nWords >= 3 || (heard && nWords >= 2) || guestTurns === 0;
+          traceEvent('voice.language', { from: guestLang, to: sure ? lang : guestLang, heard: lang, words: nWords, engine: res.engine, by: heard ? 'words' : 'stt', kept: !sure });
+          if (sure) guestLang = lang;
         }
         if (current !== voiceAttempt) fail('Cancelled.');
         // The dev server's own sentence (still preparing, or why whisper is missing) beats a guess.
@@ -1871,34 +1880,45 @@
      turn it decodes, so a guest asking "Et tu parles français?" came back as English and the French reply was
      rendered with the English voice (#143). A word that belongs to one of the hotel's languages and to no
      other decides it; two of them, or an accent that only one language has, is enough. */
+  // Whole words only, and English too, so a reply's own language can be read back and spoken with the matching
+  // voice. (The old patterns carried literal backspace characters where \\b was meant, so they never matched and
+  // the page's own language guess was always empty.)
   const LANG_WORDS = {
-    fr: /(bonjour|merci|oui|non|parles?|parlez|fran[cç]ais|vous|nous|avec|pour|bien|s'il|pla[iî]t|au revoir|bonsoir|où|comment|pourquoi|combien|petit|déjeuner|chambre|je|suis|est|les|des|une|qui|que)/gi,
-    it: /(ciao|grazie|s[iì]|no|parli|parla|italiano|buongiorno|buonasera|arrivederci|dove|come|perch[eé]|quanto|colazione|camera|sono|non|capisci|capisce|per favore|mi|tu|lei)/gi,
-    de: /(hallo|guten (morgen|abend|tag)|danke|bitte|ja|nein|sprechen|spreche|deutsch|fr[üu]hst[üu]ck|zimmer|wie|wo|warum|nicht|ich|sie|wir|und|ist|das|der|die|mit|f[üu]r)/gi,
+    en: 'the a an is are was what where when how can could would should you your my me i it to of for and do does did this that please thanks thank yes hello hi have has sorry here there with about from tonight help need want know think okay'.split(' '),
+    fr: "bonjour merci oui parle parles parlez français francais vous nous avec pour bien s'il plaît plait bonsoir où comment pourquoi combien petit déjeuner chambre je j' suis est les des une qui que quoi voudrais pouvez peux c'est d' l' qu' n' votre notre ici aussi très ce cette au aux du pas".split(' '),
+    it: "ciao grazie sì parli parla italiano buongiorno buonasera arrivederci dove come perché perche quanto colazione camera sono non capisci capisce capisco favore mi tu lei posso può puoi della dello nella alle dalle gli il che è c'è un' dell' anche questo questa vorrei molto bene cosa di per po' abbiamo bisogno potrei".split(' '),
+    de: 'hallo guten morgen abend tag danke bitte ja nein sprechen spreche deutsch frühstück fruhstuck zimmer wie wo warum nicht ich sie wir und ist das der die mit für fur gibt es ein eine einen kann können haben möchte uhr bis von im zum zur'.split(' '),
   };
-  const LANG_ACCENT = { fr: /[çèêîôûœà]/i, it: /[ìòàùè]/i, de: /[äöüß]/i };
+  const LANG_SETS = (() => {
+    const all = Object.values(LANG_WORDS).flat();
+    const shared = new Set(all.filter((w, i) => all.indexOf(w) !== i));
+    return Object.fromEntries(Object.entries(LANG_WORDS).map(([k, v]) => [k, new Set(v.filter((w) => !shared.has(w)))]));
+  })();
+  const LANG_ACCENT = { fr: /[çêîôûœ]/gi, it: /[ìò]/gi, de: /[äöüß]/gi };
   function guessLang(text) {
-    const t = String(text || '');
+    const t = String(text || '').toLowerCase().replace(/’/g, "'");
     if (!t.trim()) return '';
+    const words = t.match(/[a-zà-ÿœ]+'?/g) || [];
     const score = {};
-    for (const [lang, re] of Object.entries(LANG_WORDS)) {
-      const hits = new Set((t.match(re) || []).map((w) => w.toLowerCase()));
-      score[lang] = hits.size + (LANG_ACCENT[lang].test(t) ? 1 : 0);
+    for (const [lang, set] of Object.entries(LANG_SETS)) {
+      score[lang] = words.filter((w) => set.has(w) || set.has(w.replace(/'$/, ''))).length + ((LANG_ACCENT[lang] && t.match(LANG_ACCENT[lang])) || []).length;
     }
     const ranked = Object.entries(score).sort((a, b) => b[1] - a[1]);
     const [best, n] = ranked[0];
     return n >= 2 && n > ranked[1][1] ? best : '';
   }
   // A partial may be skipped by the server while another clip decodes (Parakeet), so finals never wait for it.
-  async function transcribeSwiss(wav, partial) {
+  async function transcribeSwiss(wav, partial, turnLang) {
     const t0 = performance.now();
+    // This turn's own language (from its partials) beats the session's: a fr partial means a fr final.
+    const hint = turnLang || guestLang;
     // The guest's current language goes with the clip as the hint: the speech server decodes a known
     // non-English language on its multilingual model at once instead of trying the English one first, and
     // a turn in another language still wins, because the words decide (twin server.py, guess_lang).
-    const query = (partial ? '?partial=1&' : '?') + 'lang=' + guestLang;
+    const query = (partial ? '?partial=1&' : '?') + 'lang=' + hint;
     const res = await (await fetch('/api/stt' + query, { method: 'POST', body: wav })).json();
     const seg = (x) => (Array.isArray(x.segments) ? x.segments.map((g) => [+(g.noSpeechProb || 0).toFixed(2), +(g.avgLogprob || 0).toFixed(2)]) : []);
-    traceEvent('stt.result', { ms: Math.round(performance.now() - t0), bytes: wav.size || wav.byteLength, ok: res.ok, partial: !!partial, lang: res.language, hint: guestLang, engine: res.engine, text: res.text, seg: seg(res) });
+    traceEvent('stt.result', { ms: Math.round(performance.now() - t0), bytes: wav.size || wav.byteLength, ok: res.ok, partial: !!partial, lang: res.language, hint, engine: res.engine, text: res.text, seg: seg(res) });
     if (partial || !res.ok || !res.language || SWISS_LANGS.has(res.language)) return res;
     // A language the hotel does not speak: hear the clip again with no hint at all, so the words alone decide.
     const again = await (await fetch('/api/stt' + (partial ? '?partial=1' : ''), { method: 'POST', body: wav })).json();
@@ -1912,11 +1932,15 @@
   let textOnlyNoted = false;
   const textOnlyNote = () => (textOnlyNoted ? null
     : (textOnlyNoted = true, Object.assign(new Error('Voice is off: no open voice is available for this language. The reply is in the chat.'), { textOnly: true })));
+  // The language a sentence is read in: its own words when they are clear and a voice exists for them, else the session's.
+  const voiceLangFor = (sentence) => { const own = guessLang(sentence); return own && serverVoice(own) ? own : guestLang; };
   // One TTS request, traced: the flow view keeps the render (tts.*) and the playback (audio.*) apart.
   const renderTts = (sentence) => {
     const t0 = performance.now();
-    traceEvent('tts.start', { text: String(sentence).slice(0, 120) });
-    return fetch('/api/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: sentence, lang: guestLang }) })
+    // The voice follows the sentence's own language: an Italian sentence is never read with the French voice.
+    const lang = voiceLangFor(sentence);
+    traceEvent('tts.start', { text: String(sentence).slice(0, 120), lang, session: guestLang });
+    return fetch('/api/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: sentence, lang }) })
       .then((r) => (r.ok ? r.blob() : null))
       .then((b) => {
         if (b) traceEvent('tts.done', { ms: Math.round(performance.now() - t0), bytes: b.size, text: String(sentence).slice(0, 60) });
