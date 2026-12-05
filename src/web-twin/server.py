@@ -1329,6 +1329,11 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json({"ok": False, "error": blocked[1]}, blocked[0])
         t0 = time.perf_counter()
         turn = re.search(r"[?&]turn=([A-Za-z0-9_-]{1,64})", self.path)
+        if turn and "lid=1" in self.path:  # speculative language ID on the trailing audio: no transcript
+            turns = t.stt.lid_turns() if hasattr(t.stt, "lid_turns") else None
+            if turns and t.stt._is_16k_mono(audio):
+                turns.submit(turn.group(1), audio, wav_seconds(audio))
+            return self._json({"ok": True, "text": "", "language": "", "segments": [], "lid": "queued" if turns else "off"})
         out = t.stt.transcribe(audio, lang, partial="partial=1" in self.path, turn=turn.group(1) if turn else "")
         if out is None:  # a live partial skipped while another clip decodes: no words this time
             return self._json({"ok": True, "text": "", "language": "", "segments": [], "skipped": True,

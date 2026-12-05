@@ -78,7 +78,7 @@ function wav16k(pcm) {
   h.writeUInt32LE(16000, 24); h.writeUInt32LE(32000, 28); h.writeUInt16LE(2, 32); h.writeUInt16LE(16, 34); h.write('data', 36); h.writeUInt32LE(pcm.length, 40);
   return Buffer.concat([h, pcm]);
 }
-async function oneTurn(stt, wav, s, partials, speed) {
+async function oneTurn(stt, wav, s, partials, speed, speculate = true) {
   const turn = 'e' + Math.random().toString(36).slice(2, 12);
   const post = async (q, body) => { try { return await (await fetch(`${stt}/api/stt?${q}`, { method: 'POST', body, signal: AbortSignal.timeout(20000) })).json(); } catch (err) { return { ok: false, error: String(err) }; } };
   if (partials) {
@@ -88,6 +88,9 @@ async function oneTurn(stt, wav, s, partials, speed) {
       const n = Math.floor(t * 16000) * 2;
       await post(`partial=1&lang=${s}&turn=${turn}`, wav16k(pcm.subarray(Math.max(0, n - 8 * 32000), n)));
     }
+    // The page starts LID on the trailing audio 100 ms into the quiet, before its 300 ms endpoint.
+    await sleep(start + (dur * 1000) / speed - Date.now());
+    if (speculate) await post(`lid=1&turn=${turn}`, wav); // a twin before #210 would decode it as a final
     await sleep(start + ((dur + 0.7) * 1000) / speed - Date.now());
   }
   const t0 = Date.now();
@@ -104,7 +107,7 @@ function perLang(manifest, n) {
   }
   return out;
 }
-export async function evaluate({ stt, set, page, sessions = LANGS, only = '', limit = 0, every = 1, pairs = false, partials = false, speed = 1, perLangN = 0, rows = [], log = console.log }) {
+export async function evaluate({ stt, set, page, sessions = LANGS, only = '', limit = 0, every = 1, pairs = false, partials = false, speed = 1, perLangN = 0, speculate = [], rows = [], log = console.log }) {
   const manifest = readFileSync(join(set, 'manifest.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
     .filter((e) => !only || (only === 'short' ? e.short : only === 'long' ? !e.short : e.source === only));
   const items = perLangN ? perLang(manifest, perLangN) : (limit ? manifest.slice(0, limit) : manifest).filter((_, i) => i % every === 0);
@@ -114,7 +117,7 @@ export async function evaluate({ stt, set, page, sessions = LANGS, only = '', li
   for (const e of items) {
     const wav = readFileSync(join(set, e.file));
     for (const s of pairs ? [e.lang, PARTNER[e.lang]] : sessions) {
-     const outs = await Promise.all(stts.map((u) => oneTurn(u, wav, s, partials, speed)));
+     const outs = await Promise.all(stts.map((u, k) => oneTurn(u, wav, s, partials, speed, speculate[k] !== '0')));
      done += 1;
      process.stderr.write(`[${done}/${items.length * (pairs ? 2 : sessions.length)}] ${e.id} ${s} ${outs.map((o) => o.res.language + '/' + (o.res.by || '-') + ' ' + (o.res.latencyMs || 0) + 'ms').join(' | ')}\n`);
      for (const [k, { res, ms }] of outs.entries()) {
@@ -185,6 +188,6 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
     });
   };
   process.on('SIGTERM', () => { finish('partial run'); process.exit(124); });
-  const { kind } = await evaluate({ rows, stt: args.stt || 'http://127.0.0.1:8815', set, page, sessions: args.sessions ? String(args.sessions).split(',') : LANGS, only: args.only || '', limit: Number(args.limit || 0), every: Number(args.every || 1), pairs: !!args.pairs, partials: !!args.partials, speed: Number(args.speed || 1), perLangN: Number(args['per-lang'] || 0) });
+  const { kind } = await evaluate({ rows, stt: args.stt || 'http://127.0.0.1:8815', set, page, sessions: args.sessions ? String(args.sessions).split(',') : LANGS, only: args.only || '', limit: Number(args.limit || 0), every: Number(args.every || 1), pairs: !!args.pairs, partials: !!args.partials, speed: Number(args.speed || 1), perLangN: Number(args['per-lang'] || 0), speculate: String(args.speculate || '').split(',') });
   finish(kind);
 }

@@ -1909,6 +1909,9 @@
       } else if (!spoke) run = 0;
       else {
         quiet += ms; seg += ms; r.speechMs += ms;
+        // Trailing audio: 100 ms into the quiet, language ID starts on the turn so far, before the endpoint and
+        // the final (speculative; the final commits it if it still covers the turn, #210).
+        if (quiet >= 100 && quiet - ms < 100) speculateLid(r);
         const forced = seg >= 6000 && quiet <= endMs; // the first quiet frame after 6 s of speech
         if ((quiet > endMs || forced) && r === rec && r.stream === stream && voice.state === 'recording') {
           // End of the segment: 300 ms of quiet, or the 6 s forced cut. The next words are a new task.
@@ -2219,6 +2222,11 @@
   /* lang-decision:end */
   // A partial may be skipped by the server while another clip decodes (Parakeet), so finals never wait for it.
   // One id per spoken turn: the twin runs language ID on the partials under it, so the final only reads it (#210).
+  function speculateLid(r) {
+    if (!r || r !== rec || !r.transcribe || !r.capture || localOnly) return;
+    const n = r.capture.samples();
+    fetch('/api/stt?lid=1&turn=' + lidTurnOf(r), { method: 'POST', body: r.capture.wav(Math.max(r.from, n - 8 * 16000)) }).catch(() => {});
+  }
   function lidTurnOf(r) { if (!r.lidTurn) r.lidTurn = 'v' + Math.random().toString(36).slice(2, 12); return r.lidTurn; }
   async function transcribeSwiss(wav, partial, turnLang, turn) {
     const t0 = performance.now();
