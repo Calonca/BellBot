@@ -1107,9 +1107,10 @@
    * the same line is never spoken twice, and a departure clears it for the next person (kioskDeparture).
    */
   function invite(text) {
-    const spoken = S.recognize.invite === text;
     S.recognize.invite = text;
-    if (!spoken && Date.now() - (S.recognize.invitedAt || 0) >= 20000) {
+    // Say each invitation once per visitor: the face loop keeps reporting them, and the line stays on screen.
+    if (S.recognize.spokenInvite !== text) {
+      S.recognize.spokenInvite = text;
       S.recognize.invitedAt = Date.now();
       call('voice.speak', { text }).catch(() => {});
     }
@@ -1251,6 +1252,7 @@
     render();
   }
   function kioskDeparture() {
+    S.recognize.spokenInvite = '';
     clearGuestUI();
     S.gate = { loaded: true };
     S.recognize.quietUntil = 0;
@@ -2945,7 +2947,7 @@
     S.models = null; S.setup = null; S.showingHelp = false; S.confirmingReset = false;
     S.screen = START_SCREEN;
     S.recognize.quietUntil = Date.now() + 20000; // the guest who just left is still standing there
-    Object.assign(S.recognize, { invite: '', invitedAt: 0, greeting: null, greeted: {} });
+    Object.assign(S.recognize, { invite: '', invitedAt: 0, spokenInvite: '', greeting: null, greeted: {} });
     S.reference = ''; S.note = ''; S.enterReference = false; S.showingOptions = false; S.arrivalPending = null;
     pendingFaceAuth = null;
     window.CheckInVoice.stop();
