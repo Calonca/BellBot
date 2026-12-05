@@ -2559,7 +2559,11 @@
       : st === 'standby'
       ? `<div class="voice-hint caption" id="guestStandby" style="color:var(--muted);text-align:center;display:flex;gap:10px;align-items:center;justify-content:center">Listening — speak whenever you are ready.<button class="guide-link" data-act="stopListening" id="guestListenStop" aria-label="Stop listening">Stop</button></div>`
       : '';
-    const voice = `<div class="voice">${live}${voiceBtn}${stateLine}${hint}</div>`;
+    // Manual fallback when audio capture fails to start or gets stuck: one tap toggles listening.
+    const micOn = st === 'recording' || st === 'standby';
+    const listenToggle = micOff || vtitle || st === 'transcribing' ? ''
+      : `<button class="guide-link" data-act="toggleListen" id="guestListenToggle" style="margin-top:8px;display:inline-flex;gap:6px;align-items:center" aria-pressed="${micOn}">${icon(micOn ? 'mic-off' : 'mic')}${micOn ? 'Stop listening' : 'Start listening'}</button>`;
+    const voice = `<div class="voice">${live}${voiceBtn}${stateLine}${hint}${listenToggle}</div>`;
     let zone;
     if (round) zone = `<div class="voice-zone portrait">${showSuggestions ? `<div style="width:100%;padding-bottom:18px">${suggestions}</div>` : ''}${voice}</div>`;
     else if (!compact && !short) zone = `<div class="voice-zone">${suggestions}${voice}</div>`;
@@ -2644,7 +2648,7 @@
   /* Navigation and maps questions go to a cloud model (Keera's Apertus 8B); the guest confirms once per session first. */
   const CLOUD_MAPS_MODEL = 'cloud:apertus-v1-5-8b';
   const CLOUD_MAPS_ASK = 'Maps and directions questions are sent to a cloud model. Is that okay?';
-  const mapsIntent = (t) => /\b(directions?|walk(ing)?|route|navigat\w*|maps?|where is|where's|how (do|can) (i|we) get|get to|take me|way to|nearby|near (me|here|the hotel)|nearest|closest|around here|wie komme|wo ist|wo isch|in der n[aä]he|o[uù] est|comment (aller|me rendre)|pr[eè]s d'ici|dove|come (arrivo|si arriva)|vicino)\b/i.test(t);
+  const mapsIntent = (t) => /\b(directions?|walk(ing)?|route|navigat\w*|maps?|where is|where's|how (do|can) (i|we) get|get to|go(ing)? to|travel(l?ing)? to|trip to|drive to|train to|tram to|bus to|fly to|reach|take me|way to|how far|nearby|near (me|here|the hotel)|nearest|closest|around here|wie komme|wo ist|wo isch|in der n[aä]he|o[uù] est|comment (aller|me rendre)|pr[eè]s d'ici|dove|come (arrivo|si arriva)|vicino)\b/i.test(t);
   const cloudYes = (t) => /^\s*(yes|yeah|yep|ok(ay)?|sure|go ahead|fine|continue|ja|oui|s[iì]|d'accord|va bene)\b/i.test(t);
   const cloudNo = (t) => /^\s*(no|nope|nein|non|not now)\b/i.test(t);
   function confirmCloudMaps(ok, readAloud, spoken) {
@@ -4816,6 +4820,21 @@
         if (c.working || isPlayback() || c.voice.state === 'transcribing') return cancelChat();
         return toggleRecording();
       case 'retryReady': return retryReady();
+      case 'toggleListen': {
+        const on = c.voice.state === 'recording' || c.voice.state === 'standby';
+        c.partial = '';
+        c.notice = '';
+        c.audio = false;
+        if (on) {
+          c.voice.state = 'idle';
+          call('voice.stop').catch(() => {});
+          return render();
+        }
+        // Restart capture from scratch: stop whatever half-open recorder is left, then open the mic.
+        render();
+        return call('voice.stop').catch(() => {}).then(() => call('voice.start'))
+          .catch((e) => { if (S.chat === c) { c.notice = errorText(e); render(); } });
+      }
       case 'stopListening':
         c.voice.state = 'idle';
         c.partial = '';
