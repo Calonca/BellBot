@@ -354,6 +354,7 @@ final class ConversationAudioPlane {
                 engine = AVAudioEngine()
                 player = AVAudioPlayerNode()
                 attached = false
+                routedFormat = nil
             }
             let node = engine.inputNode
             // Without echo cancellation the guest is still heard; only interruption suffers, because
@@ -367,7 +368,27 @@ final class ConversationAudioPlane {
             attached = true
         }
         engine.prepare()
-        try engine.start()
+        do {
+            try engine.start()
+        } catch {
+            // A voice-processing engine that will not start (a reply's rewiring, a route change, memory held by
+            // the local model): rebuild it plainly and try once more, so the guest is still heard and answered.
+            if tapped { engine.inputNode.removeTap(onBus: 0) }
+            tapped = false
+            engine = AVAudioEngine()
+            player = AVAudioPlayerNode()
+            attached = false
+            routedFormat = nil
+            if AVAudioApplication.shared.recordPermission == .granted {
+                let node = engine.inputNode
+                tapped = node.inputFormat(forBus: 0).channelCount > 0 && installTap(on: node, voiceProcessing: false)
+            }
+            engine.attach(player)
+            engine.connect(player, to: engine.mainMixerNode, format: nil)
+            attached = true
+            engine.prepare()
+            try engine.start()
+        }
         isRunning = true
         startDrain()
         watchRouteChanges()
@@ -419,6 +440,7 @@ final class ConversationAudioPlane {
         player.stop()
         finishPlayback(false)
         if engine.isRunning { engine.stop() }
+        routedFormat = nil
         isRunning = false
         isCapturing = false
         isSpeaking = false
@@ -579,9 +601,14 @@ final class ConversationAudioPlane {
         guard peak > 0 else { return true }
         buffer.frameLength = AVAudioFrameCount(samples.count)
         finishPlayback(false)
-        engine.disconnectNodeOutput(player)
-        engine.connect(player, to: engine.mainMixerNode, format: format)
-        if !engine.isRunning { try engine.start() }
+        do {
+            try route(format)
+        } catch {
+            // The engine stopped under the reply (rewiring with echo cancellation on): restart the plane once.
+            stop()
+            try start()
+            try route(format)
+        }
         player.stop()
         playID += 1
         let id = playID
@@ -595,6 +622,18 @@ final class ConversationAudioPlane {
             player.play()
         }
     }
+
+    /// Connects the player for this buffer's format, only when it changed: rewiring a running
+    /// voice-processing engine can stop it.
+    private func route(_ format: AVAudioFormat) throws {
+        if routedFormat != format || !engine.isRunning {
+            engine.disconnectNodeOutput(player)
+            engine.connect(player, to: engine.mainMixerNode, format: format)
+            routedFormat = format
+        }
+        if !engine.isRunning { try engine.start() }
+    }
+    private var routedFormat: AVAudioFormat?
 
     private func finishPlayback(_ finished: Bool, id: Int? = nil) {
         // Stopping the player also calls the buffer's completion: only the current buffer may end it.

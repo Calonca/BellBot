@@ -1925,8 +1925,9 @@
     c.notice = '';
     c.audio = true;
     render();
+    // The reply is already on screen: a voice that fails to play is logged, not shown to the guest.
     try { await call('voice.speak', { text }); }
-    catch (e) { if (c.playback === playback) c.notice = errorText(e); }
+    catch (e) { console.warn('[voice] speak failed', errorText(e)); }
     if (S.chat !== c || c.playback !== playback) return;
     c.playback = null;
     c.audio = false;
