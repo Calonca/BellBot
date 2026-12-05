@@ -602,7 +602,7 @@ export type TurnEvent =
   | { t: "progress"; id: string; text: string; ms: number; say?: string }
   | { t: "hold"; id: string; text: string; ms: number }
   | { t: "r"; id: string; text: string }
-  | { t: "job-done"; id: string; status: JobStatus; ms: number; answer: string }
+  | { t: "job-done"; id: string; status: JobStatus; ms: number; answer: string; places?: ShownPlace[] }
   /** The page's map tool: show these places (a job's own, or names the page's places lookup resolves). */
   | { t: "show"; kind: "map" | "navigate" | "nearby"; value: string; places: ShownPlace[]; by: string; ms: number };
 
@@ -1043,9 +1043,9 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
       emit({ t: "job-done", id, status: "cancelled", ms: timings.jobDoneMs, answer: "" });
       return;
     }
-    emit({ t: "job-done", id, status: settledView.status, ms: timings.jobDoneMs, answer: settledView.status === "done" ? settledView.answer : "" });
     // An answer about a specific place puts it on the page's map.
     const places = settledView.status === "done" ? jobPlaces(settledView) : [];
+    emit({ t: "job-done", id, status: settledView.status, ms: timings.jobDoneMs, answer: settledView.status === "done" ? settledView.answer : "", places });
     if (places.length > 0) emit({ t: "show", kind: places.length === 1 ? "navigate" : "map", value: (places[0] as ShownPlace).name, places, by: "job", ms: since() });
     if (input.pageDelivers) return;
     if (settledView.status === "done") {

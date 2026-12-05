@@ -38,7 +38,7 @@ type Settled = { status: "done"; answer?: unknown; detail?: unknown } | { status
 import type { Context } from "@earendil-works/chord/context";
 import type { Config } from "../config.ts";
 import { log, trace } from "../log.ts";
-import { HOTEL, placesForModel, type Maps } from "../maps/google.ts";
+import { HOTEL, placesForModel, type Maps, type Place } from "../maps/google.ts";
 
 /* ------------------------------------------------------------------------------------ prompt */
 /** Where the hotel is, said once: maps/google.ts HOTEL is the only source. */
@@ -56,6 +56,26 @@ export const JOB_SYSTEM_FACTS =
   "walking times and directions, and the guest's booking when there is one. Those are the only facts you may state. " +
   "Name only places that appear in them, and never state an opening hour, a time, a price or a phone number that is " +
   "not in them. When the facts do not cover something, say so or say it is worth checking. " + FIRST_PERSON + JOB_RULES;
+const LANGUAGE: Record<string, string> = { en: "English", it: "Italian", de: "German", fr: "French", es: "Spanish", pt: "Portuguese", nl: "Dutch" };
+/**
+ * Research mode: code gathered several candidates (map searches, details, walking routes) and the
+ * thinking model is invited to reason over them, compare, and pick with reasons. Measured on Keera: any
+ * system message (even one line) or rules ahead of the request make apertus-v1-5-70b-thinking answer
+ * with no reasoning; the same text as the only user message, request first and rules last, reasons
+ * 5-10k characters in 20-35 s. So research sends no system prompt and this is the whole message.
+ */
+export const RESEARCH_PROMPT = (question: string, facts: string, lang: string): string => {
+  const language = LANGUAGE[lang.slice(0, 2).toLowerCase()] ?? "the language of the guest's question";
+  return `You are BellBot, the night concierge robot at ${HOTEL_WHERE}. A guest asked:\n"${question}"\n\n` +
+    `Here is what I just researched for them:\n${facts}\n\n` +
+    "Reason carefully about which candidate best fits the guest: weigh how well each one fits the request, its rating if " +
+    "there is one, whether it is open, the walk from the hotel, and what is unknown. Compare them and decide on one pick " +
+    `and one alternative. Then answer the guest in ${language}, in at most four short spoken sentences: the pick with one or ` +
+    "two reasons, the alternative, and the walk. If none truly fits, say so honestly and offer the closest match.\n" +
+    "Speak as BellBot in the first person, to the guest as you; never mention a model, a tool or a system. Name only places " +
+    "listed above and never state a rating, an opening hour, a time, a price or a phone number that is not listed. Plain " +
+    "text, no lists or markdown. Never say you booked, ordered or reserved anything.";
+};
 /** The fallback (plain 70B), which looks the facts up itself through the tools. */
 export const JOB_SYSTEM_TOOLS = (facts: string): string =>
   `You are the planning mind behind BellBot, the night concierge robot at ${HOTEL_WHERE}. ` +
@@ -94,6 +114,14 @@ export type JobState = {
   followups?: string[];
   /** Earlier answers of this job, oldest first, before each resume. */
   answers?: string[];
+  /** quick (one fact, the fast path) or research (several searches, then the thinking model reasons). */
+  depth?: JobDepth;
+  /** Places the gathering found on the map, with coordinates (the pool `places` is picked from). */
+  candidates?: MapPlace[];
+  /** The places the answer centres on, structured for the page's map (set when done). */
+  places?: MapPlace[];
+  /** Characters of inline reasoning in the answer that counted. */
+  reasoningChars?: number;
 };
 export type JobView = Readonly<JobState> & { conversationId: number };
 
@@ -118,7 +146,7 @@ export const JobsIndexDoc = defineDoc<{ jobs: Record<string, number>; order: str
   checkpointWhen: () => true,
 });
 
-const MAX_PROGRESS = 5;
+const MAX_PROGRESS = 10;
 const MAX_JOBS = 50;
 
 /* ---------------------------------------------------------------------------------- tools */
@@ -164,6 +192,143 @@ export const delegateFactsExtension = (): Extension => defineExtension({
   sections: [{ key: "concierge-delegate-facts", tag: false, render: () => JOB_SYSTEM_FACTS }],
 });
 
+/** The research extension: no sections and no tools, so no system message goes out (see RESEARCH_PROMPT). */
+export const delegateResearchExtension = (): Extension => defineExtension({ name: "concierge-delegate-research", sections: [] });
+
+/* ------------------------------------------------------------------------------ research */
+export type JobDepth = "quick" | "research";
+/** A place the answer can centre on, for the page's map. */
+export type MapPlace = { name: string; lat: number; lng: number; placeId: string };
+const toMapPlace = (p: Place): MapPlace => ({ name: p.name.replace(/\s*\|.*$/, ""), lat: p.location.lat, lng: p.location.lng, placeId: p.id });
+/** The gathered places the answer names, in the answer's order. */
+export const answerPlaces = (answer: string, candidates: readonly MapPlace[]): MapPlace[] => {
+  const said = ` ${words(answer)} `;
+  const seen = new Set<string>();
+  return candidates.filter((c) => {
+    const n = words(c.name);
+    if (n.length < 3 || seen.has(n) || !said.includes(` ${n} `)) return false;
+    seen.add(n);
+    return true;
+  }).sort((a, b) => said.indexOf(` ${words(a.name)} `) - said.indexOf(` ${words(b.name)} `));
+};
+/** Find, compare, best-rated, plan, recommend several: research. One fact (a time, a walk, a place): quick. */
+const RESEARCH = /\b(find|search|look(?:ing)? for|compare|best|top|highest|rated|ratings?|reviews?|plan|itinerary|recommend\w*|suggest\w*|which (?:one|should|is better)|options|alternatives|research|trov\w*|cerc\w*|confront\w*|miglior\w*|consigl\w*|raccomand\w*|pianific\w*|quale (?:scegliere|mi)|finde\w*|suche[nt]?|vergleich\w*|beste\w*|empfehl\w*|trouve\w*|cherche\w*|compar\w*|meilleur\w*|recommand\w*|conseill\w*)\b/i;
+/** The decision model may hint; code decides too: a hint of research wins, a hint of quick only stands when the words agree. */
+export const classifyJob = (question: string, hint?: JobDepth): JobDepth =>
+  hint === "research" || (hint !== "quick" && RESEARCH.test(question)) ? "research" : "quick";
+
+/** A cuisine the guest names, in their words: its English label and the map searches it takes. */
+const CUISINES: [RegExp, string, string[]][] = [
+  [/\b(americ\w*|amerikan\w*|am[eé]ricain\w*|burgers?|diners?)\b/i, "American", ["american restaurant", "burger", "diner"]],
+  [/\b(italian\w*|italien\w*|pizz\w*)\b/i, "Italian", ["italian restaurant", "pizzeria"]],
+  [/\b(swiss|svizzer\w*|schweizer\w*|suisse|fondue|raclette)\b/i, "Swiss", ["swiss restaurant", "fondue"]],
+  [/\b(chinese|cines\w*|chinesisch\w*|chinois\w*)\b/i, "Chinese", ["chinese restaurant"]],
+  [/\b(japan\w*|giappon\w*|japon\w*|sushi|ramen)\b/i, "Japanese", ["sushi", "japanese restaurant"]],
+  [/\b(indian\w*|indisch\w*|indien\w*)\b/i, "Indian", ["indian restaurant"]],
+  [/\b(thai\w*|tailandes\w*)\b/i, "Thai", ["thai restaurant"]],
+  [/\b(mexic\w*|messican\w*|mexikan\w*)\b/i, "Mexican", ["mexican restaurant"]],
+  [/\b(vegan\w*|vegetar\w*|v[eé]g[eé]tarien\w*)\b/i, "vegetarian", ["vegan", "vegetarian restaurant"]],
+];
+/** The kind of place, in the guest's words, as the map's category word. */
+const KINDS: [RegExp, string, RegExp][] = [
+  [/\b(restaurant\w*|ristorant\w*|trattori\w*|cucina|cuisine|k[uü]che|dinner|lunch|cena|pranzo|mangiare|essen|eat|food|d[iî]ner|manger)\b/i, "restaurant", /restaurant|fast food|food|diner|cafe|pub|bar|bistro/i],
+  [/\b(bars?|pubs?|drinks?|cocktail\w*|kneipe\w*|birr\w*|bier\w*)\b/i, "bar", /bar|pub|biergarten|restaurant/i],
+  [/\b(caf[eé]s?|caff[eè]\w*|coffee|kaffee)\b/i, "cafe", /cafe|coffee|bakery|restaurant/i],
+  [/\b(muse(?:um|ums|o|i)|mus[eé]es?|galler\w*)\b/i, "museum", /museum|gallery|arts/i],
+  [/\b(parks?|parc\w*|parchi|giardin\w*|gardens?)\b/i, "park", /park|garden/i],
+];
+export const RESEARCH_TOP = 3;
+/** Candidates farther than this are not "near the hotel" (the city centre is about 3 km away). */
+const NEAR_METERS = 8000;
+const within = <T>(work: Promise<T>, ms: number): Promise<T> => Promise.race([
+  work, new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timeout")), ms)),
+]);
+const list = (names: string[]): string => names.length <= 1 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+
+/**
+ * Research: several real map lookups, each one a progress line that names what it found. Candidates
+ * (the cuisine's searches, then the kind of place), the top few's details, then the walking routes from
+ * the hotel. Undefined when the request names no kind of place or the map is off: the guide path runs.
+ */
+export const gatherResearch = async (
+  deps: JobDeps, question: string, reference: string, step: (text: string) => Promise<void>,
+): Promise<{ text: string; places: string[]; top: string[]; mapped: MapPlace[] } | undefined> => {
+  const cuisine = CUISINES.find(([re]) => re.test(question));
+  const kind = KINDS.find(([re]) => re.test(question)) ?? (cuisine ? KINDS[0] : undefined);
+  const maps = deps.maps;
+  if (kind === undefined || !maps?.configured) return undefined;
+  const parts: string[] = [];
+  await step(STATUS_FOR.hotel_facts as string);
+  parts.push("The hotel:\n" + deps.facts);
+  const label = `${cuisine ? cuisine[1] + " " : ""}${kind[1]}s`;
+  const queries = [...(cuisine?.[2] ?? []), kind[1]];
+  type Candidate = Place & { fits: boolean; walk?: string };
+  const found = new Map<string, Candidate>();
+  for (const [i, query] of queries.entries()) {
+    const fits = !cuisine || i < queries.length - 1;
+    await step(`Searching the map for ${fits ? query : `any ${kind[1]}`} near the hotel`);
+    try {
+      const results = (await within(maps.searchPlaces(query, { max: 10, detail: true }), 8000))
+        .filter((p) => p.meters <= NEAR_METERS && kind[2].test(p.category) && !found.has(p.id));
+      for (const p of results) found.set(p.id, { ...p, name: p.name.replace(/\s*\|.*$/, ""), fits });
+      const hits = [...found.values()].filter((c) => c.fits);
+      await step(fits
+        ? `Found ${hits.length} ${label} so far${hits.length ? `: ${list(hits.slice(0, 3).map((c) => c.name))}` : ""}`
+        : `Found ${results.length} more ${kind[1]}s near the hotel to compare with`);
+    } catch (error) {
+      log(`jobs: research search "${query}" failed:`, error instanceof Error ? error.message : String(error));
+    }
+  }
+  const ranked = [...found.values()].sort((a, b) => Number(b.fits) - Number(a.fits) || (b.rating ?? 0) - (a.rating ?? 0) ||
+    Number(b.openNow === true) - Number(a.openNow === true) || a.meters - b.meters);
+  if (ranked.length === 0) {
+    await step(`Found no ${label} on the map near the hotel`);
+    return undefined;
+  }
+  // Distinct names: two branches of one chain are one candidate (the better-ranked branch).
+  const top = ranked.filter((c, i) => ranked.findIndex((o) => o.name === c.name) === i).slice(0, RESEARCH_TOP);
+  const fitting = ranked.filter((c) => c.fits).length;
+  await step(`Found ${fitting} ${label}${ranked.length > fitting ? ` and ${ranked.length - fitting} other ${kind[1]}s` : ""}; checking ratings and opening hours for the top ${top.length}: ${list(top.map((c) => c.name))}`);
+  for (const [i, c] of top.entries()) {
+    if (c.rating !== undefined && c.hours !== undefined) continue;
+    try {
+      const [same] = (await within(maps.searchPlaces(c.name, { max: 3, detail: true }), 6000)).filter((p) => p.id === c.id || p.name === c.name && Math.abs(p.meters - c.meters) < 150);
+      if (same) top[i] = { ...c, ...Object.fromEntries(Object.entries(same).filter(([, v]) => v !== undefined)), fits: c.fits };
+    } catch { /* the candidate keeps what the search gave */ }
+  }
+  const rated = top.filter((c) => c.rating !== undefined).length;
+  const hours = top.filter((c) => c.hours !== undefined || c.openNow !== undefined).length;
+  await step(`${maps.source} has ${rated ? `ratings for ${rated}` : "no ratings"} and opening hours for ${hours} of the top ${top.length}; working out the walking routes from the hotel`);
+  for (const c of top) {
+    try {
+      const route = await within(maps.directions({ placeId: c.id, name: c.name }, { mode: "walk" }), 8000);
+      c.walk = `${route.duration} on foot (${route.distance})`;
+    } catch { /* no route: the straight-line distance stays */ }
+  }
+  const walks = top.filter((c) => c.walk).map((c) => `${c.name} ${c.walk?.replace(/ on foot.*/, "")}`);
+  if (walks.length) await step(`Walking times from the hotel: ${list(walks)}`);
+  parts.push(`What the guest asked for: ${label}. Candidates from ${maps.source} near the hotel, the best match first` +
+    ` (a rating appears only where ${maps.source} has one${rated ? "" : "; it has none for these, so do not mention ratings as known"}):\n` +
+    top.map((c, i) => [
+      `${i + 1}. ${c.name} (${c.category})${cuisine ? (c.fits ? `, matches the ${cuisine[1]} search` : `, not listed as ${cuisine[1]}`) : ""}`,
+      c.address || undefined,
+      c.walk ? `walk from the hotel: ${c.walk}` : `${(c.meters / 1000).toFixed(1)} km from the hotel in a straight line`,
+      c.openNow === undefined ? "opening hours unknown" : c.openNow ? "open now" : "closed now",
+      c.hours?.length ? `hours: ${c.hours.join(", ")}` : undefined,
+      c.rating === undefined ? undefined : `rated ${c.rating} by ${c.ratingCount ?? 0} reviewers`,
+    ].filter(Boolean).join("; ")).join("\n") +
+    (ranked.length > top.length ? `\nAlso found, not checked further: ${ranked.slice(top.length, 8).map((c) => `${c.name} (${(c.meters / 1000).toFixed(1)} km)`).join(", ")}` : ""));
+  if (reference && deps.readBooking) {
+    await step(STATUS_FOR.booking as string);
+    try {
+      parts.push("The guest's booking:\n" + JSON.stringify(await deps.readBooking(reference)).slice(0, 1500));
+    } catch {
+      parts.push("The guest's booking could not be read.");
+    }
+  }
+  return { text: parts.join("\n\n"), places: ranked.map((c) => c.name), top: top.map((c) => c.name), mapped: ranked.slice(0, 8).map(toMapPlace) };
+};
+
 /** Words the guide is searched by: its names, categories and aliases, plus a few planning words. */
 const PLANNING = /\b(plan|evening|day|afternoon|morning|itinerary|things to do|what (should|can) (i|we) do|recommend|suggest|ideas?|kids|children|family|romantic|views?|walk)\b/i;
 
@@ -175,19 +340,35 @@ const PLANNING = /\b(plan|evening|day|afternoon|morning|itinerary|things to do|w
 export const gatherFacts = async (
   guide: readonly Stop[], deps: JobDeps, question: string, reference: string,
   step: (text: string) => Promise<void>,
-): Promise<{ text: string; places: string[] }> => {
+): Promise<{ text: string; places: string[]; mapped: MapPlace[] }> => {
   const parts: string[] = [];
   await step(STATUS_FOR.hotel_facts as string);
   parts.push("The hotel:\n" + deps.facts);
   await step(STATUS_FOR.places as string);
   const q = ` ${words(question)} `;
-  let found = guide.filter((s) => [s.name, s.category, ...s.aliases].some((entry) => q.includes(` ${words(entry)} `)));
-  if (found.length === 0 || PLANNING.test(question)) found = [...guide];
-  parts.push("Places in the hotel's city guide (central Basel):\n" + found.map((s) => `- ${s.name} (${s.category}), ${s.minutes} min walk from the hotel`).join("\n"));
-  const routes = [...found].sort((a, b) => a.meters - b.meters).slice(0, 6);
-  // The step names what was really found, so a waiting line can be specific ("the cathedral and Spalentor").
-  await step(`Found ${found.length === guide.length ? "the whole city guide" : found.map((s) => s.name).slice(0, 3).join(", ")}; working out the walking routes${routes[0] ? ` from the hotel, nearest ${routes[0].name}` : ""}`);
-  parts.push("Walking routes from the hotel:\n" + routes.map((s) => `- ${s.name}: ${s.minutes} min (${s.meters} m). ${s.directions.join(" ")}`).join("\n"));
+  const named = guide.filter((s) => [s.name, s.category, ...s.aliases].some((entry) => q.includes(` ${words(entry)} `)));
+  const found = named.length === 0 || PLANNING.test(question) ? [...guide] : named;
+  // The guide's minutes and directions start at the old Marktplatz location, not the hotel (Dreispitz):
+  // only its names go in; walking routes are computed from HOTEL on the map.
+  parts.push("Places in the hotel's city guide (central Basel, a tram ride or a long walk from the hotel):\n" + found.map((s) => `- ${s.name} (${s.category})`).join("\n"));
+  const whole = found.length === guide.length;
+  const routes: string[] = [];
+  const mapped: MapPlace[] = [];
+  if (named.length > 0 && named.length <= 4 && deps.maps?.configured) {
+    // The step names what was really found, so a waiting line can be specific ("the cathedral and Spalentor").
+    await step(`Found ${list(named.slice(0, 3).map((s) => s.name))} in the city guide; working out the walking routes from the hotel`);
+    for (const s of named.slice(0, 3)) {
+      try {
+        const route = await within(deps.maps.directions({ query: `${s.name}, Basel` }, { mode: "walk" }), 8000);
+        routes.push(`- ${s.name}: ${route.duration} on foot (${route.distance}) from the hotel. ${route.steps.slice(0, 4).map((x) => x.instruction).join(". ")}`);
+        mapped.push({ name: s.name, lat: route.destination.location.lat, lng: route.destination.location.lng, placeId: route.destination.id });
+      } catch { /* no route: no walking time is stated */ }
+    }
+  } else {
+    await step(`Found ${whole ? "the whole city guide" : list(found.slice(0, 3).map((s) => s.name))}`);
+  }
+  parts.push(routes.length ? "Walking routes from the hotel (computed on the map from the hotel at Dreispitz):\n" + routes.join("\n")
+    : "Walking times from the hotel to these places are not known here; do not state any.");
   const live: string[] = [];
   if (deps.maps?.configured) {
     await step(STATUS_FOR.maps as string);
@@ -197,6 +378,7 @@ export const gatherFacts = async (
         new Promise<never>((_, reject) => setTimeout(() => reject(new Error("maps timeout")), 4000)),
       ]);
       live.push(...results.map((p) => p.name));
+      mapped.push(...results.map(toMapPlace));
       if (results[0]) await step(`Checked the live map: ${results.length} places, first ${results[0].name}`);
       parts.push(`Live places from ${deps.maps.source} near the hotel (names, distance, opening status as ${deps.maps.source} reports it):\n` + placesForModel(results));
     } catch {
@@ -211,7 +393,7 @@ export const gatherFacts = async (
       parts.push("The guest's booking could not be read.");
     }
   }
-  return { text: parts.join("\n\n"), places: [...found.map((s) => s.name), ...live] };
+  return { text: parts.join("\n\n"), places: [...found.map((s) => s.name), ...live], mapped };
 };
 
 export const delegateExtension = (deps: JobDeps): Extension => {
@@ -259,7 +441,7 @@ export const delegateExtension = (deps: JobDeps): Extension => {
             }));
           const out = found.length === 0
             ? "No place in the guide matches. The guide covers central Basel only."
-            : found.map((s) => `${s.name} (${s.category}): ${s.minutes} min walk from the hotel`).join("\n");
+            : found.map((s) => `${s.name} (${s.category})`).join("\n") + "\nWalking times: ask walking_route (from the hotel at Dreispitz).";
           await note(api as never, "places", out, context);
           return text(out);
         },
@@ -272,9 +454,17 @@ export const delegateExtension = (deps: JobDeps): Extension => {
         execute: async (args, api, context) => {
           const term = words(String((args as { query?: unknown }).query ?? ""));
           const stop = guide.find((s) => [s.name, ...s.aliases].some((a) => words(a) === term || words(a).includes(term) && term.length > 3));
-          const out = stop === undefined
-            ? "That place is not in the city guide; no route is known."
-            : `${stop.name}: about ${stop.minutes} minutes on foot (${stop.meters} m). ${stop.directions.join(" ")}`;
+          // The guide's own minutes start at the old Marktplatz location: the route is computed from HOTEL.
+          let out = "That place is not in the city guide; no route is known.";
+          if (stop !== undefined) {
+            out = `No walking route to ${stop.name} could be computed; do not state a walking time.`;
+            if (deps.maps?.configured) {
+              try {
+                const route = await within(deps.maps.directions({ query: `${stop.name}, Basel` }, { mode: "walk" }), 8000);
+                out = `${stop.name}: ${route.duration} on foot (${route.distance}) from the hotel. ${route.steps.slice(0, 4).map((x) => x.instruction).join(". ")}`;
+              } catch { /* keep the no-route line */ }
+            }
+          }
           await note(api as never, "walking_route", out, context);
           return text(out);
         },
@@ -401,7 +591,7 @@ export const guardFacts = (answer: string, verified: readonly string[], question
   const source = raw.toLowerCase();
   const names = norm(raw);
   // "St." and "Dr." do not end a sentence.
-  const sentences = (answer.replace(/\s+/g, " ").trim().replace(/\b(St|Dr|Mr|Mrs|Ms|ca|approx)\.\s/g, "$1\u2024 ").match(/[^.!?]+[.!?]*/g) ?? [])
+  const sentences = (answer.replace(/\s+/g, " ").trim().replace(/\b(St|Dr|Mr|Mrs|Ms|ca|approx)\.\s/g, "$1\u2024 ").replace(/(\d)[.](\d)/g, "$1\u2024$2").match(/[^.!?]+[.!?]*/g) ?? [])
     .map((x) => x.replace(/\u2024/g, "."));
   const kept: string[] = [];
   const dropped: string[] = [];
@@ -451,7 +641,9 @@ export type JobEvent =
   | { t: "progress"; text: string }
   | { t: "status"; status: JobStatus; answer?: string; reason?: string };
 
-export type StartOptions = { question: string; history?: readonly { role: string; content: string }[]; lang?: string; reference?: string; requestId?: string };
+export type StartOptions = { question: string; history?: readonly { role: string; content: string }[]; lang?: string; reference?: string; requestId?: string;
+  /** The decision model's hint; jobs.ts classifies the question too (classifyJob). */
+  depth?: JobDepth };
 
 export type Jobs = {
   /** Admit a job; it runs in the background. Resolves once it is durable (conversation, documents, input). */
@@ -486,11 +678,19 @@ export type JobsOptions = {
   extension: Extension;
   /** The thinking model's agent: no tools; the facts come in the message (delegateFactsExtension). */
   factsExtension: Extension;
+  /** Research jobs' agent: the reasoning prompt, no tools (delegateResearchExtension). Quick prompt when absent. */
+  researchExtension?: Extension;
   deps: JobDeps;
   /** Jobs that were running when the process stopped are re-acquired here. */
   resume?: boolean;
 };
 
+/** The thinking call's share ends this long before the hard cap: the salvage's plain 70B needs it. */
+const SALVAGE_MS = 10_000;
+/** Research's hard cap: gathering (about 8 s) plus thinking (20-35 s measured), plus the salvage's share. */
+const RESEARCH_CAP_MS = 60_000;
+/** When a still-running comparison says so, once. */
+const THINKING_NOTE_MS = 10_000;
 const newJobId = (): string => `job-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 const ms = (t0: number): number => performance.now() - t0;
 
@@ -498,7 +698,7 @@ const answerText = (message: AssistantMessage | undefined): string =>
   message === undefined ? "" : message.content.filter((b) => b.type === "text").map((b) => b.text).join("\n").trim();
 
 export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
-  const { harness, ctx, cfg, big, fallback, extension, factsExtension, deps } = options;
+  const { harness, ctx, cfg, big, fallback, extension, factsExtension, researchExtension, deps } = options;
   // A thinking model takes no tools (Keera: 400 "auto tool choice requires --enable-auto-tool-choice"):
   // code gathers the facts first and the model gets none of the tools. The fallback keeps the tools.
   const factsFirst = /thinking/i.test(big.modelId);
@@ -530,7 +730,7 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
       change(job);
       return { before, job: {
         id: job.id, status: job.status, last: last(), steers: job.steers.length, lastSteer: String(job.steers[job.steers.length - 1] ?? ""),
-        answer: job.answer, reason: job.reason, model: job.model, ms: job.doneAt && job.startedAt ? job.doneAt - job.startedAt : undefined,
+        answer: job.answer, places: (job.places ?? []).map((p) => ({ ...p })), reason: job.reason, model: job.model, ms: job.doneAt && job.startedAt ? job.doneAt - job.startedAt : undefined,
       } };
     }, ctx);
     void notify(conversationId);
@@ -539,7 +739,7 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
     if (job.last && job.last !== before.last) trace("job.progress", { id: job.id, text: job.last.split("\u0000")[1] });
     if (job.steers > before.steers) trace("job.steered", { id: job.id, text: job.lastSteer });
     if (job.status !== before.status) {
-      trace("job." + job.status, { id: job.id, model: job.model, ms: job.ms, ...(job.reason ? { reason: job.reason } : {}), ...(job.status === "done" ? { answer: job.answer } : {}) });
+      trace("job." + job.status, { id: job.id, model: job.model, ms: job.ms, ...(job.reason ? { reason: job.reason } : {}), ...(job.status === "done" ? { answer: job.answer, places: job.places } : {}) });
     }
   };
   const progress = async (conversationId: number, text: string): Promise<void> => {
@@ -572,19 +772,57 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
       if (conversation === undefined) return;
       const job = await read(conversationId);
       if (job === undefined || job.status !== "running") return;
-      const deadline = job.startedAt + cfg.bigBudgetMs;
+      // Research: the thinking model gets the budget less the salvage's share; the salvage ends by the hard cap.
+      const research = job.depth === "research";
+      const cap = job.startedAt + (research ? Math.max(cfg.bigBudgetMs, RESEARCH_CAP_MS) : cfg.bigBudgetMs);
       let usedFallback = job.model === fallback.modelId;
+      let salvaged = usedFallback;
+      let deadline = research && !salvaged ? cap - SALVAGE_MS : cap;
+      let thinking: NodeJS.Timeout | undefined;
       let submission = job.submission
         ? await (harness as unknown as { submission(id: string, ctx: Context): Promise<{ wait(ctx: Context): Promise<Settled> } | undefined> }).submission((/^\d+$/.test(job.submission) ? Number(job.submission) : job.submission) as never, ctx)
         : undefined;
       if (submission === undefined) {
         // Follow-ups that arrived while the facts were gathered (no run to steer yet) ride along with the input.
         const added = job.steers.length ? `\n\nThe guest has since added: ${job.steers.join("; ")}` : "";
-        const content = (factsFirst && job.verified[0] ? `Facts you may state (the only ones):\n${job.verified[0]}\n\n${job.question}` : job.question) + added;
+        const content = research && factsFirst && job.verified[0] ? RESEARCH_PROMPT(job.question + added, job.verified[0], job.lang)
+          : (factsFirst && job.verified[0] ? `Facts you may state (the only ones):\n${job.verified[0]}\n\n${job.question}` : job.question) + added;
         const admitted = await conversation.submit({ type: "input", content, requestId: `job:${id}` }, ctx);
         await harness.commit(async (tx) => { (await tx.doc(JobDoc, conversationId as never)).submission = String(admitted.id); }, ctx);
         submission = admitted as never;
       }
+      // A guest asking at 10-20 s hears that the comparison is still going, which is true until it settles.
+      if (research && !salvaged) {
+        const thinkingOn = String((submission as { id?: unknown }).id ?? "");
+        thinking = setTimeout(() => {
+          void read(conversationId).then((j) => {
+            if (j?.status === "running" && j.submission === thinkingOn) return progress(conversationId, "Still weighing the options against each other");
+          }).catch(() => {});
+        }, THINKING_NOTE_MS);
+      }
+      /** Thinking cut off or empty: once, plain 70B over the same facts, never a filler line. */
+      const salvage = async (why: string): Promise<boolean> => {
+        if (salvaged || !factsFirst) return false;
+        salvaged = true;
+        usedFallback = true;
+        clearTimeout(thinking);
+        log(`jobs: ${id} ${why}; salvaging on ${fallback.modelId} over the same facts`);
+        trace("job.salvage", { id, why });
+        if (why === "budget") { try { await conversation.abort(ctx); } catch { /* already idle */ } }
+        await progress(conversationId, "Writing the answer from what I found");
+        await conversation.configure({ model: fallback, extensions: [factsExtension] }, ctx);
+        const fresh = await read(conversationId);
+        const again = await conversation.submit({
+          type: "input", requestId: `salvage:${id}:${fresh?.followups?.length ?? 0}`,
+          content: `Facts you may state (the only ones):\n${fresh?.verified[fresh.verified.length - 1] ?? ""}\n\n${fresh?.question ?? ""}\n\n` +
+            `Answer now, directly, without deliberating: ${research ? "your pick with one reason, the alternative and the walk, " : ""}` +
+            `in at most four short spoken sentences${fresh?.lang ? ` in the guest's language (${fresh.lang})` : ""}.`,
+        }, ctx);
+        await update(conversationId, (j) => { j.model = fallback.modelId; j.submission = String(again.id); });
+        submission = again as never;
+        deadline = cap;
+        return true;
+      };
       for (;;) {
         let timer: NodeJS.Timeout | undefined;
         const settled = await Promise.race([
@@ -595,6 +833,7 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
         const now = await read(conversationId);
         if (now === undefined || now.status !== "running") return; // cancelled meanwhile: keep that
         if (settled === "budget") {
+          if (research && await salvage("budget")) continue;
           await conversation.abort(ctx);
           await update(conversationId, (j) => { j.status = "failed"; j.reason = "budget"; j.doneAt = Date.now(); });
           return;
@@ -607,8 +846,9 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
           const guarded = guardFacts(firstPerson(spoken(raw)), now.verified, now.question, guideNames);
           log(`jobs: ${id} answered by ${now.model} (reasoning ${reasoningChars} chars, ${raw.length} chars answer, ${guarded.dropped.length} dropped${guarded.places.length ? `, unknown places ${JSON.stringify(guarded.places)}` : ""})`);
           if (guarded.dropped.length > 0) log(`jobs: ${id} dropped: ${JSON.stringify(guarded.dropped).slice(0, 400)}`);
-          if (raw === "" && !usedFallback) { log(`jobs: ${id} reasoning never closed; no answer`); }
-          await update(conversationId, (j) => { j.status = "done"; j.answer = guarded.text; j.doneAt = Date.now(); });
+          if (raw === "" && await salvage(reasoningChars ? "reasoning never closed" : "empty reply")) continue;
+          clearTimeout(thinking);
+          await update(conversationId, (j) => { j.status = "done"; j.answer = guarded.text; j.doneAt = Date.now(); j.reasoningChars = reasoningChars; j.places = answerPlaces(guarded.text, j.candidates ?? []); });
           return;
         }
         const reason = settled.status === "unanswered" ? settled.reason : "unknown";
@@ -655,13 +895,15 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
       const context = (start.history ?? []).slice(-4).map((m) => `${m.role === "user" ? "Guest" : "BellBot"}: ${m.content}`).join("\n");
       const question = start.question.trim().slice(0, 1200);
       const content = context ? `Earlier in the conversation:\n${context}\n\nThe guest now asks: ${question}` : question;
+      const depth = classifyJob(start.question, start.depth);
+      const researching = depth === "research" && factsFirst && researchExtension !== undefined;
       const conversationId = await harness.commit(async (tx) => {
         const created = await tx.createConversation({ ownership: { kind: "ownerless" } });
-        await configure(tx, created.id, { model: big, extensions: [factsFirst ? factsExtension : extension], maxTurns: 6 });
+        await configure(tx, created.id, { model: big, extensions: [factsFirst ? (researching ? researchExtension : factsExtension) : extension], maxTurns: 6 });
         const job = await tx.doc(JobDoc, created.id);
         Object.assign(job, {
           id, question: content, lang: start.lang ?? "", reference: start.reference ?? "", status: "running",
-          model: big.modelId, startedAt: Date.now(), progress: [],
+          model: big.modelId, startedAt: Date.now(), progress: [], depth: researching ? "research" : "quick",
         });
         const index = await tx.doc(JobsIndexDoc);
         index.jobs[id] = created.id as unknown as number;
@@ -671,15 +913,19 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
       }, ctx);
       ids.set(id, conversationId);
       timings.create.push(ms(t0));
-      trace("job.started", { id, model: big.modelId, factsFirst, question, admitMs: ms(t0) });
+      trace("job.started", { id, model: big.modelId, factsFirst, depth: researching ? "research" : "quick", question, admitMs: ms(t0) });
       void (async () => {
+        let compare: string[] = [];
         if (factsFirst) {
           // Code looks the facts up before the model runs; they are the only facts it may state.
-          const facts = await gatherFacts(guide, deps, question, start.reference ?? "", (text) => progress(conversationId, text));
-          await update(conversationId, (j) => { j.verified.push(facts.text); });
+          const step = (text: string): Promise<void> => progress(conversationId, text);
+          const researched = researching ? await gatherResearch(deps, start.question, start.reference ?? "", step) : undefined;
+          const facts = researched ?? await gatherFacts(guide, deps, question, start.reference ?? "", step);
+          compare = researched?.top ?? [];
+          await update(conversationId, (j) => { j.verified.push(facts.text); j.candidates = [...(j.candidates ?? []), ...facts.mapped].slice(-24); });
         }
         // Each progress line is committed when its step runs: the facts above, the model from here.
-        await progress(conversationId, "Putting the answer together");
+        await progress(conversationId, researching ? (compare.length > 1 ? `Comparing ${list(compare)} to pick the best one for you` : "Weighing what I found to pick the best for you") : "Putting the answer together");
         await track(id, conversationId);
       })().catch((error) => log(`jobs: ${id} could not start:`, error instanceof Error ? error.message : String(error)));
       return (await read(conversationId)) as JobView;
@@ -735,7 +981,7 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
         let content = `The guest follows up on your answer: ${follow}\nAnswer the follow-up, keeping what you already told them in mind.`;
         if (factsFirst) {
           const facts = await gatherFacts(guide, deps, follow, job.reference, (line) => progress(conversationId, line));
-          await update(conversationId, (j) => { j.verified.push(facts.text); });
+          await update(conversationId, (j) => { j.verified.push(facts.text); j.candidates = [...(j.candidates ?? []), ...facts.mapped].slice(-24); });
           content = `More facts you may state (the only new ones):\n${facts.text}\n\n${content}`;
         }
         await progress(conversationId, "Putting the follow-up answer together");
