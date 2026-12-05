@@ -207,6 +207,7 @@ AttemptRecord = {
 | `voice.endpoint` | iPad: `{ state: "recorded" }`, browser: `{}` | Ends a spoken turn after 400 ms of silence. On iPad the audio so far is ready for `voice.finish`; capture goes on for the resume window, so a guest who only drew breath can take the turn back. The hotel speech service path still ends a turn on its own 1.2 s of silence and has no resume window. |
 | `voice.resumed` | `{}` | The guest spoke again inside the resume window: the turn is not over, and the `voice.finish` in flight is abandoned. Keep listening. |
 | `voice.level` | `{ level: 0...1 }` | While listening, about 20 times a second: mic volume, from the audio plane's own meter (the ears' colour follows it). |
+| `voice.speechLevel` | `{ level: 0...1 }` | While BellBot speaks, about 30 times a second: the playback loudness of its own voice (native: the clip's envelope, played alongside it; dev: an analyser on the clip). BellBot's mouth opens with it; `0` when a clip ends. |
 | `models.state` | `Models` | Catalog refreshed |
 | `models.downloads` | `Downloads` | A default model started, progressed, verified, failed or completed |
 | `operator.import` | `{ progress: 0...100, done: bool, error?: string }` | 8B import progress |

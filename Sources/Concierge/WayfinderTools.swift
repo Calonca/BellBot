@@ -49,7 +49,7 @@ struct WayfinderRouter {
     typealias HarnessTurn = @Sendable (String) async throws -> (kind: String, value: String)?
 
     func route(_ message: String, model: KeeraModel?, engine: ApertusEngine, history: [WayfinderTurn] = [], localModel: LocalApertusModel = .mini,
-               harness: HarnessTurn? = nil) async throws -> WayfinderAction {
+               harness: HarnessTurn? = nil, guestFacts: String = "") async throws -> WayfinderAction {
         let input = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !input.isEmpty, input.count <= 1200 else { throw Failure.input }
         try Task.checkCancellation()
@@ -72,7 +72,7 @@ struct WayfinderRouter {
         }
         if let explicit = try Self.explicitLocalAction(for: input) { return explicit }
         func conversation() async throws -> WayfinderAction {
-            let instruction = "You are BellBot, the concierge at \(BaselWalkingGuide.hotelName) on \(BaselWalkingGuide.originName) in Basel. Answer the guest directly in their language in one or two short sentences. If you don’t know a hotel detail, say so. Never claim to have made a reservation."
+            let instruction = "You are BellBot, the concierge at \(BaselWalkingGuide.hotelName) on \(BaselWalkingGuide.originName) in Basel. Answer the guest directly in their language in one or two short sentences. If you don’t know a hotel detail, say so. Never claim to have made a reservation." + (guestFacts.isEmpty ? "" : "\nThe guest you are talking to: \(guestFacts). Use these booking details when the guest asks about their stay.")
             return .reply(try await engine.reply(to: input, system: instruction, history: history, localModel: localModel))
         }
         // Free-form questions go straight to the chat model, with recent conversation.
