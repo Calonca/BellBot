@@ -4017,7 +4017,9 @@
 
   function historySheet() {
     const c = S.chat;
-    const rows = c.lines.map((l) => `<div class="msg ${l.guest ? 'guest' : ''}${l.aside ? ' aside' : ''}"><span class="who">${l.guest ? (l.aside ? 'Background' : 'You') : 'BellBot'}</span><span class="msg-text" style="user-select:text">${esc(l.text)}</span>
+    // Background lines (side talk or noise the server ignored) show only in debug mode (?debug or ?audiodebug).
+    const showAside = /[?&](debug|audiodebug)\b/.test(location.search);
+    const rows = c.lines.filter((l) => showAside || !l.aside).map((l) => `<div class="msg ${l.guest ? 'guest' : ''}${l.aside ? ' aside' : ''}"><span class="who">${l.guest ? (l.aside ? 'Background' : 'You') : 'BellBot'}</span><span class="msg-text" style="user-select:text">${esc(l.text)}</span>
       ${l.action || !l.guest ? `<div class="msg-actions">${l.action ? `<button class="tbtn primary small" data-act="historyAction" data-id="${l.id}">${icon(ACTION_ICON[l.action.kind] || 'arrow-up-right')}<span>${esc(buttonTitle(l.action))}</span></button>` : ''}
       ${!l.guest ? `<button class="tbtn secondary small" data-act="historyRead" data-id="${l.id}" ${!canSubmit() && !isPlayback() ? 'disabled' : ''}>${icon('volume-2')}<span>${isPlayback() ? 'Stop playback' : 'Read aloud'}</span></button>` : ''}</div>` : ''}</div>`).join('');
     return touchSheet({ label: 'Conversation', eyebrow: 'BellBot', title: 'Conversation', back: backButton('closeHistory', '', 'Back to BellBot'), close: '', cls: 'paper', keep: 'history-sheet',
