@@ -32,6 +32,7 @@ import shutil
 import signal
 import socket
 import struct
+import struct
 import subprocess
 import sys
 import tempfile
@@ -336,6 +337,7 @@ class KokoroTTS:
         self.lock = threading.Lock()
         self.cache = collections.OrderedDict()  # (text, voice) -> (wav,), LRU, 256 phrases
         self.available = self._usable()
+        self.state, self.warm_ms = "loading", None  # "loading" until warm() has rendered once
 
     def _usable(self):
         return bool(self.py and self.model and self.voices and os.path.exists(self.py)
@@ -402,8 +404,11 @@ class KokoroTTS:
         try:
             t0 = time.perf_counter()
             self.synth("Welcome to the hotel.", "en")
-            print("  Kokoro: warm (%.1f s)" % (time.perf_counter() - t0), flush=True)
+            self.warm_ms = round((time.perf_counter() - t0) * 1000)
+            self.state = "warm"
+            print("  Kokoro: warm (%.1f s)" % (self.warm_ms / 1000), flush=True)
         except Exception as e:
+            self.state = "failed"
             print("  Kokoro: warm-up failed — %s" % e, flush=True)
 
     def close(self):
@@ -423,6 +428,7 @@ class WhisperSTT:
             # so a fresh clone transcribes with no WHISPER_* set (the Python dev server is gone, #99).
             self.bin, self.model = voice_setup.default_whisper()
         self.ffmpeg = shutil.which("ffmpeg")
+        self.state, self.warm_ms = "loading", None
         # Silero VAD, pinned beside the whisper model (scripts/prepare-speech.sh): tiny.en loops on the
         # silence and room noise after the guest's words ("Hello there." x7, "You You You"); with only
         # the speech decoded it answers once, as OfflineWhisper.m does on the iPad.
@@ -456,6 +462,29 @@ class WhisperSTT:
             except Exception:
                 time.sleep(0.2)
         raise RuntimeError("whisper-server did not start")
+
+    def warm(self):
+        """Start whisper-server and transcribe 3 s of whisper.cpp's own jfk.wav, so the first guest turn
+        does not pay the model load and the first decode."""
+        self.state, t0 = "loading", time.perf_counter()
+        try:
+            sample = os.path.join(voice_setup.SOURCE, "samples", "jfk.wav")
+            if os.path.exists(sample):
+                with open(sample, "rb") as f:
+                    raw = f.read()
+                pcm = raw[44:44 + 3 * 32000]
+                hdr = (b"RIFF" + struct.pack("<I", 36 + len(pcm)) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, 16000, 32000, 2, 16)
+                       + b"data" + struct.pack("<I", len(pcm)))
+                self.transcribe(hdr + pcm, "en")
+            else:
+                with self.lock:
+                    self._start()
+            self.warm_ms = round((time.perf_counter() - t0) * 1000)
+            self.state = "warm"
+            print("  whisper: warm (%.1f s)" % (self.warm_ms / 1000), flush=True)
+        except Exception as e:
+            self.state = "failed"
+            print("  whisper: warm-up failed — %s" % e, flush=True)
 
     def transcribe(self, audio, lang):
         # The page already sends 16 kHz mono 16-bit WAV: no ffmpeg process for it (a fork and exec per
@@ -570,6 +599,11 @@ class Handler(SimpleHTTPRequestHandler):
         return self.rfile.read(n)
 
     def do_GET(self):
+        if self.path == "/api/ready":
+            # Readiness per speech model: "loading" until its warm-up ran once, then "warm" (or "failed"/"off").
+            t = self.twin
+            return self._json({"stt": t.stt.state if t.stt.available else "off", "sttWarmMs": t.stt.warm_ms,
+                               "tts": t.tts.state if t.tts.available else "off", "ttsWarmMs": t.tts.warm_ms})
         if self.path == "/api/config":
             t = self.twin
             return self._json({
@@ -731,17 +765,19 @@ def main():
         threading.Thread(target=twin.tts.warm, name="kokoro-warm", daemon=True).start()
     # The speech gate: whisper without Silero VAD decodes noise into words, so fetch the pinned model if it
     # is missing and restart whisper-server with --vad on its next request.
-    if twin.stt.available and not twin.stt.vad:
-        def fetch_vad():
-            path, err = voice_setup.ensure_vad()
-            if err:
-                print("  whisper: transcribing without the speech gate — %s" % err, flush=True)
-            elif twin.stt.proc and twin.stt.proc.poll() is None and "--vad" not in (twin.stt.proc.args or []):
-                with twin.stt.lock:
-                    twin.stt.close()
-                    twin.stt.proc = None
-                print("  whisper: speech gate ready (%s)" % os.path.basename(path), flush=True)
-        threading.Thread(target=fetch_vad, name="vad-fetch", daemon=True).start()
+    # Then warm whisper-server the way Kokoro is warmed, so the first turn does not pay the load.
+    if twin.stt.available:
+        def fetch_vad_and_warm():
+            if not twin.stt.vad:
+                path, err = voice_setup.ensure_vad()
+                if err:
+                    print("  whisper: transcribing without the speech gate — %s" % err, flush=True)
+                elif twin.stt.proc and twin.stt.proc.poll() is None and "--vad" not in (twin.stt.proc.args or []):
+                    with twin.stt.lock:
+                        twin.stt.close()
+                        twin.stt.proc = None
+            twin.stt.warm()
+        threading.Thread(target=fetch_vad_and_warm, name="whisper-warm", daemon=True).start()
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     print("BellBot web twin on http://%s:%d/" % (args.host if args.host != "0.0.0.0" else "localhost", args.port))

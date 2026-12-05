@@ -87,6 +87,23 @@
     watchPreparing();
   }
   ready.then(watchPreparing);
+  // Speech models warm up after the twin starts (whisper and Kokoro each run once): until both are warm the
+  // conversation screen says so, since the first turns are slower. Unknown (an older twin) counts as warm.
+  const speechWarmAt0 = performance.now();
+  (async function watchSpeechWarm() {
+    await ready;
+    for (let i = 0; i < 600; i++) {
+      const s = server || {};
+      const pending = ['sttWarm', 'ttsWarm'].filter((k) => s[k] === 'loading');
+      emit('speech.ready', { warm: !pending.length, stt: s.sttWarm || 'unknown', tts: s.ttsWarm || 'unknown' });
+      if (!pending.length) {
+        traceEvent('models.ready', { ms: Math.round(performance.now() - speechWarmAt0), stt: s.sttWarm, tts: s.ttsWarm, sttWarmMs: s.sttWarmMs, ttsWarmMs: s.ttsWarmMs });
+        return;
+      }
+      await sleep(1000);
+      await serverStatus();
+    }
+  })();
   // /api/dev/status again. The dev server prepares whisper in the background, so the copy fetched at
   // load can still say "preparing" when the guest finally speaks.
   async function serverStatus() {
@@ -1033,7 +1050,9 @@
     r.sent = r.capture.samples();
     traceEvent("stt.partial.send", { samples: r.sent });
     try {
-      const res = await transcribeSwiss(r.capture.wav(r.from));
+      // Only the last ~6 s: a partial is a live caption, and re-reading the whole growing turn every 1.3 s
+      // is what loads the transcriber on a busy host. The final transcript still reads the whole turn.
+      const res = await transcribeSwiss(r.capture.wav(Math.max(r.from || 0, r.capture.samples() - 6 * 16000)));
       const words = res.ok ? heardWords(res, r) : '';
       if (r === rec && voice.state === 'recording' && words) emit('voice.partial', { text: words });
     } catch (e) { /* the final transcript still runs */ }

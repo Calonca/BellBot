@@ -1361,7 +1361,9 @@
     const live = caption ? `<div class="live-caption" aria-live="polite">${esc(caption)}</div>` : '';
     // Nothing is transcribed while the turn stands by, so the guest is told the microphone is still
     // theirs rather than being asked to say it again (the iPad draws the same line).
-    const hint = st === 'standby'
+    const hint = S.speechReady && !S.speechReady.warm
+      ? `<div class="voice-hint caption" id="guestWarming" style="color:var(--muted);text-align:center">Getting ready… (speech models loading)</div>`
+      : st === 'standby'
       ? `<div class="voice-hint caption" id="guestStandby" style="color:var(--muted);text-align:center;display:flex;gap:10px;align-items:center;justify-content:center">Listening — speak whenever you are ready.<button class="guide-link" data-act="stopListening" id="guestListenStop" aria-label="Stop listening">Stop</button></div>`
       : '';
     const voice = `<div class="voice">${live}${voiceBtn}${stateLine}${hint}</div>`;
@@ -2496,6 +2498,7 @@
     render();
   });
   N.on('models.state', (m) => { S.models = m; render(); });
+  N.on('speech.ready', (p) => { const was = S.speechReady && S.speechReady.warm; S.speechReady = p; if (was !== p.warm) render(); });
   N.on('models.downloads', (d) => { S.downloads = d || { models: [] }; syncDownloads(); });
   N.on('operator.import', (p) => {
     if (!S.setup) return;

@@ -226,6 +226,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     }
   };
 
+<<<<<<< HEAD
   const status = async (): Promise<unknown> => {
     const state = localLlm.state();
     return {
@@ -242,6 +243,33 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
       defaultModel: cfg.defaultModel
     };
   };
+=======
+  // The twin's per-model readiness (GET /api/ready next to /api/stt): "loading" until each speech model has
+  // been warmed once. An older twin without the route reads as unknown, and the page treats unknown as warm.
+  const speechReady = async (): Promise<Record<string, unknown>> => {
+    const base = cfg.sttUrl ?? cfg.ttsUrl;
+    if (base === undefined) return {};
+    try {
+      const r = await fetch(new URL("/api/ready", base), { signal: AbortSignal.timeout(400) });
+      if (!r.ok) return {};
+      const j = (await r.json()) as { stt?: string; tts?: string; sttWarmMs?: number; ttsWarmMs?: number };
+      return { sttWarm: j.stt, ttsWarm: j.tts, sttWarmMs: j.sttWarmMs, ttsWarmMs: j.ttsWarmMs };
+    } catch {
+      return {};
+    }
+  };
+  const status = async (): Promise<unknown> => ({
+    ...(await speechReady()),
+    llm: true, // keyless is allowed: the endpoint decides, not a missing key
+    // The one bit the page may know about the key: whether the dev server holds one.
+    keeraConfigured: cfg.modelApiKey !== "",
+    tts: cfg.ttsUrl !== undefined,
+    stt: cfg.sttUrl !== undefined,
+    sttDetail: cfg.sttUrl === undefined ? "speech recognition is not available" : "",
+    models: [...cfg.models],
+    defaultModel: cfg.defaultModel
+  });
+>>>>>>> d99d12e (Warm whisper at twin start, report per-model readiness (/api/ready, sttWarm/ttsWarm in status), show 'Getting ready' until warm; partials read the last 6 s only)
 
   const testModel = async (body: unknown): Promise<unknown> => {
     const request = isRecord(body) ? body : {};
