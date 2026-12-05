@@ -3,8 +3,11 @@
  * room, dates, rate); every missing detail is generated deterministically from the reference, so the
  * same booking always reads the same: room type, breakfast, view, bed, guests, extras. Upsell offers
  * ride along so the concierge can invite the guest to a spa, a longer stay or a late checkout.
+ *
+ * Both answer paths put the booking straight into the system prompt (`bookingPrompt`): a tool the model
+ * had to call was skipped by Apertus, which then invented rooms and prices. A guest without a booking
+ * (a visitor) gets a line saying so, never a generated stay.
  */
-import { defineTool } from "@earendil-works/pi-durable";
 
 export type BookingInput = {
   reference?: string;
@@ -59,10 +62,21 @@ const DAY = 86_400_000;
 const isoDay = (t: number): string => new Date(t).toISOString().slice(0, 10);
 const startOfToday = (): number => { const d = new Date(); d.setHours(0, 0, 0, 0); return d.getTime(); };
 
+/** Whether the page knows a booking at all: a visitor sends none. */
+export const hasBooking = (input: BookingInput | undefined): input is BookingInput =>
+  !!input && !!((input.reference ?? "").trim() || (input.roomName ?? "").trim());
+
+/** What the room's own name says about its view and bed, so the generated details never contradict it. */
+const viewFromName = (name: string): string | undefined =>
+  /river|rhine|rhein/i.test(name) ? "Rhine-side view" : /city/i.test(name) ? "city view" : /garden|courtyard/i.test(name) ? "courtyard view" : undefined;
+const bedFromName = (name: string): string | undefined =>
+  /king/i.test(name) ? "king bed" : /queen/i.test(name) ? "queen bed" : /twin/i.test(name) ? "two single beds" : /double/i.test(name) ? "queen bed" : undefined;
+
 export const bookingFor = (input: BookingInput = {}): Booking => {
   const reference = (input.reference ?? "").trim() || "ML-2048";
   const seed = hash(reference);
-  const room = ROOM_TYPES.find((r) => input.roomName && input.roomName.toLowerCase().includes(r.type.split(" ")[1]!.toLowerCase()))
+  const roomName = (input.roomName ?? "").trim();
+  const room = ROOM_TYPES.find((r) => roomName.toLowerCase().includes(r.type.split(" ")[1]!.toLowerCase()))
     ?? pick(ROOM_TYPES, seed, 0);
   const checkInT = Date.parse(input.checkIn ?? "") || startOfToday() - (seed % 2) * DAY;
   const checkOutT = Date.parse(input.checkOut ?? "") || checkInT + (2 + (seed % 3)) * DAY;
@@ -73,10 +87,10 @@ export const bookingFor = (input: BookingInput = {}): Booking => {
   return {
     reference,
     guestName: (input.guestName ?? "").trim() || "Guest",
-    roomType: input.roomName?.trim() || room.type,
+    roomType: roomName || room.type,
     roomNumber: String(210 + (seed % 6)),
-    bed: room.type === "Classic Double" ? "queen bed" : pick(BEDS, seed, 3),
-    view: pick(VIEWS, seed, 5),
+    bed: bedFromName(roomName) ?? (room.type === "Classic Double" ? "queen bed" : pick(BEDS, seed, 3)),
+    view: viewFromName(roomName) ?? pick(VIEWS, seed, 5),
     guests: 1 + ((seed >>> 9) & 1),
     checkIn: isoDay(checkInT),
     checkOut: isoDay(checkOutT),
@@ -91,10 +105,12 @@ export const bookingFor = (input: BookingInput = {}): Booking => {
 
 /** What the concierge may offer this booking: only what it doesn't already have. */
 export const offersFor = (booking: Booking): Offer[] => {
-  const upgrade = ROOM_TYPES[ROOM_TYPES.findIndex((r) => booking.roomType.includes(r.type)) + 1];
+  // The next room type that costs more than this booking's rate: never a "free upgrade" to a smaller room.
+  const upgrade = ROOM_TYPES.find((r) => r.rate > booking.nightlyRateCHF &&
+    !booking.roomType.toLowerCase().includes(r.type.split(" ")[1]!.toLowerCase()));
   return [
     { id: "spa", title: "Rhine Spa evening pass", priceCHF: 45, pitch: "sauna, steam bath and a 25-minute massage, slots tonight from 18:00" },
-    { id: "extend", title: "Stay one more night", priceCHF: Math.round(booking.nightlyRateCHF * 0.85), pitch: `15% off tonight's rate for an extra night, checkout ${isoDay(Date.parse(booking.checkOut) + DAY)}` },
+    { id: "extend", title: "Stay one more night", priceCHF: Math.round(booking.nightlyRateCHF * 0.85), pitch: `15% off tonight's rate for an extra night, checkout then ${dayText(isoDay(Date.parse(booking.checkOut) + DAY))}` },
     ...(booking.breakfastIncluded ? [] : [{ id: "breakfast", title: "Add breakfast", priceCHF: 24, pitch: "buffet breakfast 06:30-10:30, per person per day" }]),
     ...(booking.extras.some((e) => e.startsWith("late checkout")) ? [] : [{ id: "lateCheckout", title: "Late checkout until 14:00", priceCHF: 35, pitch: "keep the room three extra hours on departure day" }]),
     { id: "earlyCheckout", title: "Early checkout", priceCHF: 0, pitch: "leaving sooner is free on the flexible rate; reception refunds unused nights" },
@@ -102,11 +118,21 @@ export const offersFor = (booking: Booking): Offer[] => {
   ];
 };
 
+const DATE = new Intl.DateTimeFormat("en-GB", { timeZone: "Europe/Zurich", weekday: "long", day: "numeric", month: "long" });
+const hotelToday = (): string => new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Zurich" }).format(new Date());
+/** "Monday 7 December (in 2 days)": the model cannot tell today from a date on its own. */
+const dayText = (iso: string): string => {
+  const days = Math.round((Date.parse(iso) - Date.parse(hotelToday())) / DAY);
+  const when = days === 0 ? "today" : days === 1 ? "tomorrow" : days === -1 ? "yesterday" : days > 1 ? `in ${days} days` : `${-days} days ago`;
+  return `${DATE.format(new Date(`${iso}T12:00:00Z`))} (${when})`;
+};
+
 export const bookingForModel = (booking: Booking): string => {
   const lines = [
+    `Today is ${DATE.format(new Date())} in Basel.`,
     `Booking ${booking.reference} for ${booking.guestName}, ${booking.guests} guest${booking.guests > 1 ? "s" : ""}.`,
     `Room ${booking.roomNumber}: ${booking.roomType}, ${booking.bed}, ${booking.view}.`,
-    `Check-in ${booking.checkIn}, check-out ${booking.checkOut} (${booking.nights} night${booking.nights > 1 ? "s" : ""}).`,
+    `Check-in ${dayText(booking.checkIn)} from 15:00; check-out by 11:00 on ${dayText(booking.checkOut)}; ${booking.nights} night${booking.nights > 1 ? "s" : ""}.`,
     `${booking.rateType}, CHF ${booking.nightlyRateCHF} per night, total CHF ${booking.totalCHF}.`,
     `Breakfast ${booking.breakfastIncluded ? "included" : "not included"}.`,
     `Extras: ${booking.extras.length > 0 ? booking.extras.join(", ") : "none"}.`,
@@ -116,20 +142,14 @@ export const bookingForModel = (booking: Booking): string => {
   return lines.join("\n");
 };
 
-export const UPSELL_INSTRUCTION = "For any question about the guest's own stay, room, breakfast, checkout, dates or price, first call " +
-  "get_booking and answer only from it. You are also a warm salesperson: when it fits naturally, end with one short " +
-  "invitation to one offer from get_booking (a spa evening, staying a night longer, adding breakfast, a late or early " +
-  "checkout, a room upgrade), with its price. Never push more than one offer per reply, never pretend it is booked; " +
-  "say reception or the screen can add it.";
+export const UPSELL_LIVE = "Answer questions about their stay, room, breakfast, dates or price only from this booking; never invent a " +
+  "room number, date or price that is not in it. When it fits naturally, end with one short invitation to one of the offers, with " +
+  "its price (a spa evening, a night longer, breakfast, late or early checkout, an upgrade). Never more than one offer, never claim " +
+  "it is booked: reception or the stay screen can add it.";
 
-export const UPSELL_LIVE = "Answer questions about their stay, room, breakfast, dates or price from this booking. When it fits naturally, " +
-  "end with one short invitation to one of the offers, with its price (a spa evening, a night longer, breakfast, late or early checkout, an upgrade). " +
-  "Never more than one offer, never claim it is booked: reception or the stay screen can add it.";
+export const NO_BOOKING = "This guest has no booking on this screen (a visitor, or not checked in yet). For questions about " +
+  "their own stay, room, dates or price, say you can't see a booking and invite them to tap Check in or ask reception; never make one up.";
 
-export const bookingTool = (booking: () => BookingInput | undefined) => defineTool({
-  name: "get_booking",
-  description: "The guest's current hotel booking: room type and number, bed, view, dates, nights, rate, breakfast, extras, and upsell offers available to them.",
-  parameters: { type: "object", properties: {}, required: [], additionalProperties: false },
-  replay: "safe",
-  execute: async () => ({ output: [{ type: "text" as const, text: bookingForModel(bookingFor(booking())) }] }),
-});
+/** The booking part of an answer's system prompt, for both the one-shot answer and the live tiers. */
+export const bookingPrompt = (input: BookingInput | undefined): string =>
+  hasBooking(input) ? `The guest's booking:\n${bookingForModel(bookingFor(input))}\n${UPSELL_LIVE}` : NO_BOOKING;

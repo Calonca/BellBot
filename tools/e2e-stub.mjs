@@ -95,7 +95,7 @@ const server = createServer((req, res) => {
     }
 
     sseHead(res);
-    // Only the router offers navigate; the answer's own tools (get_booking, the area tools) get text.
+    // Only the router offers navigate; the answer's own tools (the area tools) get text.
     if ((body.tools || []).some((t) => t?.function?.name === "navigate")) {
       chunk(res, {
         role: "assistant",

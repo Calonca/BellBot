@@ -106,7 +106,8 @@
     }
     return { kind: 'chat', value: '' };
   }
-  const ready = fetch('/api/dev/status').then((r) => r.json()).then((s) => { server = s; }).catch(() => {});
+  // The server's model list leads the picker: GPU models first when it has a GPU endpoint.
+  const ready = fetch('/api/dev/status').then((r) => r.json()).then((s) => { server = s; if (Array.isArray(s.models) && s.models.length) catalog = [...new Set([...s.models, ...catalog])]; }).catch(() => {});
   // Speech models warm up after the twin starts (whisper and Kokoro each run once; 6-11 s cold): until both
   // are warm the conversation screen says so. Unknown (an older twin) and "off" count as nothing to wait for.
   const speechWarmAt0 = performance.now();
@@ -789,7 +790,10 @@
   const KEERA = ['apertus-v1-5-8b', 'apertus-v1-5-70b', 'apertus-v1-5-8b-thinking', 'apertus-v1-5-70b-thinking'];
   let catalog = KEERA.slice();
   const models = { refreshing: false, error: null };
+  // Our own GPU models (vLLM on Daytona), named by the server's /api/dev/status `gpuModels`.
+  const gpuModel = (id) => (server.gpuModels || []).includes(id);
   function keeraLabel(id) {
+    if (/^deepseek-v4\.1-flash/.test(id)) return 'DeepSeek V4.1 Flash';
     if (!KEERA.includes(id)) return id;
     return `Apertus 1.5 ${/(^|-)8b/.test(id) ? '8B' : '70B'}${id.includes('thinking') ? ' Thinking' : ''}`;
   }
@@ -798,7 +802,7 @@
       { id: 'local:mini', name: 'Apertus Mini', short: 'Mini', label: 'Apertus Mini', pickerLabel: 'Apertus Mini · On the iPad only', available: false, cloud: false },
       { id: 'local:eightB', name: 'Apertus v1.5 8B', short: '8B', label: 'Apertus v1.5 8B', pickerLabel: 'Apertus v1.5 8B · On the iPad only', available: false, cloud: false },
     ];
-    const cloud = catalog.map((id) => ({ id: 'cloud:' + id, name: keeraLabel(id), short: keeraLabel(id), label: keeraLabel(id), pickerLabel: keeraLabel(id) + (ctl.offline ? ' · Cloud offline' : ' · Keera cloud'), available: !ctl.offline, cloud: true }));
+    const cloud = catalog.map((id) => ({ id: 'cloud:' + id, name: keeraLabel(id), short: keeraLabel(id), label: keeraLabel(id), pickerLabel: keeraLabel(id) + (ctl.offline ? ' · Cloud offline' : gpuModel(id) ? ' · GPU' : ' · Keera cloud'), available: !ctl.offline, cloud: true, gpu: gpuModel(id) }));
     const all = localOnly ? local : local.concat(cloud);
     // The default model is decided once, in defaultSessionModel(); the twin only mirrors it.
     if (!sessionModel || !all.some((m) => m.id === sessionModel)) sessionModel = defaultSessionModel();
@@ -1112,6 +1116,7 @@
   function voiceStop() {
     voiceAttempt++;
     if (rec?.cancelTranscript) rec.cancelTranscript();
+    ducked = null;
     if (rec) { if (rec.meter) rec.meter(); clearInterval(rec.partials); rec.capture && rec.capture.stop(); rec.stream && rec.stream.getTracks().forEach((t) => t.stop()); clearTimeout(rec.timer); rec = null; }
     if (playback) { playback.stop(); playback = null; }
     if (voice.state !== 'idle') setVoice('idle');
@@ -1120,14 +1125,46 @@
   // thinks and speaks (echo cancellation keeps BellBot's own voice out), so the guest can interrupt.
   function stopPlayback() {
     voiceAttempt++;
+    ducked = null;
     if (playback) { playback.stop(); playback = null; }
   }
   const micAlive = () => rec && !rec.typed && rec.stream && rec.stream.active && rec.capture;
+  // Debug hooks exist only with ?debug or while the debug panel is open, never as globals on the guest page.
+  const DEBUG_URL = new URLSearchParams(location.search).has('debug');
+  const BARGE_ENERGY = new URLSearchParams(location.search).get('bargeEnergy') !== '0'; // ?bargeEnergy=0: Silero-only, for A/B
+  const debugOn = () => DEBUG_URL || !!document.querySelector('#cameraDebug[open]');
+  if (DEBUG_URL) window.bellbotVoiceDebug = () => ({ state: voice.state, rec: !!rec, active: !!(rec && rec.stream && rec.stream.active), samples: rec && rec.capture ? rec.capture.samples() : -1, spoke: !!(rec && rec.spoke), playback: !!playback, ducked: !!ducked, attempt: voiceAttempt });
+  // Barge-in in two steps: the reply goes silent on the first voiced frames (about 64 ms of speech),
+  // and only 250 ms of speech makes it an interruption. A cough or a breath un-ducks it where it was.
+  let ducked = null;
+  const mark = (name, detail) => { try { performance.mark('bb:' + name, { detail }); } catch (e) { /* old WebKit */ } };
+  function duckPlayback(by = 'voice') {
+    if (ducked || !playback) return;
+    const a = playback.audio ? playback.audio() : null;
+    ducked = { audio: null, synth: false };
+    if (a && !a.paused) { a.pause(); ducked.audio = a; }
+    else { try { if (speechSynthesis.speaking) { speechSynthesis.pause(); ducked.synth = true; } } catch (e) { /* none */ } }
+    mark('barge-stop', { by });
+  }
+  function unduckPlayback() {
+    if (!ducked) return;
+    const d = ducked;
+    ducked = null;
+    if (d.audio && playback && playback.audio && playback.audio() === d.audio) {
+      d.audio.play().then(() => { if (voice.state === 'preparingSpeech') setVoice('speaking'); }).catch(() => {});
+    }
+    if (d.synth) try { speechSynthesis.resume(); } catch (e) { /* none */ }
+    mark('barge-undo');
+  }
+  // A clip that is ready while the reply is ducked waits for the un-duck instead of starting.
+  const heldByDuck = (a) => { if (!ducked) return false; ducked.audio = a; return true; };
   // The screen always listens: once the guest has touched the page the microphone stays armed, and
   // after a reply it rests in standby instead of going dark. There is no Talk button to press.
   let armed = false;
+  // Called when a reply ends: its state is still 'speaking' (or 'preparingSpeech' when nothing played), so
+  // requiring 'idle' left the page speaking forever after every reply, deaf to a new turn until a barge-in.
   async function restVoice() {
-    if (!armed || voice.state !== 'idle') return;
+    if (!armed || !['idle', 'speaking', 'preparingSpeech'].includes(voice.state)) return;
     if (voice.useHotelSpeech && ctl.offline) return;
     try {
       await voiceStart();
@@ -1145,6 +1182,7 @@
     rec.from = 0;      // transcribe the pre-roll, so the first words of the interruption are kept
     rec.spoke = true;
     rec.speechMs = 250;
+    mark('barge-confirm');
     setVoice('recording');
     emit('voice.bargein', { from: was });
   }
@@ -1233,7 +1271,7 @@
     const buf = new Float32Array(an.fftSize);
     let spoke = false, endedAt = 0, run = 0, runFrom = 0, quiet = 0;
     // One step of the turn gate: `on` is clear speech, `off` clear silence, `ms` the step, `at` its last sample.
-    const gate = (on, off, ms, at) => {
+    const gate = (on, off, ms, at, endMs = 250) => {
       const now = performance.now();
       if (on) {
         if (!run) runFrom = at - Math.round(ms * 16);
@@ -1251,19 +1289,51 @@
         }
       } else if (!spoke) run = 0;
       else if (!off) { quiet = 0; r.speechMs += ms; }
-      else if ((quiet += ms) > 400 && r === rec && voice.state === 'recording') {
-        // (the live microphone is this recorder; the attempt id changes whenever BellBot speaks, so it is not compared)
-        // End of speech: 400 ms of quiet ends the turn; speech that returns inside the grace window
-        // keeps the same turn, as it does on the iPad.
+      else if ((quiet += ms) > endMs && r === rec && r.stream === stream && voice.state === 'recording') {
+        // End of speech: 250 ms of quiet ends the turn; speech that returns inside the grace window
+        // keeps the same turn, as it does on the iPad. The stream outlives a turn (full duplex), so the
+        // live microphone is recognised by identity: the attempt counter moves with every reply.
         spoke = false;
         run = 0;
         endedAt = now;
+        mark('endpoint');
         emit('voice.endpoint', {});
       }
     };
+    // Barge-in on Silero frames: duck after 2 voiced frames, confirm after 250 ms, un-duck after 200 ms quiet.
+    let voicedMs = 0, unvoicedMs = 0;
+    const bargeFrame = (prob) => {
+      const live = r === rec && r.stream === stream;
+      if (!live || !['idle', 'preparingSpeech', 'speaking'].includes(voice.state)) { voicedMs = 0; unvoicedMs = 0; return; }
+      if (prob > 0.5) {
+        voicedMs += 32;
+        unvoicedMs = 0;
+        if (voicedMs >= 64) duckPlayback();
+        if (voicedMs >= 250) { voicedMs = 0; bargeIn(); seenState = 'recording'; spoke = true; quietSince = performance.now(); loudSince = 0; }
+      } else if ((unvoicedMs += 32) >= 200) { voicedMs = 0; unduckPlayback(); }
+    };
+    // The loudness jump: the reply pauses when the microphone jumps 15 dB over its quiet floor for two
+    // buffers (about 42 ms), before Silero has a verdict; Silero un-ducks it 200 ms later if nobody speaks.
+    let floorDb = -60, jumps = 0;
+    const onLevel = (rms) => {
+      const db = 20 * Math.log10(rms + 1e-7);
+      const live = r === rec && r.stream === stream;
+      const duplex = live && playback && ['preparingSpeech', 'speaking'].includes(voice.state);
+      if (db > floorDb + 15 && db > -45) jumps++;
+      else { jumps = 0; floorDb += (db - floorDb) * (db < floorDb ? 0.3 : 0.02); }
+      if (BARGE_ENERGY && duplex && r.vad && jumps >= 2 && !ducked) { unvoicedMs = 0; duckPlayback('energy'); }
+    };
     r.capture = window.BellBotVAD.capture(stream, ({ prob, end }) => {
-      if (r.vad && prob !== null) gate(prob > 0.5, prob < 0.35, 32, end);
-    });
+      if (r.vad && prob !== null) {
+        bargeFrame(prob);
+        gate(prob > 0.5, prob < 0.35, 32, end);
+        // The last 300 frames, for the latency harness and the iPad web inspector (debug only).
+        if (!debugOn()) return;
+        const tr = window.bellbotVadTrace || (window.bellbotVadTrace = []);
+        tr.push([Math.round(performance.now()), Math.round(prob * 100), voice.state, spoke ? 1 : 0, quiet, r === rec ? 1 : 0]);
+        if (tr.length > 300) tr.shift();
+      }
+    }, onLevel);
     const timer = setInterval(() => {
       an.getFloatTimeDomainData(buf);
       let sum = 0;
@@ -1271,7 +1341,7 @@
       const db = 20 * Math.log10(Math.sqrt(sum / buf.length) + 1e-6);
       const level = Math.max(0, Math.min(1, (db + 55) / 40));
       emit('voice.level', { level: r.vad && !spoke ? Math.min(level, 0.3) : level });
-      if (!r.vad) gate(level > 0.5, level < 0.2, 50, r.capture.samples());
+      if (!r.vad) gate(level > 0.5, level < 0.2, 50, r.capture.samples(), 400);
       // Silence is not a turn: a guest who has not said a word after 5 s (mic noise, a chair, a
       // passing trolley) has nothing to answer yet, so the turn stands by instead of ending: the
       // recorder stays open, the partial is cleared, and nothing is transcribed until the guest
@@ -1288,32 +1358,23 @@
       // cough or what echo cancellation leaves of BellBot's own voice does not cut it off. While nobody
       // speaks the buffer keeps only the last 3 s: the pre-roll the interruption keeps its first words in.
       if (live && ['idle', 'preparingSpeech', 'speaking'].includes(voice.state)) {
+        // Without Silero, loudness ducks on its first loud tick and confirms at 250 ms; Silero's frames do both otherwise.
         if (level > 0.5) {
           loudSince = loudSince || now;
-          if (now - loudSince > 250) { bargeIn(); seenState = 'recording'; spoke = true; quietSince = now; loudSince = 0; }
+          lastLoud = now;
+          if (!r.vad) duckPlayback();
+          if (!r.vad && now - loudSince > 250) { bargeIn(); seenState = 'recording'; spoke = true; quietSince = now; loudSince = 0; }
         } else {
+          if (!r.vad && now - lastLoud > 200) unduckPlayback();
           loudSince = 0;
           if (r.capture.trim) r.capture.trim(3 * 16000); // ≤3 s of pre-roll
         }
         return;
       }
-      // End of speech without the Silero model: a loudness gate at a higher bar, on the same turn rules.
-      if (!r.vad) {
-        if (level > 0.35) {
-          spoke = true;
-          quietSince = now;
-          // The turn heard speech: as the Silero gate does, mark it and keep the audio from 300 ms
-          // before this tick, or voiceFinish() reads the turn as silence and never transcribes it.
-          if (!r.spoke) r.from = Math.max(0, r.capture.samples() - Math.round(0.35 * 16000));
-          r.spoke = true;
-          if (voice.state === 'standby') setVoice('recording'); // the guest took the turn back
-          if (endedAt && now - endedAt < 1600) { endedAt = 0; emit('voice.resumed', {}); }
-        } else if (spoke && level < 0.2 && now - quietSince > 400 && live && voice.state === 'recording') {
-          spoke = false;
-          endedAt = now;
-          emit('voice.endpoint', {});
-        }
-      }
+      // Without the Silero model the loudness gate above (gate()) is the turn: it starts the turn's audio
+      // (r.spoke, r.from) and ends it. A second loudness gate here used to set `spoke` first, so gate()
+      // never marked the turn as spoken and every endpoint was read as silence (standby, no transcript).
+      if (!r.vad && level > 0.35 && spoke) quietSince = now;
       // Silence is not a turn: a guest who has not said a word after 5 s (mic noise, a chair, a
       // passing trolley) has nothing to answer yet, so the turn stands by instead of ending: the
       // recorder stays open, the partial is cleared, and nothing is transcribed until the guest
@@ -1326,15 +1387,36 @@
         endedAt = now;
         emit('voice.endpoint', {});
       }
+      // A spoken turn that nobody is finishing (a finish that failed or was cancelled after the guest spoke)
+      // would keep r.from while the buffer grows: past 30 s it is dropped, so an upload stays bounded.
+      if (r.spoke && live && !['recording', 'recorded', 'transcribing'].includes(voice.state) && r.capture.samples() - (r.from || 0) > 30 * 16000) {
+        traceEvent('voice.reset', { reason: 'stale turn', state: voice.state });
+        freshRecorder(r);
+      }
       if (!r.spoke && live && now - quietSince > 5000) {
         if (voice.state === 'recording') { emit('voice.partial', { text: '' }); setVoice('standby'); }
         else if (voice.state === 'standby' && now - quietSince > 60000) { quietSince = now - 5001; freshRecorder(r); }
       }
     }, 50);
-    let quietSince = performance.now(), seenState = voice.state, loudSince = 0;
+    let quietSince = performance.now(), seenState = voice.state, loudSince = 0, lastLoud = 0;
     return () => { clearInterval(timer); r.capture.stop(); ac.close().catch(() => {}); };
   }
+  // r.from stayed stale for 30 s and more in a live test (#127): a finish that threw after the guest had spoken
+  // ("Cancelled." when a reply's playback moved voiceAttempt, a failed upload) left r.spoke and r.from set,
+  // so the buffer kept growing from that old start until the next upload passed the body limit. Whatever
+  // ends the finish, a turn that is not being resumed starts again on an empty buffer.
   async function voiceFinish() {
+    const r = rec;
+    try { return await voiceFinishTurn(); } catch (e) {
+      if (r && r === rec && !r.typed && r.capture && voice.state !== 'recording') {
+        traceEvent('voice.reset', { reason: 'finish failed', error: String(e && e.message || e).slice(0, 80) });
+        freshRecorder(r);
+        if (voice.state === 'transcribing' || voice.state === 'recorded') setVoice('standby');
+      }
+      throw e;
+    }
+  }
+  async function voiceFinishTurn() {
     if (!rec || !['recording', 'recorded', 'standby'].includes(voice.state)) fail('The microphone couldn’t record. Try again or type your message.');
     const r = rec;
     const current = voiceAttempt;
@@ -1379,6 +1461,7 @@
       } else {
         let res;
         try { res = await transcribeSwiss(turnWav); } catch (e) { res = { ok: false }; }
+        mark('stt-final', { text: res && res.text });
         // The guest's language, as Whisper heard it: the answer and BellBot's voice follow it.
         if (res && res.ok && SWISS_LANGS.has(res.language) && spokenText(res.text)) guestLang = res.language;
         if (current !== voiceAttempt) fail('Cancelled.');
@@ -1488,7 +1571,7 @@
       if (current === voiceAttempt) { if (voice.state === 'speaking' || voice.state === 'preparingSpeech') setVoice('idle'); restVoice(); }
       resolveFinished();
     };
-    playback = { id: current, stop: () => { ended = true; queue.length = 0; if (audio) audio.pause(); close(); } };
+    playback = { id: current, audio: () => audio, stop: () => { ended = true; queue.length = 0; if (audio) audio.pause(); try { speechSynthesis.cancel(); } catch (e) { /* none */ } close(); } };
     const started = () => { traceEvent('audio.play', { synth: 'kokoro' }); if (current === voiceAttempt && voice.state !== 'speaking') setVoice('speaking'); };
     const next = async () => {
       if (closed || current !== voiceAttempt) return;
@@ -1502,6 +1585,7 @@
       urls.push(url);
       audio = new Audio(url);
       audio.onended = next; audio.onerror = next;
+      if (heldByDuck(audio)) return;
       audio.play().then(started).catch(next);
     };
     return {
@@ -1532,7 +1616,7 @@
       const finish = (err) => { traceEvent('audio.end', { error: err ? String(err.message || err) : '' }); if (playback && playback.id === current) playback = null; urls.forEach((u) => u && URL.revokeObjectURL(u)); if (current === voiceAttempt) { if (voice.state === 'speaking' || voice.state === 'preparingSpeech') setVoice('idle'); restVoice(); } err ? reject(err) : resolve(); };
       if (first) {
         let audio = null, stopped = false;
-        playback = { id: current, stop: () => { stopped = true; if (audio) audio.pause(); finish(); } };
+        playback = { id: current, audio: () => audio, stop: () => { stopped = true; if (audio) audio.pause(); finish(); } };
         const playAt = async (i, urlP) => {
           const url = await urlP;
           if (stopped || current !== voiceAttempt) return;
@@ -1542,6 +1626,7 @@
           audio = new Audio(url);
           audio.onended = () => (next ? playAt(i + 1, next) : finish());
           audio.onerror = () => finish(new Error('The reply could not be played. Its text is available in the chat.'));
+          if (heldByDuck(audio)) return;
           audio.play().then(() => { traceEvent('audio.play', { synth: 'kokoro' }); if (current === voiceAttempt && voice.state !== 'speaking') setVoice('speaking'); })
             .catch(() => finish(new Error('The reply could not be played. Its text is available in the chat.')));
         };

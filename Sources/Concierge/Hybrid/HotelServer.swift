@@ -12,7 +12,7 @@ struct HotelServer: Codable {
     let baseURL: URL
     let token: String
 
-    static let routes: Set<String> = ["/api/maps/places", "/api/maps/route", "/api/maps/tiles", "/api/dev/answer"]
+    static let routes: Set<String> = ["/api/maps/places", "/api/maps/route", "/api/maps/tiles", "/api/dev/answer", "/api/dev/route", "/api/dev/classify"]
 
     private var isValid: Bool {
         baseURL.scheme?.lowercased() == "https" && baseURL.host?.isEmpty == false &&

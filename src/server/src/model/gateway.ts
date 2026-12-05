@@ -59,13 +59,15 @@ export type ModelEntry = {
   readonly reasoning: boolean;
 };
 
-const modelEntry = (cfg: Config, id: string): Model<"openai-completions"> => ({
+export const GPU_PROVIDER = "bellbot-gpu";
+
+const modelEntry = (cfg: Config, id: string, provider: string = PROVIDER_ID): Model<"openai-completions"> => ({
   id,
   name: id,
   api: "openai-completions",
-  provider: PROVIDER_ID,
+  provider,
   // Read per request: a key saved in Operator setup moves the endpoint to Keera without a restart.
-  get baseUrl(): string { return cfg.modelBaseUrl; },
+  get baseUrl(): string { return cfg.endpointFor(id).baseUrl; },
   input: ["text"],
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   contextWindow: 128_000,
@@ -174,7 +176,7 @@ export const createGateway = (cfg: Config = config): Gateway => {
     id: PROVIDER_ID,
     name: "BellBot models",
     baseUrl: cfg.modelBaseUrl,
-    models: cfg.models.map((id) => modelEntry(cfg, id)),
+    models: cfg.models.filter((id) => !cfg.gpuModels.includes(id)).map((id) => modelEntry(cfg, id)),
     api: openAICompletionsApi(),
     auth: {
       apiKey: {
@@ -187,15 +189,27 @@ export const createGateway = (cfg: Config = config): Gateway => {
     }
   });
   models.setProvider(provider);
+  // Our GPU vLLM: its own provider, so its key never goes to Keera and Keera's never goes to it.
+  const gpu = cfg.gpuModels.length === 0 ? undefined : createProvider<"openai-completions">({
+    id: GPU_PROVIDER,
+    name: "BellBot GPU models",
+    baseUrl: cfg.gpuBaseUrl,
+    models: cfg.gpuModels.map((id) => modelEntry(cfg, id, GPU_PROVIDER)),
+    api: openAICompletionsApi(),
+    auth: { apiKey: { name: "BellBot GPU endpoint", resolve: async () => ({ auth: { apiKey: cfg.gpuApiKey || "unused" }, source: cfg.gpuApiKey ? "BELLBOT_GPU_API_KEY" : "keyless" }) } }
+  });
+  if (gpu) models.setProvider(gpu);
 
   const template = modelEntry(cfg, cfg.models[0] ?? cfg.defaultModel);
   const modelFor = (id: string): Model<"openai-completions"> => {
-    const known = provider.getModels().find((model) => model.id === id);
+    const known = gpu?.getModels().find((model) => model.id === id) ?? provider.getModels().find((model) => model.id === id);
     return known ?? { ...template, id, name: id };
   };
 
-  const headers = (): Record<string, string> =>
-    key() ? { Authorization: "Bearer " + key(), "Content-Type": "application/json" } : { "Content-Type": "application/json" };
+  const headers = (model: string): Record<string, string> => {
+    const apiKey = cfg.endpointFor(model).apiKey;
+    return apiKey ? { Authorization: "Bearer " + apiKey, "Content-Type": "application/json" } : { "Content-Type": "application/json" };
+  };
 
   const chat = async (request: ChatRequest): Promise<RawReply> => {
     const model = modelFor(request.model);
@@ -247,7 +261,8 @@ export const createGateway = (cfg: Config = config): Gateway => {
     } catch {
       throw new GatewayError("Keera returned an invalid response.");
     }
-    return catalogModels(data);
+    // The GPU models are ours, not Keera's catalog: they lead the list whenever a GPU endpoint is set.
+    return [...new Set([...cfg.gpuModels, ...catalogModels(data)])];
   };
 
   /**
@@ -266,9 +281,9 @@ export const createGateway = (cfg: Config = config): Gateway => {
   }): AsyncGenerator<string> {
     let response: Response;
     try {
-      response = await fetch(cfg.modelBaseUrl + "/chat/completions", {
+      response = await fetch(cfg.endpointFor(request.model).baseUrl + "/chat/completions", {
         method: "POST",
-        headers: headers(),
+        headers: headers(request.model),
         body: JSON.stringify({
           model: request.model,
           stream: true,
@@ -323,7 +338,7 @@ export const createGateway = (cfg: Config = config): Gateway => {
   return {
     models,
     provider,
-    list: () => provider.getModels().map((model) => model.id),
+    list: () => [...(gpu?.getModels() ?? []), ...provider.getModels()].map((model) => model.id),
     modelFor,
     chat,
     catalog,

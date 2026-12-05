@@ -39,7 +39,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { KEERA_MODEL_IDS, LIVE_MODEL_ID, config, type Config } from "../config.ts";
 import { delegateExtension, delegateFactsExtension, openJobs, type JobDeps, type Jobs } from "./jobs.ts";
 import { log } from "../log.ts";
-import { UPSELL_INSTRUCTION, bookingTool, type BookingInput } from "./booking.ts";
+import { bookingPrompt, type BookingInput } from "./booking.ts";
 import { HOTEL, MapsError, placesForModel, routeForModel, type Maps, type Place, type Route, type TravelMode } from "../maps/google.ts";
 
 /* -------------------------------------------------------------------------------------- router */
@@ -276,9 +276,10 @@ export const AREA_INSTRUCTION = "You do not know routes, tram lines, travel time
   "their results. Give the name, how far it is and one useful detail; never read out addresses in full, links " +
   "or ratings counts. If a tool fails, say you couldn't check the map and offer to ask reception.";
 
-export const answerSystemFor = (lang: string | undefined, area = false): string => {
+export const answerSystemFor = (lang: string | undefined, area = false, booking?: BookingInput): string => {
   const name = lang === undefined ? undefined : LANGUAGE_NAMES[lang];
-  const base = `${area ? `${ANSWER_SYSTEM}\n${AREA_INSTRUCTION}` : ANSWER_SYSTEM}\n${UPSELL_INSTRUCTION}`;
+  // The booking itself, not a tool to fetch it: Apertus skipped get_booking and invented rooms and prices.
+  const base = `${area ? `${ANSWER_SYSTEM}\n${AREA_INSTRUCTION}` : ANSWER_SYSTEM}\n${bookingPrompt(booking)}`;
   return name === undefined ? base : base + "\nThe guest speaks " + name + ": answer in " + name + ".";
 };
 
@@ -360,8 +361,8 @@ export const areaTools = (maps: Maps, found: (finding: AreaSuggestions) => void 
 
 const answerExtension = (language: () => string | undefined, maps: Maps | undefined, found: (finding: AreaSuggestions) => void, booking: () => BookingInput | undefined): Extension => defineExtension({
   name: "concierge-answer",
-  sections: [{ key: "concierge-answer", tag: false, render: () => answerSystemFor(language(), maps?.configured === true) }],
-  tools: [bookingTool(booking), ...(maps?.configured ? areaTools(maps, found) : [])],
+  sections: [{ key: "concierge-answer", tag: false, render: () => answerSystemFor(language(), maps?.configured === true, booking()) }],
+  tools: maps?.configured ? areaTools(maps, found) : [],
   // A tool call needs more room than a three-sentence reply; thinking models need room to think.
   hooks: [payloadHook((model, payload) => ({
     ...payload,
@@ -415,7 +416,7 @@ export type Orchestrator = {
     options: Omit<TurnOptions, "reference"> & {
       onChunk: (delta: string) => void;
       lang?: string;
-      /** The guest's booking as the page knows it; missing details are generated from the reference. */
+      /** The guest's booking as the page knows it; missing details are generated from the reference. None: a visitor. */
       booking?: BookingInput;
       /** Places and routes the area tools found, once the reply is complete; not called when none ran. */
       onSuggestions?: (suggestions: AreaSuggestions) => void;
@@ -447,6 +448,8 @@ export type OrchestratorOptions = {
 const PROVIDER_ID = "bellbot-openai";
 /** Tier 3's provider: `config.bigBaseUrl` with `config.bigApiKey`. */
 export const BIG_PROVIDER_ID = "bellbot-big";
+/** Our own GPU vLLM (config.gpu*): DeepSeek and whatever else it serves. */
+export const GPU_PROVIDER_ID = "bellbot-gpu";
 
 const endpointModel = (cfg: Config, id: string, provider = PROVIDER_ID, base: () => string = () => cfg.modelBaseUrl): Model<"openai-completions"> => ({
   id,
@@ -477,7 +480,8 @@ export const endpointModels = (cfg: Config = config): Models => {
     cfg.defaultModel,
     cfg.routeModel,
     cfg.answerModel,
-  ])];
+  // A GPU model is answered by the GPU provider only: modelRef takes the first provider that has an id.
+  ])].filter((id) => !cfg.gpuModels.includes(id));
   const provider = createProvider({
     id: PROVIDER_ID,
     name: "BellBot OpenAI-compatible endpoint",
@@ -517,6 +521,24 @@ export const endpointModels = (cfg: Config = config): Models => {
   const models = createModels();
   models.setProvider(provider);
   models.setProvider(big);
+  if (cfg.gpuModels.length > 0) {
+    models.setProvider(createProvider({
+      id: GPU_PROVIDER_ID,
+      name: "BellBot GPU models (vLLM)",
+      baseUrl: cfg.gpuBaseUrl,
+      auth: {
+        apiKey: {
+          name: "BELLBOT_GPU_API_KEY",
+          resolve: async () => ({
+            auth: { apiKey: cfg.gpuApiKey || "bellbot-keyless-local" },
+            source: cfg.gpuApiKey ? "BELLBOT_GPU_API_KEY" : "keyless endpoint (placeholder)",
+          }),
+        },
+      },
+      models: cfg.gpuModels.map((id) => endpointModel(cfg, id, GPU_PROVIDER_ID, () => cfg.gpuBaseUrl)),
+      api: openAICompletionsApi(),
+    }));
+  }
   return models;
 };
 
