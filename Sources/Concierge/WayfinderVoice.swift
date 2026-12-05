@@ -66,7 +66,13 @@ private final class SpeechRedirectPolicy: NSObject, URLSessionTaskDelegate {
 final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioRecorderDelegate, @preconcurrency AVAudioPlayerDelegate, @preconcurrency AVSpeechSynthesizerDelegate {
     enum State { case idle, recording, recorded, transcribing, standby, preparingSpeech, speaking }
     @Published private(set) var state = State.idle
-    @Published var useHotelSpeech = false
+    /// On whenever the hotel's GPU speech service is set up: its native voice per language (en_GB, de_DE,
+    /// pt_PT...) and Whisper. The guest can still switch it off from the page.
+    @Published var useHotelSpeech = WayfinderVoice.hotelSpeechDefault
+    static var hotelSpeechDefault: Bool {
+        _ = HotelSpeechService.bootstrapError
+        return ProcessInfo.processInfo.environment["BELLBOT_FORCE_OFFLINE"] != "1" && (try? HotelSpeechService.configured()) != nil
+    }
     /// The language the guest speaks, read from each on-device transcript (`GuestLanguage`). A transcript with no
     /// clear language keeps the current one. BellBot's voice reads replies in it.
     private(set) var guestLanguage = VoiceLanguage.en

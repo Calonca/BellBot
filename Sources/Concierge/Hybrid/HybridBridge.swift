@@ -627,7 +627,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         do {
             let sample = try ReservationStore(fileURL: directory.appendingPathComponent(filename), reservation: booking)
             voice?.stop()
-            voice?.useHotelSpeech = false
+            voice?.useHotelSpeech = WayfinderVoice.hotelSpeechDefault && !localOnly && !BellBotModel.forcedOffline
             scanner.stop("Scan ended.")
             arrival.startOver()
             disposableDirectory = directory
@@ -1010,6 +1010,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
     private func currentVoice() -> WayfinderVoice {
         if let voice { return voice }
         let created = WayfinderVoice()
+        if localOnly || BellBotModel.forcedOffline { created.useHotelSpeech = false }
         voice = created
         voiceObserver = created.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async { if let self { self.emit("voice.state", self.voiceStatus()) } }
