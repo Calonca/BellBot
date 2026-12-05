@@ -31,6 +31,7 @@ import datetime as dt
 import io
 import json
 import os
+import queue
 import re
 import shutil
 import signal
@@ -123,7 +124,7 @@ def load_config():
         with open(local) as f:
             cfg = json.load(f)
     for k in ("LLM_ENV_FILE", "LLM_BASE_URL", "ATTEMPTS_FILE", "KOKORO_PYTHON", "KOKORO_MODEL",
-              "KOKORO_VOICES", "PIPER_PYTHON", "PIPER_MODEL"):
+              "KOKORO_VOICES", "PIPER_PYTHON", "PIPER_MODEL", "TTS_WORKERS", "TTS_THREADS"):
         if os.environ.get(k):
             cfg[k] = os.environ[k]
     # "stt": {"engine": "parakeet" (the only one), "model_dir", "python", "provider", "threads", "english_dir"};
@@ -347,9 +348,17 @@ class KokoroTTS:
         self.configured = bool(self.py or self.model or self.voices)
         if not self.configured:
             self.py, self.model, self.voices = voice_setup.default_kokoro()
+        # TTS_WORKERS warm workers (default 1: under host load two 4-thread workers raised p95 for three
+        # concurrent clauses to 8 s) and TTS_THREADS ONNX Runtime threads each (default 4, no spinning).
+        self.workers = max(1, int(cfg.get("TTS_WORKERS") or 1))
+        self.threads = max(1, int(cfg.get("TTS_THREADS") or 4))
+        self.pool = queue.Queue()
+        for _ in range(self.workers):
+            self.pool.put({"proc": None})
         self.proc = None
         self.lock = threading.Lock()
         self.cache = collections.OrderedDict()  # (text, voice) -> (wav,), LRU, 256 phrases
+        self.cache_lock = threading.Lock()
         self.available = self._usable()
         self.state, self.warm_ms = "loading", None  # "loading" until warm() has rendered once
 
@@ -367,47 +376,54 @@ class KokoroTTS:
             self.available = self._usable()
         return self.available
 
-    def _start(self):
-        if self.proc and self.proc.poll() is None:
+    def _start(self, slot):
+        if slot["proc"] and slot["proc"].poll() is None:
             return
-        self.proc = subprocess.Popen([self.py, "-I", os.path.join(HERE, "kokoro_worker.py"), self.model, self.voices],
-                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                     text=True, bufsize=1)
-        ready = self.proc.stdout.readline()
+        slot["proc"] = subprocess.Popen([self.py, "-I", os.path.join(HERE, "kokoro_worker.py"), self.model, self.voices,
+                                         str(self.threads)],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                        text=True, bufsize=1)
+        ready = slot["proc"].stdout.readline()
         if not ready.startswith('{"ready"'):
-            self.proc.kill()
-            self.proc = None
+            slot["proc"].kill()
+            slot["proc"] = None
             raise RuntimeError("Kokoro worker failed to start")
 
     def synth(self, text, lang):
         espeak, voice = KOKORO_VOICES.get(lang, KOKORO_VOICES["en"])
         # Phrase cache: a hold line, a greeting or a repeated answer is spoken again at no cost.
         key = (text, voice)
-        hit = self.cache.get(key)
-        if hit is not None:
-            self.cache.move_to_end(key)
-            return hit[0], 0, voice
+        with self.cache_lock:
+            hit = self.cache.get(key)
+            if hit is not None:
+                self.cache.move_to_end(key)
+                return hit[0], 0, voice
         wav, seconds, voice = self._synth(text, espeak, voice)
-        self.cache[key] = (wav,)
-        while len(self.cache) > 256:
-            self.cache.popitem(last=False)
+        with self.cache_lock:
+            self.cache[key] = (wav,)
+            while len(self.cache) > 256:
+                self.cache.popitem(last=False)
         return wav, seconds, voice
 
     def _synth(self, text, espeak, voice):
-        with self.lock:
-            self._start()
+        slot = self.pool.get()
+        try:
+            self._start(slot)
+            proc = slot["proc"]
             fd, out = tempfile.mkstemp(suffix=".wav", prefix="twin-tts-")
             os.close(fd)
             try:
-                self.proc.stdin.write(json.dumps({"text": text, "voice": voice, "lang": espeak, "out": out}) + "\n")
-                self.proc.stdin.flush()
-                reply = json.loads(self.proc.stdout.readline() or "{}")
+                proc.stdin.write(json.dumps({"text": text, "voice": voice, "lang": espeak, "out": out}) + "\n")
+                proc.stdin.flush()
+                reply = json.loads(proc.stdout.readline() or "{}")
                 if not reply.get("ok"):
                     raise RuntimeError(reply.get("error", "Kokoro failed"))
                 with open(out, "rb") as f:
                     return f.read(), reply.get("seconds", 0), voice
             finally:
                 os.unlink(out)
+        finally:
+            self.pool.put(slot)
 
     def warm(self):
         """Load the voice now, so the first guest prompt does not pay a cold start (measured: 9.4 s).
@@ -417,6 +433,13 @@ class KokoroTTS:
         """
         try:
             t0 = time.perf_counter()
+            # Every worker loads its weights now, in parallel, not on a guest's first clause.
+            ws = [threading.Thread(target=self._synth, args=("Welcome to the hotel %d." % i, "en-us", "af_heart"))
+                  for i in range(self.workers)]
+            for w in ws:
+                w.start()
+            for w in ws:
+                w.join()
             self.synth("Welcome to the hotel.", "en")
             self.warm_ms = round((time.perf_counter() - t0) * 1000)
             self.state = "warm"
@@ -426,8 +449,9 @@ class KokoroTTS:
             print("  Kokoro: warm-up failed — %s" % e, flush=True)
 
     def close(self):
-        if self.proc:
-            self.proc.kill()
+        for slot in list(self.pool.queue):
+            if slot["proc"]:
+                slot["proc"].kill()
 
 
 class PiperTTS(KokoroTTS):
@@ -453,6 +477,10 @@ class PiperTTS(KokoroTTS):
             self.proc.kill()
             self.proc = None
             raise RuntimeError("Piper worker failed to start")
+
+    def close(self):
+        if self.proc:
+            self.proc.kill()
 
     def synth(self, text, lang):
         with self.lock:
