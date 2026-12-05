@@ -415,7 +415,7 @@ def _sized(path, expected, size):
         return False
 
 
-def _venv_ready():
+def _kokoro_venv_ready():
     """True when the venv below was installed from exactly the pins above: the marker is written last."""
     python = kokoro_python()
     try:
@@ -520,7 +520,7 @@ def ensure_kokoro(progress=None, cfg=None):
 
         # (b) an already provisioned cache.
         python, model, voices = default_kokoro()
-        if (_venv_ready() and _sized(model, KOKORO_MODEL_SHA256, KOKORO_MODEL_SIZE)
+        if (_kokoro_venv_ready() and _sized(model, KOKORO_MODEL_SHA256, KOKORO_MODEL_SIZE)
                 and _sized(voices, KOKORO_VOICES_SHA256, KOKORO_VOICES_SIZE)):
             progress.update(phase="cached", percent=100, message="found in %s" % _rel(CACHE))
             return python, model, voices, None
@@ -531,7 +531,7 @@ def ensure_kokoro(progress=None, cfg=None):
         try:
             os.makedirs(CACHE, exist_ok=True)
             os.makedirs(MODELS, exist_ok=True)
-            if not _venv_ready():
+            if not _kokoro_venv_ready():
                 _provision_venv(progress, deadline)
             if _sized(model, KOKORO_MODEL_SHA256, KOKORO_MODEL_SIZE):
                 progress.update(percent=82, message="found " + KOKORO_MODEL_NAME)
