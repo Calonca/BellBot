@@ -79,6 +79,22 @@ esac
 files="$(gh pr view "$pr" --json files --jq '.files | length')"
 (( files > 0 )) || fail "PR #$n changes no files"
 
+# --- symlink gate -----------------------------------------------------------
+# A worktree avoids re-installs by symlinking node_modules or a model folder
+# from the primary checkout; `git add -A` then commits the link and breaks
+# every other machine. Refuse a symlink the PR adds unless it is a relative
+# path that stays inside the repo.
+git fetch --quiet origin \
+  "+refs/pull/$pr/head:refs/remotes/pr/$pr" \
+  "+refs/heads/$default_branch:refs/remotes/origin/$default_branch"
+while IFS=$'\t' read -r meta path; do
+  [[ "$(awk '{print $2}' <<<"$meta")" == 120000 ]] || continue
+  target="$(git cat-file blob "refs/remotes/pr/$pr:$path" 2>/dev/null || true)"
+  real="$(realpath -m -- "$(dirname -- "$path")/${target:-/dev/null}" 2>/dev/null || true)"
+  [[ -n "$target" && "$target" != /* && "$real" == "$root"/* ]] ||
+    fail "PR #$n adds a symlink out of the repo: $path -> ${target:-<unreadable>}"
+done < <(git diff --raw --diff-filter=AM "refs/remotes/origin/$default_branch...refs/remotes/pr/$pr")
+
 # The other half of this workspace's PR discipline: the title must carry the
 # closing keyword, because a title-only squash merge is what auto-closes.
 grep -qiE 'closes #[0-9]+' <<<"$title" || {
