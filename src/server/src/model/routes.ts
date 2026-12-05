@@ -15,6 +15,8 @@
  */
 import type { BookingInput } from "../agent/booking.ts";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { mkdir, writeFile } from "node:fs/promises";
+import path from "node:path";
 import type { Config } from "../config.ts";
 import type { DurableState } from "../durable/store.ts";
 import { log, trace } from "../log.ts";
@@ -26,7 +28,7 @@ import type { LocalLlm } from "./local-llm.ts";
 import { SelectionError, type Orchestrator } from "../agent/orchestrator.ts";
 import { HOTEL, MapsError, type Destination, type Maps, type TravelMode } from "../maps/google.ts";
 import { TILE_ATTRIBUTION, loadTiles } from "../maps/tiles.ts";
-import { deliver, runTurn, type TierEndpoints, type TurnEvent } from "../agent/tiers.ts";
+import { deliver, runTurn, type SegmentSignals, type TierEndpoints, type TurnEvent } from "../agent/tiers.ts";
 
 /** The guest-facing rejection, re-exported: it is the router's text wherever it is read. */
 export { SELECTION_ERROR } from "../agent/orchestrator.ts";
@@ -80,6 +82,25 @@ const proxy = async (
   });
   response.end(payload);
   void request;
+};
+
+/** The segment signals the page sends, bounded: numbers clamped, booleans only, nothing free-form. */
+const segmentSignals = (segment: Record<string, unknown>): SegmentSignals => {
+  const num = (value: unknown, max: number): number | undefined =>
+    typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.min(max, Math.round(value))) : undefined;
+  const bool = (value: unknown): boolean | undefined => (typeof value === "boolean" ? value : undefined);
+  const loud = typeof segment.loud === "number" && Number.isFinite(segment.loud) ? Math.max(0, Math.min(1, segment.loud)) : undefined;
+  const out: SegmentSignals = {};
+  const speechMs = num(segment.speechMs, 60_000); if (speechMs !== undefined) out.speechMs = speechMs;
+  const sinceBotMs = num(segment.sinceBotMs, 3_600_000); if (sinceBotMs !== undefined) out.sinceBotMs = sinceBotMs;
+  const faces = num(segment.faces, 6); if (faces !== undefined) out.faces = faces;
+  if (loud !== undefined) out.loud = Math.round(loud * 100) / 100;
+  const duringReply = bool(segment.duringReply); if (duringReply !== undefined) out.duringReply = duringReply;
+  // `frontal` is the same signal under the name the page used first; both are accepted.
+  const facing = bool(segment.facing) ?? bool(segment.frontal); if (facing !== undefined) out.facing = facing;
+  const near = bool(segment.near); if (near !== undefined) out.near = near;
+  const known = bool(segment.known); if (known !== undefined) out.known = known;
+  return out;
 };
 
 /** `_model`: a syntactically valid, non-local id, or a failure like dev_server.py's. */
@@ -175,8 +196,8 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
 
   /** The tiers' endpoints, read per request: a key saved in Operator setup moves them at once. */
   const tierEndpoints = (): TierEndpoints => ({
-    live: { ...cfg.endpointFor(cfg.answerModel), model: cfg.answerModel },
-    decision: { ...cfg.endpointFor(cfg.decisionModel), model: cfg.decisionModel },
+    live: { baseUrl: cfg.modelBaseUrl, apiKey: cfg.modelApiKey, model: cfg.answerModel },
+    decision: { baseUrl: cfg.modelBaseUrl, apiKey: cfg.modelApiKey, model: cfg.decisionModel },
     jobs: orchestrator.jobs,
   });
 
@@ -209,6 +230,10 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     const job = typeof body.job === "string" && body.job ? body.job.slice(0, 80) : undefined;
     const reference = typeof body.reference === "string" && body.reference ? body.reference.slice(0, 40) : undefined;
     const duringReply = body.duringReply === true;
+    // The kiosk's cheap signals for this segment (face count, facing, proximity, time since BellBot spoke,
+    // loudness): bounded here, never trusted for anything but the triage preamble and the rule gate.
+    const segment = isRecord(body.segment) ? segmentSignals(body.segment) : undefined;
+    const pageDelivers = body.pageDelivers === true;
     const cut = isRecord(body.interrupted) ? body.interrupted : undefined;
     const interrupted = cut ? { spoken: String(cut.spoken ?? "").slice(0, 1200), unsaid: String(cut.unsaid ?? "").slice(0, 1200) } : undefined;
     const ctrl = new AbortController();
@@ -220,7 +245,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     // Token deltas are not traced one by one; the turn's live and spoken text close it.
     const turn = `turn-${++turnSeq}`;
     let liveText = "", spokenText = "";
-    trace("turn.start", { turn, text, ...(job ? { job } : {}), duringReply: body.duringReply === true, interrupted: interrupted !== undefined });
+    trace("turn.start", { turn, text, ...(job ? { job } : {}), duringReply: body.duringReply === true, interrupted: interrupted !== undefined, ...(segment ? { segment } : {}) });
     const emit = (event: TurnEvent): void => {
       if (event.t === "d") liveText += event.text;
       else if (event.t === "r") spokenText += event.text;
@@ -229,13 +254,16 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
       if (!response.writableEnded) response.write(JSON.stringify(event) + "\n");
     };
     try {
+      // The three models behind the tiers, before anything waits on them: the flow names each step.
+      emit({ t: "models", decision: cfg.decisionModel, live: cfg.answerModel, big: cfg.bigModel });
       const timings = await runTurn(tierEndpoints(), {
-        text, history, known, signal: ctrl.signal, duringReply,
+        text, history, known, signal: ctrl.signal, duringReply, pageDelivers,
         ...(interrupted ? { interrupted } : {}),
+        ...(segment ? { segment } : {}),
         ...(lang ? { lang } : {}), ...(job ? { job } : {}), ...(reference ? { reference } : {}), ...(booking ? { booking } : {}),
       }, emit);
       trace("turn.done", { turn, ...timings, ...(spokenText ? { spoken: spokenText } : {}) });
-      log(`answer: decision=${timings.decision?.decision}/${timings.decision?.by}@${timings.decision?.ms} first=${timings.firstTokenMs} clause=${timings.firstClauseMs}` +
+      log(`answer: decision=${timings.decision?.decision}/${timings.decision?.by}@${timings.decision?.ms}${timings.ignored ? ` ignored=${timings.ignored}` : ""} first=${timings.firstTokenMs} clause=${timings.firstClauseMs}` +
         ` live=${timings.liveDoneMs}${timings.jobReadMs !== undefined ? ` jobRead=${timings.jobReadMs}` : ""}${timings.jobDoneMs !== undefined ? ` job=${timings.jobStatus}@${timings.jobDoneMs} spoken=${timings.deliverDoneMs}` : ""}`);
     } catch (error) {
       log("answer:", error instanceof Error ? error.message : String(error));
@@ -298,7 +326,9 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     response.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-store", Connection: "close" });
     response.flushHeaders();
     const lang = typeof request.lang === "string" ? request.lang.replace(/[^a-z]/g, "").slice(0, 2) || undefined : undefined;
-    await deliver(tierEndpoints(), view, lang, ctrl.signal, (event) => { if (!response.writableEnded) response.write(JSON.stringify(event) + "\n"); });
+    const t0 = performance.now();
+    const spoken = await deliver(tierEndpoints(), view, lang, ctrl.signal, (event) => { if (!response.writableEnded) response.write(JSON.stringify(event) + "\n"); }, false, request.moved === true);
+    trace("job.delivered", { id: view.id, moved: request.moved === true, firstTokenMs: spoken.firstTokenMs, ms: Math.round(performance.now() - t0), text: spoken.text });
     response.end();
   };
 
@@ -360,8 +390,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
       // "preparing" is a string on purpose, exactly like tts/stt: only true means ready.
       llm: state === "preparing" ? "preparing" : state !== "failed",
       llmDetail: state === "failed" ? localLlm.detail() : state === "preparing" ? localLlm.detail() : "",
-      llmUrl: cfg.endpointFor(cfg.defaultModel).baseUrl,
-      gpuModels: [...cfg.gpuModels],
+      llmUrl: cfg.modelBaseUrl,
       // The one bit the page may know about the key: whether the dev server holds one.
       keeraConfigured: cfg.modelApiKey !== "",
       ...(await speechStatus()),
@@ -475,6 +504,24 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     { method: "POST", path: "/api/maps/tiles", handle: mapsTiles },
     { method: "GET", path: "/api/dev/status", handle: status },
     { method: "GET", path: "/api/dev/version", handle: async () => ({ version: await webVersion(roots) }) },
+    {
+      method: "POST",
+      path: "/api/dev/audio",
+      // ?audiodebug=1 in the page: a reply's played audio, and the raw /api/tts WAV beside it, under the
+      // git-ignored .build-voice/audio-debug/, so the crackle can be listened to instead of guessed at.
+      binary: true,
+      handle: async (input: unknown, request: IncomingMessage) => {
+        const name = (new URL(request.url ?? "/", "http://localhost").searchParams.get("name") ?? "")
+          .replace(/[^a-zA-Z0-9._-]/g, "").slice(0, 80);
+        if (!name.endsWith(".wav") || name.startsWith(".")) return { ok: false, error: "name a .wav file" };
+        const dir = path.resolve(roots.app, "..", "..", ".build-voice", "audio-debug");
+        await mkdir(dir, { recursive: true });
+        const bytes = Buffer.isBuffer(input) ? input : Buffer.from([]);
+        await writeFile(path.join(dir, name), bytes);
+        log(`audio-debug: ${name} ${bytes.length}b`);
+        return { ok: true, file: path.join(dir, name), bytes: bytes.length };
+      },
+    },
     {
       method: "POST",
       path: "/api/dev/trace",

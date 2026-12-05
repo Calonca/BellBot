@@ -367,6 +367,8 @@ p { margin: 0; }
 .history-list { display: flex; flex-direction: column; gap: 16px; padding-bottom: 8px; }
 .msg { max-width: 78%; padding: 16px 18px; border-radius: 22px; display: flex; flex-direction: column; gap: 8px; align-self: flex-start; background: #fff; color: var(--ink); box-shadow: var(--shadow-card); }
 .msg.guest { align-self: flex-end; background: var(--pine); color: #fff; }
+/* A segment the kiosk triaged as side talk or noise: kept as background talk, never answered. */
+.msg.guest.aside { opacity: .45; font-style: italic; }
 .msg .who { font: 600 14px/18px var(--sans); letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
 .msg.guest .who { color: rgba(255, 255, 255, .8); }
 .msg .msg-text { font: 400 19px/27px var(--sans); }

@@ -9,6 +9,10 @@ struct HotelConciergeApp: App {
     private static let testID = ProcessInfo.processInfo.environment["BELLBOT_LOCAL_8B_TEST_ID"].flatMap(UUID.init(uuidString:))
     @State private var showingModelTest = testID != nil
 
+    init() {
+        MemoryDiagnostics.record("launch")
+    }
+
     var body: some Scene {
         WindowGroup {
             LobbyGuestExperience { opensSampleChat, closeTablet in

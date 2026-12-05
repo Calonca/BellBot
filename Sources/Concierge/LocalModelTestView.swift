@@ -101,6 +101,8 @@ struct LocalModelTestView: View {
                         Text(LocalApertusModel.eightB.displayName)
                     } else {
                         BellBotModelPicker(selection: $selection)
+                        Text("Memory: \(MemoryDiagnostics.shortSummary())")
+                            .font(.footnote).foregroundStyle(.secondary)
                         if !localOnly {
                             Button(catalog.refreshing ? "Refreshing Keera models…" : "Refresh Keera models") {
                                 Task { await catalog.refresh() }

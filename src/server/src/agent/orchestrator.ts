@@ -272,9 +272,14 @@ const LANGUAGE_NAMES: Readonly<Record<string, string>> = {
 /** Added when the area tools are offered: the maps answer questions about the neighbourhood. */
 export const AREA_INSTRUCTION = "You do not know routes, tram lines, travel times, distances or opening hours yourself. " +
   "For any question about places, restaurants, shops, pharmacies, sights or how to get somewhere outside the hotel, " +
-  "first call search_places or get_directions (mode transit for trams, buses and trains) and answer only from " +
-  "their results. Give the name, how far it is and one useful detail; never read out addresses in full, links " +
-  "or ratings counts. If a tool fails, say you couldn't check the map and offer to ask reception.";
+  "look places and routes up before you answer, and answer only from what comes back. Give the name, how far " +
+  "it is and one useful detail; never read out addresses in full, links or ratings counts. If a lookup fails, say you " +
+  "couldn't check the map and offer to ask reception. " +
+  // The guest is standing in front of the robot: a tool or a function name must never reach the answer aloud, and
+  // the model must not narrate a lookup (a "[…]" line or "query=..." in the middle of its answer) either.
+  "Never name a tool, a function, an API or a service to the guest, never tell them to call or use one, and never " +
+  "write down a lookup, its arguments or its results: you are the one who looks things up, and you speak only the " +
+  "answer, in plain sentences.";
 
 export const answerSystemFor = (lang: string | undefined, area = false, booking?: BookingInput): string => {
   const name = lang === undefined ? undefined : LANGUAGE_NAMES[lang];
@@ -448,8 +453,6 @@ export type OrchestratorOptions = {
 const PROVIDER_ID = "bellbot-openai";
 /** Tier 3's provider: `config.bigBaseUrl` with `config.bigApiKey`. */
 export const BIG_PROVIDER_ID = "bellbot-big";
-/** Our own GPU vLLM (config.gpu*): DeepSeek and whatever else it serves. */
-export const GPU_PROVIDER_ID = "bellbot-gpu";
 
 const endpointModel = (cfg: Config, id: string, provider = PROVIDER_ID, base: () => string = () => cfg.modelBaseUrl): Model<"openai-completions"> => ({
   id,
@@ -480,8 +483,7 @@ export const endpointModels = (cfg: Config = config): Models => {
     cfg.defaultModel,
     cfg.routeModel,
     cfg.answerModel,
-  // A GPU model is answered by the GPU provider only: modelRef takes the first provider that has an id.
-  ])].filter((id) => !cfg.gpuModels.includes(id));
+  ])];
   const provider = createProvider({
     id: PROVIDER_ID,
     name: "BellBot OpenAI-compatible endpoint",
@@ -521,24 +523,6 @@ export const endpointModels = (cfg: Config = config): Models => {
   const models = createModels();
   models.setProvider(provider);
   models.setProvider(big);
-  if (cfg.gpuModels.length > 0) {
-    models.setProvider(createProvider({
-      id: GPU_PROVIDER_ID,
-      name: "BellBot GPU models (vLLM)",
-      baseUrl: cfg.gpuBaseUrl,
-      auth: {
-        apiKey: {
-          name: "BELLBOT_GPU_API_KEY",
-          resolve: async () => ({
-            auth: { apiKey: cfg.gpuApiKey || "bellbot-keyless-local" },
-            source: cfg.gpuApiKey ? "BELLBOT_GPU_API_KEY" : "keyless endpoint (placeholder)",
-          }),
-        },
-      },
-      models: cfg.gpuModels.map((id) => endpointModel(cfg, id, GPU_PROVIDER_ID, () => cfg.gpuBaseUrl)),
-      api: openAICompletionsApi(),
-    }));
-  }
   return models;
 };
 

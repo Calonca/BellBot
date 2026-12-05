@@ -4,8 +4,8 @@ import Foundation
 
 actor LocalEightBWeights {
     static let shared = LocalEightBWeights()
-    private static let expectedSize: Int64 = 5_059_027_136
-    private static let expectedDigest = "a037df8d87ff6caacee794ee85f55342f2152e0d359b7389033300c3bee5f299"
+    private static var expectedSize: Int64 { DefaultModels.eightB.file.size }
+    private static var expectedDigest: String { DefaultModels.eightB.file.sha256 ?? "" }
 
     static var installedURL: URL? {
         let url = LocalApertusModel.eightBModelURL
@@ -40,7 +40,8 @@ actor LocalEightBWeights {
         let input = try FileHandle(forReadingFrom: source)
         defer { try? input.close() }
         guard try input.seekToEnd() == UInt64(Self.expectedSize) else {
-            throw ImportError("This file has the wrong size. Choose \(model.lastPathComponent) (5.06 GB).")
+            let formatted = ByteCountFormatter.string(fromByteCount: Self.expectedSize, countStyle: .file)
+            throw ImportError("This file has the wrong size. Choose \(model.lastPathComponent) (\(formatted)).")
         }
         try input.seek(toOffset: 0)
 

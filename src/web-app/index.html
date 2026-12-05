@@ -9,6 +9,7 @@
 <link rel="stylesheet" href="css/app.css">
 <link rel="stylesheet" href="css/checkin.css">
 <link rel="stylesheet" href="css/scan.css">
+<link rel="stylesheet" href="css/voice-flow.css">
 </head>
 <body>
 <div id="app"></div>
@@ -21,6 +22,7 @@
   <div class="debug-tabs" role="tablist">
     <button type="button" role="tab" id="debugTabCamera" data-debug-tab="camera" aria-selected="true">Camera</button>
     <button type="button" role="tab" id="debugTabAudio" data-debug-tab="audio" aria-selected="false">Audio</button>
+    <button type="button" role="tab" id="debugTabFlow" data-debug-tab="flow" aria-selected="false">Flow</button>
   </div>
   <div class="debug-pane" data-pane="camera">
   <div id="cameraDebugViewport" class="camera-debug-viewport" aria-hidden="true">
@@ -56,6 +58,9 @@
     <ol id="audioDebugLog" class="audio-debug-log"></ol>
     <p id="audioDebugNote" class="camera-debug-note" role="status"></p>
   </div>
+  <div class="debug-pane" data-pane="flow" hidden>
+    <section id="voiceFlow" class="voice-flow" aria-label="Voice flow"></section>
+  </div>
 </details>
 <script src="js/icons.js"></script>
 <script src="js/bridge.js"></script>
@@ -65,6 +70,7 @@
 <script src="js/face-recognizer.js"></script>
 <script src="js/voice-activity.js"></script>
 <script src="js/dev-backend.js"></script>
+<script src="js/voice-flow.js"></script>
 <script src="js/places.js"></script>
 <script src="js/floorplan.js"></script>
 <script src="js/google-maps.js"></script>

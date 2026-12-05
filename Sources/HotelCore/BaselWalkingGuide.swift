@@ -21,7 +21,7 @@ struct BaselStop: Identifiable {
 
 enum BaselWalkingGuide {
     static let hotelName = "Maison du Rhin"
-    static let originName = "Marktplatz"
+    static let originName = "Campus Dreispitz"
     static let hotel = GuidePoint(40, 32)
     static let station = GuidePoint(53, 91)
     static let bridge = GuidePoint(51, 16)
@@ -31,7 +31,8 @@ enum BaselWalkingGuide {
     static let museum = GuidePoint(67, 56)
     static let gate = GuidePoint(10, 32)
 
-    // Walking distances from the hotel on Marktplatz are approximate.
+    // FHNW Campus Dreispitz stands in for the hotel (src/server/src/maps/google.ts, HOTEL). The offline
+    // schematic and its walking estimates below still describe central Basel: they are the no-network fallback.
     static let stops: [BaselStop] = [
         .init(name: "Basel SBB", category: "Railway station", icon: "tram.fill",
               aliases: ["sbb", "central station", "main station", "train station", "hauptbahnhof", "railway stations"], meters: 1500,

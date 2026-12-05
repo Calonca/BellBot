@@ -51,7 +51,7 @@ enum OfflineDemoCheck {
                 }
                 steps.append("pi-durable harness: \(chosen.kind) “\(chosen.value)” in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
                 try BaselWalkingGuide.checkOfflineRoute()
-                steps.append("Basel SBB map and walk from Marktplatz, nearby cafés and EuroAirport Basel ride proposal passed.")
+                steps.append("Basel SBB map and walk from \(BaselWalkingGuide.originName), nearby cafés and EuroAirport Basel ride proposal passed.")
                 steps.append(try await ApertusFlowCheck.run(engine: engine))
                 report = (["PASS · Offline iPad demo"] + steps).joined(separator: "\n")
             } catch {

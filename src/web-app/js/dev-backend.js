@@ -12,9 +12,20 @@
   let emit = () => {};
   // Live trace to the server log (POST /api/dev/trace), batched every 500 ms. voice.level is sampled once a second.
   const traceQueue = []; let traceLevelAt = 0; const traceT0 = performance.now();
+  // The page's own views follow these events too (the debug panel's voice flow): a listener is called
+  // with (name, payload, ms) as each one is traced. Nothing here waits on it, and a listener cannot break it.
+  const traceListeners = new Set();
+  window.bellbotTraceSubscribe = (fn) => { if (typeof fn === 'function') traceListeners.add(fn); return () => traceListeners.delete(fn); };
   // concierge.delta carries the whole text so far on every token: traced as the first delta (with ms since
   // the answer was asked for) and the final text once the deltas stop, not once per token.
   let deltaFirst = false, deltaLast = '', deltaTimer = null, answerAt = 0;
+  // One traced event: batched for the server log and handed to the page's own listeners as it happens,
+  // so a view in the page sees the same names the server does (concierge.first, not every delta).
+  // (not `record`: the durable store below has a function of that name, and declarations hoist)
+  function traceRecord(name, payload, t) {
+    traceQueue.push({ t, name, payload });
+    if (traceListeners.size) for (const fn of traceListeners) { try { fn(name, payload, t); } catch (e) { /* a view must not break the trace */ } }
+  }
   function traceEvent(name, payload) {
     const t = Math.round(performance.now() - traceT0);
     if (name === 'voice.level') { if (t - traceLevelAt < 1000) return; traceLevelAt = t; }
@@ -22,18 +33,18 @@
       const text = String((payload && payload.text) || '');
       if (!deltaFirst || text.length < deltaLast.length) {
         deltaFirst = true;
-        traceQueue.push({ t, name: 'concierge.first', payload: { ms: answerAt ? Math.round(performance.now() - answerAt) : null, text: text.slice(0, 80) } });
+        traceRecord('concierge.first', { ms: answerAt ? Math.round(performance.now() - answerAt) : null, text: text.slice(0, 80) }, t);
       }
       deltaLast = text;
       clearTimeout(deltaTimer);
       deltaTimer = setTimeout(() => {
-        traceQueue.push({ t: Math.round(performance.now() - traceT0), name: 'concierge.text', payload: { ms: answerAt ? Math.round(performance.now() - answerAt - 800) : null, text: deltaLast.slice(0, 600) } });
+        traceRecord('concierge.text', { ms: answerAt ? Math.round(performance.now() - answerAt - 800) : null, text: deltaLast.slice(0, 600) }, Math.round(performance.now() - traceT0));
         deltaFirst = false;
         deltaLast = '';
       }, 800);
       return;
     }
-    traceQueue.push({ t, name, payload });
+    traceRecord(name, payload, t);
   }
   window.bellbotTrace = traceEvent;
   setInterval(() => {
@@ -95,8 +106,7 @@
     }
     return { kind: 'chat', value: '' };
   }
-  // The server's model list leads the picker: GPU models first when it has a GPU endpoint.
-  const ready = fetch('/api/dev/status').then((r) => r.json()).then((s) => { server = s; if (Array.isArray(s.models) && s.models.length) catalog = [...new Set([...s.models, ...catalog])]; }).catch(() => {});
+  const ready = fetch('/api/dev/status').then((r) => r.json()).then((s) => { server = s; }).catch(() => {});
   // Speech models warm up after the twin starts (whisper and Kokoro each run once; 6-11 s cold): until both
   // are warm the conversation screen says so. Unknown (an older twin) and "off" count as nothing to wait for.
   const speechWarmAt0 = performance.now();
@@ -779,10 +789,7 @@
   const KEERA = ['apertus-v1-5-8b', 'apertus-v1-5-70b', 'apertus-v1-5-8b-thinking', 'apertus-v1-5-70b-thinking'];
   let catalog = KEERA.slice();
   const models = { refreshing: false, error: null };
-  // Our own GPU models (vLLM on Daytona), named by the server's /api/dev/status `gpuModels`.
-  const gpuModel = (id) => (server.gpuModels || []).includes(id);
   function keeraLabel(id) {
-    if (/^deepseek-v4\.1-flash/.test(id)) return 'DeepSeek V4.1 Flash';
     if (!KEERA.includes(id)) return id;
     return `Apertus 1.5 ${/(^|-)8b/.test(id) ? '8B' : '70B'}${id.includes('thinking') ? ' Thinking' : ''}`;
   }
@@ -791,7 +798,7 @@
       { id: 'local:mini', name: 'Apertus Mini', short: 'Mini', label: 'Apertus Mini', pickerLabel: 'Apertus Mini · On the iPad only', available: false, cloud: false },
       { id: 'local:eightB', name: 'Apertus v1.5 8B', short: '8B', label: 'Apertus v1.5 8B', pickerLabel: 'Apertus v1.5 8B · On the iPad only', available: false, cloud: false },
     ];
-    const cloud = catalog.map((id) => ({ id: 'cloud:' + id, name: keeraLabel(id), short: keeraLabel(id), label: keeraLabel(id), pickerLabel: keeraLabel(id) + (ctl.offline ? ' · Cloud offline' : gpuModel(id) ? ' · GPU' : ' · Keera cloud'), available: !ctl.offline, cloud: true, gpu: gpuModel(id) }));
+    const cloud = catalog.map((id) => ({ id: 'cloud:' + id, name: keeraLabel(id), short: keeraLabel(id), label: keeraLabel(id), pickerLabel: keeraLabel(id) + (ctl.offline ? ' · Cloud offline' : ' · Keera cloud'), available: !ctl.offline, cloud: true }));
     const all = localOnly ? local : local.concat(cloud);
     // The default model is decided once, in defaultSessionModel(); the twin only mirrors it.
     if (!sessionModel || !all.some((m) => m.id === sessionModel)) sessionModel = defaultSessionModel();
@@ -859,7 +866,11 @@
   // Full duplex: the reply playing now (its sentences and how many were heard), and the last one the
   // guest cut off. A backchannel during a reply is no turn; a real interruption sends what was heard.
   let replying = null, lastReply = null, cutByGuest = false;
-  const BACKCHANNEL = /^\s*(m+h?m+|hm+|uh[- ]?huh|mhm|yeah|yes|yep|yup|ja|oui|si|ok(ay)?|right|sure|i see|cool|great|nice|alright|all right|got it|aha|ah|oh|wow|really|good)[\s.!?,]*$/i;
+  const BACKCHANNEL = /^\s*(m+h?m+|h+m+|uh[- ]?huh|mhm|yeah|yes|yep|yup|ja|oui|si|ok(ay)?|right|sure|i see|cool|great|nice|alright|all right|got it|aha|ah|oh|wow|really|good)[\s.!?,]*$/i;
+  // Pure filler ("Mm-hmm.", "Mhm", "Hm.", "Uh-huh") is never a turn, whether or not a reply is playing:
+  // it only says the guest is listening, and answered it becomes the previous reply said again (#138).
+  // The bare acknowledgements above are a backchannel only while a reply is still playing.
+  const FILLER = /^\s*(m+|mhm+|mm+[- ]hmm+|h+h*m*|uh[- ]?huh|ah+|aha)[\s.!?,…]*$/i;
   const replyActive = () => !!replying;
   let pendingJob = null;          // the job still working for this guest; sent with every turn
   const knownAnswers = [];        // what Tier 3 already told the guest: Tier 1 states it as fact
@@ -891,6 +902,21 @@
       }
     }
   }
+  /** The loudest the microphone has been since the last turn: a cheap near/far proxy for the triage. */
+  let lastLevel = 0;
+  // The kiosk's cheap signals for one segment (src/server/src/agent/tiers.ts `SegmentSignals`): the last camera
+  // look if it is recent, how long ago BellBot stopped speaking, how loud the room was. Empty when nothing is
+  // known, and the server then treats the segment as addressed, as before the triage.
+  function segmentSignals() {
+    const out = {};
+    const look = recognizer.look;
+    if (look && Date.now() - look.at < 4000) {
+      out.faces = look.faces; out.facing = look.facing; out.near = look.near; out.known = look.known;
+    }
+    if (lastSpokeAt) out.sinceBotMs = Math.round(performance.now() - lastSpokeAt);
+    if (lastLevel > 0) out.loud = Math.round(lastLevel * 100) / 100;
+    return Object.keys(out).length ? out : null;
+  }
   async function conciergeAnswer({ text, history, booking }) {
     if (ctl.offline || localOnly) fail(OFFLINE);
     await ready;
@@ -901,12 +927,16 @@
     answerAt = performance.now();
     deltaFirst = false;
     answerRun = run;
+    guestTurns += 1;
     let liveDone, liveFailed;
     const live = new Promise((res, rej) => { liveDone = res; liveFailed = rej; });
     const interrupted = lastReply && lastReply.truncated && !lastReply.sent ? { spoken: lastReply.spoken, unsaid: lastReply.unsaid } : null;
     if (interrupted) lastReply.sent = true;
+    // The segment carries what the kiosk already knows for free: the last camera look, the time since BellBot
+    // last spoke, how loud the room was. The server triages "was this said to me?" with them (agent/tiers.ts).
+    const segment = segmentSignals();
     const body = { tiers: true, text, history: (history || []).slice(-6), lang: guestLang, known: knownAnswers.slice(-3), duringReply: replyActive(), ...(booking ? { booking, reference: booking.reference } : {}),
-      ...(interrupted ? { interrupted } : {}), ...(pendingJob ? { job: pendingJob } : {}) };
+      ...(segment ? { segment } : {}), ...(interrupted ? { interrupted } : {}), ...(pendingJob ? { job: pendingJob } : {}), pageDelivers: true };
     (async () => {
       let r;
       try {
@@ -914,7 +944,6 @@
         if (!r.ok || !r.body) { const j = await r.json().catch(() => ({})); throw new Error(j.error || 'Keera couldn’t answer right now.'); }
       } catch (e) { aborts.delete(ctrl); run.done = true; if (run.speaker) run.speaker.end(); return liveFailed(e.name === 'AbortError' ? new Error('Cancelled.') : e); }
       let pending = '', isLive = true;
-      const job = { id: null, text: '', pending: '', run: null };
       const endLive = () => {
         if (!isLive) return;
         isLive = false;
@@ -923,7 +952,8 @@
         feedAnswer(run);
         // From here on the stream is the job's: a new turn's cancel must not cut it.
         aborts.delete(ctrl);
-        liveDone({ text: run.text.trim() });
+        liveDone({ text: run.text.trim(), ...(run.ignored ? { ignored: true, reason: run.ignored } : {}) });
+        pumpSpeech();
       };
       try {
         await readNdjson(r, (e) => {
@@ -933,113 +963,193 @@
             if (answerRun === run) emit('concierge.delta', { text: run.text });
             pending = cutClauses(run, pending, false);
             feedAnswer(run);
+          } else if (e.t === 'ignored') {
+            // Said to someone else (side talk) or not speech: no reply, no line, no job. A reply that had
+            // already started (a triage that landed after the window) is cut here.
+            run.ignored = e.reason;
+            if (run.spoken > 0 || run.sentences.length) stopPlayback();
+            emit('concierge.ignored', { reason: e.reason });
           } else if (e.t === 'live-done') endLive();
           else if (e.t === 'decision') emit('concierge.decision', e);
+          else if (e.t === 'models') emit('concierge.models', e);
           else if (e.t === 'job') {
+            if (e.action === 'started') jobStarted(e.id);
             if (e.action === 'started' || e.action === 'steered') pendingJob = e.id;
-            if (e.action === 'cancelled' && pendingJob === e.id) pendingJob = null;
+            if (e.action === 'cancelled') jobCancelled(e.id);
             emit('concierge.job', e);
-            if (e.action === 'started') paceStart(e.id);
-          } else if (e.t === 'progress') pace(e.id, e.text + '…');
-          else if (e.t === 'hold') pace(e.id, e.text);
-          else if (e.t === 'job-done') { paceEnd(e.id); if (pendingJob === e.id) pendingJob = null; }
-          else if (e.t === 'r') {
-            if (job.id !== e.id) {
-              if (claimedJobs.has(e.id)) return;
-              paceEnd(e.id);
-              claimedJobs.add(e.id); job.id = e.id;
-              job.run = { sentences: [], spoken: 0, speaker: null, done: false, firstCut: false };
-              startDelivery(job.run);
-            }
-            job.text += e.text; job.pending += e.text;
-            job.pending = cutClauses(job.run, job.pending, false);
-            feedAnswer(job.run);
-            emit('concierge.next', { id: e.id, text: job.text.trim() });
-          }
+          } else if (e.t === 'progress' && e.say) queueProgress(e.id, e.say, e.text);
+          else if (e.t === 'job-done') jobDone(e.id, e.status);
         });
       } catch (e) { /* closed: the guest spoke, or the page cancelled */ }
       endLive();
-      if (job.run) {
-        job.pending = cutClauses(job.run, job.pending, true);
-        job.run.done = true;
-        feedAnswer(job.run);
-        knownAnswers.push(job.text.trim());
-        if (pendingJob === job.id) pendingJob = null;
-        emit('concierge.next', { id: job.id, text: job.text.trim(), final: true });
-      } else if (pendingJob) watchJob(pendingJob);
+      if (pendingJob && jobsById.get(pendingJob)?.state === 'running') watchJob(pendingJob);
     })();
     return live;
   }
-  // Progress lines are the job's real steps, but most take milliseconds: none is shown or spoken before
-  // the job has run PROGRESS_AFTER_MS, then at most one every PROGRESS_EVERY_MS, always the latest.
-  const PROGRESS_AFTER_MS = 2500, PROGRESS_EVERY_MS = 3000;
-  const pacers = new Map();
-  function paceStart(id) { if (!pacers.has(id)) pacers.set(id, { start: performance.now(), latest: '', said: '', lastAt: -Infinity, timer: null, done: false }); }
-  function paceEnd(id) { const p = pacers.get(id); if (p) { p.done = true; clearTimeout(p.timer); p.timer = null; } }
-  function pace(id, text) {
-    paceStart(id);
-    const p = pacers.get(id);
-    if (p.done || claimedJobs.has(id)) return;
-    p.latest = text;
-    if (p.timer) return;
-    const at = Math.max(p.start + PROGRESS_AFTER_MS, p.lastAt + PROGRESS_EVERY_MS);
-    p.timer = setTimeout(() => {
-      p.timer = null;
-      if (p.done || claimedJobs.has(id) || p.latest === p.said) return;
-      p.said = p.latest;
-      p.lastAt = performance.now();
-      emit('concierge.next', { id, text: p.latest, progress: true });
-      // Shown always; spoken only into silence, so it never cuts a reply that is playing.
-      if (!['speaking', 'preparingSpeech'].includes(voice.state)) speakLine(p.latest);
-    }, Math.max(0, at - performance.now()));
-  }
-  // A job whose stream closed before it finished (the guest spoke): ask after it until it settles.
+
+  /* ------------------------------------------------------------ one speech queue */
+  // Everything BellBot says after the live reply goes through here: the job's waiting lines and its answer.
+  // The live reply (acknowledgement included) is the guest's turn and always goes first; a queued item
+  // plays only when the floor is free (the guest is not speaking, no turn is being answered, nothing plays)
+  // and has stayed free for a short pause. An answer cut by the guest or by a new live reply comes back
+  // at the next pause ("as I was saying"); one whose job was cancelled or replaced by a newer job is
+  // dropped; a waiting line that went stale is dropped. Nothing is said twice (claimedJobs).
+  const ANSWER_GAP_MS = 600, PROGRESS_GAP_MS = 400, PROGRESS_STALE_MS = 4000;
+  const RESUME = { en: 'So, as I was saying.', de: 'Also, wie gesagt.', fr: 'Donc, comme je disais.', it: 'Dunque, dicevo.' };
   const JOB_FALLBACK = 'I couldn\'t put a good answer together just now. Reception can help you with that.';
+  const speech = { items: [], cur: null, timer: null };
+  const jobsById = new Map();     // id -> { id, turnAt, state: running|ready|spoken|cancelled|dropped, startedAt }
+  let guestTurns = 0, floorBusyAt = 0;
+  const BUSY_STATES = ['recording', 'transcribing', 'recorded', 'speaking', 'preparingSpeech'];
+  const liveBusy = () => !!(answerRun && (!answerRun.done || answerRun.speakerPending));
+  const floorTaken = () => ['recording', 'transcribing', 'recorded'].includes(voice.state) || !!playback || liveBusy();
+  function jobStarted(id) {
+    // A new job while an older answer still waits: the guest moved to a new request, the old answer is stale.
+    for (const j of jobsById.values()) if (j.id !== id && (j.state === 'ready' || j.state === 'running')) { j.state = 'dropped'; traceEvent('speech.drop', { id: j.id, why: 'superseded' }); }
+    if (!jobsById.has(id)) jobsById.set(id, { id, turnAt: guestTurns, state: 'running', startedAt: performance.now() });
+    pumpSpeech();
+  }
+  function jobCancelled(id) {
+    const j = jobsById.get(id);
+    if (j) j.state = 'cancelled';
+    if (pendingJob === id) pendingJob = null;
+    pumpSpeech();
+  }
+  function jobDone(id, status) {
+    if (pendingJob === id) pendingJob = null;
+    const j = jobsById.get(id) || { id, turnAt: guestTurns, state: 'running', startedAt: performance.now() };
+    jobsById.set(id, j);
+    if (j.state !== 'running' || claimedJobs.has(id)) return;
+    if (status === 'cancelled') { j.state = 'cancelled'; return; }
+    claimedJobs.add(id);
+    j.state = 'ready';
+    traceEvent('speech.ready', { id, status, ms: Math.round(performance.now() - j.startedAt) });
+    const item = { kind: 'answer', prio: 2, jobId: id, at: performance.now(), text: '', fetched: false, resumes: 0, prefix: 0, start: 0,
+      run: { sentences: [], spoken: 0, speaker: null, done: false, firstCut: false } };
+    if (status !== 'done') { item.fetched = true; item.text = JOB_FALLBACK; item.run.sentences.push(JOB_FALLBACK); item.run.done = true; emit('concierge.next', { id, text: JOB_FALLBACK, final: true }); }
+    speech.items = speech.items.filter((x) => !(x.kind === 'progress' && x.jobId === id));
+    speech.items.push(item);
+    pumpSpeech();
+  }
+  function queueProgress(id, say, step) {
+    const j = jobsById.get(id);
+    if (!j || j.state !== 'running') return;
+    traceEvent('speech.progress', { id, say, step, ms: Math.round(performance.now() - j.startedAt) });
+    emit('concierge.next', { id, text: say, progress: true });
+    speech.items = speech.items.filter((x) => !(x.kind === 'progress' && x.jobId === id));
+    speech.items.push({ kind: 'progress', prio: 1, jobId: id, at: performance.now(), text: say });
+    pumpSpeech();
+  }
+  // The answer's words, phrased by the live model when it is about to be said: "By the way, about …" when
+  // the guest has spoken since they asked, "I've looked into it: …" when not.
+  async function fetchAnswer(item) {
+    if (item.fetched) return;
+    item.fetched = true;
+    const j = jobsById.get(item.jobId);
+    const moved = !!j && guestTurns > j.turnAt;
+    const t0 = performance.now();
+    let pending = '';
+    try {
+      const r = await fetch('/api/dev/deliver', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: item.jobId, lang: guestLang, moved }) });
+      if (!r.ok || !r.body) throw new Error('deliver ' + r.status);
+      await readNdjson(r, (e) => {
+        if (e.t !== 'r') return;
+        if (!item.text) traceEvent('speech.answer.first', { id: item.jobId, moved, ms: Math.round(performance.now() - t0) });
+        item.text += e.text;
+        pending = cutClauses(item.run, pending + e.text, false);
+        feedAnswer(item.run);
+        emit('concierge.next', { id: item.jobId, text: item.text.trim() });
+      });
+      pending = cutClauses(item.run, pending, true);
+    } catch (e) {
+      if (!item.text) { item.text = JOB_FALLBACK; item.run.sentences.push(JOB_FALLBACK); }
+    }
+    item.run.done = true;
+    feedAnswer(item.run);
+    knownAnswers.push(item.text.trim());
+    emit('concierge.next', { id: item.jobId, text: item.text.trim(), final: true });
+    pumpSpeech();
+  }
+  function itemAlive(item) {
+    const j = jobsById.get(item.jobId);
+    if (item.kind === 'answer') return !j || (j.state !== 'cancelled' && j.state !== 'dropped');
+    return !!j && j.state === 'running' && performance.now() - item.at < PROGRESS_STALE_MS;
+  }
+  function pumpSpeech() {
+    clearTimeout(speech.timer);
+    speech.timer = null;
+    const before = speech.items.length;
+    speech.items = speech.items.filter(itemAlive);
+    if (speech.items.length < before) traceEvent('speech.drop', { n: before - speech.items.length });
+    if (speech.cur || !speech.items.length) return;
+    const now = performance.now();
+    if (floorTaken()) { floorBusyAt = now; speech.timer = setTimeout(pumpSpeech, 150); return; }
+    speech.items.sort((x, y) => y.prio - x.prio || x.at - y.at);
+    const item = speech.items[0];
+    // The words are written while the pause settles, but not in the first instant: a turn that has just been
+    // transcribed is about to start, and it decides whether this is "by the way".
+    if (item.kind === 'answer' && !item.fetched && now - floorBusyAt >= 250) fetchAnswer(item);
+    else if (item.kind === 'answer' && !item.fetched) { speech.timer = setTimeout(pumpSpeech, 260 - (now - floorBusyAt)); return; }
+    const wait = (item.kind === 'answer' ? ANSWER_GAP_MS : PROGRESS_GAP_MS) - (now - floorBusyAt);
+    if (wait > 0) { speech.timer = setTimeout(pumpSpeech, wait); return; }
+    speech.items.shift();
+    playItem(item);
+  }
+  function playItem(item) {
+    speech.cur = item;
+    const j = jobsById.get(item.jobId);
+    if (!lastReadAloud || !serverVoice(guestLang)) {
+      // Text only: the line is already in the chat.
+      if (item.kind === 'answer' && j) j.state = 'spoken';
+      speech.cur = null;
+      return pumpSpeech();
+    }
+    traceEvent('speech.play', { kind: item.kind, id: item.jobId, resumed: item.resumes > 0, ms: j ? Math.round(performance.now() - j.startedAt) : undefined });
+    const speaker = streamSpeaker({ onClose: (heard) => itemClosed(item, heard) });
+    if (item.kind === 'progress') { speaker.push(item.text); speaker.end(); return; }
+    item.prefix = 0;
+    // "As I was saying" only when part of it was heard; an answer cut in its first words starts again.
+    if (item.resumes > 0 && item.run.spoken > 0) { speaker.push(RESUME[guestLang] || RESUME.en); item.prefix = 1; }
+    item.start = item.run.spoken;
+    item.run.speaker = speaker;
+    feedAnswer(item.run);
+  }
+  function itemClosed(item, heard) {
+    if (speech.cur === item) speech.cur = null;
+    if (item.kind === 'answer') {
+      item.run.speaker = null;
+      const j = jobsById.get(item.jobId);
+      const done = Math.max(0, heard.done - item.prefix);
+      if (item.run.done && item.start + done >= item.run.sentences.length) {
+        if (j) j.state = 'spoken';
+        traceEvent('speech.answer.spoken', { id: item.jobId, ms: j ? Math.round(performance.now() - j.startedAt) : undefined });
+      } else if (item.resumes < 2 && (!j || (j.state !== 'cancelled' && j.state !== 'dropped'))) {
+        // Cut before the end (the guest spoke, or a live reply took the floor): the rest comes back later.
+        item.run.spoken = item.start + done;
+        item.resumes += 1;
+        item.at = performance.now();
+        speech.items.push(item);
+        traceEvent('speech.answer.cut', { id: item.jobId, heard: done, of: item.run.sentences.length });
+      }
+    }
+    floorBusyAt = performance.now();
+    pumpSpeech();
+  }
+  // A job whose stream closed before it finished (the page reloaded the stream, or it failed): ask after it.
   const watching = new Set();
   async function watchJob(id) {
     if (watching.has(id)) return;
     watching.add(id);
     try {
-      for (let i = 0; i < 180 && pendingJob === id; i++) {
+      for (let i = 0; i < 180; i++) {
         await new Promise((r) => setTimeout(r, 700));
-        if (claimedJobs.has(id)) return;
+        const known = jobsById.get(id);
+        if (claimedJobs.has(id) || (known && known.state !== 'running')) return;
         const j = await fetch('/api/dev/job?id=' + encodeURIComponent(id)).then((r) => r.json()).catch(() => null);
         if (!j || !j.ok || j.job.status === 'running') continue;
-        if (claimedJobs.has(id)) return;
-        claimedJobs.add(id);
-        if (pendingJob === id) pendingJob = null;
-        if (j.job.status !== 'done') {
-          if (j.job.status !== 'cancelled') { emit('concierge.next', { id, text: JOB_FALLBACK, final: true }); speakLine(JOB_FALLBACK); }
-          return;
-        }
-        const r = await fetch('/api/dev/deliver', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, lang: guestLang }) });
-        if (!r.ok || !r.body) return;
-        const run = { sentences: [], spoken: 0, speaker: null, done: false, firstCut: false };
-        startDelivery(run);
-        let text = '', pending = '';
-        await readNdjson(r, (e) => {
-          if (e.t !== 'r') return;
-          text += e.text; pending = cutClauses(run, pending + e.text, false); feedAnswer(run);
-          emit('concierge.next', { id, text: text.trim() });
-        }).catch(() => {});
-        cutClauses(run, pending, true); run.done = true; feedAnswer(run);
-        knownAnswers.push(text.trim());
-        emit('concierge.next', { id, text: text.trim(), final: true });
-        return;
+        return jobDone(id, j.job.status);
       }
     } finally { watching.delete(id); }
-  }
-  // The job's answer is the next turn: it waits for the guest to finish speaking, then takes the voice.
-  async function startDelivery(run) {
-    if (!lastReadAloud) return;
-    for (let i = 0; i < 100 && (voice.state === 'recording' || (answerRun && !answerRun.done)); i++) await new Promise((r) => setTimeout(r, 200));
-    run.speaker = streamSpeaker();
-    feedAnswer(run);
-  }
-  function speakLine(text) {
-    if (!lastReadAloud || voice.state === 'recording') return;
-    const speaker = streamSpeaker();
-    speaker.push(text); speaker.end();
   }
   function feedAnswer(run) {
     if (!run.speaker) return;
@@ -1050,7 +1160,9 @@
     lastReadAloud = true;
     const run = answerRun;
     if (!run) return;
-    run.speaker = streamSpeaker();
+    // The live reply holds the floor until its audio ends: the speech queue waits for it.
+    run.speakerPending = true;
+    run.speaker = streamSpeaker({ onClose: () => { run.speakerPending = false; floorBusyAt = performance.now(); pumpSpeech(); } });
     feedAnswer(run);
     return run.speaker.finished;
   }
@@ -1089,7 +1201,17 @@
     autoListen: !localOnly && ctl.mic !== 'typed' && !!navigator.mediaDevices && !!window.MediaRecorder,
     // the guest's language, as speech recognition last heard it (the hotel video's narration follows it)
     language: guestLang });
-  function setVoice(state) { if (state === 'recording' && voice.state !== 'recording') voice.since = performance.now(); voice.state = state; emit('voice.state', voiceStatus()); }
+  // When BellBot last stopped talking: the segment triage reads it as sinceBotMs (a guest right after a reply
+  // is likely answering; one long after it is likely talking to someone else).
+  let lastSpokeAt = 0;
+  function setVoice(state) {
+    if (state === 'recording' && voice.state !== 'recording') voice.since = performance.now();
+    if (state !== 'speaking' && state !== 'preparingSpeech' && (voice.state === 'speaking' || voice.state === 'preparingSpeech')) lastSpokeAt = performance.now();
+    if (BUSY_STATES.includes(state) || BUSY_STATES.includes(voice.state)) floorBusyAt = performance.now();
+    voice.state = state;
+    emit('voice.state', voiceStatus());
+    if (speech.items.length && !speech.cur) pumpSpeech();
+  }
   // A turn starts on an empty buffer: what the microphone heard while nobody was speaking (standby, a
   // finished reply) is not the guest's words. The stream and its meter stay open, so nothing is reopened.
   function freshRecorder(r) {
@@ -1129,9 +1251,10 @@
   const mark = (name, detail) => { try { performance.mark('bb:' + name, { detail }); } catch (e) { /* old WebKit */ } };
   function duckPlayback(by = 'voice') {
     if (ducked || !playback) return;
-    const a = playback.audio ? playback.audio() : null;
-    ducked = { audio: null, synth: false };
-    if (a && !a.paused) { a.pause(); ducked.audio = a; }
+    const c = playback.clip ? playback.clip() : null;
+    ducked = { clip: null, hold: null, synth: false };
+    // A clip already playing is ramped down and keeps its place (a paused element used to click on resume).
+    if (c && c.started && !c.stopped) { c.duck(); ducked.clip = c; }
     else { try { if (speechSynthesis.speaking) { speechSynthesis.pause(); ducked.synth = true; } } catch (e) { /* none */ } }
     mark('barge-stop', { by });
   }
@@ -1139,14 +1262,198 @@
     if (!ducked) return;
     const d = ducked;
     ducked = null;
-    if (d.audio && playback && playback.audio && playback.audio() === d.audio) {
-      d.audio.play().then(() => { if (voice.state === 'preparingSpeech') setVoice('speaking'); }).catch(() => {});
-    }
+    if (d.clip && playback && playback.clip && playback.clip() === d.clip) d.clip.unduck();
+    if (d.hold && playback && playback.clip && playback.clip() === d.hold) { d.hold.start(); if (voice.state === 'preparingSpeech') setVoice('speaking'); }
     if (d.synth) try { speechSynthesis.resume(); } catch (e) { /* none */ }
     mark('barge-undo');
   }
   // A clip that is ready while the reply is ducked waits for the un-duck instead of starting.
-  const heldByDuck = (a) => { if (!ducked) return false; ducked.audio = a; return true; };
+  const heldByDuck = (clip) => { if (!ducked) return false; ducked.hold = clip; return true; };
+
+  /* ------------------------------------------------------------ TTS playback (WebAudio)
+     Kokoro writes a 24 kHz mono WAV; the iPad's audio runs at 44.1 or 48 kHz. An <audio> element resamples
+     the clip itself and starts it on an arbitrary sample at full gain, so the first sample (never exactly 0)
+     and the resampling smear around it reach the speaker as a click, and every sentence after the first
+     starts on top of the previous one's cut tail: that was the crackle at the start of a reply (#138).
+     decodeAudioData resamples the clip to the context's own rate, and every clip here starts and stops on a
+     short linear ramp; a duck is a ramp too, never an instant gain jump. */
+  let ctx = null;
+  const CLIP_RAMP = 0.01; // 10 ms: long enough to kill the click, short enough to be inaudible
+  // ?audiodebug=1 (or localStorage bellbot-dev.audiodebug = '1'): trace every clip and keep what was played.
+  const AUDIODEBUG = new URLSearchParams(location.search).has('audiodebug')
+    || (() => { try { return store.get('audiodebug', false) === true; } catch (e) { return false; } })();
+  let clipSeq = 0, lastClipEnd = 0, ctxState = '';
+  function audioContext() {
+    if (!ctx) {
+      ctx = new (window.AudioContext || window.webkitAudioContext)();
+      // One line for the device: the rate the clips are decoded to decides how they are resampled.
+      traceEvent('audio.ctx', { rate: ctx.sampleRate, base: ctx.baseLatency, out: ctx.outputLatency, state: ctx.state });
+      ctxState = ctx.state;
+      ctx.onstatechange = () => { traceEvent('audio.ctx', { state: ctx.state, rate: ctx.sampleRate }); ctxState = ctx.state; };
+    }
+    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+    return ctx;
+  }
+  /* Dev capture: a ScriptProcessor tap on the reply's gain nodes collects what was actually played (up to
+     10 s per reply) and POSTs it, plus the first raw /api/tts WAV of that reply, to /api/dev/audio, which
+     writes .build-voice/audio-debug/<turn>.played.wav and <turn>.raw.wav (git-ignored). */
+  const tap = { node: null, chunks: [], samples: 0, recording: false, turn: 0, raw: null };
+  function tapNode() {
+    if (!AUDIODEBUG) return null;
+    const ac = audioContext();
+    if (tap.node) return tap.node;
+    const proc = ac.createScriptProcessor(4096, 1, 1);
+    proc.onaudioprocess = (e) => {
+      if (!tap.recording) return;
+      const d = e.inputBuffer.getChannelData(0);
+      if (tap.samples >= ac.sampleRate * 10) return;
+      tap.chunks.push(new Float32Array(d));
+      tap.samples += d.length;
+    };
+    const sink = ac.createGain();
+    sink.gain.value = 0; // keeps the processor pulled, adds no sound
+    proc.connect(sink); sink.connect(ac.destination);
+    tap.node = proc;
+    return proc;
+  }
+  function wavFromFloats(chunks, rate) {
+    const n = chunks.reduce((s, c) => s + c.length, 0);
+    const pcm = new Uint8Array(44 + n * 2), dv = new DataView(pcm.buffer);
+    const str = (o, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(o + i, s.charCodeAt(i)); };
+    str(0, 'RIFF'); dv.setUint32(4, 36 + n * 2, true); str(8, 'WAVEfmt ');
+    dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+    dv.setUint32(24, rate, true); dv.setUint32(28, rate * 2, true); dv.setUint16(32, 2, true);
+    dv.setUint16(34, 16, true); str(36, 'data'); dv.setUint32(40, n * 2, true);
+    let o = 44;
+    for (const c of chunks) for (let i = 0; i < c.length; i++, o += 2) dv.setInt16(o, Math.max(-1, Math.min(1, c[i])) * 32767, true);
+    return pcm;
+  }
+  const postAudio = (name, body) => fetch('/api/dev/audio?name=' + encodeURIComponent(name), { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body }).catch(() => {});
+  function tapStart() {
+    if (!AUDIODEBUG) return;
+    tap.chunks = []; tap.samples = 0; tap.recording = true; tap.turn = ++clipSeq; tap.raw = null;
+  }
+  function tapFlush() {
+    if (!AUDIODEBUG || !tap.recording) return;
+    tap.recording = false;
+    const rate = ctx ? ctx.sampleRate : 0;
+    const turn = tap.turn;
+    if (tap.chunks.length && tap.samples > 0) void postAudio(`turn-${turn}.played.wav`, wavFromFloats(tap.chunks, rate));
+    if (tap.raw) void postAudio(`turn-${turn}.raw.wav`, tap.raw);
+    traceEvent('audio.capture', { turn, ms: Math.round(1000 * tap.samples / (rate || 1)), raw: !!tap.raw });
+    tap.chunks = []; tap.samples = 0;
+  }
+  // What a decoded clip looks like on its own: head and tail peaks, DC offset, clipping (all in one pass).
+  function clipStats(buffer) {
+    const d = buffer.getChannelData(0);
+    const win = Math.min(d.length, Math.round(buffer.sampleRate * 0.01));
+    let headPeak = 0, headRms = 0, headDc = 0, tailPeak = 0, peak = 0, clipped = 0;
+    for (let i = 0; i < win; i++) { const v = d[i]; headPeak = Math.max(headPeak, Math.abs(v)); headRms += v * v; headDc += v; if (Math.abs(v) >= 1) clipped++; }
+    for (let i = Math.max(0, d.length - win); i < d.length; i++) tailPeak = Math.max(tailPeak, Math.abs(d[i]));
+    for (let i = 0; i < d.length; i++) { const a = Math.abs(d[i]); if (a > peak) peak = a; if (a >= 0.99) clipped++; }
+    const r3 = (x) => Math.round(x * 1000) / 1000;
+    return { headPeak: r3(headPeak), headRms: r3(Math.sqrt(headRms / Math.max(1, win))), headDc: r3(headDc / Math.max(1, win)),
+      tailPeak: r3(tailPeak), peak: r3(peak), clipped };
+  }
+  // A clip is decoded once: a reply's sentences are played once, and the URL is revoked after.
+  function decodeClip(url) {
+    const ac = audioContext();
+    const t0 = performance.now();
+    return fetch(url).then((r) => r.arrayBuffer()).then((b) => {
+      // Read everything from the bytes BEFORE decoding: decodeAudioData detaches (empties) the ArrayBuffer,
+      // and a DataView on it afterwards throws, which left the reply stuck in "preparing voice".
+      // The source rate is in the WAV's own fmt chunk: kokoro writes 24000, the context runs at 44100/48000.
+      const bytes = b.byteLength;
+      const srcRate = bytes > 28 ? new DataView(b).getUint32(24, true) : 0;
+      if (AUDIODEBUG && !tap.raw) tap.raw = b.slice(0);
+      return new Promise((res, rej) => ac.decodeAudioData(b, (buffer) => {
+        res({ buffer, srcRate, bytes, decodeMs: Math.round(performance.now() - t0) });
+      }, rej));
+    });
+  }
+  // One decoded clip on its own gain, so its start, its end and a duck are all linear ramps.
+  function clipPlayer(decoded, { onEnded, onError } = {}) {
+    const ac = audioContext();
+    const buffer = decoded.buffer || decoded;
+    const src = ac.createBufferSource();
+    src.buffer = buffer;
+    const gain = ac.createGain();
+    src.connect(gain).connect(ac.destination);
+    const tapOut = tapNode();
+    if (tapOut) gain.connect(tapOut);
+    gain.gain.setValueAtTime(0.0001, ac.currentTime);
+    const id = ++clipSeq;
+    const stat = clipStats(buffer);
+    // One compact line per clip: what the buffer holds (rate, head/tail, DC, clipping) and what it cost.
+    traceEvent('audio.clip', { id, turn: tap.turn, srcRate: decoded.srcRate || buffer.sampleRate, ctxRate: ac.sampleRate,
+      resampled: (decoded.srcRate || 0) !== ac.sampleRate, ms: Math.round(buffer.duration * 1000),
+      decodeMs: decoded.decodeMs, headPeak: stat.headPeak, headRms: stat.headRms, dc: stat.headDc,
+      tailPeak: stat.tailPeak, peak: stat.peak, clipped: stat.clipped });
+    const gainTo = (to, rampMs, reason) => { if (AUDIODEBUG || reason === 'duck' || reason === 'unduck') traceEvent('audio.gain', { id, to, rampMs, reason, from: Math.round((gain.gain.value || 0) * 1000) / 1000 }); };
+    const clip = {
+      id, started: false, stopped: false, muted: false, t0: 0, dur: buffer.duration || 0, gain, readyAt: performance.now(),
+      // The tail ramp, re-applied after a duck cancelled whatever was scheduled.
+      scheduleTail() {
+        const at = clip.t0 + clip.dur;
+        if (!(at > ac.currentTime + CLIP_RAMP)) return;
+        gain.gain.setValueAtTime(gain.gain.value || 1, Math.max(ac.currentTime, at - CLIP_RAMP));
+        gain.gain.linearRampToValueAtTime(0.0001, at);
+      },
+      start() {
+        if (clip.started) return;
+        clip.started = true;
+        const t = ac.currentTime;
+        clip.t0 = t;
+        const gapMs = lastClipEnd ? Math.round((t - lastClipEnd) * 1000) : null;
+        const lateMs = Math.round(performance.now() - clip.readyAt);
+        lastClipEnd = t + clip.dur;
+        traceEvent('audio.play', { id, turn: tap.turn, lateMs, gapMs, gain: 1, at: Math.round(t * 1000) / 1000,
+          sinceNow: Math.round((t - ac.currentTime) * 1000) });
+        if (lateMs > 5) traceEvent('audio.glitch', { kind: 'late-start', id, lateMs });
+        if (gapMs !== null && gapMs < -5) traceEvent('audio.glitch', { kind: 'overlap', id, gapMs });
+        if (ctxState !== ac.state) { traceEvent('audio.glitch', { kind: 'ctx-state', id, state: ac.state }); ctxState = ac.state; }
+        gain.gain.cancelScheduledValues(t);
+        gain.gain.setValueAtTime(0.0001, t);
+        gain.gain.linearRampToValueAtTime(1, t + CLIP_RAMP);
+        gainTo(1, Math.round(CLIP_RAMP * 1000), 'fade-in');
+        clip.scheduleTail();
+        src.onended = () => { if (!clip.stopped) { clip.stopped = true; onEnded && onEnded(); } };
+        src.start(t);
+        src.stop(t + clip.dur + 0.02);
+      },
+      duck() {
+        const t = ac.currentTime;
+        gainTo(0.0001, Math.round(CLIP_RAMP * 1.5 * 1000), 'duck');
+        gain.gain.cancelScheduledValues(t);
+        gain.gain.setValueAtTime(Math.max(0.0001, gain.gain.value || 1), t);
+        gain.gain.linearRampToValueAtTime(0.0001, t + CLIP_RAMP * 1.5);
+      },
+      unduck() {
+        if (clip.stopped) return;
+        const t = ac.currentTime;
+        gainTo(1, Math.round(CLIP_RAMP * 1.5 * 1000), 'unduck');
+        gain.gain.cancelScheduledValues(t);
+        gain.gain.setValueAtTime(Math.max(0.0001, gain.gain.value || 0.0001), t);
+        gain.gain.linearRampToValueAtTime(1, t + CLIP_RAMP * 1.5);
+        clip.scheduleTail();
+      },
+      // A stopped clip is ramped out, never cut: a cut mid-sample is the same click at the other end.
+      stop() {
+        if (clip.stopped) return;
+        const t = ac.currentTime;
+        gainTo(0.0001, Math.round(CLIP_RAMP * 1000), 'stop');
+        try {
+          gain.gain.cancelScheduledValues(t);
+          gain.gain.setValueAtTime(Math.max(0.0001, gain.gain.value || 1), t);
+          gain.gain.linearRampToValueAtTime(0.0001, t + CLIP_RAMP);
+          src.stop(t + CLIP_RAMP + 0.005);
+        } catch (e) { /* already stopped */ }
+        clip.stopped = true;
+      },
+    };
+    src.onerror = () => { if (!clip.stopped) { clip.stopped = true; onError && onError(); } };
+    return clip;
+  }
   // The screen always listens: once the guest has touched the page the microphone stays armed, and
   // after a reply it rests in standby instead of going dark. There is no Talk button to press.
   let armed = false;
@@ -1250,43 +1557,54 @@
     return text;
   }
   // Sends the mic volume (0–1) as voice.level about 20 times a second, like the iPad's recorder meter.
-  // Whether the guest is speaking comes from Silero VAD (r.vad) on 32 ms frames: speech starts after 250 ms
-  // above 0.5 and ends after 400 ms below 0.35. Without the model, loudness decides, with a higher bar.
+  // Whether the guest is speaking comes from Silero VAD (r.vad) on 32 ms frames. A segment is one speech run:
+  // it starts after 250 ms above 0.5 and ends after 300 ms below 0.5 (one threshold, no 0.35-0.5 dead zone, or
+  // two people talking in the room never reach "quiet"), with a forced cut at the first quiet frame after 6 s.
+  // Without the model, loudness decides, with a higher bar.
   function meterLevel(stream, attempt, r) {
     const ac = new AudioContext();
     const an = ac.createAnalyser();
     an.fftSize = 1024;
     ac.createMediaStreamSource(stream).connect(an);
     const buf = new Float32Array(an.fftSize);
-    let spoke = false, endedAt = 0, run = 0, runFrom = 0, quiet = 0;
-    // One step of the turn gate: `on` is clear speech, `off` clear silence, `ms` the step, `at` its last sample.
-    const gate = (on, off, ms, at, endMs = 250) => {
+    let spoke = false, endedAt = 0, run = 0, runFrom = 0, quiet = 0, seg = 0;
+    // One step of the segment gate: `on` is speech, anything else is quiet, `ms` the step, `at` its last sample,
+    // `endMs` how much quiet ends the segment. A segment is one speech run, never more: 300 ms of quiet below
+    // 0.5 on the VAD path, or a forced cut at the first quiet frame after 6 s, so background talk becomes
+    // several short segments (each triaged on its own) instead of one long turn.
+    const gate = (on, off, ms, at, endMs = 300) => {
       const now = performance.now();
       if (on) {
         if (!run) runFrom = at - Math.round(ms * 16);
         run += ms;
         quiet = 0;
-        if (spoke) r.speechMs += ms;
+        if (spoke) { r.speechMs += ms; seg += ms; }
         else if (run >= 250) {
           spoke = true;
+          seg = run;
           r.speechMs = (r.speechMs || 0) + run;
           // Whisper gets the audio from 300 ms before the speech began, not the silence before it.
           if (!r.spoke) r.from = Math.max(0, runFrom - 0.3 * 16000);
           r.spoke = true;
           if (voice.state === 'standby') setVoice('recording'); // the guest took the turn back
-          if (endedAt && now - endedAt < 1600) { endedAt = 0; emit('voice.resumed', {}); }
+          // Speech that returns inside the grace window keeps the same segment (500 ms, not 1.6 s: two people
+          // talking should not be glued into one turn).
+          if (endedAt && now - endedAt < 500) { endedAt = 0; emit('voice.resumed', {}); }
         }
       } else if (!spoke) run = 0;
-      else if (!off) { quiet = 0; r.speechMs += ms; }
-      else if ((quiet += ms) > endMs && r === rec && r.stream === stream && voice.state === 'recording') {
-        // End of speech: 250 ms of quiet ends the turn; speech that returns inside the grace window
-        // keeps the same turn, as it does on the iPad. The stream outlives a turn (full duplex), so the
-        // live microphone is recognised by identity: the attempt counter moves with every reply.
-        spoke = false;
-        run = 0;
-        endedAt = now;
-        mark('endpoint');
-        emit('voice.endpoint', {});
+      else {
+        quiet += ms; seg += ms; r.speechMs += ms;
+        const forced = seg >= 6000 && quiet <= endMs; // the first quiet frame after 6 s of speech
+        if ((quiet > endMs || forced) && r === rec && r.stream === stream && voice.state === 'recording') {
+          // End of the segment: 300 ms of quiet, or the 6 s forced cut. The next words are a new task.
+          spoke = false;
+          run = 0;
+          quiet = 0;
+          seg = 0;
+          endedAt = now;
+          mark(forced ? 'segment-cut' : 'endpoint');
+          emit('voice.endpoint', {});
+        }
       }
     };
     // Barge-in on Silero frames: duck after 2 voiced frames, confirm after 250 ms, un-duck after 200 ms quiet.
@@ -1315,7 +1633,7 @@
     r.capture = window.BellBotVAD.capture(stream, ({ prob, end }) => {
       if (r.vad && prob !== null) {
         bargeFrame(prob);
-        gate(prob > 0.5, prob < 0.35, 32, end);
+        gate(prob > 0.5, prob < 0.5, 32, end);
         // The last 300 frames, for the latency harness and the iPad web inspector (debug only).
         if (!debugOn()) return;
         const tr = window.bellbotVadTrace || (window.bellbotVadTrace = []);
@@ -1329,8 +1647,9 @@
       for (const x of buf) sum += x * x;
       const db = 20 * Math.log10(Math.sqrt(sum / buf.length) + 1e-6);
       const level = Math.max(0, Math.min(1, (db + 55) / 40));
+      lastLevel = level;
       emit('voice.level', { level: r.vad && !spoke ? Math.min(level, 0.3) : level });
-      if (!r.vad) gate(level > 0.5, level < 0.2, 50, r.capture.samples(), 400);
+      if (!r.vad) gate(level > 0.5, level < 0.2, 50, r.capture.samples(), 300);
       // Silence is not a turn: a guest who has not said a word after 5 s (mic noise, a chair, a
       // passing trolley) has nothing to answer yet, so the turn stands by instead of ending: the
       // recorder stays open, the partial is cleared, and nothing is transcribed until the guest
@@ -1451,8 +1770,12 @@
         let res;
         try { res = await transcribeSwiss(turnWav); } catch (e) { res = { ok: false }; }
         mark('stt-final', { text: res && res.text });
-        // The guest's language, as Whisper heard it: the answer and BellBot's voice follow it.
-        if (res && res.ok && SWISS_LANGS.has(res.language) && spokenText(res.text)) guestLang = res.language;
+        // The guest's language, as speech recognition heard it: the answer and BellBot's voice follow it.
+        // Parakeet reports none of its own (#134), so a turn with no language leaves the last one in place.
+        if (res && res.ok && SWISS_LANGS.has(res.language) && spokenText(res.text) && res.language !== guestLang) {
+          traceEvent('voice.language', { from: guestLang, to: res.language, engine: res.engine });
+          guestLang = res.language;
+        }
         if (current !== voiceAttempt) fail('Cancelled.');
         // The dev server's own sentence (still preparing, or why whisper is missing) beats a guess.
         if (!res.ok) { voiceStop(); fail(res.error || 'The microphone couldn’t record. Try again or type your message.'); }
@@ -1498,12 +1821,17 @@
   // A partial may be skipped by the server while another clip decodes (Parakeet), so finals never wait for it.
   async function transcribeSwiss(wav, partial) {
     const t0 = performance.now();
-    const res = await (await fetch(partial ? '/api/stt?partial=1' : '/api/stt', { method: 'POST', body: wav })).json();
+    // The guest's current language goes with the clip as the hint: the speech server decodes a known
+    // non-English language on its multilingual model at once instead of trying the English one first, and
+    // a turn in another language still wins, because the words decide (twin server.py, guess_lang).
+    const query = (partial ? '?partial=1&' : '?') + 'lang=' + guestLang;
+    const res = await (await fetch('/api/stt' + query, { method: 'POST', body: wav })).json();
     const seg = (x) => (Array.isArray(x.segments) ? x.segments.map((g) => [+(g.noSpeechProb || 0).toFixed(2), +(g.avgLogprob || 0).toFixed(2)]) : []);
-    traceEvent('stt.result', { ms: Math.round(performance.now() - t0), bytes: wav.size || wav.byteLength, ok: res.ok, partial: !!partial, lang: res.language, text: res.text, seg: seg(res) });
-    if (!res.ok || !res.language || SWISS_LANGS.has(res.language)) return res;
-    const again = await (await fetch('/api/stt?lang=' + guestLang, { method: 'POST', body: wav })).json();
-    traceEvent('stt.result.relang', { ms: Math.round(performance.now() - t0), lang: guestLang, text: again.text, seg: seg(again) });
+    traceEvent('stt.result', { ms: Math.round(performance.now() - t0), bytes: wav.size || wav.byteLength, ok: res.ok, partial: !!partial, lang: res.language, hint: guestLang, engine: res.engine, text: res.text, seg: seg(res) });
+    if (partial || !res.ok || !res.language || SWISS_LANGS.has(res.language)) return res;
+    // A language the hotel does not speak: hear the clip again with no hint at all, so the words alone decide.
+    const again = await (await fetch('/api/stt' + (partial ? '?partial=1' : ''), { method: 'POST', body: wav })).json();
+    traceEvent('stt.result.relang', { ms: Math.round(performance.now() - t0), lang: again.language, text: again.text, seg: seg(again) });
     return again;
   }
   // "preparing" is a string, and must not read as ready: only true means the voice is there.
@@ -1513,17 +1841,30 @@
   let textOnlyNoted = false;
   const textOnlyNote = () => (textOnlyNoted ? null
     : (textOnlyNoted = true, Object.assign(new Error('Voice is off: no open voice is available for this language. The reply is in the chat.'), { textOnly: true })));
-  const renderTts = (sentence) => fetch('/api/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: sentence, lang: guestLang }) })
-    .then((r) => (r.ok ? r.blob() : null)).then((b) => (b ? URL.createObjectURL(b) : null)).catch(() => null);
+  // One TTS request, traced: the flow view keeps the render (tts.*) and the playback (audio.*) apart.
+  const renderTts = (sentence) => {
+    const t0 = performance.now();
+    traceEvent('tts.start', { text: String(sentence).slice(0, 120) });
+    return fetch('/api/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: sentence, lang: guestLang }) })
+      .then((r) => (r.ok ? r.blob() : null))
+      .then((b) => {
+        if (b) traceEvent('tts.done', { ms: Math.round(performance.now() - t0), bytes: b.size, text: String(sentence).slice(0, 60) });
+        else traceEvent('tts.fail', { ms: Math.round(performance.now() - t0), text: String(sentence).slice(0, 60) });
+        return b ? URL.createObjectURL(b) : null;
+      })
+      .catch(() => { traceEvent('tts.fail', { ms: Math.round(performance.now() - t0) }); return null; });
+  };
   // A voice that takes sentences as they arrive: each is rendered at once and played in order.
-  function streamSpeaker() {
+  function streamSpeaker(opts = {}) {
     stopPlayback();
+    tapStart();
     const current = voiceAttempt;
     setVoice('preparingSpeech');
     const kokoro = serverVoice(guestLang);
     if (!kokoro) {
       const note = textOnlyNote();
       setVoice('idle');
+      if (opts.onClose) queueMicrotask(() => opts.onClose({ texts: [], started: 0, done: 0 }));
       return { finished: note ? Promise.reject(note) : Promise.resolve(), push() {}, end() {} };
     }
     const queue = [], urls = [];
@@ -1535,21 +1876,24 @@
     const close = () => {
       if (closed) return;
       closed = true;
+      traceEvent('audio.end', { heard: heard.done });
       if (replying === heard) replying = null;
       if (cutByGuest && heard.done < heard.texts.length) {
         lastReply = { spoken: heard.texts.slice(0, heard.started).join(' '), unsaid: heard.texts.slice(heard.started).join(' '), truncated: true, sent: false };
         emit('reply.truncated', { spoken: lastReply.spoken, unsaid: lastReply.unsaid });
       }
       cutByGuest = false;
+      tapFlush();
       urls.forEach((u) => URL.revokeObjectURL(u));
+      if (opts.onClose) try { opts.onClose(heard); } catch (e) { /* the queue's bookkeeping */ }
       if (playback && playback.id === current) playback = null;
       // The reply is over: back to idle first, so restVoice re-arms the normal listening (standby), not
       // the louder barge-in bar that only applies while BellBot is actually talking.
       if (current === voiceAttempt) { if (voice.state === 'speaking' || voice.state === 'preparingSpeech') setVoice('idle'); restVoice(); }
       resolveFinished();
     };
-    playback = { id: current, audio: () => audio, stop: () => { ended = true; queue.length = 0; if (audio) audio.pause(); try { speechSynthesis.cancel(); } catch (e) { /* none */ } close(); } };
-    const started = () => { if (current === voiceAttempt && voice.state !== 'speaking') setVoice('speaking'); };
+    playback = { id: current, clip: () => audio, stop: () => { ended = true; queue.length = 0; if (audio) audio.stop(); try { speechSynthesis.cancel(); } catch (e) { /* none */ } close(); } };
+    const started = () => { traceEvent('audio.play', { synth: 'kokoro' }); if (current === voiceAttempt && voice.state !== 'speaking') setVoice('speaking'); };
     const next = async () => {
       if (closed || current !== voiceAttempt) return;
       if (playing) heard.done = Math.min(heard.started, heard.done + 1);
@@ -1560,10 +1904,12 @@
       if (closed || current !== voiceAttempt) { if (url) URL.revokeObjectURL(url); return; }
       if (!url) return next();
       urls.push(url);
-      audio = new Audio(url);
-      audio.onended = next; audio.onerror = next;
+      const decoded = await decodeClip(url).catch(() => null);
+      if (!decoded || closed || current !== voiceAttempt) return next();
+      audio = clipPlayer(decoded, { onEnded: next, onError: next });
       if (heldByDuck(audio)) return;
-      audio.play().then(started).catch(next);
+      started();
+      audio.start();
     };
     return {
       finished,
@@ -1585,28 +1931,33 @@
       if (out.length && out[out.length - 1].length < 30) out[out.length - 1] += p; else out.push(p);
       return out;
     }, []).map((x) => x.trim()).filter(Boolean);
-    const render = (sentence) => fetch('/api/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: sentence, lang: guestLang }) })
-      .then((r) => (r.ok ? r.blob() : null)).then((b) => (b ? URL.createObjectURL(b) : null)).catch(() => null);
+    const render = renderTts;
+    tapStart();
     let first = serverVoice(guestLang) && sentences.length ? await render(sentences[0]) : null;
     if (current !== voiceAttempt) { if (first) URL.revokeObjectURL(first); return; }
     await new Promise((resolve, reject) => {
       const urls = [];
-      const finish = (err) => { if (playback && playback.id === current) playback = null; urls.forEach((u) => u && URL.revokeObjectURL(u)); if (current === voiceAttempt) { if (voice.state === 'speaking' || voice.state === 'preparingSpeech') setVoice('idle'); restVoice(); } err ? reject(err) : resolve(); };
+      const finish = (err) => { tapFlush(); traceEvent('audio.end', { error: err ? String(err.message || err) : '' }); if (playback && playback.id === current) playback = null; urls.forEach((u) => u && URL.revokeObjectURL(u)); if (current === voiceAttempt) { if (voice.state === 'speaking' || voice.state === 'preparingSpeech') setVoice('idle'); restVoice(); } err ? reject(err) : resolve(); };
       if (first) {
         let audio = null, stopped = false;
-        playback = { id: current, audio: () => audio, stop: () => { stopped = true; if (audio) audio.pause(); finish(); } };
+        playback = { id: current, clip: () => audio, stop: () => { stopped = true; if (audio) audio.stop(); finish(); } };
         const playAt = async (i, urlP) => {
           const url = await urlP;
           if (stopped || current !== voiceAttempt) return;
           if (!url) return i + 1 < sentences.length ? playAt(i + 1, render(sentences[i + 1])) : finish();
           urls.push(url);
           const next = i + 1 < sentences.length ? render(sentences[i + 1]) : null;
-          audio = new Audio(url);
-          audio.onended = () => (next ? playAt(i + 1, next) : finish());
-          audio.onerror = () => finish(new Error('The reply could not be played. Its text is available in the chat.'));
+          const decoded = await decodeClip(url).catch(() => null);
+          if (!decoded) return finish(new Error('The reply could not be played. Its text is available in the chat.'));
+          if (stopped || current !== voiceAttempt) return;
+          audio = clipPlayer(decoded, {
+            onEnded: () => (next ? playAt(i + 1, next) : finish()),
+            onError: () => finish(new Error('The reply could not be played. Its text is available in the chat.')),
+          });
           if (heldByDuck(audio)) return;
-          audio.play().then(() => { if (current === voiceAttempt && voice.state !== 'speaking') setVoice('speaking'); })
-            .catch(() => finish(new Error('The reply could not be played. Its text is available in the chat.')));
+          traceEvent('audio.play', { synth: 'kokoro', rate: audioContext().sampleRate });
+          if (current === voiceAttempt && voice.state !== 'speaking') setVoice('speaking');
+          audio.start();
         };
         playAt(0, Promise.resolve(first));
       } else finish(textOnlyNote()); // no open voice: text only
@@ -1617,7 +1968,27 @@
      Real when face-models/ is installed (YuNet + SFace in the browser), compared only with guests who enrolled
      in this browser; otherwise "not configured". Nothing is kept for a face that matches nobody. */
   const MATCH = 0.363; // SFace's demo cosine threshold: a starting point, not a calibrated operating point
-  const recognizer = { video: null, stream: null, as: null, last: new Map() };
+  // The last camera look, kept for the segment triage: how many faces, whether the closest one is turned to the
+  // kiosk and near it, whether one of them is enrolled. Stamped, so a stale look (camera off, loop stopped) is
+  // simply not sent with a turn.
+  const recognizer = { video: null, stream: null, as: null, last: new Map(), look: null };
+
+/** Facing and proximity from the largest face's keypoints and box (Look and Talk's cheap tricks). */
+function lookSignals(faces, video, matched) {
+  const face = faces[0];
+  if (!face) return { faces: 0, facing: false, near: false, known: matched > 0 };
+  const [, , w, h] = face.box;
+  const [rightEye, leftEye, nose] = face.kps || [];
+  let facing = false;
+  if (rightEye && leftEye && nose) {
+    // Looking at the kiosk the nose sits between the eyes; turned away it drifts past one of them.
+    const eyeMid = (rightEye[0] + leftEye[0]) / 2;
+    const eyeDist = Math.abs(leftEye[0] - rightEye[0]) || 1;
+    facing = Math.abs(nose[0] - eyeMid) < 0.35 * eyeDist;
+  }
+  const frame = ((video && video.videoWidth) || 640) * ((video && video.videoHeight) || 480);
+  return { faces: faces.length, facing, near: (w * h) / frame > 0.05, known: matched > 0 };
+}
   async function enrollEmbedding(video) {
     try {
       const F = window.bellbotFace;
@@ -1750,7 +2121,11 @@
       throw error;
     }
     if (generation !== cameraVersion) return { status: 'paused' };
-    if (!faces.length) { debugCamera('live', faces); return { status: 'noFace', recognized: [], unknown: 0 }; }
+    if (!faces.length) {
+      recognizer.look = { at: Date.now(), faces: 0, facing: false, near: false, known: false };
+      debugCamera('live', faces);
+      return { status: 'noFace', recognized: [], unknown: 0 };
+    }
     const enrolled = Object.entries(records()).filter(([, r]) => r && r.embedding && r.expiresAt > Date.now());
     const seen = new Map();
     let unknown = 0;
@@ -1770,6 +2145,7 @@
         score: best ? bestScore : undefined, threshold: MATCH, enrolledFaces: enrolled.length };
     }
     if (generation !== cameraVersion) return { status: 'paused' };
+    recognizer.look = { at: Date.now(), ...lookSignals(faces, recognizer.video, seen.size) };
     debugCamera('live', faces);
     const list = [...seen.values()].map((r) => ({ reference: r.reference, guestName: r.guestName, checkedIn: r.checkedIn }));
     const first = list[0];
@@ -1859,7 +2235,7 @@
     recognizer.as = null;
     if (pendingChooser) pendingChooser(null);
     if (gate.busy || gate.resetting) stop('Scan ended.');
-    cancelConcierge(); voiceStop(); ledger = null; localOnly = false; sessionFaceVerified = false; proposals.clear(); sessionModel = null; choseModel = false;
+    cancelConcierge(); voiceStop(); speech.items.length = 0; jobsById.clear(); pendingJob = null; ledger = null; localOnly = false; sessionFaceVerified = false; proposals.clear(); sessionModel = null; choseModel = false;
     voice.useHotelSpeech = false;
     emit('dev.sheet', null);
     startArrival();
@@ -2195,7 +2571,7 @@
     'concierge.cancel': () => { dropAnswer(); cancelConcierge(); },
     'concierge.answer': (args) => conciergeAnswer(args),
     // "mhm" while BellBot talks: the guest is listening. app.js makes no turn of it.
-    'concierge.isBackchannel': ({ text }) => replyActive() && BACKCHANNEL.test(String(text || '')),
+    'concierge.isBackchannel': ({ text }) => FILLER.test(String(text || '')) || (replyActive() && BACKCHANNEL.test(String(text || ''))),
     'concierge.speakAnswer': () => speakAnswer(),
     'concierge.dropAnswer': () => dropAnswer(),
     'voice.status': async () => { await ready; return voiceStatus(); },

@@ -11,31 +11,31 @@
 *.pt
 
 # Python
-__pycache__/
+__pycache__
 *.py[cod]
-.venv/
-venv/
+.venv
+venv
 
 # Node
-node_modules/
-.playwright-cli/
-dist/
-build/
+node_modules
+.playwright-cli
+dist
+build
 
 # OS and editor
 .DS_Store
-.idea/
-.vscode/
+.idea
+.vscode
 
 # iPad development
-.build*/
-.swiftpm/
-DerivedData/
+.build*
+.swiftpm
+DerivedData
 Models/*.gguf
 Models/*.onnx
 Models/*.part
-Vendor/
-xcuserdata/
+Vendor
+xcuserdata
 *.xcuserstate
 
 # Local demo credentials and issuer keys
@@ -44,9 +44,13 @@ xcuserdata/
 issuer.private
 
 # Browser face models (scripts/get-face-models.sh)
-src/web-app/face-models/
+src/web-app/face-models
 # Piper German voice for the speech server (scripts/get-face-models.sh)
-Models/piper/
+Models/piper
 
 # Google Maps free-tier usage counter (src/server/src/maps/budget.ts)
 maps-usage.json
+
+# Every pattern above is written without a trailing slash on purpose: a trailing
+# slash only matches a real directory, so a worktree that symlinks node_modules
+# or Models/ from the primary checkout would still be committed by `git add -A`.

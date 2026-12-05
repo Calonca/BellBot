@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 import llama
 #if canImport(HotelCore)
 import HotelCore
@@ -14,17 +15,60 @@ enum LocalApertusModel: Hashable, Sendable {
 
     static let eightBModelURL = URL.applicationSupportDirectory
         .appendingPathComponent("ApertusWeights", isDirectory: true)
-        .appendingPathComponent("apertus-v1.5-8b-text-q4_k_m.gguf")
+        .appendingPathComponent("apertus-v1.5-8b-text-iq3_m.gguf")
+
+    var logName: String { self == .eightB ? "eightB" : "mini" }
 }
 
 extension LocalApertusModel {
-    /// What the engine can actually load for chat and routing: the bundled Mini stands in until the 8B file is on
-    /// disk, and on an 8 GB iPad, where the 8B's ~6 GB of wired Metal memory next to the web view makes iOS
-    /// thrash and kill the app mid-reply. The passport assessment asks for `.eightB` directly and is unaffected.
-    var runnable: Self { installed && (self == .mini || Self.eightBFitsChat) ? self : .mini }
+    /// What the engine can actually load: honors the user's model switcher choice whenever installed,
+    /// falling back to the bundled Mini only when the 8B file is not yet on disk.
+    var runnable: Self { installed ? self : .mini }
+}
 
-    static let eightBFitsChat = ProcessInfo.processInfo.physicalMemory >= 12 * 1_073_741_824
-        || UserDefaults.standard.bool(forKey: "BellBotEightBChat")
+/// Logs `os_proc_available_memory()` and `physicalMemory` at launch and around model loads,
+/// and exposes a short summary string for the UI and debug event log.
+enum MemoryDiagnostics {
+    private static let log = Logger(subsystem: Bundle.main.bundleIdentifier ?? "BellBot", category: "Memory")
+    private static let reporterLock = NSLock()
+    private nonisolated(unsafe) static var reporterStorage: (@Sendable (String) -> Void)?
+
+    static var onReport: (@Sendable (String) -> Void)? {
+        get { reporterLock.withLock { reporterStorage } }
+        set { reporterLock.withLock { reporterStorage = newValue } }
+    }
+
+    static func availableBytes() -> UInt64 {
+        #if os(iOS)
+        return UInt64(clamping: os_proc_available_memory())
+        #else
+        return ProcessInfo.processInfo.physicalMemory
+        #endif
+    }
+
+    static var physicalBytes: UInt64 {
+        ProcessInfo.processInfo.physicalMemory
+    }
+
+    static func shortSummary() -> String {
+        let availGB = Double(availableBytes()) / 1_073_741_824.0
+        let physGB = Double(physicalBytes) / 1_073_741_824.0
+        #if os(iOS)
+        return String(format: "%.2f GB avail / %.0f GB RAM", availGB, physGB)
+        #else
+        return String(format: "%.0f GB RAM", physGB)
+        #endif
+    }
+
+    static func record(_ event: String, detail: String = "") {
+        let availMB = availableBytes() / 1_048_576
+        let physMB = physicalBytes / 1_048_576
+        let suffix = detail.isEmpty ? "" : " \(detail)"
+        let line = "event=\(event) avail_mb=\(availMB) phys_mb=\(physMB)\(suffix)"
+        log.notice("\(line, privacy: .public)")
+        print("[memory]", line)
+        onReport?(line)
+    }
 }
 
 /// Safe to send to the progress UI or diagnostics. Contains no inputs or model output.
@@ -48,7 +92,8 @@ struct CheckInInferenceMetrics: Sendable {
     var samplesPerSecond: Double { samplingSeconds > 0 ? Double(samples) / samplingSeconds : 0 }
 }
 
-/// Runs one independent turn at a time. Only the read-only weights survive across turns.
+/// Runs one independent turn at a time. Keeps the loaded weights and llama context (including Metal
+/// pipelines) alive across turns so the 8B does not reload or rebuild pipelines on every turn.
 actor ApertusEngine {
     private static let backend: Void = llama_backend_init()
 
@@ -60,6 +105,14 @@ actor ApertusEngine {
          eightBModelURL: URL = LocalApertusModel.eightBModelURL) {
         self.modelURL = modelURL
         self.eightBModelURL = eightBModelURL
+    }
+
+    /// Explicitly drains Metal work and releases the loaded context, pipelines, and weights.
+    func unload() {
+        guard let current = loadedModel else { return }
+        let name = current.kind.logName
+        loadedModel = nil
+        MemoryDiagnostics.record("unloaded", detail: "model=\(name)")
     }
 
     func classify(_ message: String, localModel: LocalApertusModel = .mini) async throws -> HotelAction? {
@@ -116,13 +169,21 @@ actor ApertusEngine {
         metrics.reusedWeights = loadedModel?.kind == localModel
         progress?(metrics)
         if loadedModel?.kind != localModel {
+            // Release prior context/pipelines/weights before loading the next model.
             loadedModel = nil
             let url = localModel == .eightB ? eightBModelURL : modelURL
             guard let url, FileManager.default.fileExists(atPath: url.path) else {
                 throw localModel == .eightB ? Failure.missingEightB : Failure.missingModel
             }
             _ = Self.backend
-            loadedModel = try LoadedModel(url: url, kind: localModel, cancellation: cancellation)
+            MemoryDiagnostics.record("before_load", detail: "model=\(localModel.logName)")
+            let loaded = try LoadedModel(url: url, kind: localModel, cancellation: cancellation)
+            loadedModel = loaded
+            let elapsedLoad = clock.systemUptime - started
+            MemoryDiagnostics.record(
+                "after_load",
+                detail: "model=\(localModel.logName) gpu_layers=\(loaded.gpuLayers ?? 0) load_s=\(String(format: "%.2f", elapsedLoad))"
+            )
         }
         guard let loadedModel, let vocab = llama_model_get_vocab(loadedModel.pointer) else {
             throw Failure.load
@@ -131,9 +192,9 @@ actor ApertusEngine {
         metrics.gpuLayers = loadedModel.gpuLayers
         try Task.checkCancellation()
 
-        let contextSize = localModel == .eightB ? 512 : 2048
-        let batchSize = localModel == .eightB ? 32 : 128
-        let outputLimit = localModel == .eightB ? 64 : 96
+        let contextSize = loadedModel.contextSize
+        let batchSize = loadedModel.batchSize
+        let outputLimit = (localModel == .eightB && grammar != nil) ? 64 : 96
         func tokenize(_ text: String, special: Bool) throws -> [llama_token] {
             var tokens = [llama_token](repeating: 0, count: contextSize)
             let count = llama_tokenize(vocab, text, Int32(text.utf8.count), &tokens, Int32(tokens.count), false, special)
@@ -172,27 +233,19 @@ actor ApertusEngine {
         input += recent.reversed().flatMap { $0 }
         input += current
 
-        var params = llama_context_default_params()
-        params.n_ctx = UInt32(contextSize)
-        params.n_batch = UInt32(batchSize)
-        params.n_ubatch = params.n_batch
-        params.n_threads = Int32(min(4, ProcessInfo.processInfo.activeProcessorCount))
-        params.n_threads_batch = params.n_threads
-        params.abort_callback = { data in
-            guard let data else { return false }
-            return Unmanaged<Progress>.fromOpaque(data).takeUnretainedValue().isCancelled
+        let context = loadedModel.context
+        let batch = loadedModel.batch
+        loadedModel.cancellationBox.set(cancellation)
+        defer {
+            loadedModel.cancellationBox.set(nil)
+            llama_synchronize(context)
         }
-        params.abort_callback_data = Unmanaged.passUnretained(cancellation).toOpaque()
-        if localModel == .eightB {
-            params.n_outputs_max = 1
-            params.n_outputs_max_per_seq = 1
-            params.offload_kqv = loadedModel.usesMetal
-            params.op_offload = loadedModel.usesMetal
+        // Reset KV state for this independent turn while keeping the context and Metal pipelines alive.
+        llama_synchronize(context)
+        if let memory = llama_get_memory(context) {
+            llama_memory_clear(memory, true)
         }
-        guard let context = llama_init_from_model(loadedModel.pointer, params) else { throw Failure.memory }
-        defer { llama_free(context) }
-        guard let batch = llama_batch_ext_init(context) else { throw Failure.memory }
-        defer { llama_batch_ext_free(batch) }
+
         guard let sampler = llama_sampler_chain_init(llama_sampler_chain_default_params()) else { throw Failure.memory }
         defer { llama_sampler_free(sampler) }
 
@@ -275,11 +328,29 @@ actor ApertusEngine {
         return (String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines), metrics)
     }
 
+    private final class CancellationBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var current: Progress?
+
+        func set(_ progress: Progress?) {
+            lock.withLock { current = progress }
+        }
+
+        var isCancelled: Bool {
+            lock.withLock { current?.isCancelled ?? false }
+        }
+    }
+
     private final class LoadedModel {
         let pointer: OpaquePointer
+        let context: OpaquePointer
+        let batch: OpaquePointer
+        let cancellationBox: CancellationBox
         let kind: LocalApertusModel
         let usesMetal: Bool
         let gpuLayers: Int?
+        let contextSize: Int
+        let batchSize: Int
 
         init(url: URL, kind: LocalApertusModel, cancellation: Progress) throws {
             var params = llama_model_default_params()
@@ -309,20 +380,71 @@ actor ApertusEngine {
             if kind == .eightB {
                 let expectedName = "Apertus v1.5 8b Text".utf8CString
                 var name = [CChar](repeating: 0, count: expectedName.count)
+                let ftype = llama_model_ftype(pointer)
+                let supportedFtype = ftype == LLAMA_FTYPE_MOSTLY_IQ3_M
+                    || ftype == LLAMA_FTYPE_MOSTLY_IQ4_XS
+                    || ftype == LLAMA_FTYPE_MOSTLY_Q4_K_M
                 guard llama_model_meta_val_str(pointer, "general.name", &name, name.count) == expectedName.count - 1,
                       name.elementsEqual(expectedName),
-                      llama_model_ftype(pointer) == LLAMA_FTYPE_MOSTLY_Q4_K_M else {
+                      supportedFtype else {
                     llama_model_free(pointer)
                     throw Failure.wrongEightB
                 }
             }
+
+            let cancellationBox = CancellationBox()
+            let contextSize = 2048
+            let batchSize = kind == .eightB ? 512 : 128
+            var ctxParams = llama_context_default_params()
+            ctxParams.n_ctx = UInt32(contextSize)
+            ctxParams.n_batch = UInt32(batchSize)
+            ctxParams.n_ubatch = UInt32(batchSize)
+            ctxParams.n_threads = Int32(min(4, ProcessInfo.processInfo.activeProcessorCount))
+            ctxParams.n_threads_batch = ctxParams.n_threads
+            ctxParams.abort_callback = { data in
+                guard let data else { return false }
+                return Unmanaged<CancellationBox>.fromOpaque(data).takeUnretainedValue().isCancelled
+            }
+            ctxParams.abort_callback_data = Unmanaged.passUnretained(cancellationBox).toOpaque()
+            if kind == .eightB {
+                ctxParams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED
+                ctxParams.type_k = GGML_TYPE_Q8_0
+                ctxParams.type_v = GGML_TYPE_Q8_0
+                ctxParams.n_outputs_max = 1
+                ctxParams.n_outputs_max_per_seq = 1
+                ctxParams.offload_kqv = metal
+                ctxParams.op_offload = metal
+            }
+            guard let context = llama_init_from_model(pointer, ctxParams) else {
+                llama_model_free(pointer)
+                throw Failure.memory
+            }
+            guard let batch = llama_batch_ext_init(context) else {
+                llama_synchronize(context)
+                llama_free(context)
+                llama_model_free(pointer)
+                throw Failure.memory
+            }
+
             self.kind = kind
             self.usesMetal = metal
             self.gpuLayers = metal ? loaded.gpuLayers : 0
+            self.contextSize = contextSize
+            self.batchSize = batchSize
+            self.cancellationBox = cancellationBox
             self.pointer = pointer
+            self.context = context
+            self.batch = batch
         }
 
-        deinit { llama_model_free(pointer) }
+        deinit {
+            // Drain Metal command buffers and free context/pipelines before unmapping model weights.
+            cancellationBox.set(nil)
+            llama_synchronize(context)
+            llama_batch_ext_free(batch)
+            llama_free(context)
+            llama_model_free(pointer)
+        }
     }
 
     // This runtime exposes actual placement only in its loader log. llama's log callback is
@@ -363,7 +485,7 @@ actor ApertusEngine {
             switch self {
             case .missingModel: return "The Apertus model is missing from this installation."
             case .missingEightB: return "Download the local Apertus 8B model in model settings first."
-            case .wrongEightB: return "The installed file must be the Apertus v1.5 8B text Q4_K_M model."
+            case .wrongEightB: return "The installed file must be an Apertus v1.5 8B text GGUF model (IQ3_M, IQ4_XS, or Q4_K_M)."
             case .load: return "The local Apertus model could not be loaded."
             case .memory: return "The device could not allocate memory for Apertus."
             case .inputSize: return "The request exceeds the local model’s input limits."
