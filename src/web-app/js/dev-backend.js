@@ -1083,6 +1083,7 @@
             emit('concierge.job', e);
           } else if (e.t === 'progress' && e.say) queueProgress(e.id, e.say, e.text);
           else if (e.t === 'job-done') jobDone(e.id, e.status);
+          else if (e.t === 'dbg') traceLocal('job.dbg', e);
           // The map tool fired (a job's place, or the guest asked to see it): the page shows it.
           else if (e.t === 'show') { traceEvent('concierge.show', e); emit('concierge.show', e); }
           else if (e.t === 'checkin') emit('concierge.checkin', e);
@@ -1319,6 +1320,11 @@
       if (reply && !turn.ignored) lines.push({ guest: false, text: reply.trim(), truncated: turn.truncated || null, interrupted: turn.interrupted || '', ...(turn.page ? { page: turn.page.kind } : {}) });
       const lastJob = turn.jobs[turn.jobs.length - 1];
       traceLocal('turn.restored', { ...turn, jobId: lastJob ? lastJob.id : '', jobStatus: lastJob && jobs.get(lastJob.id) ? jobs.get(lastJob.id).status : '' });
+      // The flow view's job transcript, as the job's conversation stored it (tool calls, thinking, retries, the end).
+      for (const j of turn.jobs) {
+        const stored = jobs.get(j.id);
+        if (stored && Array.isArray(stored.log) && !stored.replayed) { stored.replayed = true; for (const e of stored.log) traceLocal('job.dbg', { id: j.id, e }); }
+      }
       for (const j of turn.jobs) {
         if (j.action === 'cancelled') { liveJobs = liveJobs.filter((x) => x !== j.id); continue; }
         touchJob(j.id);

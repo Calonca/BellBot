@@ -25,7 +25,7 @@
  */
 import { HOTEL_FACTS } from "./orchestrator.ts";
 import { bookingPrompt, type BookingInput } from "./booking.ts";
-import { HOTEL_WHERE, THIRD_PERSON, guardFacts, type JobStatus, type JobView, type Jobs } from "./jobs.ts";
+import { HOTEL_WHERE, THIRD_PERSON, guardFacts, type JobDebug, type JobStatus, type JobView, type Jobs } from "./jobs.ts";
 import { HOTEL, metersBetween } from "../maps/google.ts";
 import { log } from "../log.ts";
 /* ------------------------------------------------------------------------------------ prompts */
@@ -656,6 +656,8 @@ export type TurnEvent =
   | { t: "route"; target: "live" | "new" | "followup" | "status" | "cancel" | "side" | "noise" | "checkin"; job?: string; action?: string; by: string; ms: number }
   | { t: "progress"; id: string; text: string; ms: number; say?: string }
   | { t: "hold"; id: string; text: string; ms: number }
+  /** Debug only, for the flow view: one event of a job's live transcript. Not traced, not durable. */
+  | { t: "dbg"; id: string; e: JobDebug }
   | { t: "r"; id: string; text: string }
   | { t: "job-done"; id: string; status: JobStatus; ms: number; answer: string; places?: ShownPlace[] }
   /** The page's map tool: show these places (a job's own, or names the page's places lookup resolves). */
@@ -1058,7 +1060,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
     let settledView: JobView | undefined;
     await new Promise<void>((resolve) => {
       let partial: NodeJS.Timeout | undefined;
-      const finish = (): void => { clearTimeout(partial); clearInterval(partial); stop(); input.signal.removeEventListener("abort", finish); resolve(); };
+      const finish = (): void => { clearTimeout(partial); clearInterval(partial); stop(); unDbg(); input.signal.removeEventListener("abort", finish); resolve(); };
       const onView = (view: JobView): void => {
         for (const p of view.progress) {
           const key = `${p.at}:${p.text}`;
@@ -1070,6 +1072,8 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
       };
       const seenKeys = new Set<string>();
       const stop = jobs.watch(id, onView);
+      // The flow view's live transcript of the job: tool calls, thinking deltas, retries. Page stream only.
+      const unDbg = jobs.debug ? jobs.debug(id, (e) => emit({ t: "dbg", id, e })) : () => {};
       input.signal.addEventListener("abort", finish, { once: true });
       if (input.pageDelivers) {
         // Waiting lines, phrased by the live model from the job's real steps: none before 2.5 s (a fast job

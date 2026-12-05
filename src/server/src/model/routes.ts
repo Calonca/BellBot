@@ -391,7 +391,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
         liveText += event.text;
         if (/[,.!?;:]/.test(event.text)) { const reply = liveText; write(() => store.turns.note(turnId, { reply })); }
       } else if (event.t === "r") { spokenText += event.text; spokenJob = event.id; }
-      else trace(event.t === "decision" ? "tier2.decision" : event.t === "job" ? `tier3.${event.action}` : event.t === "route" ? "tier2.route" : `turn.${event.t}`, { turn: turnId, ...event });
+      else if (event.t !== "dbg") trace(event.t === "decision" ? "tier2.decision" : event.t === "job" ? `tier3.${event.action}` : event.t === "route" ? "tier2.route" : `turn.${event.t}`, { turn: turnId, ...event });
       if (event.t === "backchannel") backchannel = true;
       if (event.t === "decision") {
         const { decision, by } = event;
@@ -600,6 +600,8 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
         answer: view.status === "done" && !hollow ? view.answer : "", followups: view.followups ?? [], places: view.places ?? [],
         startedAt: view.startedAt, doneAt: view.doneAt, reason: view.reason,
         delivered: folded.items.filter((i) => i.kind === "answer" && i.jobId === id).length,
+        // The flow view's job transcript, from the job's own conversation: tool calls, thinking, retries, the end.
+        log: (await orchestrator.jobs.history?.(id)) ?? [],
       });
     }
     json(response, { ok: true, ...folded, jobs });
