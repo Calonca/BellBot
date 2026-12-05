@@ -1231,7 +1231,7 @@
     const scan = guideAction(scanLabel, savedDemoID ? 'id-card' : 'scan', 'passportScan', 'scanID');
     if (!room) {
       return guidedScreen({ key: 'reference', step: 1, title: 'What’s your booking code?', speech: 'Welcome to Basel. What’s your booking code? You can find it in your confirmation.',
-        caption: vci ? 'Say it letter by letter, for example “M L 2 0 4 8”, or say your name.' : 'Welcome to Basel. You can find the code in your confirmation.',
+        caption: vci ? vciHeardCopy().caption : 'Welcome to Basel. You can find the code in your confirmation.',
         body: `<label class="guide-field" for="bookingReference">Booking code</label><input class="text-input mono" id="bookingReference" placeholder="e.g. ML-2048" autocomplete="off" autocapitalize="characters" spellcheck="false" enterkeyhint="go" value="${esc(S.reference)}">`,
         actions: guideAction('Find my booking', 'key-round', 'bookingLookup', 'lookup', !S.reference.trim())
           + (START_SCREEN === 'home' ? guideLink('Back to BellBot', 'goHome', 'backToBellBot') : '') });
@@ -1527,9 +1527,49 @@
     const talking = c.playback || c.voice.state === 'speaking';
     // What BellBot heard last and what it did with it, so the guest sees a misheard code at once.
     const h = vci && vci.heard;
-    const heard = h && !c.partial ? `<p class="guide-heard ${h.ok ? 'ok' : h.aside ? 'aside' : 'miss'}" id="checkInHeard" role="status">${icon(h.ok ? 'circle-check' : h.aside ? 'messages-square' : 'circle-alert')}<span>Heard “${esc(h.text)}”${h.result ? ' <b>·</b> ' + esc(h.result) : ''}</span></p>` : '';
+    const L = vciHeardCopy();
+    const heard = h && !c.partial ? `<p class="guide-heard ${h.ok ? 'ok' : h.aside ? 'aside' : 'miss'}" id="checkInHeard" role="status">${icon(h.ok ? 'circle-check' : h.aside ? 'messages-square' : 'circle-alert')}<span>${esc(L.heard)} “${esc(h.text)}”${h.result ? ' <b>·</b> ' + esc(h.result) : ''}</span></p>` : '';
     return heard + `<p class="guide-listen" role="status">${icon('mic')}<span>${c.partial ? esc(c.partial)
-      : talking ? 'BellBot is talking. Answer whenever you like.' : 'I’m listening. Just say it, or use the buttons.'}</span></p>`;
+      : talking ? L.talking : L.listening}</span></p>`;
+  }
+  // The "heard" line and the listening line, in the check-in's language.
+  const VCI_HEARD = {
+    en: { heard: 'Heard', talking: 'BellBot is talking. Answer whenever you like.', listening: 'I’m listening. Just say it, or use the buttons.',
+      lookingUp: (r) => 'Looking up ' + r, found: (r) => 'Found ' + r, notFound: (r) => r + ' not found', noBooking: (d) => 'no booking with ' + d,
+      confirmed: 'Stay confirmed', ignored: 'not for the check-in, ignored', caption: 'Say it letter by letter, for example “M L 2 0 4 8”, or say your name.' },
+    it: { heard: 'Ho sentito', talking: 'BellBot sta parlando. Risponda quando vuole.', listening: 'La ascolto. Lo dica pure, o usi i pulsanti.',
+      lookingUp: (r) => 'Cerco ' + r, found: (r) => 'Trovata ' + r, notFound: (r) => r + ' non trovata', noBooking: (d) => 'nessuna prenotazione con ' + d,
+      confirmed: 'Soggiorno confermato', ignored: 'non per il check-in, ignorato', caption: 'Lo dica lettera per lettera, per esempio “emme elle due zero quattro otto”, o dica il suo nome.' },
+    fr: { heard: 'Entendu', talking: 'BellBot parle. Répondez quand vous voulez.', listening: 'Je vous écoute. Dites-le, ou utilisez les boutons.',
+      lookingUp: (r) => 'Recherche de ' + r, found: (r) => r + ' trouvée', notFound: (r) => r + ' introuvable', noBooking: (d) => 'aucune réservation avec ' + d,
+      confirmed: 'Séjour confirmé', ignored: 'pas pour l’enregistrement, ignoré', caption: 'Dites-le lettre par lettre, par exemple « M L deux zéro quatre huit », ou dites votre nom.' },
+    de: { heard: 'Gehört', talking: 'BellBot spricht. Antworten Sie, wann Sie möchten.', listening: 'Ich höre zu. Sagen Sie es einfach, oder nutzen Sie die Tasten.',
+      lookingUp: (r) => 'Suche ' + r, found: (r) => r + ' gefunden', notFound: (r) => r + ' nicht gefunden', noBooking: (d) => 'keine Buchung mit ' + d,
+      confirmed: 'Aufenthalt bestätigt', ignored: 'nicht für den Check-in, ignoriert', caption: 'Sagen Sie ihn Buchstabe für Buchstabe, zum Beispiel „M L zwei null vier acht“, oder Ihren Namen.' },
+  };
+  function vciHeardCopy() { return VCI_HEARD[vci && vci.lang] || VCI_HEARD.en; }
+  // BellBot's own prompt picked up by the microphone (the speaker feeds it): a transcript that starts with words of a
+  // prompt it just said loses them, so "Può anche dire il suo nome. ML due zero quattro otto" is the code alone.
+  function vciDropEcho(text) {
+    const prompts = (vci && vci.prompts) || [];
+    const words = String(text || '').trim().split(/\s+/).filter(Boolean);
+    const key = (w) => vciNorm(w).replace(/[^a-z0-9]/g, '');
+    const tw = words.map(key);
+    const same = (a, b) => a === b || (a.length >= 3 && b.length >= 3 && (a.startsWith(b.slice(0, 3)) && b.startsWith(a.slice(0, 3))));
+    let best = 0;
+    for (const p of prompts) {
+      const pw = String(p).split(/\s+/).map(key).filter(Boolean);
+      for (let s = 0; s < pw.length; s++) {
+        let k = 0, ti = 0;
+        while (ti < tw.length && s + k < pw.length) {
+          if (!tw[ti]) { ti++; continue; }
+          if (!same(tw[ti], pw[s + k])) break;
+          k++; ti++;
+        }
+        if (k >= 3 && ti > best) best = ti;
+      }
+    }
+    return best ? words.slice(best).join(' ') : String(text || '').trim();
   }
   const vtrace = (name, payload) => { if (window.bellbotTrace) window.bellbotTrace(name, payload); };
   const VCI_STEP = { reference: 1, stay: 2, identify: 3, reading: 3, unavailable: 3, mismatch: 3, portrait: 3, idChecked: 3, enroll: 4, verify: 4, scanning: 4, reception: 4 };
@@ -1700,13 +1740,16 @@
     if (!c) { vtrace('checkin.skip', { reason: 'no chat', screen: S.screen }); return; }
     // The server already said the first step's line (fixed copy): the page takes it from there.
     vci = { lang: VCI_COPY[p.lang] ? p.lang : 'en', key: '', said: 'reference', auto: {}, bookings: [], chain: Promise.resolve() };
-    call('operator.demoGuests').then((l) => { if (vci) vci.bookings = l || []; }).catch(() => {});
+    vci.prompts = [VCI_COPY[vci.lang].reference, 'Certo, facciamo il check-in. Qual è il suo codice di prenotazione? Per esempio M L 2 0 4 8. Può anche dirmi il suo nome.'];
+    vci.booksReady = call('operator.demoGuests').then((l) => { if (vci) vci.bookings = l || []; }).catch(() => {});
     c.map = null;
     S.reference = ''; S.enterReference = true; S.stayConfirmed = null; S.note = '';
     S.screen = 'gate';
     vtrace('checkin.enter', { lang: vci.lang, by: p.by || 'rules' });
     call('arrival.startOver').catch(() => {});
     render();
+    // The guest already gave a name or a code (the page missed the start): that turn is the booking step's.
+    if (p.text) { const mine = vci; setTimeout(() => { if (vci === mine && S.screen === 'gate') { checkInTurn(String(p.text), true); } }, 400); }
   }
   function vciCopy(key) {
     const copy = VCI_COPY[vci.lang] || VCI_COPY.en;
@@ -1726,6 +1769,7 @@
     vci.said = sayKey;
     const c = S.chat, mine = vci;
     if (key === 'notFound' || key === 'notFound2') vci.heardPrompt = text;
+    vci.prompts = [text, ...(vci.prompts || [])].slice(0, 3);
     c.lines.push({ ...line(false, text), local: true });
     // Recorded with its step: fixed copy, or the booking's name, room and nights (never anything read from the ID).
     if (vci.flushTurn) vci.flushTurn();
@@ -1803,8 +1847,13 @@
     render();
     play(copy);
   }
-  async function checkInTurn(text, spoken) {
-    const c = S.chat, key = vci.key, step = VCI_STEP[key] || 0, t = vciNorm(text);
+  async function checkInTurn(text0, spoken) {
+    const c = S.chat, key = vci.key, step = VCI_STEP[key] || 0;
+    const L = vciHeardCopy();
+    const text = spoken ? vciDropEcho(text0) || text0 : text0;
+    if (text !== text0) vtrace('checkin.echo', { dropped: text0.slice(0, text0.length - text.length).trim(), kept: text });
+    const t = vciNorm(text);
+    if (step === 1 && vci.booksReady) await vci.booksReady;
     const guestLine = { ...line(true, text), spoken, local: true };
     c.lines.push(guestLine);
     let action = '';
@@ -1828,14 +1877,14 @@
         action = 'lookup';
         S.reference = reference;
         record();
-        vci.heard = { text, result: 'Looking up ' + reference, ok: true };
+        vci.heard = { text, result: L.lookingUp(reference), ok: true };
         await runArrival('arrival.lookup', { reference });
-        if (vci && S.note) { S.note = ''; action = 'notFound'; vci.heard = { text, result: reference + ' not found' }; miss(); }
-        else if (vci) vci.heard = { text, result: 'Found ' + reference, ok: true };
-      } else if (spokenDigits(text).length) { action = 'notFound'; vci.heard = { text, result: 'no booking with ' + spokenDigits(text) }; miss(); }
+        if (vci && S.note) { S.note = ''; action = 'notFound'; vci.heard = { text, result: L.notFound(reference) }; miss(); }
+        else if (vci) vci.heard = { text, result: L.found(reference), ok: true };
+      } else if (spokenDigits(text).length) { action = 'notFound'; vci.heard = { text, result: L.noBooking(spokenDigits(text)) }; miss(); }
     } else if (step === 2) {
       if (VCI.no.test(t)) { action = 'notMyStay'; vciStartOver(); }
-      else if (VCI.yes.test(t)) { action = 'confirmStay'; vci.heard = { text, result: 'Stay confirmed', ok: true }; act('confirmStay'); }
+      else if (VCI.yes.test(t)) { action = 'confirmStay'; vci.heard = { text, result: L.confirmed, ok: true }; act('confirmStay'); }
       else if (t.split(/\s+/).length <= 4) { action = 'notSure'; vciSay('notSure', true); }
     } else if (key === 'identify') {
       if (VCI.take.test(t) || VCI.retry.test(t)) {
@@ -1855,7 +1904,7 @@
       if (VCI.start.test(t) || VCI.retry.test(t)) { action = 'faceBegin'; act('faceBegin'); }
     }
     // Anything else at a step is not for the check-in (side talk, a remark): kept on record, not answered.
-    if (!action) { guestLine.aside = true; if (vci) vci.heard = { text, result: 'not for the check-in, ignored', aside: true }; }
+    if (!action) { guestLine.aside = true; if (vci) vci.heard = { text, result: L.ignored, aside: true }; }
     record();
     vtrace('checkin.turn', { step, key, action: action || 'side', by: 'rules' });
     render();
