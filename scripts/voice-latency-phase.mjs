@@ -125,7 +125,7 @@ export async function runLatency({ playwright, executablePath, origin, args }) {
   }
 
   page.on('console', (m) => { if (/vad|rror/i.test(m.text())) console.log('  console: ' + m.text().slice(0, 200)); });
-  await page.goto(origin + '/web-app/?tablet=1&view=2d&debug=1' + (args.query ? '&' + args.query : ''), { waitUntil: 'networkidle' });
+  await page.goto(origin + '/web-app/?tablet=1&view=2d&debug=1' + (args.query ? '&' + args.query : ''), { waitUntil: 'load' });
   await page.waitForTimeout(1500);
   for (const text of lines) await page.evaluate(([n, b]) => window.__mic.load(n, b), [text, wavs[text]]);
   await page.evaluate(() => {
