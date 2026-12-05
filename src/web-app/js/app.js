@@ -1405,6 +1405,9 @@
   const line = (guest, text, action) => ({ id: ++lineSeq, guest, text, action: action || null });
 
   async function submit(text, readAloud, restoreDraft, spoken = false) {
+    // Full duplex: "mhm", "yeah", "ok" heard while BellBot talks is listening, not a turn. No line, no
+    // answer, no decision, no job steer; the reply carries on (the voice layer only ducked it).
+    if (spoken && N.backend === 'dev' && await call('concierge.isBackchannel', { text }).catch(() => false)) return;
     chatActiveAt = Date.now();
     const c = S.chat;
     if (!canSubmit()) return;

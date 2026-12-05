@@ -40,14 +40,23 @@ import type { Config } from "../config.ts";
 import { log } from "../log.ts";
 
 /* ------------------------------------------------------------------------------------ prompt */
-export const JOB_SYSTEM = (facts: string): string =>
+const JOB_RULES = "Answer in at most four short spoken sentences, plain text, no lists or markdown. " +
+  "Never say you booked, ordered or reserved anything: rides and bookings are offered separately by the kiosk.";
+/** The default, for a thinking model that takes no tools: code gathered the facts before it runs. */
+export const JOB_SYSTEM_FACTS =
+  "You are the planning mind behind BellBot, the night concierge robot at Maison du Rhin, Marktplatz, Basel. " +
+  "BellBot told the guest it is looking into their question; your final reply is spoken next, in BellBot's voice. " +
+  "The message gives you the facts the hotel has verified: the hotel's own facts, places from its city guide with " +
+  "walking times and directions, and the guest's booking when there is one. Those are the only facts you may state. " +
+  "Name only places that appear in them, and never state an opening hour, a time, a price or a phone number that is " +
+  "not in them. When the facts do not cover something, say so or say it is worth checking. " + JOB_RULES;
+/** The fallback (plain 70B), which looks the facts up itself through the tools. */
+export const JOB_SYSTEM_TOOLS = (facts: string): string =>
   "You are the planning mind behind BellBot, the night concierge robot at Maison du Rhin, Marktplatz, Basel. " +
   "BellBot told the guest it is looking into their question; your final reply is spoken next, in BellBot's voice. " +
   "Use the tools to look up the hotel's facts, places in the city guide, walking routes and the guest's booking " +
-  "before you answer. Answer in at most four short spoken sentences, plain text, no lists or markdown. " +
-  "You may use general knowledge of Basel, but never state an opening hour, a time, a price or a phone number " +
-  "unless a tool returned it: say it is worth checking instead. Never say you booked, ordered or reserved " +
-  "anything: rides and bookings are offered separately by the kiosk.\n" + facts;
+  "before you answer. Name only places a tool returned, and never state an opening hour, a time, a price or a " +
+  "phone number unless a tool returned it. " + JOB_RULES + "\n" + facts;
 
 /* ------------------------------------------------------------------------------- documents */
 export type JobStatus = "running" | "done" | "failed" | "cancelled" | "interrupted";
@@ -97,10 +106,10 @@ const MAX_PROGRESS = 5;
 const MAX_JOBS = 50;
 
 /* ---------------------------------------------------------------------------------- tools */
-type Stop = { name: string; category: string; aliases: string[]; meters: number; minutes: number; directions: string[] };
+export type Stop = { name: string; category: string; aliases: string[]; meters: number; minutes: number; directions: string[] };
 
 /** The page's offline city guide (src/web-app/js/places.js), read once, the same data the map shows. */
-const loadGuide = (webRoot: string): Stop[] => {
+export const loadGuide = (webRoot: string): Stop[] => {
   try {
     const source = readFileSync(path.join(webRoot, "js/places.js"), "utf8");
     const sandbox = { window: {} as { BaselGuide?: { stops: Stop[] } } };
@@ -130,6 +139,46 @@ const STATUS_FOR: Record<string, string> = {
   booking: "Reading your booking",
 };
 
+/** The thinking model's agent: the prompt section only. No tools, so no tools or tool_choice are sent. */
+export const delegateFactsExtension = (): Extension => defineExtension({
+  name: "concierge-delegate-facts",
+  sections: [{ key: "concierge-delegate-facts", tag: false, render: () => JOB_SYSTEM_FACTS }],
+});
+
+/** Words the guide is searched by: its names, categories and aliases, plus a few planning words. */
+const PLANNING = /\b(plan|evening|day|afternoon|morning|itinerary|things to do|what (should|can) (i|we) do|recommend|suggest|ideas?|kids|children|family|romantic|views?|walk)\b/i;
+
+/**
+ * Tier 3's facts, looked up by code before the model runs (the default path): the hotel's facts, the
+ * guide's places the question names (all of them for a planning question), their walking routes, and
+ * the booking. Each step is one code-written progress line.
+ */
+export const gatherFacts = async (
+  guide: readonly Stop[], deps: JobDeps, question: string, reference: string,
+  step: (text: string) => Promise<void>,
+): Promise<{ text: string; places: string[] }> => {
+  const parts: string[] = [];
+  await step(STATUS_FOR.hotel_facts as string);
+  parts.push("The hotel:\n" + deps.facts);
+  await step(STATUS_FOR.places as string);
+  const q = ` ${words(question)} `;
+  let found = guide.filter((s) => [s.name, s.category, ...s.aliases].some((entry) => q.includes(` ${words(entry)} `)));
+  if (found.length === 0 || PLANNING.test(question)) found = [...guide];
+  parts.push("Places in the hotel's city guide (central Basel):\n" + found.map((s) => `- ${s.name} (${s.category}), ${s.minutes} min walk from the hotel`).join("\n"));
+  await step(STATUS_FOR.walking_route as string);
+  const routes = [...found].sort((a, b) => a.meters - b.meters).slice(0, 6);
+  parts.push("Walking routes from the hotel:\n" + routes.map((s) => `- ${s.name}: ${s.minutes} min (${s.meters} m). ${s.directions.join(" ")}`).join("\n"));
+  if (reference && deps.readBooking) {
+    await step(STATUS_FOR.booking as string);
+    try {
+      parts.push("The guest's booking:\n" + JSON.stringify(await deps.readBooking(reference)).slice(0, 1500));
+    } catch {
+      parts.push("The guest's booking could not be read.");
+    }
+  }
+  return { text: parts.join("\n\n"), places: found.map((s) => s.name) };
+};
+
 export const delegateExtension = (deps: JobDeps): Extension => {
   const guide = loadGuide(deps.webRoot);
   /** Records the tool's output as verified and its fixed status line, in the tool's own commit. */
@@ -148,7 +197,7 @@ export const delegateExtension = (deps: JobDeps): Extension => {
   });
   return defineExtension({
     name: "concierge-delegate",
-    sections: [{ key: "concierge-delegate", tag: false, render: () => JOB_SYSTEM(deps.facts) }],
+    sections: [{ key: "concierge-delegate", tag: false, render: () => JOB_SYSTEM_TOOLS(deps.facts) }],
     tools: [
       defineTool({
         name: "hotel_facts",
@@ -221,29 +270,101 @@ export const delegateExtension = (deps: JobDeps): Extension => {
 /* ---------------------------------------------------------------------------- fact guard */
 const TIME = /\b\d{1,2}[:.]\d{2}\b|\b\d{1,2}\s?(?:am|pm|uhr|h)\b|\b(?:noon|midnight)\b/gi;
 const PRICE = /(?:CHF|Fr\.|SFr|€|\$|£)\s?\d+(?:[.,]\d+)?|\b\d+(?:[.,]\d+)?\s?(?:CHF|francs?|euros?|dollars?)\b/gi;
+/** A run of capitalised words, with the small connectors names carry ("am", "St.", "de"). */
+const NAME = /(?<![\p{L}'’])\p{Lu}[\p{L}'’-]+(?:\s+(?:(?:am|an|im|der|des|de|du|la|le|von|St\.?)\s+)?\p{Lu}[\p{L}'’-]+)*/gu;
+/** Names that are not claims about a place the guest could walk to. */
+const COMMON_NAMES = new Set(("basel bale switzerland swiss rhine rhein kleinbasel grossbasel old town marktplatz bellbot maison du rhin " +
+  "reception hotel lobby breakfast wi-fi sbb tram christmas december january february march april may june july august september " +
+  "october november monday tuesday wednesday thursday friday saturday sunday english german french italian").split(" "));
+/** Sentence-opening words that are capitalised only because they open a sentence. */
+const OPENERS = new Set(("start begin then next after afterwards finally for if you your the a an end enjoy head walk take visit return " +
+  "stroll explore cross try both or and from in on at this that it its kids children grab finish wrap round continue stop follow " +
+  "climb make spend have let when while there here is are we our i good great perfect also just with to by as so").split(" "));
 export const GUARD_LINE = "Opening hours and prices are worth checking before you go.";
+export const PLACE_LINE = "I only suggest places from the hotel's own city guide.";
+
+const norm = (s: string): string => s.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, " ").trim();
+
+/** Nouns that make a name a place: such a name must contain a place the facts name ("Pfalz terrace"). */
+const PLACE_NOUNS = new Set(("museum museums restaurant cafe café bar bridge viewpoint terrace garden gardens cathedral church minster " +
+  "station fountain park zoo square platz street strasse gasse gate tor tower river promenade market hall theatre theater " +
+  "gallery castle palace pool beach shop mall centre center apotheke pharmacy confiserie bakery").split(" "));
+
+/** Names in a sentence that the facts do not contain. `places` are the guide's names and aliases, normalised. */
+export const unknownPlaces = (sentence: string, source: string, places: readonly string[] = []): string[] => {
+  const out: string[] = [];
+  for (const match of sentence.matchAll(NAME)) {
+    const words = match[0].split(/\s+/);
+    const opening = sentence.trimStart().startsWith(match[0]);
+    while (words.length > 0 && OPENERS.has(norm(words[0] as string))) words.shift();
+    if (words.length === 0) continue;
+    // One capitalised word opening the sentence is just the sentence's first word.
+    if (opening && words.length === 1 && match[0].split(/\s+/).length === 1) continue;
+    const name = words.join(" ");
+    const n = norm(name);
+    const parts = n.split(" ").filter((w) => w && !COMMON_NAMES.has(w) && !OPENERS.has(w) && !["am", "an", "im", "der", "des", "de", "du", "la", "le", "von", "st"].includes(w));
+    if (parts.length === 0) continue;
+    if (source.includes(n)) continue;
+    if (parts.some((w) => PLACE_NOUNS.has(w))) {
+      // "Basel Museum am St. Alban-Graben", "Vitra Design Museum": a place noun with no guide place in it.
+      if (places.some((p) => p && (` ${n} `.includes(` ${p} `)))) continue;
+      out.push(name);
+      continue;
+    }
+    if (parts.every((w) => new RegExp(`\\b${w}\\b`).test(source))) continue;
+    out.push(name);
+  }
+  return out;
+};
 
 /**
- * Code confirms facts: a sentence with a time or a price that no tool returned is dropped, and the
- * fixed guard line is added once. Numbers the guest's own words or the hotel facts carry pass.
+ * Code confirms facts: a sentence with a time or a price that no tool or fact returned is dropped, and
+ * so is a sentence naming a place the facts do not contain (Vitra, a museum that does not exist); a
+ * fixed line says why, once. Numbers and names in the guest's own words pass.
  */
-export const guardFacts = (answer: string, verified: readonly string[], question: string): { text: string; dropped: string[] } => {
-  const source = (verified.join("\n") + "\n" + question).toLowerCase();
-  const sentences = answer.replace(/\s+/g, " ").trim().match(/[^.!?]+[.!?]*/g) ?? [];
+export const guardFacts = (answer: string, verified: readonly string[], question: string, placeNames: readonly string[] = []): { text: string; dropped: string[]; places: string[] } => {
+  // Generic aliases ("museum", "coffee shops") name a category, not a place: they cannot vouch for a name.
+  const known = placeNames.map(norm).filter((p) => p.length > 2 && !p.split(" ").every((w) => PLACE_NOUNS.has(w) || PLACE_NOUNS.has(w.replace(/s$/, "")) || COMMON_NAMES.has(w) || OPENERS.has(w) || ["coffee", "shops", "central", "main", "train", "art", "views", "galleries", "churches", "cafes", "pharmacies", "railway", "stations"].includes(w)));
+  const raw = (verified.join("\n") + "\n" + question);
+  const source = raw.toLowerCase();
+  const names = norm(raw);
+  // "St." and "Dr." do not end a sentence.
+  const sentences = (answer.replace(/\s+/g, " ").trim().replace(/\b(St|Dr|Mr|Mrs|Ms|ca|approx)\.\s/g, "$1\u2024 ").match(/[^.!?]+[.!?]*/g) ?? [])
+    .map((x) => x.replace(/\u2024/g, "."));
   const kept: string[] = [];
   const dropped: string[] = [];
-  for (const raw of sentences) {
-    const sentence = raw.trim();
+  const places: string[] = [];
+  let numbers = false;
+  for (const piece of sentences) {
+    const sentence = piece.trim();
     if (!sentence) continue;
     const claims = [...sentence.matchAll(TIME), ...sentence.matchAll(PRICE)].map((m) => m[0].toLowerCase().replace(/\s+/g, ""));
     const unverified = claims.filter((c) => !source.replace(/\s+/g, "").includes(c));
-    if (unverified.length > 0) dropped.push(sentence);
-    else kept.push(sentence);
+    const unknown = unknownPlaces(sentence, names, known);
+    if (unverified.length > 0 || unknown.length > 0) {
+      dropped.push(sentence);
+      places.push(...unknown);
+      if (unverified.length > 0) numbers = true;
+    } else kept.push(sentence);
   }
   let text = kept.join(" ");
-  if (dropped.length > 0) text = (text ? text + " " : "") + GUARD_LINE;
-  return { text: text || GUARD_LINE, dropped };
+  if (places.length > 0) text = (text ? text + " " : "") + PLACE_LINE;
+  if (numbers) text = (text ? text + " " : "") + GUARD_LINE;
+  return { text: text || GUARD_LINE, dropped, places };
 };
+
+/** A thinking model writes its reasoning inline: <|inner_prefix|> … <|inner_suffix|> answer. Keep the answer. */
+export const stripReasoning = (text: string): { answer: string; reasoningChars: number } => {
+  const at = text.lastIndexOf("<|inner_suffix|>");
+  if (at >= 0) return { answer: text.slice(at + "<|inner_suffix|>".length).trim(), reasoningChars: at };
+  // Reasoning that never closed (cut off at the output limit) is not an answer.
+  if (text.includes("<|inner_prefix|>")) return { answer: "", reasoningChars: text.length };
+  return { answer: text.trim(), reasoningChars: 0 };
+};
+/** What a voice cannot read: markdown emphasis, LaTeX boxes, list markers. */
+const spoken = (text: string): string => text
+  .replace(/\\boxed\{([^}]*)\}/g, "$1").replace(/\\[()[\]]/g, "")
+  .replace(/\*\*|__|`/g, "").replace(/^\s*[-*•]\s+/gm, "").replace(/\s+/g, " ").trim();
 
 /* ------------------------------------------------------------------------------- the jobs */
 export type JobEvent =
@@ -276,7 +397,10 @@ export type JobsOptions = {
   cfg: Config;
   big: ModelRef;
   fallback: ModelRef;
+  /** The fallback's agent: tools that look the facts up (agent/jobs.ts delegateExtension). */
   extension: Extension;
+  /** The thinking model's agent: no tools; the facts come in the message (delegateFactsExtension). */
+  factsExtension: Extension;
   deps: JobDeps;
   /** Jobs that were running when the process stopped are re-acquired here. */
   resume?: boolean;
@@ -289,7 +413,12 @@ const answerText = (message: AssistantMessage | undefined): string =>
   message === undefined ? "" : message.content.filter((b) => b.type === "text").map((b) => b.text).join("\n").trim();
 
 export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
-  const { harness, ctx, cfg, big, fallback, extension, deps } = options;
+  const { harness, ctx, cfg, big, fallback, extension, factsExtension, deps } = options;
+  // A thinking model takes no tools (Keera: 400 "auto tool choice requires --enable-auto-tool-choice"):
+  // code gathers the facts first and the model gets none of the tools. The fallback keeps the tools.
+  const factsFirst = /thinking/i.test(big.modelId);
+  const guide = loadGuide(deps.webRoot);
+  const guideNames = guide.flatMap((s) => [s.name, ...s.aliases]);
   const listeners = new Map<number, Set<(view: JobView) => void>>();
   const ids = new Map<string, number>();
   const timings = { create: [] as number[], progress: [] as number[], read: [] as number[], resume: [] as number[] };
@@ -347,7 +476,8 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
         ? await (harness as unknown as { submission(id: string, ctx: Context): Promise<{ wait(ctx: Context): Promise<Settled> } | undefined> }).submission((/^\d+$/.test(job.submission) ? Number(job.submission) : job.submission) as never, ctx)
         : undefined;
       if (submission === undefined) {
-        const admitted = await conversation.submit({ type: "input", content: job.question, requestId: `job:${id}` }, ctx);
+        const content = factsFirst && job.verified[0] ? `Facts you may state (the only ones):\n${job.verified[0]}\n\n${job.question}` : job.question;
+        const admitted = await conversation.submit({ type: "input", content, requestId: `job:${id}` }, ctx);
         await harness.commit(async (tx) => { (await tx.doc(JobDoc, conversationId as never)).submission = String(admitted.id); }, ctx);
         submission = admitted as never;
       }
@@ -369,9 +499,11 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
           // A steered run settles its input with the run's final answer: that is the one that counts.
           const entry = await conversation.commit((tx) => tx.entry(AssistantEntry, settled.answer as never), ctx);
           const message = entry?.model?.[0];
-          const raw = answerText(message?.role === "assistant" ? message : undefined);
-          const guarded = guardFacts(raw, now.verified, now.question);
-          if (guarded.dropped.length > 0) log(`jobs: ${id} dropped ${guarded.dropped.length} unverified sentence(s): ${JSON.stringify(guarded.dropped).slice(0, 300)}`);
+          const { answer: raw, reasoningChars } = stripReasoning(answerText(message?.role === "assistant" ? message : undefined));
+          const guarded = guardFacts(spoken(raw), now.verified, now.question, guideNames);
+          log(`jobs: ${id} answered by ${now.model} (reasoning ${reasoningChars} chars, ${raw.length} chars answer, ${guarded.dropped.length} dropped${guarded.places.length ? `, unknown places ${JSON.stringify(guarded.places)}` : ""})`);
+          if (guarded.dropped.length > 0) log(`jobs: ${id} dropped: ${JSON.stringify(guarded.dropped).slice(0, 400)}`);
+          if (raw === "" && !usedFallback) { log(`jobs: ${id} reasoning never closed; no answer`); }
           await update(conversationId, (j) => { j.status = "done"; j.answer = guarded.text; j.doneAt = Date.now(); });
           return;
         }
@@ -380,7 +512,7 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
           usedFallback = true;
           const live = await harness.snapshot(LiveDoc, conversationId as never, ctx);
           log(`jobs: ${id} ${big.modelId} failed (${reason}: ${JSON.stringify(live?.runFailure?.detail ?? settled.detail ?? "").slice(0, 300)}); continuing on ${fallback.modelId}`);
-          await conversation.configure({ model: fallback }, ctx);
+          await conversation.configure({ model: fallback, extensions: [extension] }, ctx);
           try {
             const again = await conversation.submit({ type: "continue" }, ctx);
             await update(conversationId, (j) => { j.model = fallback.modelId; j.submission = String(again.id); });
@@ -418,7 +550,7 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
       const content = context ? `Earlier in the conversation:\n${context}\n\nThe guest now asks: ${question}` : question;
       const conversationId = await harness.commit(async (tx) => {
         const created = await tx.createConversation({ ownership: { kind: "ownerless" } });
-        await configure(tx, created.id, { model: big, extensions: [extension], maxTurns: 6 });
+        await configure(tx, created.id, { model: big, extensions: [factsFirst ? factsExtension : extension], maxTurns: 6 });
         const job = await tx.doc(JobDoc, created.id);
         Object.assign(job, {
           id, question: content, lang: start.lang ?? "", reference: start.reference ?? "", status: "running",
@@ -432,7 +564,14 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
       }, ctx);
       ids.set(id, conversationId);
       timings.create.push(ms(t0));
-      void track(id, conversationId);
+      void (async () => {
+        if (factsFirst) {
+          // Code looks the facts up before the model runs; they are the only facts it may state.
+          const facts = await gatherFacts(guide, deps, question, start.reference ?? "", (text) => progress(conversationId, text));
+          await update(conversationId, (j) => { j.verified.push(facts.text); });
+        }
+        await track(id, conversationId);
+      })().catch((error) => log(`jobs: ${id} could not start:`, error instanceof Error ? error.message : String(error)));
       return (await read(conversationId)) as JobView;
     },
     get: async (id) => {

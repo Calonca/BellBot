@@ -199,6 +199,9 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     const known = (Array.isArray(body.known) ? body.known : []).map((k) => String(k).slice(0, 600)).slice(-3);
     const job = typeof body.job === "string" && body.job ? body.job.slice(0, 80) : undefined;
     const reference = typeof body.reference === "string" && body.reference ? body.reference.slice(0, 40) : undefined;
+    const duringReply = body.duringReply === true;
+    const cut = isRecord(body.interrupted) ? body.interrupted : undefined;
+    const interrupted = cut ? { spoken: String(cut.spoken ?? "").slice(0, 1200), unsaid: String(cut.unsaid ?? "").slice(0, 1200) } : undefined;
     const ctrl = new AbortController();
     response.on("close", () => { if (!response.writableFinished) ctrl.abort(); });
     response.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-store", Connection: "close" });
@@ -207,7 +210,8 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     const emit = (event: TurnEvent): void => { if (!response.writableEnded) response.write(JSON.stringify(event) + "\n"); };
     try {
       const timings = await runTurn(tierEndpoints(), {
-        text, history, known, signal: ctrl.signal,
+        text, history, known, signal: ctrl.signal, duringReply,
+        ...(interrupted ? { interrupted } : {}),
         ...(lang ? { lang } : {}), ...(job ? { job } : {}), ...(reference ? { reference } : {}),
       }, emit);
       log(`answer: decision=${timings.decision?.decision}/${timings.decision?.by}@${timings.decision?.ms} first=${timings.firstTokenMs} clause=${timings.firstClauseMs}` +
