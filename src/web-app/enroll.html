@@ -14,15 +14,14 @@
   h1 { font-size: 22px; margin: 4px 0 2px; }
   .sub { color: var(--muted); margin: 0 0 16px; font-size: 14px; }
   .card { background: #fff; border: 1px solid var(--line); border-radius: 14px; padding: 16px; margin-bottom: 16px; }
-  form { display: grid; grid-template-columns: 1fr 1fr auto; gap: 10px; align-items: end; }
+  form { display: grid; grid-template-columns: 2fr 1.4fr 90px auto; gap: 10px; align-items: end; }
   label { display: grid; gap: 4px; font-size: 13px; color: var(--muted); font-weight: 600; }
   input { font: inherit; padding: 11px 12px; border: 1px solid #c9ced8; border-radius: 10px; width: 100%; min-width: 0; color: var(--ink); background: #fff; }
-  input[name=nights] { width: 80px; }
   button { font: inherit; font-weight: 600; border: 0; border-radius: 10px; padding: 11px 16px; cursor: pointer; background: var(--accent); color: var(--ink); }
   button.ghost { background: #eef0f4; }
   button.danger { background: #fde8e7; color: var(--bad); }
   button:disabled { opacity: .55; cursor: default; }
-  .msg { min-height: 20px; margin: 8px 0 0; font-size: 14px; color: var(--bad); }
+  .msg { margin: 8px 0 0; font-size: 14px; color: var(--bad); }
   .issued { text-align: center; border: 2px solid var(--accent); background: #fffaf0; }
   .issued .who { font-size: 20px; font-weight: 600; margin: 0; }
   .issued .code { font: 700 clamp(44px, 14vw, 84px)/1.05 ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: .04em; margin: 8px 0; }
@@ -44,7 +43,6 @@
     form { grid-template-columns: 1fr 1fr; }
     form label.name { grid-column: 1 / -1; }
     form button { grid-column: 1 / -1; }
-    input[name=nights] { width: 100%; }
     th.nights, td.nights, th.face, td.face { display: none; }
   }
 </style>

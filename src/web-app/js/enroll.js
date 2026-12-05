@@ -28,7 +28,7 @@
     let c;
     try { c = await call('operator.demoIDCard', { reference }); } catch (e) { c = null; }
     const name = c ? c.guestName : '';
-    box.innerHTML = '<p class="who">' + esc(name) + (fresh ? ' is checked in for the demo' : '') + '</p>'
+    box.innerHTML = '<p class="who">' + esc(name) + (fresh ? ' is on the guest list' : '') + '</p>'
       + '<p class="code" id="issuedCode">' + esc(reference) + '</p>'
       + '<p class="say">Tell them: “Your code is ' + esc(reference) + ', or just say your name.”</p>'
       + (c && window.BellBotQR ? '<div class="qr" title="Demo ID card: show it at the ID step">' + window.BellBotQR.svg(c.token, 168) + '<p class="say">Demo ID card (not an identity document)</p></div>' : '');
