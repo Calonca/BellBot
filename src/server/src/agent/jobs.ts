@@ -59,7 +59,7 @@ export const JOB_SYSTEM_FACTS =
   "walking times and directions, and the guest's booking when there is one. Those are the only facts you may state. " +
   "Name only places that appear in them, and never state an opening hour, a time, a price or a phone number that is " +
   "not in them. When the facts do not cover something, say so or say it is worth checking. " + FIRST_PERSON + JOB_RULES;
-const LANGUAGE: Record<string, string> = { en: "English", it: "Italian", de: "German", fr: "French", es: "Spanish", pt: "Portuguese", nl: "Dutch" };
+const LANGUAGE: Record<string, string> = { en: "English", it: "Italian", de: "German", fr: "French", es: "Spanish", pt: "Portuguese", nl: "German", gs: "German" }; // nl/gsw: Swiss German misheard, answered in German
 /**
  * Research mode: code gathered several candidates (map searches, details, walking routes) and the
  * thinking model is invited to reason over them, compare, and pick with reasons. Measured on Keera: any

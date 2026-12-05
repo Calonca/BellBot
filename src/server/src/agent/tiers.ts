@@ -40,12 +40,17 @@ export const SAY_AGAIN_IN: Readonly<Record<string, string>> = {
  * reply to a French turn, spoken with the French voice) when this was one line in the middle of the facts.
  * It also states the languages BellBot speaks, so it never says it does not speak French or Italian.
  */
-export const inLanguage = (lang: string | undefined): string => {
+export const inLanguage = (heard: string | undefined): string => {
+  // Swiss German (gsw), and Swiss German that speech recognition misread as Dutch (nl), is answered in Standard German.
+  const lang = heard === "gsw" || heard === "nl" ? "de" : heard;
   const name = lang === undefined ? undefined : LANGUAGE_NAMES[lang];
-  const speaks = " You speak English, French, Italian and German fluently: never say you do not speak one of them.";
+  const speaks = " You speak English, French, Italian and German fluently: never say you do not speak one of them." +
+    " You understand Swiss German (Schweizerdeutsch, Baseldytsch) too; Swiss German speakers are answered in Standard German, as is" +
+    " normal in Switzerland: never write dialect, never say you do not understand Swiss German.";
   if (name === undefined) return "\nLANGUAGE: reply in the language of the guest's last message." + speaks;
   return `\nLANGUAGE: the guest is speaking ${name} now. Write your whole reply in ${name} only, even when earlier turns of this ` +
     `conversation were in another language; never mix languages and never translate the guest's words into another language.` + speaks +
+    (lang === "de" ? " Write Standard German (Hochdeutsch) spelling only, even when the guest's words are Swiss German: \"Wo isch dr Bahnhof?\" is answered \"Der Bahnhof ...\", never \"Dr Bahnhof ...\"." : "") +
     (lang && SAY_AGAIN_IN[lang] ? ` Only for broken words that cannot be read, say ${JSON.stringify(SAY_AGAIN_IN[lang])}; when the guest stopped mid-sentence, ask how it goes on instead.` : "");
 };
 
@@ -113,7 +118,7 @@ export const DECISION_SYSTEM = "You triage one speech segment heard by a hotel c
   "unclear = said to BellBot, but the words are a broken speech transcript: a garbled run of words or a fragment of a sentence " +
   "(\"Put it first time.\", \"And the of the\"). A fluent sentence is never unclear, however odd its subject. Never delegate these.\n" +
   "Worked examples: \"can you hear me?\" is none; \"What did I say in the last message?\" is none; \"Could you say that again?\" is none; " +
-  "\"Put it first time.\" is unclear; a guest who starts a request and trails off, in any language, is none, never side: \"Et je voudrais un peu de...\" is none, \"Vorrei anche un po' di...\" is none; \"plan our evening, dinner then a museum, and explain why\" is delegate; concrete requests in any language are delegate, even when phrased casually: \"puoi guardarmi i ristoranti vicini con il rating più alto di cucina americana\" is delegate, \"mi consigli un bar carino qui intorno?\" is delegate, \"vous pouvez me trouver les meilleurs restaurants près d'ici ?\" is delegate, \"je cherche un musée pour demain\" is delegate, \"gibt es ein gutes Restaurant in der Nähe?\" is delegate; a short answer to BellBot's own question (BellBot asked \"Che tipo di cucina cerchi?\", the guest says \"americana\") continues that request and is delegate, never side; \"[segment faces=2 facing=no] yeah people have Revolut so they can just use it\" is side, because not one word is for BellBot; developers talking about the system are side: \"We ship this\", \"So maybe it's not built yet\", \"which I guess we are solving\", \"in the backlog so\", \"Better than the crackling for sure\", \"the latency is still too high\" are all side; \"Yes, you should use the tool, you should delegate the thinking in this case\" is none, never delegate, because it asks nothing about Basel or the hotel.\n" +
+  "\"Put it first time.\" is unclear; a guest who starts a request and trails off, in any language, is none, never side: \"Et je voudrais un peu de...\" is none, \"Vorrei anche un po' di...\" is none; \"plan our evening, dinner then a museum, and explain why\" is delegate; concrete requests in any language are delegate, even when phrased casually: \"puoi guardarmi i ristoranti vicini con il rating più alto di cucina americana\" is delegate, \"mi consigli un bar carino qui intorno?\" is delegate, \"vous pouvez me trouver les meilleurs restaurants près d'ici ?\" is delegate, \"je cherche un musée pour demain\" is delegate, \"gibt es ein gutes Restaurant in der Nähe?\" is delegate; German and Swiss German (speech recognition writes Swiss German as Standard German, sometimes garbled or as Dutch-looking words) are guest requests like any other, never side because of the language: \"Weisch wo s Hotel isch?\" is none, \"Weisst du, wann das Hotel zumacht?\" is none, \"Chasch mer hälfe?\" is none, \"Kannst du mir helfen?\" is none, \"Kannst du mich verstehen, wenn ich Schweizerdeutsch rede?\" is none, \"Wo isch dr Bahnhof?\" is navigate, \"Wie komme ich zum Bahnhof?\" is navigate, \"Chasch mer e gueti Beiz in dr Nöchi empfehle?\" is delegate, \"Oké, dat is niet slecht\" said to BellBot is none; a short answer to BellBot's own question (BellBot asked \"Che tipo di cucina cerchi?\", the guest says \"americana\") continues that request and is delegate, never side; \"[segment faces=2 facing=no] yeah people have Revolut so they can just use it\" is side, because not one word is for BellBot; developers talking about the system are side: \"We ship this\", \"So maybe it's not built yet\", \"which I guess we are solving\", \"in the backlog so\", \"Better than the crackling for sure\", \"the latency is still too high\" are all side; \"Yes, you should use the tool, you should delegate the thinking in this case\" is none, never delegate, because it asks nothing about Basel or the hotel.\n" +
   "value = the place, category or destination for map, navigate, nearby and ride; empty otherwise. Reply with JSON only.";
 
 export const DECISIONS = ["none", "delegate", "unclear", "side", "noise", "map", "navigate", "nearby", "ride", "stay", "checkin", "followup", "status"] as const;
@@ -183,7 +188,7 @@ export const LOOKING_INTO = new RegExp([
 ].join("|"), "i");
 
 /** The guest's language, and their own room and stay: Tier 1 and code answer these, never Tier 3. */
-const LANGUAGE = /\b(speak|language|languages|english|german|deutsch|french|fran[cç]ais|italian|italiano|spanish|espa[nñ]ol|translate)\b/i;
+const LANGUAGE = /\b(speak|language|languages|english|german|deutsch|hochdeutsch|schweizerdeutsch|schwiizerd[üu]tsch|baseldytsch|dialekt|french|fran[cç]ais|italian|italiano|spanish|espa[nñ]ol|translate)\b/i;
 const ROOM_STAY = /\b(my room|which room|what room|room number|my booking|my reservation|my stay|reservation|booking|check-?in|check-?out|checkout|late check|extend|extra night|nights?|my bill|invoice)\b/i;
 /** A hotel fact, a language or a room/stay question: pinned to Tier 1 and code; nothing may delegate it. */
 export const staysLocal = (text: string): boolean => HOTEL_FACT.test(text) || LANGUAGE.test(text) || ROOM_STAY.test(text);
@@ -385,7 +390,7 @@ export const addresseeInDoubt = (segment: SegmentSignals | undefined): boolean =
   segment !== undefined && typeof segment.faces === "number" && segment.faces >= 2 && segment.facing !== true;
 
 /** Saying "you" (or a greeting, or asking a question): the words are for BellBot, whatever the camera saw. */
-const ADDRESSES_BELLBOT = /\b(you|your|yours|yourself|bellbot|bot|please|could you|would you|can you|do you|are you|hey|hi|hello|hallo|gr[üu]ezi|bonjour|ciao)\b|\?/i;
+const ADDRESSES_BELLBOT = /\b(you|your|yours|yourself|bellbot|bot|please|could you|would you|can you|do you|are you|hey|hi|hello|hallo|gr[üu]ezi|bonjour|ciao|du|dich|dir|ihnen|kannst|k[öo]nnen sie|chasch|ch[öo]nd|weisch|weisst|weißt|bitte|h[äa]lfe|hoi|sal[üu]|tu|vous|toi|pouvez|peux|puoi|pu[òo]|per favore)\b|\?/i;
 
 /**
  * The kiosk's own side rule, decided at 0 ms with no model call: two or more faces and none turned to the
