@@ -21,7 +21,8 @@
   let deltaFirst = false, deltaLast = '', deltaTimer = null, answerAt = 0;
   // One traced event: batched for the server log and handed to the page's own listeners as it happens,
   // so a view in the page sees the same names the server does (concierge.first, not every delta).
-  function record(name, payload, t) {
+  // (not `record`: the durable store below has a function of that name, and declarations hoist)
+  function traceRecord(name, payload, t) {
     traceQueue.push({ t, name, payload });
     if (traceListeners.size) for (const fn of traceListeners) { try { fn(name, payload, t); } catch (e) { /* a view must not break the trace */ } }
   }
@@ -32,18 +33,18 @@
       const text = String((payload && payload.text) || '');
       if (!deltaFirst || text.length < deltaLast.length) {
         deltaFirst = true;
-        record('concierge.first', { ms: answerAt ? Math.round(performance.now() - answerAt) : null, text: text.slice(0, 80) }, t);
+        traceRecord('concierge.first', { ms: answerAt ? Math.round(performance.now() - answerAt) : null, text: text.slice(0, 80) }, t);
       }
       deltaLast = text;
       clearTimeout(deltaTimer);
       deltaTimer = setTimeout(() => {
-        record('concierge.text', { ms: answerAt ? Math.round(performance.now() - answerAt - 800) : null, text: deltaLast.slice(0, 600) }, Math.round(performance.now() - traceT0));
+        traceRecord('concierge.text', { ms: answerAt ? Math.round(performance.now() - answerAt - 800) : null, text: deltaLast.slice(0, 600) }, Math.round(performance.now() - traceT0));
         deltaFirst = false;
         deltaLast = '';
       }, 800);
       return;
     }
-    record(name, payload, t);
+    traceRecord(name, payload, t);
   }
   window.bellbotTrace = traceEvent;
   setInterval(() => {

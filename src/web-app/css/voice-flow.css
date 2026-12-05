@@ -6,8 +6,8 @@
 .vf-title { margin: 2px 0 8px; font: 700 10.5px/1.2 var(--sans); letter-spacing: .06em; text-transform: uppercase; color: #8fa39d; }
 .vf-grid {
   display: grid;
-  grid-template-columns: 58px 28px 54px 28px minmax(120px, 1fr) 28px 62px 28px 62px;
-  grid-template-rows: repeat(3, minmax(44px, 1fr));
+  grid-template-columns: 52px 34px 52px 34px minmax(150px, 1fr) 34px 48px 34px 74px;
+  grid-template-rows: repeat(3, minmax(52px, 1fr));
   grid-template-areas:
     "mic e0 stt e1 t2 e2 tts e3 spk"
     "mic e0 stt e1 t1 e2 tts e3 spk"
@@ -19,12 +19,12 @@
 .vf-t1 { grid-area: t1; } .vf-t3 { grid-area: t3; } .vf-tts { grid-area: tts; } .vf-spk { grid-area: spk; }
 .vf-e0 { grid-area: e0; } .vf-e1 { grid-area: e1; } .vf-e2 { grid-area: e2; } .vf-e3 { grid-area: e3; }
 
-.vf-node { min-width: 0; padding: 4px 6px; border: 1px solid #2c3b39; border-radius: 8px; background: #162121; transition: border-color .18s, background .18s; }
+.vf-node { min-width: 0; padding: 4px 6px 5px; border: 1px solid #2c3b39; border-radius: 8px; background: #162121; transition: border-color .18s, background .18s; }
 .vf-head { display: flex; align-items: center; gap: 4px; min-width: 0; }
 .vf-head b { font: 700 9.5px/1.2 var(--sans); color: #b9cac4; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.vf-ms { margin-left: auto; font: 600 9.5px/1.2 var(--mono); color: #8fa39d; font-variant-numeric: tabular-nums; }
+.vf-ms { display: block; font: 700 10px/1.2 var(--mono); color: #b9cac4; font-variant-numeric: tabular-nums; }
 .vf-dot { flex: none; width: 5px; height: 5px; border-radius: 50%; background: #4f6a66; }
-.vf-line { margin-top: 2px; font: 500 9.5px/1.25 var(--sans); color: #8fa39d; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
+.vf-line { margin-top: 1px; font: 500 9.5px/1.25 var(--sans); color: #8fa39d; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
 .vf-node[data-state="active"] { border-color: #4fd8c4; background: #14302c; animation: vf-pulse 1.1s ease-in-out infinite; }
 .vf-node[data-state="active"] .vf-dot { background: #79f5bc; }
 .vf-node[data-state="active"] :is(.vf-line, .vf-ms) { color: #ecf5f1; }

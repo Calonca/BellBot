@@ -13,13 +13,13 @@
   const NODES = ['mic', 'stt', 't2', 't1', 't3', 'tts', 'spk'];
   const EDGES = ['mic>stt', 'stt>t2', 'stt>t1', 'stt>t3', 't2>tts', 't1>tts', 't3>tts', 'tts>spk', 't3>t1', 'spk>mic'];
   const NODE = (id, label) => '<div class="vf-node vf-' + id + '" data-node="' + id + '">' +
-    '<span class="vf-head"><i class="vf-dot"></i><b>' + label + '</b><span class="vf-ms">&#8212;</span></span>' +
-    '<span class="vf-line">&#8212;</span></div>';
+    '<span class="vf-head"><i class="vf-dot"></i><b>' + label + '</b></span>' +
+    '<span class="vf-ms">&#8212;</span><span class="vf-line">&#8212;</span></div>';
   const EDGE = (id) => '<span class="vf-edge" data-edge="' + id + '"><i></i><s></s></span>';
   host.innerHTML = '<h3 class="vf-title">Voice flow</h3>' +
     '<div class="vf-grid">' +
-      NODE('mic', 'Mic &middot; VAD') + NODE('stt', 'STT') + NODE('t2', 'Tier 2 &middot; decision') +
-      NODE('t1', 'Tier 1 &middot; live') + NODE('t3', 'Tier 3 &middot; thinking') + NODE('tts', 'TTS') +
+      NODE('mic', 'Mic') + NODE('stt', 'STT') + NODE('t2', 'Tier 2') +
+      NODE('t1', 'Tier 1') + NODE('t3', 'Tier 3') + NODE('tts', 'TTS') +
       NODE('spk', 'Speaker') +
       '<span class="vf-col vf-e0 vf-center">' + EDGE('mic>stt') + '</span>' +
       '<span class="vf-col vf-e1">' + EDGE('stt>t2') + EDGE('stt>t1') + EDGE('stt>t3') + '</span>' +
@@ -142,8 +142,10 @@
         if (!cur) begin();
         cur.busy = true;
         cur.stt = p.ms == null ? null : Math.round(p.ms);
-        node('stt', { state: p.ok === false ? 'error' : 'done', ms: cur.stt,
-          text: p.ok === false ? 'transcription failed' : String(p.text || '').slice(0, 70) });
+        // A superseded turn comes back as "Cancelled.": the guest cut in, that is not a failure to show in red.
+        const gone = p.ok === false && /cancel/i.test(String(p.text || ''));
+        node('stt', { state: p.ok === false && !gone ? 'error' : 'done', ms: cur.stt,
+          text: p.ok === false ? (gone ? 'turn cancelled' : String(p.text || '').slice(0, 70) || 'transcription failed') : String(p.text || '').slice(0, 70) });
         edgeDone('mic>stt', p.ms);
         return;
       }
@@ -235,6 +237,7 @@
         edgeDone('t1>tts', p.ms);
         node('tts', { state: 'done', ms: p.ms, text: p.bytes ? Math.round(p.bytes / 1024) + ' kB' : 'rendered' });
         const t = voiceOwner();
+        if (t.tts == null) t.tts = p.ms == null ? null : Math.round(p.ms);
         if (!t.ttsDone) { t.ttsDone = true; edgeOn('tts>spk'); }
         return;
       }
@@ -246,7 +249,7 @@
         const t = voiceOwner();
         t.busy = true;
         if (t.tts == null && t.ttsAt != null) t.tts = Math.round(at - t.ttsAt);
-        node('spk', { state: 'active', ms: t.tts, text: String(p.text || '').slice(0, 60) || 'playing' });
+        node('spk', { state: 'active', ms: t.tts, text: String(p.text || '').slice(0, 60) || nodes.t1.text || 'playing' });
         edgeDone('tts>spk', t.tts);
         return;
       }
@@ -256,7 +259,11 @@
         if (cur) cur.ended = true;
         return;
       default:
-        if (failNode[name]) node(failNode[name], { state: 'error', ms: p.ms, text: String(p.error || 'failed').slice(0, 60) });
+        if (failNode[name]) {
+          const why = String(p.error || 'failed');
+          // A turn cancelled because the guest spoke over it is not a failure: show it quietly.
+          node(failNode[name], { state: /cancel/i.test(why) ? 'done' : 'error', ms: p.ms, text: why.slice(0, 60) });
+        }
     }
   }
   function routeText(out) {
