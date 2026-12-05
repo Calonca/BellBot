@@ -40,18 +40,19 @@ struct DefaultModel: Identifiable, Hashable {
 
 enum DefaultModels {
     /// Apertus v1.5 8B deletion-tuned for BellBot (weights/bellbot-deletion-tuning: 0.1% of the weights zeroed),
-    /// quantized to 4-bit IQ4_XS (~4.16 GiB). Rebuilt bit-exact by weights/bellbot-deletion-tuning/rebuild.py --only-iq4.
+    /// quantized to 3-bit IQ3_M (~3.55 GiB). Rebuilt bit-exact by weights/bellbot-deletion-tuning/rebuild.py.
+    /// Not IQ4_XS: its extra 0.6 GiB got BellBot killed by iOS for memory on the 8 GB iPad Pro (Jetsam, 2026-12-05).
     /// NOTE: Replace `repo` and `revision` once the file is uploaded to the chosen Hugging Face repo.
     static let eightB = DefaultModel(
         id: "apertus-v1.5-8b-text",
         title: "Apertus v1.5 8B BellBot-tuned",
         short: "8B",
-        detail: "On-device chat and check-in assessment (deletion-tuned, IQ4_XS).",
+        detail: "On-device chat and check-in assessment (deletion-tuned, IQ3_M).",
         files: [RemoteFile(repo: "PENDING_HF_ACCOUNT/apertus-v1.5-8b-bellbot-del2-GGUF",
                            revision: "main",
-                           path: "apertus-v1.5-8b-bellbot-del2-iq4_xs.gguf",
-                           size: 4_464_458_656,
-                           sha256: "13e3a18f383a0e62ad7954136f456f4b15104aa5a1c2b9ce1a3fc8b55bcda191")],
+                           path: "apertus-v1.5-8b-bellbot-del2-iq3_m.gguf",
+                           size: 3_815_962_272,
+                           sha256: "10d1eab1629328e5253342fe37d7b816fd9628b6bbd2cc025cf5cfc49695c991")],
         placement: .file(LocalApertusModel.eightBModelURL))
 
     /// The guest voice: the Kokoro v1.0 int8 files `VoiceBenchWorker.synthesizeGuestReply` speaks with

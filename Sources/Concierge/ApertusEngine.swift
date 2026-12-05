@@ -15,7 +15,7 @@ enum LocalApertusModel: Hashable, Sendable {
 
     static let eightBModelURL = URL.applicationSupportDirectory
         .appendingPathComponent("ApertusWeights", isDirectory: true)
-        .appendingPathComponent("apertus-v1.5-8b-bellbot-del2-iq4_xs.gguf")
+        .appendingPathComponent("apertus-v1.5-8b-bellbot-del2-iq3_m.gguf")
 
     var logName: String { self == .eightB ? "eightB" : "mini" }
 }
@@ -398,7 +398,9 @@ actor ApertusEngine {
             var ctxParams = llama_context_default_params()
             ctxParams.n_ctx = UInt32(contextSize)
             ctxParams.n_batch = UInt32(batchSize)
-            ctxParams.n_ubatch = UInt32(batchSize)
+            // The 8B's Metal compute buffer scales with n_ubatch: 290 MiB at 512, 73 MiB at 128, for about 1% slower
+            // prompt reading (llama-bench pp800). On an 8 GB iPad those 217 MiB decide whether iOS kills the app.
+            ctxParams.n_ubatch = UInt32(kind == .eightB ? 128 : batchSize)
             ctxParams.n_threads = Int32(min(4, ProcessInfo.processInfo.activeProcessorCount))
             ctxParams.n_threads_batch = ctxParams.n_threads
             ctxParams.abort_callback = { data in
