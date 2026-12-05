@@ -57,6 +57,32 @@ in `"sttDetail"` — `cmake is not installed`, `no C/C++ compiler is installed`,
 are set, and skip the provisioning. Running this server on its own, without the dev server, still needs
 them: `twin.example.json` stays valid but is no longer required for the web app.
 
+## Parakeet (optional)
+
+NVIDIA Parakeet TDT 0.6B v3 (int8, sherpa-onnx) can replace whisper. It writes what was said in the
+language it was said in (25 European languages) and never translates.
+
+- Model: `sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8` from the sherpa-onnx `asr-models` release
+  (encoder, decoder, joiner `.int8.onnx` and `tokens.txt`).
+- A Python with sherpa-onnx, kept apart from the server's own (which stays standard library only):
+  `python3 -m venv .venv-parakeet && .venv-parakeet/bin/pip install sherpa-onnx==2.0.3 numpy`.
+- In `twin.local.json`:
+
+  ```json
+  "stt": {"engine": "parakeet", "model_dir": "~/path/to/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8",
+          "python": "~/path/to/.venv-parakeet/bin/python"}
+  ```
+
+  Optional: `"threads"` (default 4) and `"provider"` (default `"cpu"`; a GPU one needs a GPU build
+  of sherpa-onnx). `STT_ENGINE`, `STT_MODEL_DIR`, `STT_PYTHON`, `STT_PROVIDER`, `STT_THREADS` override them.
+  `"engine": "whisper"` (the default) keeps whisper.
+
+The model loads once in a worker (`parakeet_worker.py`) and stays warm. The page's 16 kHz mono WAV
+goes in as it is; anything else goes through ffmpeg first. Parakeet reports no language, so the server
+reads it from the words (de, fr, it or en; nothing when unsure, and the page keeps the guest's language).
+One clip decodes at a time: a final waits its turn, and a live partial (`/api/stt?partial=1`) is skipped
+while another clip decodes, so partials never delay the final.
+
 ## Use
 
 - **Scenario → Run** plays a scripted guest: happy path, unsure → question → pass, fail → ID card, three strikes.

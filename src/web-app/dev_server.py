@@ -185,6 +185,20 @@ class VoiceSetup:
         threading.Thread(target=self._run, name="whisper-setup", daemon=True).start()
 
     def _run(self):
+        stt = self.twin.stt
+        if isinstance(stt, twin.ParakeetSTT):  # "stt": {"engine": "parakeet"}: nothing to build, load it warm
+            self.progress.update(phase="load", percent=50, message="loading Parakeet")
+            try:
+                if not stt.available:
+                    raise RuntimeError("stt.model_dir is not a Parakeet model folder")
+                stt.warm()
+            except Exception as e:
+                self.state, self.detail = "failed", str(e)
+                print("  parakeet: not available — %s" % e, flush=True)
+                return
+            self.state, self.detail = "ready", ""
+            print("  parakeet: ready (%s, %s)" % (stt.model_dir, stt.provider), flush=True)
+            return
         server_bin, model, error = voice_setup.ensure_whisper(self.progress, cfg=self.twin.cfg)
         if error:
             self.state, self.detail = "failed", error
@@ -575,6 +589,10 @@ def main():
             for k, v in json.load(f).items():
                 if k in TWIN_SETTINGS and isinstance(v, str) and not os.environ.get(k):
                     os.environ[k] = v
+                elif k == "stt" and isinstance(v, dict):  # the speech engine: STT_ENGINE, STT_MODEL_DIR, ...
+                    for sk, sv in v.items():
+                        if isinstance(sv, (str, int)) and not os.environ.get("STT_" + sk.upper()):
+                            os.environ["STT_" + sk.upper()] = str(sv)
     t = twin.Twin()
     local_env = twin.read_env_file(os.path.join(REPO, ".env"))
     DevHandler.maps_browser_key = (os.environ.get("GOOGLE_MAPS_BROWSER_KEY") or
@@ -586,10 +604,11 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     print("BellBot web app (dev backend) on http://%s:%d/web-app/" % (
         "localhost" if args.host in ("127.0.0.1", "0.0.0.0") else args.host, args.port))
-    print("  Apertus: %s · Kokoro: %s · whisper: %s" % (
+    print("  Apertus: %s · Kokoro: %s · %s: %s" % (
         "ready" if t.secrets.available else "no key (set LLM_API_KEY, or put it in the repo-root .env)",
-        "ready" if t.tts.available else "off", "ready" if t.stt.available else "preparing"), flush=True)
-    voice.start()  # first run downloads and builds whisper-server; never blocks the page
+        "ready" if t.tts.available else "off", t.cfg["stt"].get("engine") or "whisper",
+        "preparing"), flush=True)
+    voice.start()  # whisper: first run downloads and builds whisper-server; parakeet: loads the model; never blocks the page
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

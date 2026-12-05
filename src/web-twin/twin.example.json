@@ -5,5 +5,7 @@
   "KOKORO_MODEL": "~/path/to/kokoro-v1.0.int8.onnx",
   "KOKORO_VOICES": "~/path/to/voices-v1.0.bin",
   "WHISPER_SERVER": "~/path/to/whisper.cpp/build/bin/whisper-server",
-  "WHISPER_MODEL": "~/path/to/ggml-large-v3-turbo-q5_0.bin"
+  "WHISPER_MODEL": "~/path/to/ggml-large-v3-turbo-q5_0.bin",
+  "stt": {"engine": "whisper", "model_dir": "~/path/to/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8 (engine parakeet only)",
+          "python": "~/path/to/venv-with-sherpa-onnx/bin/python (engine parakeet only)", "provider": "cpu", "threads": 4}
 }

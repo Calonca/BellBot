@@ -8,7 +8,9 @@ Serves the twin page, the 3D lobby (src/robot-sim) and a small JSON API:
   POST /api/assess   C2 identity assessment on Apertus (team grammar + prompt), facts built here
   POST /api/chat     a free-form concierge reply (the app's conversation instruction)
   POST /api/tts      Kokoro speech as WAV (optional)
-  POST /api/stt      whisper.cpp transcription of a recorded clip (optional)
+  POST /api/stt      transcription of a recorded clip (optional): whisper.cpp, or Parakeet TDT v3 on
+                     sherpa-onnx with "stt": {"engine": "parakeet", ...} (?partial=1 marks a live
+                     partial, which is skipped rather than queued while another clip is decoding)
   POST /api/attempts read, record or reset the three-strike counter kept with the stay
                      (on disk, idempotent per requestId; reset = an explicit new visit)
 
@@ -17,10 +19,12 @@ Settings come from environment variables, or from twin.local.json next to this f
 the .env named by LLM_ENV_FILE (default: the repo-root .env). It stays in this process: never sent to the browser,
 never logged, never written anywhere.
 
-Standard library only. Kokoro runs in its own Python environment (KOKORO_PYTHON).
+Standard library only. Kokoro runs in its own Python environment (KOKORO_PYTHON), and Parakeet in the
+one named by "stt": {"python": ...} (sherpa-onnx installed; default: this interpreter).
 """
 import argparse
 import datetime as dt
+import io
 import json
 import os
 import re
@@ -34,6 +38,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import wave
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -112,6 +117,13 @@ def load_config():
               "KOKORO_VOICES", "WHISPER_SERVER", "WHISPER_MODEL"):
         if os.environ.get(k):
             cfg[k] = os.environ[k]
+    # "stt": {"engine": "whisper" | "parakeet", "model_dir", "python", "provider", "threads"};
+    # STT_ENGINE, STT_MODEL_DIR, STT_PYTHON, STT_PROVIDER and STT_THREADS override it.
+    stt = dict(cfg.get("stt") or {})
+    for k in ("engine", "model_dir", "python", "provider", "threads"):
+        if os.environ.get("STT_" + k.upper()):
+            stt[k] = os.environ["STT_" + k.upper()]
+    cfg["stt"] = {k: (os.path.expanduser(v) if isinstance(v, str) else v) for k, v in stt.items()}
     return {k: (os.path.expanduser(v) if isinstance(v, str) else v) for k, v in cfg.items()}
 
 
@@ -426,6 +438,139 @@ class WhisperSTT:
             self.proc.terminate()
 
 
+# Parakeet does not report the language it heard, so it is read from the words: function words and
+# letters of the hotel's four languages. No clear winner gives "", and the page keeps the guest's language.
+LANG_WORDS = {
+    "en": "the a an is are was what where when how can could i you my me your it to of in on at for and "
+          "do does there this that please thanks thank yes hello hi get have has room",
+    "de": "der die das ist sind ich du sie wir mein meine wo wie was wann kann können gibt es ein eine "
+          "einen und nicht zum zur mit nach bitte danke ja nein hallo im auf für bis haben habe",
+    "fr": "le la les est sont je tu vous nous mon ma mes où comment quand quel quelle puis-je pouvez "
+          "il y a un une des et pas au aux du pour avec merci oui bonjour est-ce que qu'il c'est "
+          "je voudrais ici aussi ce cette j' qu' n' s'",
+    "it": "il lo la gli le è sono io tu lei noi mio mia dove come quando quale posso può c'è un una "
+          "uno e non al alla allo del della per con grazie sì ciao buongiorno che mi ci i ora devo dopo qui "
+          "anche questo questa vorrei dov' com' quant' nell' dell' all' sull'",
+}
+LANG_WORDS = {k: set(v.split()) for k, v in LANG_WORDS.items()}
+LANG_LETTERS = {"de": "äöüß", "fr": "çêâîôûëœ", "it": "ìò"}
+
+
+def guess_lang(text):
+    t = text.lower().replace("’", "'")
+    words = re.findall(r"[a-zà-ÿœ]+(?:'[a-zà-ÿ]*)?|[a-zà-ÿ]+-[a-zà-ÿ]+", t)
+    score = {k: sum(1 for w in words if w in v or w.split("'")[0] + "'" in v) for k, v in LANG_WORDS.items()}
+    for k, letters in LANG_LETTERS.items():
+        score[k] += 2 * sum(t.count(c) for c in letters)
+    best = sorted(score.items(), key=lambda kv: -kv[1])
+    return best[0][0] if best[0][1] > 0 and best[0][1] > best[1][1] else ""
+
+
+class ParakeetSTT:
+    """NVIDIA Parakeet TDT 0.6B v3 (int8) on sherpa-onnx, in a warm worker process (parakeet_worker.py).
+
+    One clip decodes at a time. A final transcript waits its turn; a live partial (partial=True) is
+    skipped instead when a clip is decoding or a final is waiting, so partials never delay a final."""
+
+    def __init__(self, cfg):
+        stt = cfg.get("stt") or {}
+        self.model_dir = stt.get("model_dir") or ""
+        self.py = stt.get("python") or sys.executable
+        self.provider = stt.get("provider") or "cpu"  # e.g. "cuda" with a GPU build of sherpa-onnx
+        self.threads = int(stt.get("threads") or 4)
+        self.ffmpeg = shutil.which("ffmpeg")
+        self.proc = None
+        self.start_lock = threading.Lock()
+        self.cond = threading.Condition()
+        self.busy, self.finals_waiting = False, 0
+        self.available = bool(self.model_dir and os.path.isdir(self.model_dir) and os.path.exists(self.py)
+                              and os.path.exists(os.path.join(self.model_dir, "tokens.txt")))
+
+    def _start(self):
+        with self.start_lock:
+            self._start_locked()
+
+    def _start_locked(self):
+        if self.proc and self.proc.poll() is None:
+            return
+        self.proc = subprocess.Popen([self.py, "-I", os.path.join(HERE, "parakeet_worker.py"), self.model_dir,
+                                      str(self.threads), self.provider],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                     text=True, bufsize=1)
+        ready = self.proc.stdout.readline()
+        if not ready.startswith('{"ready"'):
+            self.proc.kill()
+            self.proc = None
+            raise RuntimeError("Parakeet worker failed to start (is sherpa-onnx installed in %s?)" % self.py)
+
+    def warm(self):
+        """Loads the model now, so the first guest does not wait for it."""
+        self._start()
+
+    @staticmethod
+    def _is_16k_mono(audio):
+        if audio[:4] != b"RIFF" or audio[8:12] != b"WAVE":
+            return False
+        try:
+            with wave.open(io.BytesIO(audio), "rb") as w:
+                return w.getnchannels() == 1 and w.getsampwidth() == 2 and w.getframerate() == 16000
+        except Exception:
+            return False
+
+    def transcribe(self, audio, lang, partial=False):
+        with self.cond:
+            if partial and (self.busy or self.finals_waiting):
+                return None  # stale by the time it would run: the next partial or the final has newer audio
+            if not partial:
+                self.finals_waiting += 1
+                while self.busy:
+                    self.cond.wait()
+                self.finals_waiting -= 1
+            self.busy = True
+        try:
+            with tempfile.TemporaryDirectory(prefix="twin-stt-") as tmp:
+                wav = os.path.join(tmp, "in.wav")
+                if self._is_16k_mono(audio):  # the page already records 16 kHz mono PCM16
+                    with open(wav, "wb") as f:
+                        f.write(audio)
+                else:
+                    if not self.ffmpeg:
+                        raise RuntimeError("audio is not 16 kHz mono WAV and ffmpeg is missing")
+                    src = os.path.join(tmp, "in.bin")
+                    with open(src, "wb") as f:
+                        f.write(audio)
+                    subprocess.run([self.ffmpeg, "-loglevel", "error", "-y", "-i", src, "-ac", "1", "-ar", "16000",
+                                    "-c:a", "pcm_s16le", wav], check=True, timeout=30)
+                self._start()
+                self.proc.stdin.write(json.dumps({"wav": wav}) + "\n")
+                self.proc.stdin.flush()
+                reply = json.loads(self.proc.stdout.readline() or "{}")
+        finally:
+            with self.cond:
+                self.busy = False
+                self.cond.notify_all()
+        if not reply.get("ok"):
+            raise RuntimeError(reply.get("error", "Parakeet failed"))
+        text = " ".join(reply.get("text", "").split())
+        if re.fullmatch(r"[\s.\-_,!?…]*", text):
+            text = ""
+        # Parakeet writes what was said in the language it was said in; it never translates.
+        return text, guess_lang(text), []
+
+    def close(self):
+        if self.proc:
+            self.proc.kill()
+
+
+def make_stt(cfg):
+    engine = (cfg.get("stt") or {}).get("engine") or "whisper"
+    if engine == "parakeet":
+        return ParakeetSTT(cfg)
+    if engine != "whisper":
+        raise ValueError("unknown stt engine: %s (whisper or parakeet)" % engine)
+    return WhisperSTT(cfg)
+
+
 # ---------------------------------------------------------------------------------------------- HTTP
 
 class Twin:
@@ -434,7 +579,7 @@ class Twin:
         self.secrets = Secrets(self.cfg)
         self.keera = Keera(self.secrets)
         self.tts = KokoroTTS(self.cfg)
-        self.stt = WhisperSTT(self.cfg)
+        self.stt = make_stt(self.cfg)
         # Three-strike counter, keyed by booking reference and written to disk: it outlives
         # both the page and this process. Default location is git-ignored; ATTEMPTS_FILE
         # (twin.local.json or the environment) can point somewhere else.
@@ -617,9 +762,16 @@ class Handler(SimpleHTTPRequestHandler):
     def stt(self, audio, lang):
         t = self.twin
         if not t.stt.available:
-            return self._json({"ok": False, "error": "whisper is not configured"}, 404)
+            return self._json({"ok": False, "error": "speech recognition is not configured"}, 404)
         t0 = time.perf_counter()
-        text, detected, segments = t.stt.transcribe(audio, lang)
+        if isinstance(t.stt, ParakeetSTT):
+            out = t.stt.transcribe(audio, lang, partial="partial=1" in self.path)
+            if out is None:  # a live partial skipped while another clip decodes: no words this time
+                return self._json({"ok": True, "text": "", "language": "", "segments": [], "skipped": True,
+                                   "latencyMs": round((time.perf_counter() - t0) * 1000)})
+            text, detected, segments = out
+        else:
+            text, detected, segments = t.stt.transcribe(audio, lang)
         return self._json({"ok": True, "text": text, "language": detected, "segments": segments,
                            "latencyMs": round((time.perf_counter() - t0) * 1000)})
 
@@ -635,9 +787,10 @@ def main():
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     print("BellBot web twin on http://%s:%d/" % (args.host if args.host != "0.0.0.0" else "localhost", args.port))
-    print("  Apertus: %s · Kokoro: %s · whisper: %s" % (
+    print("  Apertus: %s · Kokoro: %s · %s: %s" % (
         "ready" if twin.secrets.available else "no key (set LLM_API_KEY, or put it in the repo-root .env)",
-        "ready" if twin.tts.available else "off", "ready" if twin.stt.available else "off"), flush=True)
+        "ready" if twin.tts.available else "off", (twin.cfg.get("stt") or {}).get("engine") or "whisper",
+        "ready" if twin.stt.available else "off"), flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

@@ -874,7 +874,7 @@
     r.busy = true;
     r.sent = r.capture.samples();
     try {
-      const res = await transcribeSwiss(r.capture.wav(r.from));
+      const res = await transcribeSwiss(r.capture.wav(r.from), true);
       const words = res.ok ? heardWords(res, r) : '';
       if (attempt === voiceAttempt && voice.state === 'recording' && words) emit('voice.partial', { text: words });
     } catch (e) { /* the final transcript still runs */ }
@@ -1032,8 +1032,9 @@
   // Only Switzerland's languages (German, French, Italian; Romansh isn't in Whisper) plus English, the hotel's
   // default. Anything else Whisper thinks it heard is transcribed again in the guest's current language.
   const SWISS_LANGS = new Set(['de', 'fr', 'it', 'en']);
-  async function transcribeSwiss(wav) {
-    const res = await (await fetch('/api/stt', { method: 'POST', body: wav })).json();
+  // A partial may be skipped by the server while another clip decodes (Parakeet), so finals never wait for it.
+  async function transcribeSwiss(wav, partial) {
+    const res = await (await fetch(partial ? '/api/stt?partial=1' : '/api/stt', { method: 'POST', body: wav })).json();
     if (!res.ok || !res.language || SWISS_LANGS.has(res.language)) return res;
     return (await fetch('/api/stt?lang=' + guestLang, { method: 'POST', body: wav })).json();
   }
