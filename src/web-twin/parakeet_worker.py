@@ -4,10 +4,17 @@ The default model is Parakeet Ultra int8 (moondream's post-training of NVIDIA Pa
 both CC-BY-4.0); any sherpa-onnx NeMo transducer folder works, e.g. v3 int8.
 
 Run by server.py inside a Python environment that has sherpa-onnx installed:
-    <python> -I parakeet_worker.py <model_dir> <threads> <provider>
+    <python> -I parakeet_worker.py <model_dir> <threads> <provider> [<english_model_dir>]
 <model_dir> holds encoder*.onnx, decoder*.onnx, joiner*.onnx and tokens.txt. The model is loaded once
-and stays warm. Reads one JSON request per line on stdin: {"wav": path to a 16 kHz mono PCM16 WAV};
-answers one JSON line: {"ok": true, "text", "ms"} or {"ok": false, "error"}.
+and stays warm. Reads one JSON request per line on stdin: {"wav": path to a 16 kHz mono PCM16 WAV,
+"lang": the guest's language or ""}; answers one JSON line: {"ok": true, "text", "language", "engine", "ms"}
+or {"ok": false, "error"}.
+
+With <english_model_dir> (Parakeet TDT 110M English) both models stay resident and the model is picked per
+turn: a hint of en (or none) decodes on the English model first; when its average token log probability
+says it is unsure (German read as English scored -0.36 against -0.08 to -0.10 for English), or the hint is
+another language, the multilingual model decodes the turn. Parakeet reports no language itself: an English
+turn the English model is sure of is "en", anything else is left to server.py to read from the words.
 """
 import glob
 import json
@@ -44,25 +51,49 @@ def level(x):
     return x
 
 
-def main():
-    model_dir, threads, provider = sys.argv[1], int(sys.argv[2]), sys.argv[3]
-    rec = sherpa_onnx.OfflineRecognizer.from_transducer(
+UNSURE = float(os.environ.get("PARAKEET_EN_MIN_LOGPROB", "-0.25"))
+
+
+def load(model_dir, threads, provider):
+    return sherpa_onnx.OfflineRecognizer.from_transducer(
         encoder=one(model_dir, "encoder*.onnx"), decoder=one(model_dir, "decoder*.onnx"),
         joiner=one(model_dir, "joiner*.onnx"), tokens=one(model_dir, "tokens.txt"),
         num_threads=threads, model_type="nemo_transducer", decoding_method="greedy_search", provider=provider)
-    # One short decode so the first guest does not pay for ONNX Runtime's lazy setup.
+
+
+def decode(rec, samples):
     s = rec.create_stream()
-    s.accept_waveform(16000, np.zeros(16000, dtype=np.float32))
+    s.accept_waveform(16000, samples)
     rec.decode_stream(s)
+    lp = list(getattr(s.result, "ys_log_probs", None) or [])
+    return s.result.text.strip(), (sum(lp) / len(lp) if lp else None)
+
+
+def main():
+    model_dir, threads, provider = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+    rec = load(model_dir, threads, provider)
+    english = load(sys.argv[4], threads, provider) if len(sys.argv) > 4 and sys.argv[4] else None
+    # One short decode so the first guest does not pay for ONNX Runtime's lazy setup.
+    for r in (rec, english):
+        if r:
+            decode(r, np.zeros(16000, dtype=np.float32))
     print(json.dumps({"ready": True}), flush=True)
     for line in sys.stdin:
         try:
             req = json.loads(line)
             t = time.perf_counter()
-            s = rec.create_stream()
-            s.accept_waveform(16000, read_wav(req["wav"]))
-            rec.decode_stream(s)
-            print(json.dumps({"ok": True, "text": s.result.text.strip(),
+            samples = read_wav(req["wav"])
+            hint = (req.get("lang") or "").strip().lower()
+            text, lp, engine, lang = "", None, "", ""
+            if english and hint in ("", "en", "auto"):
+                text, lp = decode(english, samples)
+                engine, lang = "parakeet-110m-en", "en"
+                if text and (lp is None or lp < UNSURE):
+                    engine = ""  # unsure: probably not English
+            if not engine:
+                text, _ = decode(rec, samples)
+                engine, lang = "parakeet-0.6b", ""
+            print(json.dumps({"ok": True, "text": text, "language": lang, "engine": engine,
                               "ms": round((time.perf_counter() - t) * 1000)}), flush=True)
         except Exception as e:  # keep serving
             print(json.dumps({"ok": False, "error": str(e)[:200]}), flush=True)

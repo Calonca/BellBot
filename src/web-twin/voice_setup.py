@@ -204,6 +204,76 @@ PARAKEET_MODELS = {
 }
 PIP_LOG = os.path.join(CACHE, "parakeet-pip.log")
 
+# The English model, resident beside the multilingual one on the cpu flavour: NVIDIA Parakeet TDT 110M
+# (CC-BY-4.0), sherpa-onnx's int8 export (k2-fsa release asset; Hugging Face has no copy of the files).
+# An English turn decodes in ~60-500 ms instead of the 0.6B model's 0.2-1.2 s; the worker hands the turn
+# to the multilingual model when the guest's language is not English or the English model is unsure.
+# The archive is pinned by sha256, and each extracted file by size and sha256.
+PARAKEET_EN = {
+    "name": "sherpa-onnx-nemo-parakeet_tdt_transducer_110m-en-36000-int8",
+    "label": "Parakeet 110M English",
+    "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
+           "sherpa-onnx-nemo-parakeet_tdt_transducer_110m-en-36000-int8.tar.bz2",
+    "archive": (108035095, "f628312e9fdf8686374cb01a69425c41732529d540860311f16f37cbc32cfe9b"),
+    "files": [
+        ("encoder.int8.onnx", 131113202, "0f35509ddeb9b39002fb077d979a9fe74f06eb0bc4dd5c34f512f82e5111d657"),
+        ("decoder.int8.onnx", 3955863, "f7c331c5504c2e593c76ed22b728e3f554af6c4a383dde862e719ced08b1da19"),
+        ("joiner.int8.onnx", 1411403, "bf7dff69e9f2cdbe9943d70da358f38b361c115ba0105bae7e908e0d6ec782f6"),
+        ("tokens.txt", 9953, "450e56bd2f036fe5b6aa821865838cc5aa9d8b0106134ce9a9ba0664abe6cd10"),
+    ],
+}
+
+
+def parakeet_en_dir():
+    return os.path.join(CACHE, "models", PARAKEET_EN["name"])
+
+
+def ensure_parakeet_en(progress=None, cfg=None):
+    """Return (english_model_dir, error). "stt": {"english_dir": ...} is used as it is; "english_dir": ""
+    turns the English model off. Otherwise the pinned archive is fetched once and its files verified."""
+    progress = progress or Progress()
+    stt = (cfg or {}).get("stt") or {}
+    if "english_dir" in stt:
+        folder = os.path.expanduser(str(stt["english_dir"] or ""))
+        if not folder:
+            return None, None
+        return (folder, None) if os.path.isfile(os.path.join(folder, "tokens.txt")) else \
+            (None, "stt.english_dir %s has no tokens.txt" % folder)
+    spec, folder = PARAKEET_EN, parakeet_en_dir()
+    with _LOCK:
+        if _model_ready(spec, folder):
+            return folder, None
+        deadline = time.monotonic() + PARAKEET_TIMEOUT
+        try:
+            os.makedirs(folder, exist_ok=True)
+            _unlink(os.path.join(folder, ".verified"))
+            if not all(os.path.isfile(os.path.join(folder, n)) and os.path.getsize(os.path.join(folder, n)) == s
+                       and _matches(os.path.join(folder, n), h) for n, s, h in spec["files"]):
+                tarball = os.path.join(CACHE, spec["name"] + ".tar.bz2")
+                if not _matches(tarball, spec["archive"][1]):
+                    _download(spec["url"], tarball, spec["archive"][1], progress, spec["label"], (15, 98), deadline)
+                progress.update(message="unpacking " + spec["label"])
+                wanted = {n for n, _, _ in spec["files"]}
+                with tarfile.open(tarball, "r:bz2") as archive:
+                    for m in archive.getmembers():
+                        base = os.path.basename(m.name)
+                        if m.isfile() and base in wanted:
+                            with archive.extractfile(m) as src, open(os.path.join(folder, base + ".part"), "wb") as dst:
+                                shutil.copyfileobj(src, dst)
+                            os.replace(os.path.join(folder, base + ".part"), os.path.join(folder, base))
+                for n, s, h in spec["files"]:
+                    p = os.path.join(folder, n)
+                    if not (os.path.isfile(p) and os.path.getsize(p) == s and _matches(p, h)):
+                        raise _SetupError("%s in %s does not match its pinned sha256" % (n, spec["name"]))
+                _unlink(tarball)
+            with open(os.path.join(folder, ".verified"), "w") as f:
+                f.write(_stamp(spec))
+            return folder, None
+        except _SetupError as e:
+            return None, str(e)
+        except Exception as e:
+            return None, "English model setup failed (%s)" % e
+
 
 def parakeet_flavour(cfg):
     return "webgpu" if ((cfg or {}).get("stt") or {}).get("provider") == "webgpu" else "cpu"
