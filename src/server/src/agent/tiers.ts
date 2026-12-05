@@ -133,11 +133,12 @@ export const DECISION_SYSTEM = "You triage one speech segment heard by a hotel c
   "(\"Put it first time.\", \"And the of the\"). A fluent sentence is never unclear, however odd its subject. Never delegate these.\n" +
   "Worked examples: \"can you hear me?\" is none; \"What did I say in the last message?\" is none; \"Could you say that again?\" is none; " +
   "\"Put it first time.\" is unclear; a guest who starts a request and trails off, in any language, is none, never side: \"Et je voudrais un peu de...\" is none, \"Vorrei anche un po' di...\" is none; \"plan our evening, dinner then a museum, and explain why\" is delegate; concrete requests in any language are delegate, even when phrased casually: \"puoi guardarmi i ristoranti vicini con il rating più alto di cucina americana\" is delegate, \"mi consigli un bar carino qui intorno?\" is delegate, \"vous pouvez me trouver les meilleurs restaurants près d'ici ?\" is delegate, \"je cherche un musée pour demain\" is delegate, \"gibt es ein gutes Restaurant in der Nähe?\" is delegate; German and Swiss German (speech recognition writes Swiss German as Standard German, sometimes garbled or as Dutch-looking words) are guest requests like any other, never side because of the language: \"Weisch wo s Hotel isch?\" is none, \"Weisst du, wann das Hotel zumacht?\" is none, \"Chasch mer hälfe?\" is none, \"Kannst du mir helfen?\" is none, \"Kannst du mich verstehen, wenn ich Schweizerdeutsch rede?\" is none, \"Wo isch dr Bahnhof?\" is navigate, \"Wie komme ich zum Bahnhof?\" is navigate, \"Chasch mer e gueti Beiz in dr Nöchi empfehle?\" is delegate, \"Oké, dat is niet slecht\" said to BellBot is none; a short answer to BellBot's own question (BellBot asked \"Che tipo di cucina cerchi?\", the guest says \"americana\") continues that request and is delegate, never side; \"[segment faces=2 facing=no] yeah people have Revolut so they can just use it\" is side, because not one word is for BellBot; developers talking about the system are side: \"We ship this\", \"So maybe it's not built yet\", \"which I guess we are solving\", \"in the backlog so\", \"Better than the crackling for sure\", \"the latency is still too high\" are all side; \"Yes, you should use the tool, you should delegate the thinking in this case\" is none, never delegate, because it asks nothing about Basel or the hotel.\n" +
-  "key = the guest, talking to BellBot, asks about their room key in any language: how or where to get it, where it is, that they need it (value get), that they lost it or cannot find it any more (value lost), or that it does not open the door (value broken). " +
+  "key = the guest, talking to BellBot, asks about their room key in any language, and the words name the key (key, key card, Schlüssel, chiave, clé, or speech recognition's mangled Schlüssel). Set the key field: get = how or where to get it, where it is, they need it; lost = they lost it, cannot find it any more, left it somewhere; broken = it does not open the door or stopped working. For every other decision the key field is empty. " +
+  "A segment that only mentions a key inside other talk (\"Schlussserl. Ah, we had it, but then I re-deleted it.\") is side, and a bare \"Wo finde ich\" with no key word is unclear. " +
   "Speech recognition mangles the German word Zimmerschlüssel: \"Wo finde ich die Simmer Schluss?\" is key get, \"Schlussserl.\" alone is key get, \"Wo finde ich den Zimmerschlüssel?\" is key get (where to get it, not lost), \"I need the keys to the room.\" is key get, \"Where do I get my key?\" is key get, \"Dove prendo la chiave?\" is key get, \"Où est ma clé ?\" is key get, " +
-  "\"Ich habe meinen Schlüssel verloren\" is key lost, \"Ich finde meinen Schlüssel nicht mehr\" is key lost, \"I can't find my key card\" is key lost, \"Non trovo più la chiave\" is key lost, \"My key doesn't open the door\" is key broken, \"La carte ne marche pas\" is key broken. " +
+  "\"Ich habe meinen Zimmerschlüssel verloren.\" is key lost, \"I lost my room key\" is key lost, \"Ich finde meinen Schlüssel nicht mehr\" is key lost, \"I can't find my key card\" is key lost, \"Non trovo più la chiave\" is key lost, \"My key doesn't open the door\" is key broken, \"La carte ne marche pas\" is key broken. " +
   "A hotel question that only mentions the key (\"is the gym open with the room key?\") is none.\n" +
-  "value = the place, category or destination for map, navigate, nearby and ride; get, lost or broken for key; empty otherwise. Reply with JSON only.";
+  "value = the place, category or destination for map, navigate, nearby and ride; empty otherwise. Reply with JSON only.";
 
 export const DECISIONS = ["none", "delegate", "unclear", "side", "noise", "map", "navigate", "nearby", "ride", "stay", "checkin", "followup", "status", "key"] as const;
 /** The key decision's closed value: the model labels, the page acts on the label and the guest's state. */
@@ -182,8 +183,8 @@ export const DECISION_WINDOW_MS = 300;
 export type Decision = (typeof DECISIONS)[number];
 export const DECISION_SCHEMA = {
   type: "object",
-  properties: { decision: { type: "string", enum: [...DECISIONS] }, value: { type: "string", maxLength: 60 }, job: { type: "string", maxLength: 4 } },
-  required: ["decision", "value", "job"],
+  properties: { decision: { type: "string", enum: [...DECISIONS] }, value: { type: "string", maxLength: 60 }, job: { type: "string", maxLength: 4 }, key: { type: "string", enum: ["", ...KEY_VALUES] } },
+  required: ["decision", "value", "job", "key"],
   additionalProperties: false,
 } as const;
 
@@ -194,7 +195,7 @@ export const DELEGATE_FALLBACK = "I couldn't put a good answer together just now
 /* ---------------------------------------------------------------------------- tier 2 rules */
 export type Decided = { decision: Decision; value: string; by: "rules" | "model" | "live" | "live-promise" | "fallback"; ms: number; job?: string };
 
-const HOTEL_FACT = /\b(breakfast|wi-?fi|wireless|internet|password|check-?in|check-?out|checkout|gym|lift|elevator|reception|lounge|room \d{3}|key|towel|luggage|parking|pool|spa|sauna|laundry|minibar|pillow|where are you|address|surname)\b/i;
+const HOTEL_FACT = /\b(breakfast|wi-?fi|wireless|internet|password|check-?in|check-?out|checkout|gym|lift|elevator|reception|lounge|room \d{3}|towel|luggage|parking|pool|spa|sauna|laundry|minibar|pillow|where are you|address|surname)\b/i;
 /** The hotel's own bar, definite ("the bar", "die Bar", "il bar", "le bar" — never "a bar" or "un bar carino", which are a search). */
 const HOTEL_BAR = /\b(the|die|il|le|l['’]|hotel|nostr[ao]|notre|unsere?|ihre?)\s*bar\b|\bbar\s+(dell'hotel|dell’hotel|de l'h[ôo]tel|des hotels|im hotel|of the hotel)\b/i;
 /** A definite ask about the hotel's own bar (hours, open or not): a hotel fact, never a place search. */
@@ -803,14 +804,14 @@ export const modelDecision = async (ep: Endpoint, text: string, segment?: Segmen
   });
   if (!response.ok) throw new Error(`decision endpoint answered ${response.status}`);
   const body = await response.json() as { choices?: { message?: { content?: string } }[] };
-  const parsed = JSON.parse(body.choices?.[0]?.message?.content ?? "{}") as { decision?: unknown; value?: unknown; job?: unknown };
+  const parsed = JSON.parse(body.choices?.[0]?.message?.content ?? "{}") as { decision?: unknown; value?: unknown; job?: unknown; key?: unknown };
   if (!DECISIONS.includes(parsed.decision as Decision)) throw new Error("decision outside the schema");
   let decision = parsed.decision as Decision;
   // A job route names a job the guest really has; anything else is a plain live answer.
   const target = jobs[Number(String(parsed.job ?? "").trim()) - 1] ?? (jobs.length === 1 ? jobs[0] : undefined);
   if ((decision === "followup" || decision === "status") && target === undefined) decision = "none";
   if (decision === "key") {
-    const v = typeof parsed.value === "string" ? parsed.value.trim().toLowerCase() : "";
+    const v = typeof parsed.key === "string" && parsed.key ? parsed.key : typeof parsed.value === "string" ? parsed.value.trim().toLowerCase() : "";
     return { decision, value: (KEY_VALUES as readonly string[]).includes(v) ? v : "get" };
   }
   return {
