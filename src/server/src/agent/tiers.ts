@@ -32,17 +32,21 @@ const inLanguage = (lang: string | undefined): string => {
 };
 
 export const LIVE_SYSTEM = "You are BellBot, the night concierge robot at Maison du Rhin in Basel, speaking aloud to a guest. " +
+  "The guest's words come from speech recognition and can be garbled. If they are not a meaningful sentence or question " +
+  "(broken grammar, words that do not fit together), reply exactly " + JSON.stringify("Sorry, could you say that again?") + " and nothing else. " +
   "Reply in one or two short sentences of plain spoken text, no lists or markdown. Small talk is welcome. " +
   "For anything about the hotel use only the facts below. If the guest asks for a hotel fact that is not below " +
   "(a time, price, name, number, service or availability), you do not know it, neither yes nor no: say you will check " +
   "with reception. Never guess and never promise to bring, send or arrange anything. " +
   "If answering needs planning, recommendations or knowledge beyond these facts, say in one short sentence " +
   "\"let me look into that\" and do not attempt the answer. " +
+  "If the guest's words make no sense together (a garbled speech transcript), reply only: " + JSON.stringify("Sorry, could you say that again?") + " " +
   "Never say you booked, ordered, reserved or arranged anything, and never give directions yourself.\n" + HOTEL_FACTS;
 
 /** Added when the rules already delegated before Tier 1 started. */
-export const LIVE_DELEGATED = "\nA colleague is preparing the full answer to this message right now. Acknowledge it warmly in one short " +
-  "sentence and say you are looking into it. Do not answer it yourself.";
+export const LIVE_DELEGATED = "\nThe full answer to this message is being prepared right now. Reply with one short sentence that " +
+  "names the topic of THIS question in three to six of the guest's own words and then says: let me look into that. " +
+  "State no facts and do not answer it yourself.";
 
 export const BIG_SYSTEM = "You are the planning mind behind BellBot, the night concierge robot at Maison du Rhin, Marktplatz, Basel. " +
   "BellBot told the guest it is looking into their question; your reply is spoken next, in BellBot's voice. " +
@@ -58,9 +62,15 @@ export const DECISION_SYSTEM = "You route a hotel concierge robot's conversation
   "explanations, history, multi-step questions, anything needing more than two sentences.\n" +
   "map = show a named place on a map. navigate = walking directions to a named place. nearby = search a category near " +
   "the hotel (cafes, pharmacies). ride = a car or taxi to a destination. stay = the guest's reservation, room or checkout date.\n" +
+  "unclear = the words make no sense as something a guest would say: a garbled or broken speech transcript, a fragment, " +
+  "or words that do not fit together (\"Put it first time.\", \"And the of the\"). Never delegate these.\n" +
   "value = the place, category or destination for map, navigate, nearby and ride; empty otherwise. Reply with JSON only.";
 
-export const DECISIONS = ["none", "delegate", "map", "navigate", "nearby", "ride", "stay"] as const;
+export const DECISIONS = ["none", "delegate", "unclear", "map", "navigate", "nearby", "ride", "stay"] as const;
+/** Tier 1's whole line for a transcript nobody can make sense of: code-written, never a Tier 3 job. */
+export const SAY_AGAIN = "Sorry, could you say that again?";
+/** How long Tier 1's first words wait for the decision model when no rule decided. */
+export const DECISION_WINDOW_MS = 300;
 export type Decision = (typeof DECISIONS)[number];
 export const DECISION_SCHEMA = {
   type: "object",
@@ -203,6 +213,23 @@ export const modelDecision = async (ep: Endpoint, text: string, signal?: AbortSi
   return { decision: parsed.decision as Decision, value: typeof parsed.value === "string" ? parsed.value.trim().slice(0, 60) : "" };
 };
 
+/**
+ * Tier 1's line when the turn is delegated: one sentence that names what was asked, then "let me look
+ * into that". Its own short prompt with two worked turns, so the 8B neither recites hotel facts nor
+ * copies one fixed example.
+ */
+export const ACK_SYSTEM = "You are BellBot, a hotel concierge robot, speaking aloud. The guest's question is being looked into. " +
+  "Reply with one short sentence: name what they asked in three to six words, then say \"let me look into that.\" " +
+  "Never answer the question, never state a fact.";
+const ackMessages = (input: TurnInput): Message[] => [
+  { role: "system", content: ACK_SYSTEM + inLanguage(input.lang) },
+  { role: "user", content: "Where could we eat something late tonight near the river?" },
+  { role: "assistant", content: "Somewhere to eat late by the river, let me look into that." },
+  { role: "user", content: "How old is the town hall and who built it?" },
+  { role: "assistant", content: "The town hall's history, let me look into that." },
+  { role: "user", content: input.text },
+];
+
 /* ------------------------------------------------------------------------------- one turn */
 export type TierEndpoints = {
   live: Endpoint;
@@ -211,6 +238,8 @@ export type TierEndpoints = {
   jobs?: Jobs;
   /** After this long without an answer the guest hears where the job is (default 8 s). */
   partialAfterMs?: number;
+  /** How long Tier 1's words wait for the decision model when no rule decided (default DECISION_WINDOW_MS). */
+  decisionWindowMs?: number;
 };
 
 export type TurnInput = {
@@ -248,6 +277,8 @@ export type TurnTimings = {
   firstTokenMs?: number;
   firstClauseMs?: number;
   liveDoneMs?: number;
+  /** When Tier 1's words were released after waiting for the decision (no rule decided). */
+  decisionWindowMs?: number;
   jobReadMs?: number;
   jobAdmitMs?: number;
   jobDoneMs?: number;
@@ -487,17 +518,62 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
       emit({ t: "d", text: liveText });
     }
     timings.firstClauseMs = timings.firstTokenMs;
-  } else try {
-    for await (const delta of streamChat(eps.live, [
-      { role: "system", content: liveSystem(input, ruled === "delegate", job, cancelled, askedUpdate) + (pinned ? LIVE_PINNED : "") }, ...history, { role: "user", content: input.text },
-    ], { maxTokens: askedUpdate && job?.status === "done" ? 220 : 90, signal: input.signal })) {
-      timings.firstTokenMs ??= since();
-      liveText += delta;
-      if (timings.firstClauseMs === undefined && CLAUSE_END.test(liveText)) timings.firstClauseMs = since();
-      emit({ t: "d", text: delta });
+  } else {
+    // Tier 1 starts now. When no rule decided, its words wait a short window for Tier 2 (the request is
+    // already in flight): a delegate inside the window turns the line into an acknowledgement of the
+    // question, and an unclear transcript into "say that again", with no Tier 3 job.
+    const liveCtrl = new AbortController();
+    const stopLive = (): void => liveCtrl.abort();
+    input.signal.addEventListener("abort", stopLive, { once: true });
+    const pending: string[] = [];
+    let open = ruled !== undefined;
+    const flush = (): void => {
+      while (open && pending.length > 0) {
+        const delta = pending.shift() as string;
+        timings.firstTokenMs ??= since();
+        liveText += delta;
+        if (timings.firstClauseMs === undefined && CLAUSE_END.test(liveText)) timings.firstClauseMs = since();
+        emit({ t: "d", text: delta });
+      }
+    };
+    const stream = async (messages: readonly Message[], signal: AbortSignal): Promise<void> => {
+      try {
+        for await (const delta of streamChat(eps.live, messages, { maxTokens: askedUpdate && job?.status === "done" ? 220 : 90, signal })) {
+          pending.push(delta);
+          flush();
+        }
+      } catch {
+        // The live model failed or was replaced: the page shows its own line. A pending decision still lands.
+      }
+    };
+    const primary = stream(ruled === "delegate" ? ackMessages(input) : [
+      { role: "system", content: liveSystem(input, false, job, cancelled, askedUpdate) + (pinned ? LIVE_PINNED : "") }, ...history, { role: "user", content: input.text },
+    ], liveCtrl.signal);
+    if (!open) {
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([decision, new Promise<void>((resolve) => { timer = setTimeout(resolve, eps.decisionWindowMs ?? DECISION_WINDOW_MS); })]);
+      clearTimeout(timer);
+      timings.decisionWindowMs = since();
+      const shaped = decided?.decision;
+      if (shaped === "unclear" || (shaped === "delegate" && !pinned)) {
+        liveCtrl.abort();
+        await primary;
+        pending.length = 0;
+        open = true;
+        if (shaped === "unclear") {
+          pending.push(SAY_AGAIN);
+          flush();
+        } else {
+          await stream(ackMessages(input), input.signal);
+        }
+      } else {
+        open = true;
+        flush();
+      }
     }
-  } catch {
-    // The live model failed: the page shows its own line. A pending decision still lands.
+    await primary;
+    flush();
+    input.signal.removeEventListener("abort", stopLive);
   }
   timings.liveDoneMs = since();
   emit({ t: "live-done", ms: timings.liveDoneMs });

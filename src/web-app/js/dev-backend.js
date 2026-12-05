@@ -858,7 +858,7 @@
     if (!server.llm) fail('Enter a valid Keera API key.');
     const ctrl = new AbortController();
     aborts.add(ctrl);
-    const run = { text: '', sentences: [], spoken: 0, speaker: null, done: false, ctrl, firstCut: false };
+    const run = { text: '', sentences: [], spoken: 0, speaker: null, done: false, ctrl, firstCut: false, startedAt: performance.now() };
     answerRun = run;
     let liveDone, liveFailed;
     const live = new Promise((res, rej) => { liveDone = res; liveFailed = rej; });
@@ -898,12 +898,14 @@
             if (e.action === 'started' || e.action === 'steered') pendingJob = e.id;
             if (e.action === 'cancelled' && pendingJob === e.id) pendingJob = null;
             emit('concierge.job', e);
-          } else if (e.t === 'progress') { if (!claimedJobs.has(e.id)) emit('concierge.next', { id: e.id, text: e.text + '…', progress: true }); }
-          else if (e.t === 'hold') { if (!claimedJobs.has(e.id)) { emit('concierge.next', { id: e.id, text: e.text, progress: true }); speakLine(e.text); } }
-          else if (e.t === 'job-done') { if (pendingJob === e.id) pendingJob = null; }
+            if (e.action === 'started') paceStart(e.id);
+          } else if (e.t === 'progress') pace(e.id, e.text + '…');
+          else if (e.t === 'hold') pace(e.id, e.text);
+          else if (e.t === 'job-done') { paceEnd(e.id); if (pendingJob === e.id) pendingJob = null; }
           else if (e.t === 'r') {
             if (job.id !== e.id) {
               if (claimedJobs.has(e.id)) return;
+              paceEnd(e.id);
               claimedJobs.add(e.id); job.id = e.id;
               job.run = { sentences: [], spoken: 0, speaker: null, done: false, firstCut: false };
               startDelivery(job.run);
@@ -926,6 +928,29 @@
       } else if (pendingJob) watchJob(pendingJob);
     })();
     return live;
+  }
+  // Progress lines are the job's real steps, but most take milliseconds: none is shown or spoken before
+  // the job has run PROGRESS_AFTER_MS, then at most one every PROGRESS_EVERY_MS, always the latest.
+  const PROGRESS_AFTER_MS = 2500, PROGRESS_EVERY_MS = 3000;
+  const pacers = new Map();
+  function paceStart(id) { if (!pacers.has(id)) pacers.set(id, { start: performance.now(), latest: '', said: '', lastAt: -Infinity, timer: null, done: false }); }
+  function paceEnd(id) { const p = pacers.get(id); if (p) { p.done = true; clearTimeout(p.timer); p.timer = null; } }
+  function pace(id, text) {
+    paceStart(id);
+    const p = pacers.get(id);
+    if (p.done || claimedJobs.has(id)) return;
+    p.latest = text;
+    if (p.timer) return;
+    const at = Math.max(p.start + PROGRESS_AFTER_MS, p.lastAt + PROGRESS_EVERY_MS);
+    p.timer = setTimeout(() => {
+      p.timer = null;
+      if (p.done || claimedJobs.has(id) || p.latest === p.said) return;
+      p.said = p.latest;
+      p.lastAt = performance.now();
+      emit('concierge.next', { id, text: p.latest, progress: true });
+      // Shown always; spoken only into silence, so it never cuts a reply that is playing.
+      if (!['speaking', 'preparingSpeech'].includes(voice.state)) speakLine(p.latest);
+    }, Math.max(0, at - performance.now()));
   }
   // A job whose stream closed before it finished (the guest spoke): ask after it until it settles.
   const JOB_FALLBACK = 'I couldn\'t put a good answer together just now. Reception can help you with that.';
@@ -2090,8 +2115,25 @@
     'lobby.call': () => {},
   };
 
+  // Streamed lines carry their whole text so far on every chunk: the trace keeps the first and the final
+  // of each (concierge.next per job, concierge.delta per turn), not every cumulative copy.
+  const traceOpen = new Set();
+  function traceWorthy(name, p) {
+    if (name === 'concierge.delta') {
+      const key = 'delta:' + (answerRun ? answerRun.startedAt : '');
+      if (traceOpen.has(key)) return false;
+      traceOpen.add(key);
+      return true;
+    }
+    if (name !== 'concierge.next' || !p || p.progress) return true;
+    const key = 'next:' + p.id;
+    if (p.final) { traceOpen.delete(key); return true; }
+    if (traceOpen.has(key)) return false;
+    traceOpen.add(key);
+    return true;
+  }
   N.useDevBackend({
-    attach(fn) { emit = (name, payload) => { traceEvent(name, payload); return fn(name, payload); }; },
+    attach(fn) { emit = (name, payload) => { if (traceWorthy(name, payload)) traceEvent(name, payload); return fn(name, payload); }; },
     async call(method, args) {
       const fn = Object.prototype.hasOwnProperty.call(methods, method) ? methods[method] : null;
       if (!fn) throw new Error(`Unknown method ${method}.`);
