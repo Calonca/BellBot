@@ -171,8 +171,9 @@ export const gatherFacts = async (
   let found = guide.filter((s) => [s.name, s.category, ...s.aliases].some((entry) => q.includes(` ${words(entry)} `)));
   if (found.length === 0 || PLANNING.test(question)) found = [...guide];
   parts.push("Places in the hotel's city guide (central Basel):\n" + found.map((s) => `- ${s.name} (${s.category}), ${s.minutes} min walk from the hotel`).join("\n"));
-  await step(STATUS_FOR.walking_route as string);
   const routes = [...found].sort((a, b) => a.meters - b.meters).slice(0, 6);
+  // The step names what was really found, so a waiting line can be specific ("the cathedral and Spalentor").
+  await step(`Found ${found.length === guide.length ? "the whole city guide" : found.map((s) => s.name).slice(0, 3).join(", ")}; working out the walking routes${routes[0] ? ` from the hotel, nearest ${routes[0].name}` : ""}`);
   parts.push("Walking routes from the hotel:\n" + routes.map((s) => `- ${s.name}: ${s.minutes} min (${s.meters} m). ${s.directions.join(" ")}`).join("\n"));
   const live: string[] = [];
   if (deps.maps?.configured) {
@@ -183,6 +184,7 @@ export const gatherFacts = async (
         new Promise<never>((_, reject) => setTimeout(() => reject(new Error("maps timeout")), 4000)),
       ]);
       live.push(...results.map((p) => p.name));
+      if (results[0]) await step(`Checked the live map: ${results.length} places, first ${results[0].name}`);
       parts.push(`Live places from ${deps.maps.source} near the hotel (names, distance, opening status as ${deps.maps.source} reports it):\n` + placesForModel(results));
     } catch {
       parts.push("The live map could not be checked.");
@@ -288,6 +290,10 @@ export const delegateExtension = (deps: JobDeps): Extension => {
 };
 
 /* ---------------------------------------------------------------------------- fact guard */
+/** A sentence that steps out of BellBot's own voice: third person, or the machinery behind it. */
+export const THIRD_PERSON = /\b(BellBot (is|was|has|acknowledges|will|can|suggests|recommends|found|told)|the system|language model|AI model|the model|my colleague|planning mind|big model|tier \d)\b/i;
+/** A street address or a Swiss postcode: "Freilager-Platz 1", "Hutgasse 15", "4142 Münchenstein". */
+const ADDRESS = /\b[\p{L}-]*(?:strasse|straße|gasse|platz|weg|graben|berg|ring|allee|street|road|avenue|rue|via)\s+\d{1,4}[a-z]?\b|\b(?:at|on)\s+number\s+\d{1,4}\b|\b[1-9]\d{3}\s+\p{Lu}[\p{L}-]+/giu;
 const TIME = /\b\d{1,2}[:.]\d{2}\b|\b\d{1,2}\s?(?:am|pm|uhr|h)\b|\b(?:noon|midnight)\b/gi;
 const PRICE = /(?:CHF|Fr\.|SFr|€|\$|£)\s?\d+(?:[.,]\d+)?|\b\d+(?:[.,]\d+)?\s?(?:CHF|francs?|euros?|dollars?)\b/gi;
 /** A run of capitalised words, with the small connectors names carry ("am", "St.", "de"). */
@@ -393,7 +399,9 @@ export const guardFacts = (answer: string, verified: readonly string[], question
   for (const piece of sentences) {
     const sentence = piece.trim();
     if (!sentence) continue;
-    const claims = [...sentence.matchAll(TIME), ...sentence.matchAll(PRICE)].map((m) => m[0].toLowerCase().replace(/\s+/g, ""));
+    if (THIRD_PERSON.test(sentence)) { dropped.push(sentence); continue; }
+    // An address is a claim like a time: it stands only when the facts carry it word for word.
+    const claims = [...sentence.matchAll(TIME), ...sentence.matchAll(PRICE), ...sentence.matchAll(ADDRESS)].map((m) => m[0].toLowerCase().replace(/\s+/g, ""));
     const unverified = claims.filter((c) => !source.replace(/\s+/g, "").includes(c));
     const unknown = unknownPlaces(sentence, names, known);
     const claim = unverified.length === 0 && unsupportedClaim(sentence, lines);
@@ -651,7 +659,7 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
           await update(conversationId, (j) => { j.verified.push(facts.text); });
         }
         // Each progress line is committed when its step runs: the facts above, the model from here.
-        await progress(conversationId, "Thinking it through");
+        await progress(conversationId, "Putting the answer together");
         await track(id, conversationId);
       })().catch((error) => log(`jobs: ${id} could not start:`, error instanceof Error ? error.message : String(error)));
       return (await read(conversationId)) as JobView;
