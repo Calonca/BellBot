@@ -217,6 +217,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         if present {
             // The stay owes the page a session before the microphone opens: no stay, no microphone.
             guard store != nil else { return }
+            arrivalSpeech.releaseAudio()
             try? voice.arm()
         } else if voice.state == .standby {
             // Standby is by definition a guest who has not started a turn, so closing it here cannot cut
@@ -385,6 +386,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             guard store == nil, !scanner.busy, UIApplication.shared.applicationState == .active,
                   VoiceBenchWorker.hasInstalledGuestVoice else { return false }
             stopArrivalPrompt()
+            voice?.releaseAudio()
             try await arrivalSpeech.speak(string(args["text"]))
             return true
         case "arrival.stopPrompt": stopArrivalPrompt(); return nil
@@ -420,6 +422,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
                 self.stopArrivalPrompt()
                 self.scanPromptTask = Task {
                     guard !Task.isCancelled else { return }
+                    self.voice?.releaseAudio()
                     try? await self.arrivalSpeech.speak(text)
                 }
             }
@@ -480,6 +483,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
         case "concierge.cancel": cancelInference(); return nil
         case "voice.status": return voiceStatus()
         case "voice.start":
+            arrivalSpeech.releaseAudio()
             try await currentVoice().startRecording { [weak self] in
                 self?.emit("voice.endpoint", ["state": "recorded"])
             }
@@ -489,6 +493,7 @@ final class HybridBridge: NSObject, ObservableObject, @preconcurrency WKScriptMe
             let text = try await voice.finishRecording()
             return ["text": text, "language": voice.guestLanguage.rawValue]
         case "voice.speak":
+            arrivalSpeech.releaseAudio()
             let voice = currentVoice()
             try await voice.speak(string(args["text"]))
             // Resolves when the reply stops. A guest who interrupts is already in their own turn, and

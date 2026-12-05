@@ -484,6 +484,13 @@ final class WayfinderVoice: NSObject, ObservableObject, @preconcurrency AVAudioR
         if synthesizer === self.synthesizer { stop() }
     }
 
+    /// Stops and gives the audio engine back: iOS runs one echo-cancelling unit per app, so the check-in prompt's
+    /// voice and the chat's voice must never both hold one (the second fails with avfaudio 'nope').
+    func releaseAudio() {
+        stop()
+        plane.stop()
+    }
+
     func stop() {
         clearEndpointMonitor()
         cancelNudge()
