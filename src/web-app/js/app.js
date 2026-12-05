@@ -1979,6 +1979,8 @@
       again: 'Let’s start again. What’s your booking code, or your name?',
       notFound: 'I couldn’t find that booking. Please say the code again, letter by letter.',
       notFound2: 'I still can’t find it. You can also type the code on the screen, or tell me your name.',
+      missName: 'I couldn’t find {name}. Could you spell the booking code?',
+      unclear: 'Sorry, I didn’t catch that. What’s your booking code, or your name?',
       stay: (r) => 'I found the booking for ' + r.guestName + ': ' + r.room + ', ' + r.nights + (r.nights === 1 ? ' night' : ' nights') + '. Is that you?',
       notSure: 'Please say yes if this is your stay, or no to look for another booking.',
       identify: 'Thank you. Now hold the photo side of your ID up to the camera.',
@@ -1993,6 +1995,8 @@
       again: 'Ricominciamo. Qual è il suo codice di prenotazione, o il suo nome?',
       notFound: 'Non trovo questa prenotazione. Ripeta il codice, lettera per lettera.',
       notFound2: 'Non la trovo ancora. Può anche scrivere il codice sullo schermo, o dirmi il suo nome.',
+      missName: 'Non trovo {name}. Può sillabare il codice di prenotazione?',
+      unclear: 'Scusi, non ho capito. Qual è il suo codice di prenotazione, o il suo nome?',
       stay: (r) => 'Ho trovato la prenotazione di ' + r.guestName + ': ' + r.room + ', ' + r.nights + (r.nights === 1 ? ' notte' : ' notti') + '. È lei?',
       notSure: 'Dica sì se è la sua prenotazione, oppure no per cercarne un’altra.',
       identify: 'Grazie. Ora mostri alla fotocamera il lato con la foto del documento.',
@@ -2007,6 +2011,8 @@
       again: 'Recommençons. Quel est votre code de réservation, ou votre nom ?',
       notFound: 'Je ne trouve pas cette réservation. Redites le code, lettre par lettre.',
       notFound2: 'Je ne la trouve toujours pas. Vous pouvez aussi taper le code à l’écran, ou me dire votre nom.',
+      missName: 'Je ne trouve pas {name}. Pouvez-vous épeler le code de réservation ?',
+      unclear: 'Pardon, je n’ai pas compris. Quel est votre code de réservation, ou votre nom ?',
       stay: (r) => 'J’ai trouvé la réservation de ' + r.guestName + ' : ' + r.room + ', ' + r.nights + (r.nights === 1 ? ' nuit' : ' nuits') + '. Est-ce bien vous ?',
       notSure: 'Dites oui si c’est votre séjour, ou non pour chercher une autre réservation.',
       identify: 'Merci. Montrez maintenant la face avec photo de votre pièce d’identité à la caméra.',
@@ -2021,6 +2027,8 @@
       again: 'Fangen wir noch einmal an. Wie lautet Ihr Buchungscode oder Ihr Name?',
       notFound: 'Ich finde diese Buchung nicht. Bitte sagen Sie den Code noch einmal, Buchstabe für Buchstabe.',
       notFound2: 'Ich finde sie immer noch nicht. Sie können den Code auch auf dem Bildschirm eingeben, oder mir Ihren Namen sagen.',
+      missName: 'Ich finde {name} nicht. Können Sie den Buchungscode buchstabieren?',
+      unclear: 'Entschuldigung, das habe ich nicht verstanden. Wie lautet Ihr Buchungscode oder Ihr Name?',
       stay: (r) => 'Ich habe die Buchung von ' + r.guestName + ' gefunden: ' + r.room + ', ' + r.nights + (r.nights === 1 ? ' Nacht' : ' Nächte') + '. Sind Sie das?',
       notSure: 'Sagen Sie ja, wenn das Ihre Buchung ist, oder nein für eine andere.',
       identify: 'Danke. Halten Sie jetzt die Fotoseite Ihres Ausweises vor die Kamera.',
@@ -2131,6 +2139,54 @@
     return byName.length === 1 ? byName[0].reference : '';
   }
 
+  /* Step 1, decided by the decision model: it labels the guest's words, given the step and the directory (names and
+     codes), as a closed result {kind: code|name|spelled|side|unclear, value}. The code below looks it up: exact code or
+     name first, then the nearest code, name or part of a name (speech recognition variants, spelled letters). */
+  async function checkinLabel(text) {
+    const bookings = (vci.bookings || []).map((b) => ({ reference: b.reference, guestName: b.guestName }));
+    if (N.backend === 'dev' || viaNative()) {
+      try { const r = await serverPost('/api/dev/checkin/reference', { text, bookings }, 8000); if (r && r.kind) return r; }
+      catch (e) { vtrace('checkin.label', { error: String(e && e.message || e).slice(0, 120) }); }
+    }
+    // No server to label it: the page's own reading (digits, or a directory name in the words).
+    const ref = spokenBooking(text);
+    return ref ? { kind: 'code', value: ref, by: 'rules' } : { kind: 'side', value: '', by: 'rules' };
+  }
+  function editDistance(a, b) {
+    const d = Array.from({ length: b.length + 1 }, (_, j) => j);
+    for (let i = 1; i <= a.length; i++) {
+      let prev = d[0]; d[0] = i;
+      for (let j = 1; j <= b.length; j++) { const t = d[j]; d[j] = Math.min(d[j] + 1, d[j - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1)); prev = t; }
+    }
+    return d[b.length];
+  }
+  /** The booking a label names: { ref, exact } or null. */
+  function resolveBooking(label) {
+    const books = vci.bookings || [];
+    const key = (s) => vciNorm(s).replace(/[^a-z0-9]/g, '');
+    const raw = String(label.value || '');
+    const v = key(raw), dig = spokenDigits(raw);
+    if (!v) return null;
+    const one = (list) => (list.length === 1 ? list[0] : null);
+    let b = one(books.filter((x) => key(x.reference) === v));
+    if (b) return { ref: b.reference, exact: true };
+    b = one(books.filter((x) => { const n = vciNorm(x.guestName || ''); return key(n) === v || n.split(/\s+/).some((p) => p.length >= 3 && key(p) === v); }));
+    if (b) return { ref: b.reference, exact: true };
+    if (dig.length >= 3) {
+      b = one(books.filter((x) => { const d = key(x.reference).replace(/\D/g, ''); return d.length >= 3 && (d === dig || dig.endsWith(d)); }));
+      if (b) return { ref: b.reference, exact: true };
+    }
+    // Nearest code, full name or part of a name: one edit per four letters (at least one), and only one booking that close.
+    let best = null, bestD = Infinity, tie = false;
+    for (const x of books) {
+      const n = vciNorm(x.guestName || '');
+      const forms = [key(x.reference), key(n), ...n.split(/\s+/).map(key).filter((p) => p.length >= 3)];
+      const d = Math.min(...forms.filter(Boolean).map((f) => { const e = editDistance(v, f); return e <= Math.max(1, Math.floor(f.length / 4)) ? e : Infinity; }));
+      if (d < bestD) { best = x; bestD = d; tie = false; } else if (d === bestD && d !== Infinity) tie = true;
+    }
+    return best && bestD !== Infinity && !tie ? { ref: best.reference, exact: false } : null;
+  }
+
   function enterVoiceCheckIn(p) {
     const c = S.chat;
     // The server already chose check-in by rule and spoke its first line: the page must follow, whatever screen it
@@ -2157,6 +2213,7 @@
     if (key === 'stay') return S.arrival.reservation ? copy.stay(S.arrival.reservation) : '';
     if (key === 'reference') return vci.started ? copy.again : copy.reference;
     if (key === 'verify' || key === 'enroll') return S.gate?.enrolled ? copy.verify : copy.enroll;
+    if (key === 'missName') return copy.missName.replace('{name}', vci.missName || '');
     return copy[key] || '';
   }
   // One prompt at a time, in the chat voice (so the guest can talk over it); a prompt for a step the guest has
@@ -2165,11 +2222,13 @@
     if (!vci) return;
     const sayKey = key === 'stay' ? 'stay:' + (S.arrival.reservation?.reference || '') : key;
     if (!force && vci.said === sayKey) return;
+    // A re-ask at the booking step (not found, unclear) already asked for the code: not the step's prompt again on top.
+    if (!force && key === 'reference' && ['notFound', 'notFound2', 'missName', 'unclear'].includes(vci.said)) return;
     const text = vciCopy(key);
     if (!text) return;
     vci.said = sayKey;
     const c = S.chat, mine = vci;
-    if (key === 'notFound' || key === 'notFound2') vci.heardPrompt = text;
+    if (key === 'notFound' || key === 'notFound2' || key === 'missName') vci.heardPrompt = text;
     vci.prompts = [text, ...(vci.prompts || [])].slice(0, 3);
     c.lines.push({ ...line(false, text), local: true });
     // Recorded with its step: fixed copy, or the booking's name, room and nights (never anything read from the ID).
@@ -2269,6 +2328,7 @@
     let recorded = false;
     const record = () => { if (recorded) return; recorded = true; if (vci && vci.flushTurn === record) vci.flushTurn = null; recordPage({ kind: 'checkin', said: step <= 2 ? text : '', step: key, value: action || 'side' }); };
     vci.flushTurn = record; // a prompt this turn causes is recorded after it (vciSay, leaveCheckIn flush it first)
+    let by = 'rules';
     if (VCI.cancel.test(t)) { action = 'cancel'; record(); leaveCheckIn(); }
     else if (VCI.over.test(t)) { action = 'startOver'; vciStartOver(); }
     else if (VCI.back.test(t)) {
@@ -2277,17 +2337,33 @@
       else if (step === 3) { vciCloseCamera(); vci.auto = {}; vci.said = ''; S.stayConfirmed = null; act('rescan'); }
       else vciStartOver();
     } else if (step === 1) {
-      const reference = spokenBooking(text);
-      const miss = () => { vci.misses = (vci.misses || 0) + 1; vciSay(vci.misses >= 2 ? 'notFound2' : 'notFound', true); };
-      if (reference) {
-        action = 'lookup';
+      const miss = (first = 'notFound') => { vci.misses = (vci.misses || 0) + 1; vciSay(vci.misses >= 2 ? 'notFound2' : first, true); };
+      const label = await checkinLabel(text);
+      if (!vci) return;
+      by = label.by || 'model';
+      let hit = label.kind === 'side' || label.kind === 'unclear' ? null : resolveBooking(label);
+      // A code with digits this page does not list (the iPad's bundled stays): the device's own lookup decides.
+      const dig = label.kind === 'name' ? '' : spokenDigits(String(label.value || ''));
+      if (!hit && dig.length >= 3) hit = { ref: 'ML-' + dig.slice(-4), exact: false };
+      vtrace('checkin.label', { kind: label.kind, by, found: !!hit, exact: !!(hit && hit.exact) });
+      if (hit) {
+        // Not an exact match: the next step reads the booking's name back and the guest confirms it (yes / no).
+        const reference = hit.ref;
+        action = hit.exact ? 'lookup' : 'lookupNear';
         S.reference = reference;
         record();
         vci.heard = { text, result: L.lookingUp(reference), ok: true };
         await runArrival('arrival.lookup', { reference });
         if (vci && S.note) { S.note = ''; action = 'notFound'; vci.heard = { text, result: L.notFound(reference) }; miss(); }
         else if (vci) vci.heard = { text, result: L.found(reference), ok: true };
-      } else if (spokenDigits(text).length) { action = 'notFound'; vci.heard = { text, result: L.noBooking(spokenDigits(text)) }; miss(); }
+      } else if (label.kind === 'unclear') { action = 'unclear'; vci.heard = { text, result: L.ignored }; vciSay('unclear', true); }
+      else if (label.kind !== 'side') {
+        const said = String(label.value || '').trim();
+        action = 'notFound';
+        vci.missName = said.length < 2 || said.length > 24 ? '' : label.kind === 'name' ? said.charAt(0).toUpperCase() + said.slice(1).toLowerCase() : said.toUpperCase();
+        vci.heard = { text, result: L.noBooking(said) };
+        miss(vci.missName ? 'missName' : 'notFound');
+      }
     } else if (step === 2) {
       if (VCI.no.test(t)) { action = 'notMyStay'; vciStartOver(); }
       else if (VCI.yes.test(t)) { action = 'confirmStay'; vci.heard = { text, result: L.confirmed, ok: true }; act('confirmStay'); }
@@ -2312,7 +2388,7 @@
     // Anything else at a step is not for the check-in (side talk, a remark): kept on record, not answered.
     if (!action) { guestLine.aside = true; if (vci) vci.heard = { text, result: L.ignored, aside: true }; }
     record();
-    vtrace('checkin.turn', { step, key, action: action || 'side', by: 'rules' });
+    vtrace('checkin.turn', { step, key, action: action || 'side', by });
     render();
     // Nothing to say back: the microphone goes on listening.
     if (vci && vci.said === said && !c.playback) setTimeout(() => { if (vci && S.chat === c && c.voice.state === 'idle' && !c.audio) call('voice.start').catch(() => {}); }, 50);
