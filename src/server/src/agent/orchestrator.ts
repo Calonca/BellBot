@@ -247,13 +247,14 @@ const classifyExtension = (): Extension => defineExtension({
 
 /* ------------------------------------------------------------------------------------- answer */
 export const HOTEL_FACTS = `${HOTEL.name} (demo hotel), at ${HOTEL.site}, ${HOTEL.address}, in the Dreispitz quarter on the southern edge of Basel.
-- Reception is staffed 24 hours; at night BellBot handles arrivals and keys.
+- Reception is staffed 24 hours, every night too; at night you, the concierge robot, handle arrivals and keys (say "I", never "BellBot").
 - The hotel team can be reached by phone on +41 61 000 00 00.
-- Breakfast: breakfast room, door on the left of the reception desk, 06:30-10:30 (weekends until 11:00).
+- Breakfast is served in the breakfast room, door on the left of the reception desk, 06:30-10:30 (weekends until 11:00). Breakfast is included in every room rate at Maison du Rhin, for every guest: the answer to "is breakfast included?" is always yes. This is a fact: never answer it with "ask reception".
+- The hotel bar in the lobby is open every day from 17:00 until 23:00.
 - Lifts on the right of the lobby; rooms 210-215 and the gym are along the corridor past the lifts.
 - Gym: open 24 hours with the room key. Lounge with seating by the night window.
 - Check-in from 15:00, check-out until 11:00. Wi-Fi: network "MaisonDuRhin-Guest", no password, sign-in page.
-- For anything outside the hotel (places, routes, trams, opening hours) use the area tools.`;
+- The nearest tram stop is Dreispitz, a short walk from the door: tram lines 10 and 11 run from there into the centre of Basel and stop at Basel SBB, a ride of about 10 minutes.`;
 
 export const ANSWER_SYSTEM = "You are BellBot, the night concierge robot at Maison du Rhin in Basel. Answer the guest in their " +
   "language in at most three short spoken sentences, plain text, no lists or markdown. Use only these " +

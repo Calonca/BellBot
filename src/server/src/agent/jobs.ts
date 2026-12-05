@@ -681,6 +681,39 @@ export const delegateExtension = (deps: JobDeps): Extension => {
 /* ---------------------------------------------------------------------------- fact guard */
 /** A sentence that steps out of BellBot's own voice: third person, or the machinery behind it. */
 export const THIRD_PERSON = /\b(BellBot (is|was|has|acknowledges|will|can|suggests|recommends|found|told)|the system|language model|AI model|the model|my colleague|planning mind|big model|tier \d|area tools?|the tools?|a tool|tool call|function call|the API)\b/i;
+/**
+ * Planning and instruction talk in any of the four languages: about the user, the request, the tools or the
+ * instructions ("The user is asking me to…", "I need to provide…", "Sie fragen nach…", "You can use the area
+ * tools…", "devo fornire…", "je dois fournir…"). A guest never hears these: the live stream withholds them
+ * (tiers.ts cleanLiveOutput) and the retelling drops the whole sentence.
+ */
+export const META_LEAK = new RegExp([
+  // English: narrating the request, planning the answer, or pointing at tools.
+  String.raw`\b(the (user|guest|customer|client) (is asking|asked|asks|wants|has asked|said|says|is saying)|the guest's (question|request)|i need to (provide|answer|give|tell|write|check)|i (am|was|have been) (asked|instructed|supposed) to|you can use (the )?(area )?tools?|use the (area )?tools|the instructions (say|tell|state)|according to (my|the) instructions|as instructed|my instructions (say|tell)|the prompt (says|tells))\b`,
+  // German: "Sie fragen nach dem Namen…", "ich muss jetzt die…", "laut den Anweisungen".
+  String.raw`\b(sie fragen (nach|mich|jetzt)|der gast (fragt|hat gefragt)|der nutzer (fragt|hat gefragt)|ich muss (jetzt )?(die|das|eine|einen|dem|den|ihnen)|ich soll (jetzt )?(die|das|eine|einen|dem|den)|laut (den )?anweisungen|die anweisungen (sagen|lauten)|die werkzeuge (nutzen|verwenden)|sie k[öo]nnen die (bereichs)?werkzeuge)\b`,
+  // Italian: "l'utente sta chiedendo…", "devo fornire…", "puoi usare gli strumenti".
+  String.raw`\b(l'utente (sta chiedendo|chiede|ha chiesto|vuole)|l'ospite (sta chiedendo|chiede|ha chiesto)|devo (fornire|rispondere|dire|scrivere|verificare)|le istruzioni (dicono|indicano)|secondo le istruzioni|puoi usare (gli strumenti|lo strumento)|pu[òo] usare (gli strumenti|lo strumento)|usa (gli strumenti|lo strumento))\b`,
+  // French: "l'utilisateur demande…", "je dois fournir…", "vous pouvez utiliser les outils".
+  String.raw`\b(l'utilisateur (demande|a demand[ée]|veut|est en train)|le client (demande|a demand[ée])|je dois (fournir|r[ée]pondre|dire|[ée]crire|v[ée]rifier)|les instructions (disent|indiquent)|selon les instructions|vous pouvez utiliser (les )?outils?|utilisez (les )?outils?)\b`,
+  // A fact sheet or a plan for one, anywhere in the sentence ("Let me gather the key facts: - Location: …").
+  String.raw`\b(?:key|main|important|the|hotel)\s+facts?\s*[:\uFF1A]|\b(?:fakten|fatti|faits|informations?|informazioni)\s*[:\uFF1A]|\s[-•*–]\s*(?:location|posizione|lokation|lage|address|adresse|indirizzo|name|nome|nom|öffnungszeiten|hours)\s*[:\uFF1A]|(?:^|[\s.;!?])(?:location|posizione|lokation|lage|adresse|address|hours|öffnungszeiten)\s*[:\uFF1A]`,
+].join("|"), "i");
+/**
+ * A "label: value" dump read aloud ("Name: Maison du Rhin - Location: FHNW…", "Key facts about the hotel: - Location: …",
+ * "Informazioni principali: - Posizione: …"): a fact sheet, never a spoken sentence, whatever language it is written in.
+ */
+// A label's colon, never the colon inside a clock time ("17:00", "23:00").
+const LABEL_COLON = String.raw`[:\uFF1A](?!\d)`;
+export const LABEL_DUMP = new RegExp([
+  String.raw`^\s*(?:(?:key|main|hotel|important)\s+)?(?:facts?|info(?:rmation)?s?|details?|data|answer|reply|response|name|location|address|summary)\b[^.!?]{0,40}` + LABEL_COLON,
+  String.raw`^\s*(?:wichtige|die wichtigsten|fakten|haupt|informationen|angaben|details|antwort|name|lage|adresse)\b[^.!?]{0,40}` + LABEL_COLON,
+  String.raw`^\s*(?:informazioni|dati|fatti|dettagli|risposta|nome|posizione|indirizzo)\b[^.!?]{0,40}` + LABEL_COLON,
+  String.raw`^\s*(?:informations?|donn[ée]es|faits|d[ée]tails|r[ée]ponse|nom|adresse|situation)\b[^.!?]{0,40}` + LABEL_COLON,
+  // Bulleted fact lists, and a line that is mostly "label: value" pairs (clock times are not labels).
+  String.raw`^\s*[-•*–]\s`,
+  String.raw`^(?:(?:[^:]|:(?=\d)|(?<=\d):){1,24}` + LABEL_COLON + String.raw`[^.!?]{0,60}){2,}`,
+].join("|"), "iu");
 /** A street address or a Swiss postcode: "Freilager-Platz 1", "Hutgasse 15", "4142 Münchenstein". */
 const ADDRESS = /\b[\p{L}-]*(?:strasse|straße|gasse|platz|weg|graben|berg|ring|allee|street|road|avenue|rue|via)\s+\d{1,4}[a-z]?\b|\b(?:at|on)\s+number\s+\d{1,4}\b|\b[1-9]\d{3}\s+\p{Lu}[\p{L}-]+/giu;
 const TIME = /\b\d{1,2}[:.]\d{2}\b|\b\d{1,2}\s?(?:am|pm|uhr|h)\b|\b(?:noon|midnight)\b/gi;
@@ -906,7 +939,7 @@ export const tidySentence = (sentence: string, distances: readonly Distance[], o
   if (!s) return "";
   s = s.replace(/^(\p{Ll})/u, (c) => c.toUpperCase());
   const named = namedIn(s, distances);
-  if (META.test(s)) return "";
+  if (META.test(s) || META_LEAK.test(s) || LABEL_DUMP.test(s)) return "";
   if (GUIDE_DISCLAIMER.test(s)) { GUIDE_DISCLAIMER.lastIndex = 0; if (named.length === 0) return ""; s = s.replace(GUIDE_DISCLAIMER, ""); }
   GUIDE_DISCLAIMER.lastIndex = 0;
   s = s.replace(FILLER, "");
