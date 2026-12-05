@@ -393,8 +393,15 @@ const CLAUSE_END = /[,.!?;:](\s|$)/;
  * "mhm", "yeah", "ok" while BellBot is talking: the guest is listening, not taking the turn. Such a
  * line heard during a reply makes no new turn: no answer, no decision call, no job steer.
  */
-export const BACKCHANNEL = /^\s*(m+h?m+|hm+|uh[- ]?huh|mhm|yeah|yes|yep|yup|ja|oui|si|ok(ay)?|right|sure|i see|cool|great|nice|alright|all right|got it|aha|ah|oh|wow|really|good)[\s.!?,]*$/i;
-export const isBackchannel = (text: string, duringReply: boolean): boolean => duringReply && BACKCHANNEL.test(text);
+export const BACKCHANNEL = /^\s*(m+h?m+|h+m+|uh[- ]?huh|mhm|yeah|yes|yep|yup|ja|oui|si|ok(ay)?|right|sure|i see|cool|great|nice|alright|all right|got it|aha|ah|oh|wow|really|good)[\s.!?,]*$/i;
+/**
+ * Pure filler ("Mm-hmm.", "Mhm", "Hm.", "Uh-huh") is never a turn of its own, whether or not BellBot is
+ * still talking: it says the guest is listening, and answered it becomes the previous reply said again
+ * (#138). The bare acknowledgements in BACKCHANNEL are a backchannel only while a reply is playing.
+ */
+export const FILLER = /^\s*(m+|mhm+|mm+[- ]hmm+|h+h*m*|uh[- ]?huh|ah+|aha)[\s.!?,…]*$/i;
+export const isBackchannel = (text: string, duringReply: boolean): boolean =>
+  FILLER.test(text) || (duringReply && BACKCHANNEL.test(text));
 
 /** "never mind": the pending job is cancelled. */
 export const CANCEL_JOB = /\b(never ?mind|forget (it|that|about it)|cancel (that|it|the search)|don'?t bother|stop (looking|searching)|no need)\b/i;
@@ -409,17 +416,33 @@ const jobLine = (job: JobView): string => {
   const latest = job.progress[job.progress.length - 1]?.text;
   switch (job.status) {
     case "running": return `still working on the guest's question "${job.question.slice(-200)}"${latest ? ` (${latest})` : ""}; if they ask, say it is coming`;
-    case "done": return `finished; its answer (known facts, state them as such): ${job.answer}`;
+    case "done": return `finished; its answer was already spoken to the guest: ${job.answer}`;
     case "cancelled": return "stopped, at the guest's request";
     default: return "could not finish; say reception can help";
   }
 };
 
+/**
+ * Whether this turn refers back to an answer already given (a follow-up: "and the tram?"), by sharing a
+ * content word with it. A finished answer used to be handed to Tier 1 as a known fact on every turn that
+ * still carried the job, so on a turn with its own words ("Mm-hmm.", a question in another language) the
+ * 8B restated that answer word for word: the guest heard the same sentence twice (#138).
+ */
+const refersBack = (text: string, answer: string): boolean => {
+  const content = (s: string): Set<string> => new Set(s.toLowerCase().match(/[a-zà-ÿ]{4,}/g) ?? []);
+  const said = content(text);
+  return [...content(answer)].some((word) => said.has(word));
+};
+
 const liveSystem = (input: TurnInput, delegated: boolean, job: JobView | undefined, cancelled: boolean, askedUpdate: boolean): string => {
   let system = LIVE_SYSTEM + inLanguage(input.lang);
+  // A fresh remark gets a fresh reply: a finished answer in the prompt is not something to say again.
+  system += "\nAnswer only what the guest just said. Never repeat one of your own earlier replies word for word: " +
+    "if they did not ask about it again, say something new or ask what they need.";
   system += "\n" + bookingPrompt(input.booking ?? (input.reference ? { reference: input.reference } : undefined));
-  const known = (input.known ?? []).slice(-3).map((k) => k.trim().slice(0, 600)).filter(Boolean);
-  if (known.length > 0) system += "\nAnswers you already gave this guest (known facts, state them as such):\n- " + known.join("\n- ");
+  // Only the answers this turn actually refers back to: an unrelated reply is not a known fact about it.
+  const known = (input.known ?? []).slice(-3).map((k) => k.trim().slice(0, 600)).filter((k) => k !== "" && refersBack(input.text, k));
+  if (known.length > 0) system += "\nAnswers you already gave this guest, which they are asking about again (known facts, state them as such):\n- " + known.join("\n- ");
   if (input.interrupted && input.interrupted.spoken.trim()) {
     system += `\nThe guest just interrupted you. Of your last reply they heard only: "${input.interrupted.spoken.trim().slice(-400)}". ` +
       (input.interrupted.unsaid.trim() ? `The rest ("${input.interrupted.unsaid.trim().slice(0, 300)}") was never said. ` : "") +
@@ -432,6 +455,11 @@ const liveSystem = (input: TurnInput, delegated: boolean, job: JobView | undefin
       : job.status === "running"
         ? `\nThe guest asks for an update. You are still working on it${job.progress.length ? ` (${job.progress[job.progress.length - 1]?.text.toLowerCase()})` : ""}. Say so in one sentence and that the answer is coming.`
         : "\nThe guest asks for an update. You could not finish it; say reception can help.";
+  } else if (job !== undefined && job.status === "done") {
+    // The answer is restated only when the guest asks about it again (#138): it was spoken once.
+    system += refersBack(input.text, job.answer)
+      ? `\nYou already answered this guest earlier question; the answer was: ${job.answer}. They are asking about it again, so you may restate it.`
+      : `\nYou already answered this guest earlier question "${job.question.slice(-200)}" and it was spoken to them. Do not repeat it: answer only what they just said.`;
   } else if (job !== undefined) system += `\nYour earlier work for this guest: ${jobLine(job)}.`;
   if (delegated) system += LIVE_DELEGATED;
   return system;
