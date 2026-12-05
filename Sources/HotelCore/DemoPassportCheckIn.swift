@@ -13,6 +13,8 @@ public struct DemoPassport: Equatable, Sendable {
 
     public var guestName: String { [givenName, surname].filter { !$0.isEmpty }.joined(separator: " ") }
 
+    public var reversedName: String { [surname, givenName].filter { !$0.isEmpty }.joined(separator: " ") }
+
     public var documentEnding: String? { documentID.count > 4 ? String(documentID.suffix(4)) : nil }
 
     public init(mrz: PassportMRZ) {
