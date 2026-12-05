@@ -1176,12 +1176,136 @@
 
   // BellBot works when nobody is at the front desk, so help means a phone call, not "ask the front desk" (demo number).
   const HOTEL_PHONE = '+41 61 000 00 00';
-  function guideAction(label, glyph, id, act, disabled = false) {
+  // The check-in screen's words in the voice check-in's language (the spoken prompts already are): headings, steps, buttons.
+  const VCI_UI = {
+    'What’s your booking code?': ['Qual è il suo codice di prenotazione?', 'Wie lautet Ihr Buchungscode?', 'Quel est votre code de réservation ?'],
+    'Is this your stay?': ['È il suo soggiorno?', 'Ist das Ihr Aufenthalt?', 'Est-ce votre séjour ?'],
+    'Let’s try that again.': ['Riproviamo.', 'Versuchen wir es noch einmal.', 'Réessayons.'],
+    'One more thing.': ['Ancora una cosa.', 'Noch eine Sache.', 'Encore une chose.'],
+    'Your ID matches your booking.': ['Il documento corrisponde alla prenotazione.', 'Ihr Ausweis passt zur Buchung.', 'Votre pièce d’identité correspond à la réservation.'],
+    'Check your demo ID.': ['Controlli il documento demo.', 'Prüfen Sie Ihren Demo-Ausweis.', 'Vérifiez votre pièce d’identité de démo.'],
+    'Scan your demo ID.': ['Scansioni il documento demo.', 'Scannen Sie Ihren Demo-Ausweis.', 'Scannez votre pièce d’identité de démo.'],
+    'Scan your ID.': ['Scansioni il documento.', 'Scannen Sie Ihren Ausweis.', 'Scannez votre pièce d’identité.'],
+    'Booking code': ['Codice di prenotazione', 'Buchungscode', 'Code de réservation'],
+    'Confirm your stay': ['Confermi il soggiorno', 'Aufenthalt bestätigen', 'Confirmez votre séjour'],
+    'Scan your ID': ['Scansioni il documento', 'Ausweis scannen', 'Scannez votre pièce d’identité'],
+    'Scan your face': ['Scansione del volto', 'Gesicht scannen', 'Scannez votre visage'],
+    'Find my booking': ['Trova la prenotazione', 'Buchung finden', 'Trouver ma réservation'],
+    'Back to BellBot': ['Torna a BellBot', 'Zurück zu BellBot', 'Retour à BellBot'],
+    'Yes, that’s my stay': ['Sì, è il mio soggiorno', 'Ja, das ist mein Aufenthalt', 'Oui, c’est mon séjour'],
+    'That’s not my stay': ['Non è il mio soggiorno', 'Das ist nicht mein Aufenthalt', 'Ce n’est pas mon séjour'],
+    'Use a different booking': ['Usa un’altra prenotazione', 'Andere Buchung verwenden', 'Utiliser une autre réservation'],
+    'Scan my ID': ['Scansiona il mio documento', 'Meinen Ausweis scannen', 'Scanner ma pièce d’identité'],
+    'Scan your demo ID': ['Scansiona il documento demo', 'Demo-Ausweis scannen', 'Scanner la pièce de démo'],
+    'Check demo ID': ['Controlla il documento demo', 'Demo-Ausweis prüfen', 'Vérifier la pièce de démo'],
+    'Guest check-in': ['Check-in ospiti', 'Gäste-Check-in', 'Enregistrement'],
+    'of': ['di', 'von', 'sur'],
+  };
+  const vciT = (s) => { const i = { it: 0, de: 1, fr: 2 }[vci && vci.lang]; return i === undefined ? s : (VCI_UI[s] && VCI_UI[s][i]) || s; };
+  // Every other screen a voice check-in passes through (the ID camera, the face scan and its live messages, the walk to
+  // the key) is translated where it is drawn: text nodes in the language the check-in was spoken in, until the session ends.
+  let ciLang = '';
+  const CI_TEXT = {
+    'cancel': ['Annulla', 'Abbrechen', 'Annuler'],
+    'simulated camera': ['Fotocamera simulata', 'Simulierte Kamera', 'Caméra simulée'],
+    'photo side only': ['Solo il lato con la foto', 'Nur die Fotoseite', 'Face photo uniquement'],
+    'fit the photo side of your id inside the frame.': ['Inquadri il lato con la foto del documento.', 'Halten Sie die Fotoseite Ihres Ausweises in den Rahmen.', 'Placez la face photo de votre pièce dans le cadre.'],
+    'hold it still: the photo is taken when the card is steady.': ['Lo tenga fermo: la foto viene scattata quando il documento è stabile.', 'Halten Sie ihn still: das Foto wird aufgenommen, sobald die Karte ruhig ist.', 'Ne bougez plus : la photo est prise quand la carte est stable.'],
+    'capture photo side': ['Scatta il lato con la foto', 'Fotoseite aufnehmen', 'Prendre la face photo'],
+    'demo samples': ['Esempi demo', 'Demo-Beispiele', 'Exemples de démo'],
+    'enroll your face': ['Registri il suo volto', 'Gesicht registrieren', 'Enregistrez votre visage'],
+    'verify your face': ['Verifichi il suo volto', 'Gesicht prüfen', 'Vérifiez votre visage'],
+    '4 of 4 · scan your face': ['4 di 4 · Scansione del volto', '4 von 4 · Gesicht scannen', '4 sur 4 · Scannez votre visage'],
+    'center your face': ['Centri il volto', 'Gesicht zentrieren', 'Centrez votre visage'],
+    'turn to either side': ['Giri da un lato', 'Zur Seite drehen', 'Tournez d’un côté'],
+    'return to center': ['Torni al centro', 'Zurück zur Mitte', 'Revenez au centre'],
+    'capture depth': ['Acquisizione profondità', 'Tiefe erfassen', 'Capture de profondeur'],
+    'face tracked': ['Volto rilevato', 'Gesicht erkannt', 'Visage suivi'],
+    'looking for one face': ['Cerco un volto', 'Suche ein Gesicht', 'Recherche d’un visage'],
+    'depth detected': ['Profondità rilevata', 'Tiefe erkannt', 'Profondeur détectée'],
+    'waiting for depth': ['Attendo la profondità', 'Warte auf Tiefe', 'En attente de profondeur'],
+    'cancel scan': ['Annulla scansione', 'Scan abbrechen', 'Annuler le scan'],
+    'welcome back.': ['Bentornato.', 'Willkommen zurück.', 'Bon retour.'],
+    'ready for a face check?': ['Pronto per il controllo del volto?', 'Bereit für die Gesichtsprüfung?', 'Prêt pour le contrôle du visage ?'],
+    'look at the ipad so i can open your stay.': ['Guardi l’iPad così apro il suo soggiorno.', 'Schauen Sie auf das iPad, damit ich Ihren Aufenthalt öffne.', 'Regardez l’iPad pour que j’ouvre votre séjour.'],
+    'with your permission, i’ll match your face to the photo on your signed id.': ['Con il suo permesso, confronto il suo volto con la foto del documento firmato.', 'Mit Ihrer Erlaubnis vergleiche ich Ihr Gesicht mit dem Foto auf Ihrem signierten Ausweis.', 'Avec votre accord, je compare votre visage à la photo de votre pièce signée.'],
+    'verify my face': ['Verifica il mio volto', 'Mein Gesicht prüfen', 'Vérifier mon visage'],
+    'agree and scan my face': ['Accetto, scansiona il volto', 'Zustimmen und Gesicht scannen', 'Accepter et scanner mon visage'],
+    'how the face check works': ['Come funziona il controllo del volto', 'So funktioniert die Gesichtsprüfung', 'Comment fonctionne le contrôle du visage'],
+    'waiting for camera permission.': ['Attendo il permesso per la fotocamera.', 'Warte auf die Kameraerlaubnis.', 'En attente de l’autorisation de la caméra.'],
+    'opening the front camera…': ['Apro la fotocamera frontale…', 'Frontkamera wird geöffnet…', 'Ouverture de la caméra frontale…'],
+    'face the camera and hold still for a moment.': ['Guardi la fotocamera e resti fermo un momento.', 'Schauen Sie in die Kamera und halten Sie kurz still.', 'Regardez la caméra et ne bougez plus un instant.'],
+    'slowly turn your head a little to either side.': ['Giri lentamente la testa un po’ da un lato.', 'Drehen Sie den Kopf langsam etwas zur Seite.', 'Tournez lentement la tête un peu sur le côté.'],
+    'turn back to face the camera.': ['Torni a guardare la fotocamera.', 'Schauen Sie wieder in die Kamera.', 'Revenez face à la caméra.'],
+    'face tracked. waiting for truedepth. keep the front sensor clear.': ['Volto rilevato. Attendo TrueDepth. Lasci libero il sensore frontale.', 'Gesicht erkannt. Warte auf TrueDepth. Halten Sie den Frontsensor frei.', 'Visage suivi. En attente de TrueDepth. Dégagez le capteur avant.'],
+    'hold still with a relaxed expression while the depth samples fill in.': ['Resti fermo e rilassato mentre raccolgo i campioni di profondità.', 'Halten Sie still und entspannt, während die Tiefenproben erfasst werden.', 'Restez immobile et détendu pendant la capture de profondeur.'],
+    'comparing your live face with the id portrait on this ipad…': ['Confronto il suo volto con la foto del documento su questo iPad…', 'Vergleiche Ihr Gesicht mit dem Ausweisfoto auf diesem iPad…', 'Comparaison de votre visage avec la photo de la pièce sur cet iPad…'],
+    'match your live face to the signed portrait to enroll for this stay.': ['Confronti il suo volto con la foto firmata per registrarsi a questo soggiorno.', 'Gleichen Sie Ihr Gesicht mit dem signierten Foto ab, um sich für diesen Aufenthalt zu registrieren.', 'Faites correspondre votre visage au portrait signé pour ce séjour.'],
+    'verify your enrolled face to open your stay.': ['Verifichi il volto registrato per aprire il soggiorno.', 'Prüfen Sie Ihr registriertes Gesicht, um den Aufenthalt zu öffnen.', 'Vérifiez votre visage enregistré pour ouvrir votre séjour.'],
+    'let’s try again. look straight at the camera.': ['Riproviamo. Guardi dritto nella fotocamera.', 'Noch einmal. Schauen Sie direkt in die Kamera.', 'Réessayons. Regardez droit vers la caméra.'],
+    'scan another id': ['Scansiona un altro documento', 'Anderen Ausweis scannen', 'Scanner une autre pièce'],
+    'choose signed id': ['Scegli il documento firmato', 'Signierten Ausweis wählen', 'Choisir la pièce signée'],
+    'use the id on this ipad': ['Usa il documento su questo iPad', 'Ausweis auf diesem iPad verwenden', 'Utiliser la pièce de cet iPad'],
+    'continue': ['Continua', 'Weiter', 'Continuer'],
+    'choose a signed id instead': ['Scegli invece un documento firmato', 'Stattdessen signierten Ausweis wählen', 'Choisir plutôt une pièce signée'],
+    'i only need the photo side of your id or the photo page of your passport. keep the portrait and all four corners in view.': ['Mi serve solo il lato con la foto del documento o la pagina con la foto del passaporto. Tenga visibili la foto e i quattro angoli.', 'Ich brauche nur die Fotoseite Ihres Ausweises oder die Fotoseite Ihres Passes. Halten Sie das Foto und alle vier Ecken im Bild.', 'Il me faut seulement la face photo de votre pièce ou la page photo de votre passeport. Gardez le portrait et les quatre coins visibles.'],
+    'use the demo id saved on this ipad for your booking.': ['Usi il documento demo salvato su questo iPad.', 'Verwenden Sie den auf diesem iPad gespeicherten Demo-Ausweis.', 'Utilisez la pièce de démo enregistrée sur cet iPad.'],
+    'please add your hotel-signed id so i can verify your portrait.': ['Aggiunga il documento firmato dall’hotel per verificare la foto.', 'Fügen Sie Ihren vom Hotel signierten Ausweis hinzu, damit ich das Foto prüfen kann.', 'Ajoutez votre pièce signée par l’hôtel pour que je vérifie le portrait.'],
+    'i couldn’t match that id with this booking. is there another id you’d like to use?': ['Questo documento non corrisponde alla prenotazione. Vuole usarne un altro?', 'Dieser Ausweis passt nicht zur Buchung. Möchten Sie einen anderen verwenden?', 'Cette pièce ne correspond pas à la réservation. Voulez-vous en utiliser une autre ?'],
+    'inside the hotel · ground floor': ['In hotel · Piano terra', 'Im Hotel · Erdgeschoss', 'Dans l’hôtel · Rez-de-chaussée'],
+    'on the way…': ['In cammino…', 'Unterwegs…', 'En route…'],
+    'follow bellbot. the arrow shows where it is.': ['Segua BellBot. La freccia mostra dove si trova.', 'Folgen Sie BellBot. Der Pfeil zeigt, wo er ist.', 'Suivez BellBot. La flèche montre où il est.'],
+    'reception': ['Reception', 'Rezeption', 'Réception'], 'breakfast': ['Colazione', 'Frühstück', 'Petit-déjeuner'], 'lifts': ['Ascensori', 'Aufzüge', 'Ascenseurs'],
+    'lounge': ['Salotto', 'Lounge', 'Salon'], 'lobby': ['Hall', 'Lobby', 'Hall'], 'entrance': ['Ingresso', 'Eingang', 'Entrée'], 'gym': ['Palestra', 'Fitness', 'Salle de sport'],
+    'you': ['Lei', 'Sie', 'Vous'],
+    'sound on': ['Audio attivo', 'Ton an', 'Son activé'], 'sound off': ['Audio spento', 'Ton aus', 'Son coupé'], 'help': ['Aiuto', 'Hilfe', 'Aide'],
+    'checking your id.': ['Controllo il documento.', 'Ich prüfe Ihren Ausweis.', 'Je vérifie votre pièce.'],
+    'photo side read.': ['Lato con la foto letto.', 'Fotoseite gelesen.', 'Face photo lue.'],
+    'reading booking details…': ['Leggo i dettagli della prenotazione…', 'Lese die Buchungsdetails…', 'Lecture de la réservation…'],
+    'cancel check': ['Annulla controllo', 'Prüfung abbrechen', 'Annuler la vérification'],
+    'simulated truedepth': ['TrueDepth simulato', 'Simuliertes TrueDepth', 'TrueDepth simulé'],
+    'voice processed on this device': ['Voce elaborata su questo dispositivo', 'Sprache auf diesem Gerät verarbeitet', 'Voix traitée sur cet appareil'],
+    'images processed on this device': ['Immagini elaborate su questo dispositivo', 'Bilder auf diesem Gerät verarbeitet', 'Images traitées sur cet appareil'],
+  };
+  const CI_PATTERNS = [
+    [/^Walking to reception$/, ['In cammino verso la reception', 'Unterwegs zur Rezeption', 'En route vers la réception']],
+    [/^Follow BellBot\. Your key for room (\S+) is printing there\.$/, ['Segua BellBot. La chiave della camera $1 si sta stampando lì.', 'Folgen Sie BellBot. Ihr Schlüssel für Zimmer $1 wird dort gedruckt.', 'Suivez BellBot. La clé de la chambre $1 s’imprime là-bas.']],
+    [/^About (\d+) m$/, ['Circa $1 m', 'Etwa $1 m', 'Environ $1 m']],
+    [/^(\d+) min on foot$/, ['$1 min a piedi', '$1 Min. zu Fuß', '$1 min à pied']],
+    [/^Room (\S+)$/, ['Camera $1', 'Zimmer $1', 'Chambre $1']],
+    [/^1 night$/, ['1 notte', '1 Nacht', '1 nuit']],
+    [/^(\d+) nights$/, ['$1 notti', '$1 Nächte', '$1 nuits']],
+    [/^Booking (\S+)$/, ['Prenotazione $1', 'Buchung $1', 'Réservation $1']],
+    [/^(\d+) of 12 depth samples$/, ['$1 di 12 campioni di profondità', '$1 von 12 Tiefenproben', '$1 sur 12 échantillons de profondeur']],
+  ];
+  function ciTranslate(root) {
+    const i = { it: 0, de: 1, fr: 2 }[ciLang];
+    if (i === undefined || !root) return;
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      const raw = n.nodeValue, s = raw.trim();
+      if (!s || s.length > 200 || n.parentElement?.closest('script,style,textarea,.dev-panel,.debug-panel')) continue;
+      let out = CI_TEXT[s.toLowerCase().replace(/\.\.\.$/, '…')]?.[i];
+      if (!out) for (const [re, tr] of CI_PATTERNS) if (re.test(s)) { out = s.replace(re, tr[i]); break; }
+      if (out && out !== s) { if (!ciOrig.has(n)) ciOrig.set(n, raw); n.nodeValue = raw.replace(s, out); }
+    }
+  }
+  const ciOrig = new Map();
+  function ciSet(lang) { // a new language translates what is already drawn; none puts the English back
+    ciLang = lang === 'en' ? '' : lang || '';
+    if (!ciLang) { for (const [n, raw] of ciOrig) if (n.isConnected) n.nodeValue = raw; ciOrig.clear(); }
+    else ciTranslate(document.body);
+  }
+  new MutationObserver((ms) => { if (ciLang) for (const m of ms) ciTranslate(m.type === 'characterData' ? m.target.parentElement : m.target); })
+    .observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+  function guideAction(label0, glyph, id, act, disabled = false) {
+    const label = vciT(label0);
     return `<button type="button" class="guide-primary" data-act="${act}" id="${id}" ${disabled || S.arrivalPending ? 'disabled' : ''}>
       ${icon(glyph)}<span>${esc(label)}</span>${icon('arrow-right', 'guide-arrow')}</button>`;
   }
 
-  function guideLink(label, act, id = '') {
+  function guideLink(label0, act, id = '') {
+    const label = vciT(label0);
     return `<button type="button" class="guide-link" data-act="${act}" ${id ? `id="${id}"` : ''} ${S.arrivalPending ? 'disabled' : ''}>${esc(label)}</button>`;
   }
 
@@ -1194,14 +1318,15 @@
   function guidedScreen({ key, step, title, caption = '', speech, body = '', actions = '', footer = '', headingId = 'checkInHeading' }) {
     const voice = window.CheckInVoice;
     const note = S.note ? `<p class="guide-notice" id="checkInNotice" role="alert">${icon('circle-alert')}${esc(S.note)}</p>` : '';
-    const stepNames = ['Booking code', 'Confirm your stay', 'Scan your ID', 'Scan your face'];
+    const stepNames = ['Booking code', 'Confirm your stay', 'Scan your ID', 'Scan your face'].map(vciT);
+    title = vciT(title);
     const voiceButton = voice.available() ? `<button class="guide-sound" data-act="guideVoice" aria-pressed="${voice.enabled}" aria-label="${voice.enabled ? 'Mute BellBot' : 'Read BellBot’s guidance aloud'}">
       ${icon('volume-2')}<span>Sound ${voice.enabled ? 'on' : 'off'}</span></button>` : '';
     return `<div class="guide scroll" data-keep-scroll="guide-${key}" data-guide-key="${key}" data-guide-speech="${esc(speech)}">
       <div class="guide-page">
         <header class="guide-header">
           <div class="guide-brand"><span class="guide-monogram" aria-hidden="true">${icon('waves')}</span><span>Maison du Rhin</span></div>
-          <span class="guide-header-divider" aria-hidden="true"></span><span class="guide-context">Guest check-in</span>
+          <span class="guide-header-divider" aria-hidden="true"></span><span class="guide-context">${vciT('Guest check-in')}</span>
           <div class="guide-utilities">${voiceButton}<button class="guide-help" data-act="help" id="checkInHelp">${icon('messages-square')}Help</button>
           <button class="guide-more" data-act="guideOptions" aria-label="More check-in options" aria-haspopup="dialog">${icon('ellipsis')}</button></div>
         </header>
@@ -1212,7 +1337,7 @@
           <section class="guide-panel" aria-labelledby="${headingId}">
             ${step ? `<div class="guide-progress" aria-label="Step ${step} of 4, ${stepNames[step - 1]}">
               <span class="guide-tracks" aria-hidden="true">${[1, 2, 3, 4].map(n => `<i class="${n <= step ? 'on' : ''}"></i>`).join('')}</span>
-              <span>${step} of 4 <b>·</b> ${stepNames[step - 1]}</span></div>` : ''}
+              <span>${step} ${vciT('of')} 4 <b>·</b> ${stepNames[step - 1]}</span></div>` : ''}
             <h1 id="${headingId}">${esc(title)}</h1>
             ${caption ? `<p class="guide-caption">${esc(caption)}</p>` : ''}
             ${body}${note}${vci ? vciListening() : ''}
@@ -1234,7 +1359,7 @@
     if (!room) {
       return guidedScreen({ key: 'reference', step: 1, title: 'What’s your booking code?', speech: 'Welcome to Basel. What’s your booking code? You can find it in your confirmation.',
         caption: vci ? vciHeardCopy().caption : 'Welcome to Basel. You can find the code in your confirmation.',
-        body: `<label class="guide-field" for="bookingReference">Booking code</label><input class="text-input mono" id="bookingReference" placeholder="e.g. ML-2048" autocomplete="off" autocapitalize="characters" spellcheck="false" enterkeyhint="go" value="${esc(S.reference)}">`,
+        body: `<label class="guide-field" for="bookingReference">${esc(vciT('Booking code'))}</label><input class="text-input mono" id="bookingReference" placeholder="e.g. ML-2048" autocomplete="off" autocapitalize="characters" spellcheck="false" enterkeyhint="go" value="${esc(S.reference)}">`,
         actions: guideAction('Find my booking', 'key-round', 'bookingLookup', 'lookup', !S.reference.trim())
           + (START_SCREEN === 'home' ? guideLink('Back to BellBot', 'goHome', 'backToBellBot') : '') });
     }
@@ -1776,6 +1901,7 @@
     S.reference = ''; S.enterReference = true; S.stayConfirmed = null; S.note = '';
     S.screen = 'gate';
     vtrace('checkin.enter', { lang: vci.lang, by: p.by || 'rules' });
+    ciSet(vci.lang);
     call('arrival.startOver').catch(() => {});
     render();
     // The guest already gave a name or a code (the page missed the start): that turn is the booking step's.
@@ -1867,6 +1993,7 @@
     if (S.gate?.busy) call('face.cancel').catch(() => {});
     const copy = (VCI_COPY[vci.lang] || VCI_COPY.en).cancelled;
     vtrace('checkin.leave', { step: VCI_STEP[vci.key] || 0 });
+    ciSet('');
     if (vci.flushTurn) vci.flushTurn();
     vci = null;
     S.stayConfirmed = null; S.reference = ''; S.note = '';
@@ -3737,6 +3864,7 @@
     window.CheckInVoice.stop();
   }
   function endSession(close = S.session?.sampleChat) {
+    ciSet('');
     const leaving = S.session?.guest?.bookingReference;
     call('session.end').catch(() => {});
     if (N.backend === 'native') endNativeConversation('session.end');
