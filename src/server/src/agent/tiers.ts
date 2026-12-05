@@ -117,7 +117,7 @@ export const BIG_SYSTEM = `You are the planning mind behind BellBot, the night c
 
 export const DECISION_SYSTEM = "You triage one speech segment heard by a hotel concierge robot at its kiosk. Answer the first question first: was this said TO BellBot?\n" +
   "side = people talking to each other, a phone call, a TV, or talk about BellBot in the third person. The bracketed line before the words carries the kiosk's cheap signals, and facing=no or sinceBotMs in the thousands is a strong side prior. A segment said to someone else is never answered.\n" +
-  "noise = an empty or near-empty transcript, a cough, the robot's own echo, or a lone filler that asks nothing and answers nothing BellBot asked (\"Um\", \"more things\", \"back in.\", \"Nice.\", \"Cool.\").\n" +
+  "noise = an empty or near-empty transcript, a cough, the robot's own echo, or a lone filler that asks nothing and answers nothing BellBot asked: \"Um\", \"more things\", \"back in.\", \"Nice.\" and \"Cool.\" alone are noise, never none.\n" +
   "Only a segment addressed to BellBot takes one of the route classes:\n" +
   "A question about this conversation is always none, never unclear and never delegate: the guest asks what was just " +
   "said, whether BellBot heard or remembers it, or asks it to repeat itself, and the live reply answers from what it was given.\n" +
@@ -134,7 +134,9 @@ export const DECISION_SYSTEM = "You triage one speech segment heard by a hotel c
   "the hotel (cafes, pharmacies). ride = a car or taxi to a destination. stay = the guest's reservation, dates, price or checkout.\n" +
   "room = the guest, talking to BellBot, asks which room they have, their room number, or where their own room is or how to find it, in any language " +
   "(\"Welches Zimmer habe ich?\", \"Zimmer, ich finde es nicht.\", \"Where is my room?\", \"Qual è la mia camera?\"), also when other words come before it in the same segment. " +
-  "A room question is room, never followup and never delegate, whatever research is open. The key itself is key.\n" +
+  "A room question is room, never followup and never delegate, whatever research is open. The key itself is key. " +
+  "When broken words or side talk run into a clear question to BellBot at the end of the segment, label that question: \"Try again? Zimmer, ich finde es nicht.\" is room, " +
+  "\"I can uh I can maybe speak a bit that uh Hallo, welches Zimmer habe ich?\" is room. A segment that does not name a room (\"Try again?\", \"Where?\") is never room.\n" +
   "unclear = said to BellBot, but the words are a broken speech transcript: a garbled run of words or a fragment of a sentence " +
   "(\"Put it first time.\", \"And the of the\"). A fluent sentence is never unclear, however odd its subject. Never delegate these.\n" +
   "Worked examples: \"can you hear me?\" is none; \"What did I say in the last message?\" is none; \"Could you say that again?\" is none; " +
@@ -219,8 +221,9 @@ export const PRE_DECISION_MS = 1500;
 export type Decision = (typeof DECISIONS)[number];
 export const DECISION_SCHEMA = {
   type: "object",
-  properties: { decision: { type: "string", enum: [...DECISIONS] }, value: { type: "string", maxLength: 60 }, job: { type: "string", maxLength: 4 }, key: { type: "string", enum: ["", ...KEY_VALUES] }, screen: { type: "string", enum: ["", "same", "other"] }, lang: { type: "string", enum: ["en", "de", "fr", "it"] } },
-  required: ["decision", "value", "job", "key", "screen", "lang"],
+  // lang right after decision: the grammar writes fields in this order, and the 8B sometimes pads the tail with newlines until max_tokens.
+  properties: { decision: { type: "string", enum: [...DECISIONS] }, lang: { type: "string", enum: ["en", "de", "fr", "it"] }, value: { type: "string", maxLength: 60 }, job: { type: "string", maxLength: 4 }, key: { type: "string", enum: ["", ...KEY_VALUES] }, screen: { type: "string", enum: ["", "same", "other"] } },
+  required: ["decision", "lang", "value", "job", "key", "screen"],
   additionalProperties: false,
 } as const;
 
@@ -848,6 +851,13 @@ export const mapAsk = (text: string, history: readonly Message[], views: readonl
   }
   return undefined;
 };
+/** The decision JSON, also when the 8B padded it with newlines until max_tokens cut it: the fields written so far are closed and read. */
+const parseDecisionJson = (raw: string): unknown => {
+  try { return JSON.parse(raw); } catch {
+    const cut = raw.replace(/\s+$/, "").replace(/,\s*"[^"]*"?\s*:?\s*"?[^",}]*$/, "").replace(/,\s*$/, "");
+    return JSON.parse(cut.endsWith("}") ? cut : cut + "}");
+  }
+};
 /** Tier 2's one call: `{decision, value}` under a JSON schema, temperature 0, a handful of tokens. */
 export const modelDecision = async (ep: Endpoint, text: string, segment?: SegmentSignals, signal?: AbortSignal, jobs: readonly JobView[] = [], state = ""): Promise<{ decision: Decision; value: string; job?: string; screen?: "same" | "other"; lang?: string }> => {
   const response = await fetch(`${ep.baseUrl}/chat/completions`, {
@@ -856,7 +866,8 @@ export const modelDecision = async (ep: Endpoint, text: string, segment?: Segmen
     body: JSON.stringify({
       model: ep.model,
       messages: [{ role: "system", content: DECISION_SYSTEM + decisionJobs(jobs) + state }, { role: "user", content: segmentPreamble(segment) + text }],
-      max_tokens: 48,
+      // Room for the 8B's padded JSON: at 48 tokens, with screen and lang, it was cut mid-object ("Expected ',' or '}'").
+      max_tokens: 128,
       temperature: 0,
       response_format: { type: "json_schema", json_schema: { name: "decision", strict: true, schema: DECISION_SCHEMA } },
     }),
@@ -864,7 +875,7 @@ export const modelDecision = async (ep: Endpoint, text: string, segment?: Segmen
   });
   if (!response.ok) throw new Error(`decision endpoint answered ${response.status}`);
   const body = await response.json() as { choices?: { message?: { content?: string } }[] };
-  const parsed = JSON.parse(body.choices?.[0]?.message?.content ?? "{}") as { decision?: unknown; value?: unknown; job?: unknown; key?: unknown; screen?: unknown; lang?: unknown };
+  const parsed = parseDecisionJson(body.choices?.[0]?.message?.content ?? "{}") as { decision?: unknown; value?: unknown; job?: unknown; key?: unknown; screen?: unknown; lang?: unknown };
   const screen: { screen?: "same" | "other" } = parsed.screen === "same" || parsed.screen === "other" ? { screen: parsed.screen } : {};
   if (!DECISIONS.includes(parsed.decision as Decision)) throw new Error("decision outside the schema");
   let decision = parsed.decision as Decision;
@@ -974,6 +985,8 @@ export type TurnInput = {
   lang?: string;
   /** The session language before this turn, when the page's speech recognition proposes a switch to `lang`: the decision model confirms it. */
   langFrom?: string;
+  /** The newest words, when the server joined this segment to the guest's previous one (`text` is the joined whole). */
+  said?: string;
   /** The booking this guest is on, for the job's read-only booking tool. */
   reference?: string;
   /** What the page knows of the guest's booking; missing details are generated from the reference. */
@@ -1646,6 +1659,11 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
   // recognition proposes (one unclear English fragment flipped a German guest's reply to English), and a rule resuming a
   // finished job (a German room question joined to side talk resumed an unrelated job). The model labels, the code decides.
   const switching = input.langFrom !== undefined && sessionLang(input.langFrom) !== sessionLang(input.lang);
+  // A joined segment is shown to the decision model as earlier words and the latest words: side talk before a German room
+  // question made the whole read as unclear, and the question at the end went unanswered.
+  const latest = (input.said ?? "").trim();
+  const earlier = latest && input.text.trim().endsWith(latest) ? input.text.trim().slice(0, -latest.length).trim() : "";
+  const decisionText = earlier ? `Earlier words, joined because they came just before (may be side talk): "${earlier}"\nLatest words: "${latest}"` : input.text;
   const ruleResume = route?.kind === "followup" && route.by === "rules" && route.job.status !== "running";
   let pre: Decided | undefined;
   if (switching || ruleResume) {
@@ -1655,9 +1673,12 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
     input.signal.addEventListener("abort", stop, { once: true });
     const timer = setTimeout(stop, PRE_DECISION_MS);
     try {
-      const d = await modelDecision(eps.decision, input.text, input.segment, ctrl.signal, views, decisionState(input));
+      const d = await modelDecision(eps.decision, decisionText, input.segment, ctrl.signal, views, decisionState(input));
       pre = { ...d, by: "model", ms: since() };
-    } catch { /* no verdict: the established language stays, the rule's route stands */ } finally {
+    } catch (error) {
+      // No verdict: the page's switch and the rule's route stand, as before this check existed.
+      log(`tiers: decision before Tier 1 failed after ${since()} ms: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
       clearTimeout(timer);
       input.signal.removeEventListener("abort", stop);
     }
@@ -1666,7 +1687,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
   if (switching) {
     const heard = sessionLang(input.lang), from = sessionLang(input.langFrom);
     // The switch stands only when the model replies in the language heard and the segment is a real message to BellBot.
-    const keep = pre === undefined || pre.lang !== heard || pre.decision === "side" || pre.decision === "noise" || pre.decision === "unclear";
+    const keep = pre !== undefined && (pre.lang !== heard || pre.decision === "side" || pre.decision === "noise" || pre.decision === "unclear");
     const lang = keep ? from : heard;
     emit({ t: "lang", lang, from, heard, by: pre ? "model" : "fallback", ms: since() });
     input = { ...input, lang };
@@ -1702,6 +1723,9 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
     early = undefined;
     ruled = undefined;
   }
+  // A rule's "none" only says a short live reply is enough; it no longer pre-empts the decision model, which labels the segment
+  // (room, key, side, noise) inside the window Tier 1 already waits. A bare yes/no, an answer to BellBot's question and a name keep the rule.
+  if (ruled === "none" && nameOnly === undefined && !followUp && !askedUpdate && !cancelled && !yesNo && !answering && !shown) ruled = undefined;
   const pinned = !cancelled && !askedUpdate && !followUp && ruledByRule !== "delegate" && staysLocal(input.text);
   let decided: Decided | undefined;
   let following: Promise<void> | undefined;
@@ -1860,7 +1884,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
 
   // Tier 2, the model half: beside Tier 1, never in front of it.
   if (pre && ruled === undefined && early === undefined) announce({ ...pre, ...(pre.decision === "delegate" && META_TALK.test(input.text) ? { decision: "none" as const } : {}) });
-  const decision = ruled !== undefined || early !== undefined || pre ? Promise.resolve() : modelDecision(eps.decision, input.text, input.segment, input.signal, views, decisionState(input))
+  const decision = ruled !== undefined || early !== undefined || pre ? Promise.resolve() : modelDecision(eps.decision, decisionText, input.segment, input.signal, views, decisionState(input))
     .then((d) => announce({ ...d, ...(d.decision === "delegate" && META_TALK.test(input.text) ? { decision: "none" as const } : {}), by: "model", ms: since() }))
     .catch(() => { /* advisory: Tier 1 has answered either way */ });
 
