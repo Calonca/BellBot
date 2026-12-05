@@ -46,7 +46,7 @@
         '<span class="vf-vert">' + EDGE('t1>t3', true) + EDGE('t3>t1', true) + '</span>' +
         '<div class="vf-chips" data-chips>' + DECISIONS.map((d) => '<span data-branch="' + d + '">' + d + '</span>').join('') + '</div>' +
       '</div>' +
-      '<aside class="vf-chat"><h4>Conversation</h4><ol data-chat></ol></aside>' +
+      '<aside class="vf-chat"><h4>Conversation</h4><ol data-chat tabindex="0" aria-label="Conversation as it happened"></ol></aside>' +
     '</div>' +
     '<p class="vf-return"><span data-edge="spk>mic" tabindex="0" role="button">Speaker &rarr; mic &middot; barge-in</span></p>' +
     '<p class="vf-detail" data-detail>Hover or tap a step: what it is, what it decided, the whole text.</p>' +
@@ -422,6 +422,10 @@
     drawChat();
     drawTurns();
   }
+  // A conversation that grows must scroll: the newest line is read, not the oldest. Sticking is a property
+  // of the panel, not the operator's pointer: scrolling up holds the view (a line about to be read), and
+  // coming back to the bottom resumes the stick.
+  let chatStuck = true;
   function drawChat() {
     const sig = chat.map((c) => c.who + ':' + c.text + (c.ignored ? '!' : '')).join('\n');
     if (sig === lastChat) return;
@@ -430,7 +434,12 @@
       '<span class="vf-who">' + (c.who === 'guest' ? 'Guest' : c.who === 'live' ? 'Live reply' : c.who === 'thinking' ? 'Thinking' : c.who === 'side' ? 'Side talk' : 'Noise') + '</span>' +
       '<span class="vf-said">' + esc(c.text.slice(0, 300)) + '</span></li>').join('')
       : '<li class="vf-msg vf-empty">Nothing yet: the guest\u2019s line and the reply land here.</li>';
+    if (chatStuck) chatEl.scrollTop = chatEl.scrollHeight;
   }
+  chatEl.addEventListener('scroll', () => {
+    // 12 px of slack: a fractional scrollTop on a scaled display must not unstick the panel.
+    chatStuck = chatEl.scrollHeight - chatEl.scrollTop - chatEl.clientHeight <= 12;
+  });
   function drawTurns() {
     const rows = turns.filter((t) => t.busy).slice(-5);
     const sig = rows.map((t) => [t.n, t.stt, t.dec, t.live, t.job, t.jobStatus, t.tts, t.barge].join('|')).join(';');

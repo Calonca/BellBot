@@ -1261,6 +1261,25 @@
   // Barge-in in two steps: the reply goes silent on the first voiced frames (about 64 ms of speech),
   // and only 250 ms of speech makes it an interruption. A cough or a breath un-ducks it where it was.
   let ducked = null;
+  /* Echo-aware barge-in. The iPad's speaker feeds the microphone: echoCancellation removes most of it, but
+     not all, so the VAD used to hear BellBot's own voice and ducked the reply 150-400 ms after it started
+     and un-ducked it 250-350 ms later, over and over: the guest heard the reply pump in volume (#143).
+     Two cheap guards, both relative to what is playing, not absolute:
+       · the reply has to have been audible for ECHO_GUARD_MS before its own onset can count (the first
+         300 ms of a clip is the part echo cancellation and the room take longest to settle), and
+       · speech only counts as the guest's when the microphone is louder than the level the output was
+         last measured at: BellBot's own echo never is, a guest talking over it is. The reference level is
+         written by the playback tap (tapNode) when it runs, and moves with the clip's gain otherwise. */
+  const ECHO_GUARD_MS = 300;
+  // What reaches the microphone from the speaker, relative to the clip's own level: echo cancellation leaves
+  // the residual far below what plays, so a frame 10 dB under the playing clip is BellBot, not the guest.
+  const ECHO_RESIDUAL = 0.32; // -10 dB
+  let playbackFrom = 0;       // when the current reply became audible (0: nothing playing)
+  const echoReference = () => {
+    const c = playback && playback.clip ? playback.clip() : null;
+    if (!c || !c.started || c.stopped || ducked) return 0; // nothing audible: any speech is the guest's
+    return (c.rms || 0) * ECHO_RESIDUAL;
+  };
   const mark = (name, detail) => { try { performance.mark('bb:' + name, { detail }); } catch (e) { /* old WebKit */ } };
   function duckPlayback(by = 'voice') {
     if (ducked || !playback) return;
@@ -1360,13 +1379,13 @@
   function clipStats(buffer) {
     const d = buffer.getChannelData(0);
     const win = Math.min(d.length, Math.round(buffer.sampleRate * 0.01));
-    let headPeak = 0, headRms = 0, headDc = 0, tailPeak = 0, peak = 0, clipped = 0;
+    let headPeak = 0, headRms = 0, headDc = 0, tailPeak = 0, peak = 0, clipped = 0, all = 0;
     for (let i = 0; i < win; i++) { const v = d[i]; headPeak = Math.max(headPeak, Math.abs(v)); headRms += v * v; headDc += v; if (Math.abs(v) >= 1) clipped++; }
     for (let i = Math.max(0, d.length - win); i < d.length; i++) tailPeak = Math.max(tailPeak, Math.abs(d[i]));
-    for (let i = 0; i < d.length; i++) { const a = Math.abs(d[i]); if (a > peak) peak = a; if (a >= 0.99) clipped++; }
+    for (let i = 0; i < d.length; i++) { const v = d[i], a = Math.abs(v); if (a > peak) peak = a; if (a >= 0.99) clipped++; all += v * v; }
     const r3 = (x) => Math.round(x * 1000) / 1000;
     return { headPeak: r3(headPeak), headRms: r3(Math.sqrt(headRms / Math.max(1, win))), headDc: r3(headDc / Math.max(1, win)),
-      tailPeak: r3(tailPeak), peak: r3(peak), clipped };
+      tailPeak: r3(tailPeak), peak: r3(peak), clipped, rms: r3(Math.sqrt(all / Math.max(1, d.length))) };
   }
   // A clip is decoded once: a reply's sentences are played once, and the URL is revoked after.
   function decodeClip(url) {
@@ -1404,7 +1423,7 @@
       tailPeak: stat.tailPeak, peak: stat.peak, clipped: stat.clipped });
     const gainTo = (to, rampMs, reason) => { if (AUDIODEBUG || reason === 'duck' || reason === 'unduck') traceEvent('audio.gain', { id, to, rampMs, reason, from: Math.round((gain.gain.value || 0) * 1000) / 1000 }); };
     const clip = {
-      id, started: false, stopped: false, muted: false, t0: 0, dur: buffer.duration || 0, gain, readyAt: performance.now(),
+      id, started: false, stopped: false, muted: false, t0: 0, dur: buffer.duration || 0, gain, readyAt: performance.now(), rms: stat.rms,
       // The tail ramp, re-applied after a duck cancelled whatever was scheduled.
       scheduleTail() {
         const at = clip.t0 + clip.dur;
@@ -1621,10 +1640,18 @@
       }
     };
     // Barge-in on Silero frames: duck after 2 voiced frames, confirm after 250 ms, un-duck after 200 ms quiet.
+    // Two echo-aware guards while BellBot is audible (#143): no voiced frame counts in the first 300 ms of a
+    // clip (the part echo cancellation takes longest to settle, and the part that used to duck every reply),
+    // and the microphone has to be louder than the echo the speaker leaves in it. BellBot's own voice is
+    // never louder than itself; a guest talking over it is.
     let voicedMs = 0, unvoicedMs = 0;
-    const bargeFrame = (prob) => {
+    const echoGuard = () => ['speaking', 'preparingSpeech'].includes(voice.state) && playbackFrom > 0
+      && performance.now() - playbackFrom < ECHO_GUARD_MS;
+    const bargeFrame = (prob, rms) => {
       const live = r === rec && r.stream === stream;
       if (!live || !['idle', 'preparingSpeech', 'speaking'].includes(voice.state)) { voicedMs = 0; unvoicedMs = 0; return; }
+      const echoing = prob > 0.5 && (echoGuard() || (playback && rms !== null && rms <= echoReference()));
+      if (echoing) { voicedMs = 0; return; }
       if (prob > 0.5) {
         voicedMs += 32;
         unvoicedMs = 0;
@@ -1634,18 +1661,21 @@
     };
     // The loudness jump: the reply pauses when the microphone jumps 15 dB over its quiet floor for two
     // buffers (about 42 ms), before Silero has a verdict; Silero un-ducks it 200 ms later if nobody speaks.
-    let floorDb = -60, jumps = 0;
+    let floorDb = -60, jumps = 0, lastRms = null;
     const onLevel = (rms) => {
       const db = 20 * Math.log10(rms + 1e-7);
       const live = r === rec && r.stream === stream;
       const duplex = live && playback && ['preparingSpeech', 'speaking'].includes(voice.state);
+      // The loudness jump also has to clear the echo: BellBot's own voice never jumps over what it is playing.
+      const overEcho = rms > echoReference();
       if (db > floorDb + 15 && db > -45) jumps++;
       else { jumps = 0; floorDb += (db - floorDb) * (db < floorDb ? 0.3 : 0.02); }
-      if (BARGE_ENERGY && duplex && r.vad && jumps >= 2 && !ducked) { unvoicedMs = 0; duckPlayback('energy'); }
+      if (BARGE_ENERGY && duplex && r.vad && jumps >= 2 && !ducked && overEcho && !echoGuard()) { unvoicedMs = 0; duckPlayback('energy'); }
+      lastRms = rms;
     };
     r.capture = window.BellBotVAD.capture(stream, ({ prob, end }) => {
       if (r.vad && prob !== null) {
-        bargeFrame(prob);
+        bargeFrame(prob, lastRms);
         gate(prob > 0.5, prob < 0.5, 32, end);
         // The last 300 frames, for the latency harness and the iPad web inspector (debug only).
         if (!debugOn()) return;
@@ -1785,9 +1815,13 @@
         mark('stt-final', { text: res && res.text });
         // The guest's language, as speech recognition heard it: the answer and BellBot's voice follow it.
         // Parakeet reports none of its own (#134), so a turn with no language leaves the last one in place.
-        if (res && res.ok && SWISS_LANGS.has(res.language) && spokenText(res.text) && res.language !== guestLang) {
-          traceEvent('voice.language', { from: guestLang, to: res.language, engine: res.engine });
-          guestLang = res.language;
+        // The transcriber's own verdict when the words agree with it; Parakeet's English model always says
+        // "en", so the words decide there and the reply, and its voice, follow the guest.
+        const heard = res && res.ok ? guessLang(spokenText(res.text)) : '';
+        const lang = heard || (res && SWISS_LANGS.has(res.language) ? res.language : '');
+        if (lang && spokenText(res.text) && lang !== guestLang) {
+          traceEvent('voice.language', { from: guestLang, to: lang, engine: res.engine, by: heard ? 'words' : 'stt' });
+          guestLang = lang;
         }
         if (current !== voiceAttempt) fail('Cancelled.');
         // The dev server's own sentence (still preparing, or why whisper is missing) beats a guess.
@@ -1831,6 +1865,28 @@
   // Only Switzerland's languages (German, French, Italian; Romansh isn't in Whisper) plus English, the hotel's
   // default. Anything else Whisper thinks it heard is transcribed again in the guest's current language.
   const SWISS_LANGS = new Set(['de', 'fr', 'it', 'en']);
+  /* The language of a transcript, from the words themselves. Parakeet's English model reports "en" for every
+     turn it decodes, so a guest asking "Et tu parles français?" came back as English and the French reply was
+     rendered with the English voice (#143). A word that belongs to one of the hotel's languages and to no
+     other decides it; two of them, or an accent that only one language has, is enough. */
+  const LANG_WORDS = {
+    fr: /(bonjour|merci|oui|non|parles?|parlez|fran[cç]ais|vous|nous|avec|pour|bien|s'il|pla[iî]t|au revoir|bonsoir|où|comment|pourquoi|combien|petit|déjeuner|chambre|je|suis|est|les|des|une|qui|que)/gi,
+    it: /(ciao|grazie|s[iì]|no|parli|parla|italiano|buongiorno|buonasera|arrivederci|dove|come|perch[eé]|quanto|colazione|camera|sono|non|capisci|capisce|per favore|mi|tu|lei)/gi,
+    de: /(hallo|guten (morgen|abend|tag)|danke|bitte|ja|nein|sprechen|spreche|deutsch|fr[üu]hst[üu]ck|zimmer|wie|wo|warum|nicht|ich|sie|wir|und|ist|das|der|die|mit|f[üu]r)/gi,
+  };
+  const LANG_ACCENT = { fr: /[çèêîôûœà]/i, it: /[ìòàùè]/i, de: /[äöüß]/i };
+  function guessLang(text) {
+    const t = String(text || '');
+    if (!t.trim()) return '';
+    const score = {};
+    for (const [lang, re] of Object.entries(LANG_WORDS)) {
+      const hits = new Set((t.match(re) || []).map((w) => w.toLowerCase()));
+      score[lang] = hits.size + (LANG_ACCENT[lang].test(t) ? 1 : 0);
+    }
+    const ranked = Object.entries(score).sort((a, b) => b[1] - a[1]);
+    const [best, n] = ranked[0];
+    return n >= 2 && n > ranked[1][1] ? best : '';
+  }
   // A partial may be skipped by the server while another clip decodes (Parakeet), so finals never wait for it.
   async function transcribeSwiss(wav, partial) {
     const t0 = performance.now();
@@ -1891,8 +1947,10 @@
       closed = true;
       traceEvent('audio.end', { heard: heard.done });
       if (replying === heard) replying = null;
+      // What the guest heard is what finished playing, not what started: a sentence counted as "started"
+      // before its clip decoded, so a reply cut in its first 250 ms was reported as heard in full (#143).
       if (cutByGuest && heard.done < heard.texts.length) {
-        lastReply = { spoken: heard.texts.slice(0, heard.started).join(' '), unsaid: heard.texts.slice(heard.started).join(' '), truncated: true, sent: false };
+        lastReply = { spoken: heard.texts.slice(0, heard.done).join(' '), unsaid: heard.texts.slice(heard.done).join(' '), truncated: true, sent: false };
         emit('reply.truncated', { spoken: lastReply.spoken, unsaid: lastReply.unsaid });
       }
       cutByGuest = false;
@@ -1902,11 +1960,12 @@
       if (playback && playback.id === current) playback = null;
       // The reply is over: back to idle first, so restVoice re-arms the normal listening (standby), not
       // the louder barge-in bar that only applies while BellBot is actually talking.
+      playbackFrom = 0;
       if (current === voiceAttempt) { if (voice.state === 'speaking' || voice.state === 'preparingSpeech') setVoice('idle'); restVoice(); }
       resolveFinished();
     };
     playback = { id: current, clip: () => audio, stop: () => { ended = true; queue.length = 0; if (audio) audio.stop(); try { speechSynthesis.cancel(); } catch (e) { /* none */ } close(); } };
-    const started = () => { traceEvent('audio.play', { synth: 'kokoro' }); if (current === voiceAttempt && voice.state !== 'speaking') setVoice('speaking'); };
+    const started = () => { traceEvent('audio.play', { synth: 'kokoro' }); playbackFrom = performance.now(); if (current === voiceAttempt && voice.state !== 'speaking') setVoice('speaking'); };
     const next = async () => {
       if (closed || current !== voiceAttempt) return;
       if (playing) heard.done = Math.min(heard.started, heard.done + 1);

@@ -38,7 +38,14 @@ def main():
             req = json.loads(line)
             t = time.perf_counter()
             samples, sr = k.create(req["text"], voice=req["voice"], speed=1.0, lang=req["lang"])
-            pcm = (np.clip(np.asarray(samples, dtype=np.float32), -1, 1) * 32767).astype("<i2")
+            # One fixed peak for every voice: Kokoro's voices differ threefold in loudness (the Italian
+            # voice clipped at full scale where the English one peaks at 0.45), so a sentence in one
+            # voice blared over another. Normalise to -2 dBFS, then limit: nothing ever clips.
+            samples = np.asarray(samples, dtype=np.float32)
+            peak = float(np.max(np.abs(samples))) if samples.size else 0.0
+            if peak > 1e-6:
+                samples = samples * (0.8 / peak)
+            pcm = (np.clip(samples, -0.98, 0.98) * 32767).astype("<i2")
             with wave.open(req["out"], "wb") as w:
                 w.setnchannels(1)
                 w.setsampwidth(2)

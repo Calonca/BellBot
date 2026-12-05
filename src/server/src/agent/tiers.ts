@@ -56,6 +56,8 @@ export const LIVE_SYSTEM = "You are BellBot, the night concierge robot at Maison
   "models, tools, colleagues or a system. " +
   "If the guest's words make no sense together (a garbled speech transcript), reply only: " + JSON.stringify("Sorry, could you say that again?") + " " +
   "If the guest asks whether you can hear them, say yes, you can hear them, and ask what they need. " +
+  "If the guest asks what they just said, or asks you to repeat yourself, answer from the conversation above: quote their " +
+  "own words back, or say your last sentence again. That is a real question, never a garbled transcript. " +
   "A question about you yourself (your name, your surname, where you are, what you are) is always meaningful: " +
   "answer it from the facts, never ask them to say it again. " +
   "Never name a tool, a function, an API or a service: you are speaking aloud to a guest, so say only what you can tell them or check for them. " +
@@ -78,16 +80,23 @@ export const DECISION_SYSTEM = "You triage one speech segment heard by a hotel c
   "side = people talking to each other, a phone call, a TV, or talk about BellBot in the third person. The bracketed line before the words carries the kiosk's cheap signals, and facing=no or sinceBotMs in the thousands is a strong side prior. A segment said to someone else is never answered.\n" +
   "noise = an empty or near-empty transcript, a cough, or the robot's own echo.\n" +
   "Only a segment addressed to BellBot takes one of the route classes:\n" +
+  "A question about this conversation is always none, never unclear and never delegate: the guest asks what was just " +
+  "said, whether BellBot heard or remembers it, or asks it to repeat itself, and the live reply answers from what it was given.\n" +
   "none = a short spoken reply is enough: greetings, small talk, thanks, questions about the hotel (breakfast, Wi-Fi, " +
-  "check-out, gym, lifts, reception), yes/no, \"do you hear me\", \"can you hear me\", \"hello?\", or anything a receptionist answers in one sentence.\n" +
+  "check-out, gym, lifts, reception), yes/no, \"do you hear me\", \"can you hear me\", \"hello?\", a question about the conversation " +
+  "itself (\"what did I say?\", \"what did you say?\", \"can you repeat that?\", \"did you hear me?\", \"do you remember what I asked?\"), " +
+  "or anything a receptionist answers in one sentence.\n" +
   "delegate = a concrete guest request that needs thinking or knowledge: planning an evening, a day or a trip, recommendations with conditions, comparisons, " +
   "explanations (\"explain why\"), history, multi-step questions, anything needing more than two sentences. Never delegate a remark, an opinion, " +
   "feedback, or talk about BellBot itself, its tools, delegation, models, the demo or the code: that is none (said to BellBot) or side (said to a colleague).\n" +
+  "A question about this conversation is always none, never unclear and never delegate: the guest asks what was just said, whether BellBot " +
+  "heard or remembers it, or asks it to repeat itself, and the live reply answers from what it was given.\n" +
   "map = show a named place on a map. navigate = walking directions to a named place. nearby = search a category near " +
   "the hotel (cafes, pharmacies). ride = a car or taxi to a destination. stay = the guest's reservation, room or checkout date.\n" +
   "unclear = said to BellBot, but the words are a broken speech transcript: a garbled run of words or a fragment of a sentence " +
   "(\"Put it first time.\", \"And the of the\"). A fluent sentence is never unclear, however odd its subject. Never delegate these.\n" +
-  "Worked examples: \"can you hear me?\" is none; \"Put it first time.\" is unclear; \"plan our evening, dinner then a museum, and explain why\" is delegate; \"[segment faces=2 facing=no] yeah people have Revolut so they can just use it\" is side, because not one word is for BellBot; developers talking about the system are side: \"We ship this\", \"So maybe it's not built yet\", \"which I guess we are solving\", \"in the backlog so\", \"Better than the crackling for sure\", \"the latency is still too high\" are all side; \"Yes, you should use the tool, you should delegate the thinking in this case\" is none, never delegate, because it asks nothing about Basel or the hotel.\n" +
+  "Worked examples: \"can you hear me?\" is none; \"What did I say in the last message?\" is none; \"Could you say that again?\" is none; " +
+  "\"Put it first time.\" is unclear; \"plan our evening, dinner then a museum, and explain why\" is delegate; \"[segment faces=2 facing=no] yeah people have Revolut so they can just use it\" is side, because not one word is for BellBot; developers talking about the system are side: \"We ship this\", \"So maybe it's not built yet\", \"which I guess we are solving\", \"in the backlog so\", \"Better than the crackling for sure\", \"the latency is still too high\" are all side; \"Yes, you should use the tool, you should delegate the thinking in this case\" is none, never delegate, because it asks nothing about Basel or the hotel.\n" +
   "value = the place, category or destination for map, navigate, nearby and ride; empty otherwise. Reply with JSON only.";
 
 export const DECISIONS = ["none", "delegate", "unclear", "side", "noise", "map", "navigate", "nearby", "ride", "stay", "followup", "status"] as const;
@@ -138,6 +147,10 @@ export type Decided = { decision: Decision; value: string; by: "rules" | "model"
 const HOTEL_FACT = /\b(breakfast|wi-?fi|wireless|internet|password|check-?in|check-?out|checkout|gym|lift|elevator|reception|lounge|room \d{3}|key|towel|luggage|parking|pool|spa|sauna|laundry|minibar|pillow|where are you|address|surname)\b/i;
 const SMALL_TALK = /^(hi|hello|hey|hallo|gr[üu]ezi|bonjour|ciao|good (morning|afternoon|evening|night)|thanks?|thank you|merci|danke|ok(ay)?|cool|great|nice|bye|goodbye|see you|how are you|how('s| is) it going|how are things|who are you|what('s| is) your (name|surname|job)|where are you( from| located| based)?|where (is|are) (the hotel|this|it)|what can you do|are you (a robot|real|human|there|listening|awake)|yes|no|sure|((can|do) you (still )?(hear|heard|see|understand) me|you (there|ok\b))|hello[?.!]*$)/i;
 const NEEDS_THINKING = /\b(plan|itinerary|schedule|recommend|suggest|ideas?|compare|difference between|explain|why|history|tell me (about|more)|what should (i|we) do|where should (i|we)|things to do|spend (a|the|my|our)|day trip|with (kids|children|a baby|my family)|romantic|budget|rainy day|best (way|place|time|restaurant|museum))\b/i;
+/** A question about the conversation itself: recalled, repeated, or confirmed. Always a live reply. */
+const RECALL = /\b(what did (i|you) (just )?(say|ask|mean|tell)|what was (my|your) (last|last question|previous)|did you (hear|catch|get|understand|remember)|do you remember|(if|what) i (said|asked)|say (that|it) again|repeat (that|it|yourself)|come again|sorry,? what|pardon)\b/i;
+/** The meta questions never delegate and are never "unclear": Tier 1 answers them from what it was handed (#143). */
+export const isRecall = (text: string): boolean => RECALL.test(text);
 /** Hotel facts, language, room and stay: Tier 1 answers from the facts and never promises to look further. */
 export const LIVE_PINNED = "\nAnswer this yourself from the hotel facts. Never say you will look into it. If the facts do not have it, " +
   "say reception can help; for their room or booking, answer from their booking below.";
@@ -153,7 +166,7 @@ export const staysLocal = (text: string): boolean => HOTEL_FACT.test(text) || LA
 /** Zero-latency first pass over the chat bucket. `undefined` means: ask the decision model. */
 export const ruleDecision = (text: string): "none" | "delegate" | undefined => {
   const t = text.trim();
-  if (staysLocal(t)) return "none";
+  if (staysLocal(t) || isRecall(t)) return "none";
   if (NEEDS_THINKING.test(t) && !META_TALK.test(t)) return "delegate";
   if (HOTEL_FACT.test(t)) return "none";
   if (SMALL_TALK.test(t) && t.split(/\s+/).length <= 8) return "none";
