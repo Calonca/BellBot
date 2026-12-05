@@ -9,6 +9,8 @@ enum VoiceModelID: String, CaseIterable, Sendable {
     case qwen3 = "qwen3-tts"
     /// Speech recognition, not a voice: downloaded through the same pinned files and `ModelDownloader`.
     case parakeetUltra = "parakeet-ultra-coreml"
+    /// BellBot's German voice (Kokoro has none): Piper thorsten, beside the resident Kokoro voice.
+    case piperGerman = "piper-de-thorsten-medium"
 }
 
 struct VoiceModelSpec: Identifiable {
@@ -125,6 +127,23 @@ enum VoiceModelCatalog {
         summary: "Qwen3-TTS 12 Hz (Alibaba Qwen, Apache-2.0): talker LM + 15-step code predictor + codec decoder, 10 languages including DE, FR, IT.",
         computeNote: "", voices: [], files: [], makeEngine: nil,
         unavailableReason: "ONNX exports exist (onnx-community, and a mobile int4 build of about 0.8 GB), but nobody has a Swift loop for them: running one means porting the two-level generation loop (talker KV cache, 15-codebook predictor, streaming codec) first. The ready Swift packages use Core ML or MLX and need iOS 18, while this app targets iOS 17.")
+
+    // MARK: German voice
+
+    /// Piper de_DE thorsten medium (Thorsten Müller's dataset, CC0; Piper MIT) in sherpa-onnx's export: a native German
+    /// speaker for German replies, where Kokoro would read German with an English voice. Not in `all`: it is not a
+    /// voice-screen choice but the German half of the guest voice, downloaded after Kokoro (`GuestVoiceDefault`).
+    static let germanVoice = VoiceModelSpec(
+        id: .piperGerman, name: "Piper thorsten (German) · medium",
+        summary: "Piper VITS de_DE-thorsten-medium (MIT; voice data CC0) via sherpa-onnx, phonemized by espeak-ng from the Kokoro files. 22 kHz.",
+        computeNote: "One VITS graph on the CPU, 4 threads.",
+        voices: [VoiceOption(key: "0", name: "thorsten (German, male)", languages: [.de])],
+        files: VoiceModelFiles.piperGerman,
+        makeEngine: KokoroEngine.runtimeAvailable ? {
+            PiperEngine(modelFile: "de_DE-thorsten-medium.onnx",
+                        espeakData: VoiceBenchStorage.directory(for: .kokoroInt8).appendingPathComponent("espeak-ng-data"))
+        } : nil,
+        unavailableReason: KokoroEngine.runtimeAvailable ? nil : runtimeMissing)
 
     // MARK: Speech recognition
 

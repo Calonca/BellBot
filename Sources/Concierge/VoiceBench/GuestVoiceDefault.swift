@@ -10,6 +10,12 @@ enum GuestVoiceDefault {
         guard spec.isAvailable else { return }
         if VoiceBenchStorage.missingFiles(for: spec).isEmpty {
             Task { await VoiceBenchWorker.guestVoice.warmGuestVoice() }
+            // Then the German voice (63 MB), so German replies have a German speaker.
+            let german = VoiceModelCatalog.germanVoice
+            if german.isAvailable, !VoiceBenchStorage.missingFiles(for: german).isEmpty,
+               !BellBotModel.forcedOffline, !ModelDownloader.shared.isDownloading(german.id) {
+                ModelDownloader.shared.download(german)
+            }
             return
         }
         guard !BellBotModel.forcedOffline, !ModelDownloader.shared.isDownloading(spec.id) else { return }

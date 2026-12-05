@@ -745,6 +745,11 @@ enum VoiceModelFiles {
         RemoteFile(repo: "onnx-community/chatterbox-multilingual-ONNX", revision: "452d3f434aa592098f1eedac9099f33642ab2da5", path: "tokenizer.json", size: 71798),
     ]  // 1,555,820,227 bytes
 
+    static let piperGerman: [RemoteFile] = [
+        RemoteFile(repo: "csukuangfj/vits-piper-de_DE-thorsten-medium", revision: "da8bed7888b27d17e1aa8fbd53e6703ab939583a", path: "de_DE-thorsten-medium.onnx", size: 63201421, sha256: "1c305abe13dda2f50a9783da3e7645396833cdf2d09f24fa9a823c91293d65a6"),
+        RemoteFile(repo: "csukuangfj/vits-piper-de_DE-thorsten-medium", revision: "da8bed7888b27d17e1aa8fbd53e6703ab939583a", path: "tokens.txt", size: 907),
+    ]
+
     static let parakeetUltra: [RemoteFile] = [
         RemoteFile(repo: "FluidInference/parakeet-ultra-coreml", revision: "95eaa59a39d4394f047a4dc5cce480388a60d1b6", path: "Decoder.mlmodelc/analytics/coremldata.bin", size: 243, sha256: "fe92b6cfaa012abd5248c0bc877832f19807015abffc60d87b8ccc8ccb48b3b5"),
         RemoteFile(repo: "FluidInference/parakeet-ultra-coreml", revision: "95eaa59a39d4394f047a4dc5cce480388a60d1b6", path: "Decoder.mlmodelc/coremldata.bin", size: 560, sha256: "3b06e66768f0df7e21795f50e2b29300e33eeb1a2579dc42c695279c2d308497"),

@@ -108,10 +108,32 @@ actor VoiceBenchWorker {
 
     static var hasInstalledGuestVoice: Bool { installedGuestModel != nil }
 
+    /// The German voice, resident beside Kokoro once a German reply needs it (63 MB). It reads espeak-ng data from
+    /// the Kokoro folder, so it counts as installed only with Kokoro's Int8 files there too.
+    private var germanEngine: VoiceEngine?
+    private static var germanVoiceInstalled: Bool {
+        let german = VoiceModelCatalog.germanVoice, kokoro = VoiceModelCatalog.kokoroInt8
+        return german.isAvailable && german.files.allSatisfy { VoiceBenchStorage.isComplete($0, for: german.id) }
+            && kokoro.files.allSatisfy { VoiceBenchStorage.isComplete($0, for: kokoro.id) }
+    }
+    private func germanReply(_ text: String) throws -> SynthesisOutput? {
+        guard Self.germanVoiceInstalled, let make = VoiceModelCatalog.germanVoice.makeEngine,
+              let voice = VoiceModelCatalog.germanVoice.voices.first else { return nil }
+        if germanEngine == nil {
+            let engine = try make()
+            try engine.load(directory: VoiceBenchStorage.directory(for: .piperGerman), compute: .cpu)
+            germanEngine = engine
+        }
+        try Task.checkCancellation()
+        return try germanEngine?.synthesize(text: text, language: .de, voice: voice)
+    }
+
     /// In the guest's language: the default voice when it speaks it (af_heart reads English and German),
     /// otherwise Kokoro's first voice for that language.
     func synthesizeGuestReply(_ text: String, language: VoiceLanguage = .en) throws -> SynthesisOutput? {
         try Task.checkCancellation()
+        // German in a German voice; a failed Piper load falls back to Kokoro's accented German.
+        if language == .de, let output = try? germanReply(text) { return output }
         let voices = Self.installedGuestModel?.voices.filter { $0.languages.contains(language) } ?? []
         guard let spec = Self.installedGuestModel,
               let voice = voices.first(where: { $0.key == VoiceModelCatalog.guestDefaultVoiceKey }) ?? voices.first else {
