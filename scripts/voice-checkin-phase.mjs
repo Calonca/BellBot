@@ -128,8 +128,8 @@ async function runCase({ playwright, executablePath, origin, args, name, wavs, l
     await page.waitForTimeout(1500); await shot('4-face');
     r.done = await waitFor(() => has((e) => e.name === 'checkin.done' || (e.name === 'tts.start' && /room key|printed/i.test(e.p.text || ''))), 40000);
     await page.waitForTimeout(2500); await shot('5-done');
-    if (args.frames) { await page.waitForTimeout(+args.after || 30000); await shot('6-after'); }
   }
+  if (args.frames) { await page.waitForTimeout(+args.after || 30000); await shot('6-after'); }
   await filming;
   r.director = director.map((d) => `${d.from}>${d.to}(${d.why})@${(d.t / 1000).toFixed(1)}`);
   const all = await evs();
