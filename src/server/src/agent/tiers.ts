@@ -25,10 +25,10 @@
  */
 import { HOTEL_FACTS } from "./orchestrator.ts";
 import { bookingPrompt, type BookingInput } from "./booking.ts";
-import { HOTEL_WHERE, THIRD_PERSON, guardFacts, tidySentence, type JobDebug, type JobStatus, type JobView, type Jobs } from "./jobs.ts";
+import { HOTEL_WHERE, THIRD_PERSON, accentTest, guardFacts, nothingNearClaim, tidySentence, type Distance, type JobDebug, type JobStatus, type JobView, type Jobs } from "./jobs.ts";
 import { HOTEL, metersBetween } from "../maps/google.ts";
-import { log } from "../log.ts";
-import { ACK_LINE, COMING_LINE, DELIVER_MOVED_OPENER, DELIVER_OPENERS, DOING_LINE, ECHO_YES, FALLBACK_LINE, OFFER_TO_CHECK, PROGRESS_LINE, STILL_LINE, STOPPED_LINE, TOO_LINE, confirmedAsk, inLang, line, sessionLang } from "./lang.ts";
+import { log, trace } from "../log.ts";
+import { ACK_LINE, COMING_LINE, DELIVER_MOVED_OPENER, DELIVER_OPENERS, DOING_LINE, ECHO_YES, FALLBACK_LINE, OFFER_TO_CHECK, PROGRESS_LINE, STILL_LINE, STOPPED_LINE, TOO_LINE, confirmedAsk, deaccent, inLang, line, sessionLang } from "./lang.ts";
 /* ------------------------------------------------------------------------------------ prompts */
 const LANGUAGE_NAMES: Readonly<Record<string, string>> = {
   en: "English", de: "German", fr: "French", it: "Italian", es: "Spanish", pt: "Portuguese"
@@ -204,21 +204,21 @@ const SEARCH_ASK = /\b(nearby|near (here|me|the hotel)|around here|in the area|c
 /** A recommendation or a plan asked for in Italian, French or German (English is NEEDS_THINKING). */
 const NEEDS_THINKING_INTL = /\b(consigli\w*|suggeri\w*|raccomand\w*|pianific\w*|programma|itinerario|cosa (posso|possiamo) (fare|vedere)|conseill\w*|recommand\w*|que (faire|visiter)|planifi\w*|empfehl\w*|was (kann|k[öo]nnen) (ich|wir) (machen|unternehmen|sehen)|planen|ausflug)\b/i;
 /** A concrete search, plan or recommendation: a job for the big model, whatever the decision model thinks. */
-const PLACE_QUESTION = /\?|\b(quali|qual[ei]?|quale|which|welche[snr]?|quels?|quelles?|come sono|wie sind|comment sont|ci sono|gibt es|y a-t-il|any|altr[iea]|other|another|andere[snm]?|autres?|più vicin\w*|näher\w*|plus proches?|closer|nearer)\b/i;
+const PLACE_QUESTION = /\?|\b(quali|qual[ei]?|quale|which|welche[snr]?|quels?|quelles?|come sono|wie sind|comment sont|ci sono|gibt es|y a-t-il|any|altr[iea]|other|another|andere[snm]?|autres?|pi[ùu] vicin\w*|n[äa]her\w*|plus proches?|closer|nearer)\b/i;
 /** "Uno più vicino?", "a closer one", "ein näheres": a nearer or another place, after places were talked about. */
-const NEARER = /\b(più vicin\w*|meno lontan\w*|vicino a me|qua vicino|lì (vicino|dintorni)|dintorni|altr[iea] (posti|ristoranti|post[oi])|closer|nearer|another (one|place)|other (places|ones)|näher\w*|in der nähe|andere[snm]? (lokal|restaurant|ort)\w*|plus pr[èe]s|plus proches?|d'autres)\b/i;
+const NEARER = /\b(pi[ùu] vicin\w*|meno lontan\w*|vicino a me|qua vicino|lì (vicino|dintorni)|dintorni|altr[iea] (posti|ristoranti|post[oi])|closer|nearer|another (one|place)|other (places|ones)|n[äa]her\w*|in der n[äa]he|andere[snm]? (lokal|restaurant|ort)\w*|plus pr[èe]s|plus proches?|d'autres)\b/i;
 export const nearerAsk = (text: string, history: readonly Message[]): string | undefined => {
-  if (!NEARER.test(text) || META_TALK.test(text)) return undefined;
-  const ask = [...history].reverse().find((m) => m.role === "user" && PLACE_CATEGORY.test(m.content))?.content.trim();
-  const talked = history.some((m) => PLACE_CATEGORY.test(m.content)) || PLACE_CATEGORY.test(text);
+  if (!accentTest(NEARER, text) || META_TALK.test(text)) return undefined;
+  const ask = [...history].reverse().find((m) => m.role === "user" && accentTest(PLACE_CATEGORY, m.content))?.content.trim();
+  const talked = history.some((m) => accentTest(PLACE_CATEGORY, m.content)) || accentTest(PLACE_CATEGORY, text);
   if (!talked) return undefined;
   if (ask && norm(ask) !== norm(text)) return `${ask} — ${text.trim()}`.slice(-600);
   // No earlier words of the guest's in reach: the kind of place BellBot was talking about goes with the words.
-  const kind = PLACE_CATEGORY.test(text) ? "" : [...history].reverse().map((m) => m.content.match(PLACE_CATEGORY)?.[0]).find(Boolean);
+  const kind = accentTest(PLACE_CATEGORY, text) ? "" : [...history].reverse().map((m) => m.content.match(PLACE_CATEGORY)?.[0] ?? deaccent(m.content).match(PLACE_CATEGORY)?.[0]).find(Boolean);
   return kind ? `${text.trim()} (${kind})` : text.trim();
 };
 export const concreteRequest = (text: string): boolean =>
-  !META_TALK.test(text) && ((PLACE_CATEGORY.test(text) && (SEARCH_ASK.test(text) || PLACE_QUESTION.test(text))) || NEEDS_THINKING_INTL.test(text) ||
+  !META_TALK.test(text) && ((accentTest(PLACE_CATEGORY, text) && (accentTest(SEARCH_ASK, text) || accentTest(PLACE_QUESTION, text))) || accentTest(NEEDS_THINKING_INTL, text) ||
     /\b(rating|recensioni|bewertung\w*|avis)\b/i.test(text));
 
 /** The guest's most recent concrete request in the recent history, newest first. */
@@ -306,7 +306,8 @@ export const localRoute = (text: string): { kind: RouteKind; value: string } => 
     return dest ? { kind: "navigate", value: dest } : { kind: "clarify", value: "Where would you like to go?" };
   }
   if (/\b(nearby|near me|near here|near the hotel|around here|nearest|closest)\b/i.test(t)) {
-    const cat = t.match(/\b(caf[ée]|coffee|restaurant|bar|pharmacy|chemist|atm|bank|supermarket|shop|hospital|bakery)\b/i)?.[1];
+    const cat = t.match(/\b(caf[ée]|coffee|restaurant|bar|pharmacy|chemist|atm|bank|supermarket|shop|hospital|bakery)\b/i)?.[1]
+      ?? deaccent(t).match(/\b(cafe|coffee|restaurant|bar|pharmacy|chemist|atm|bank|supermarket|shop|hospital|bakery)\b/i)?.[1];
     return { kind: "nearby", value: cat ?? "café" };
   }
   if (/\b(where|show me|find|map|locate)\b/i.test(t) && CITY_PLACE.test(t)) return { kind: "map", value: placeValue(t) };
@@ -818,7 +819,7 @@ export const phraseStatus = async (
       const sentence = m ? m[1] as string : all ? pending : "";
       if (!sentence.trim()) { if (all) pending = ""; return; }
       pending = m ? m[3] as string : "";
-      if (!THIRD_PERSON.test(sentence) && guardFacts(sentence, evidence, job.question).dropped.length === 0) {
+      if (!THIRD_PERSON.test(sentence) && inLang(sentence, lang) && guardFacts(sentence, evidence, job.question).dropped.length === 0) {
         const piece = (said ? " " : "") + sentence.trim();
         said += piece;
         out(piece);
@@ -832,13 +833,18 @@ export const phraseStatus = async (
     ], { maxTokens: 70, temperature: 0.3, signal })) { pending += delta; flush(false); }
     flush(true);
   } catch { pending = ""; }
-  if (!said && !signal.aborted) { said = holdLine(job.progress[job.progress.length - 1]?.text) + " The answer is coming."; out(said); }
+  if (!said && !signal.aborted) { said = holdLine(job.progress[job.progress.length - 1]?.text, lang) + " " + line(COMING_LINE, lang); out(said); }
   return said;
 };
 
-/** Fixed hold lines while a job runs; the progress text is code-written (agent/jobs.ts STATUS_FOR). */
-export const holdLine = (progress: string | undefined): string =>
-  progress ? `Still working on it. ${progress.replace(/[.]$/, "")}.` : "Still working on it, one moment.";
+/**
+ * Fixed hold lines while a job runs. The progress texts are code-written English for the debug panel
+ * (agent/jobs.ts STATUS_FOR): only an English session may hear one; every other language gets its fixed line.
+ */
+export const holdLine = (progress: string | undefined, lang?: string): string =>
+  sessionLang(lang) === "en"
+    ? progress ? `Still working on it. ${progress.replace(/[.]$/, "")}.` : "Still working on it, one moment."
+    : line(STILL_LINE, lang);
 
 const jobLine = (job: JobView): string => {
   const latest = job.progress[job.progress.length - 1]?.text;
@@ -908,6 +914,192 @@ const liveSystem = (input: TurnInput, delegated: boolean, job: JobView | undefin
   return system + extra + inLanguage(input.lang);
 };
 
+/* ---------------------------------------------------------- the retelling's fact guard */
+/** lowercase, diacritics stripped, non-letters collapsed to single spaces: the form names and number words compare in. */
+const foldNorm = (s: string): string => deaccent(s.toLowerCase()).replace(/[^\p{L}\d]+/gu, " ").replace(/\s+/g, " ").trim();
+/** Number words 1-19 per language (index = the number). */
+const UNITS: Record<string, readonly string[]> = {
+  en: ["", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"],
+  it: ["", "uno", "due", "tre", "quattro", "cinque", "sei", "sette", "otto", "nove", "dieci", "undici", "dodici", "tredici", "quattordici", "quindici", "sedici", "diciassette", "diciotto", "diciannove"],
+  fr: ["", "un", "deux", "trois", "quatre", "cinq", "six", "sept", "huit", "neuf", "dix", "onze", "douze", "treize", "quatorze", "quinze", "seize", "dix sept", "dix huit", "dix neuf"],
+  de: ["", "eins", "zwei", "drei", "vier", "fünf", "sechs", "sieben", "acht", "neun", "zehn", "elf", "zwölf", "dreizehn", "vierzehn", "fünfzehn", "sechzehn", "siebzehn", "achtzehn", "neunzehn"],
+};
+const TENS: Record<string, readonly string[]> = {
+  en: ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"],
+  it: ["", "", "venti", "trenta", "quaranta", "cinquanta", "sessanta", "settanta", "ottanta", "novanta"],
+  fr: ["", "", "vingt", "trente", "quarante", "cinquante", "soixante", "soixante", "quatre vingt", "quatre vingt"],
+  de: ["", "", "zwanzig", "dreißig", "vierzig", "fünfzig", "sechzig", "siebzig", "achtzig", "neunzig"],
+};
+/** Every written form a small integer can take in one language, normalized (hyphens and accents already folded). */
+export const numForms = (n: number, lang: string): string[] => {
+  const units = UNITS[lang] ?? UNITS.en as readonly string[];
+  const tens = TENS[lang] ?? TENS.en as readonly string[];
+  if (n < 1 || n > 99) return [];
+  if (n < 20) return [foldNorm(units[n] as string)];
+  const ten = Math.floor(n / 10), unit = n % 10;
+  const out: string[] = [];
+  if (lang === "de") {
+    // One word, unit first: sechsundzwanzig; "eins" shortens to "ein".
+    const u = unit === 1 ? "ein" : (units[unit] ?? "");
+    out.push(foldNorm(unit === 0 ? (tens[ten] as string) : `${u}und${tens[ten]}`));
+  } else if (lang === "fr") {
+    if (n < 70) {
+      if (unit === 0) out.push(foldNorm(tens[ten] as string));
+      else if (unit === 1) out.push(foldNorm(`${tens[ten]} et un`));
+      else out.push(foldNorm(`${tens[ten]} ${units[unit]}`));
+    } else if (n < 80) {
+      // soixante-dix … soixante-dix-neuf: 60 + the teens.
+      const rest = n - 60;
+      out.push(foldNorm(rest === 11 ? "soixante et onze" : `soixante ${units[rest]}`));
+    } else {
+      // quatre-vingt(s) … quatre-vingt-dix-neuf: 80 + the teens past 90.
+      if (n === 80) out.push(foldNorm("quatre vingts"), foldNorm("quatre vingt"));
+      else if (n < 90) out.push(foldNorm(`quatre vingt ${units[unit]}`));
+      else { const rest = n - 80; out.push(foldNorm(rest === 11 ? "quatre vingt onze" : `quatre vingt ${units[rest]}`)); }
+    }
+  } else if (lang === "it") {
+    if (unit === 0) out.push(foldNorm(tens[ten] as string));
+    else {
+      // Elision before uno/otto (ventuno, trentotto), else plain concatenation (ventidue); a spaced form never hurts.
+      const t = unit === 1 || unit === 8 ? (tens[ten] as string).replace(/[aeiou]$/, "") : tens[ten];
+      out.push(foldNorm(`${t}${units[unit]}`), foldNorm(`${tens[ten]} ${units[unit]}`));
+    }
+  } else {
+    out.push(foldNorm(unit === 0 ? (tens[ten] as string) : `${tens[ten]} ${units[unit]}`));
+  }
+  return [...new Set(out)].filter((w) => w.length > 1);
+};
+/** A number from the answer, present in the retelling as digits (either decimal separator) or as a number word. */
+const numberPresent = (n: string, raw: string, folded: string, lang: string): boolean => {
+  // The decimal separator is either way ("1.9" retold as "1,9"); a trailing comma or full stop is punctuation,
+  // but "400,5" is another number and does not count for "400".
+  const esc = (x: string): string => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pat = n.split(/[.,]/).map(esc).join("[.,]");
+  if (new RegExp(`(?<![\\d.,])${pat}(?![\\d.,]\\d)`).test(raw)) return true;
+  if (!/^\d{1,2}$/.test(n)) return false;
+  return numForms(parseInt(n, 10), lang).some((w) => folded.includes(` ${w} `));
+};
+/** Leading kind and article words of a place name are how it is introduced, not the name itself ("Restaurant Löwenzorn" → "löwenzorn"). */
+const KIND_TOKENS = new Set("the la le il lo l der die das les aux restaurant ristorante trattoria pizzeria osteria cafe caffe cafeteria bar bistro brasserie gasthaus gasthof wirtshaus hotel museum museo musee kunstmuseum park confiserie konditorei conditorei backerei boulangerie bakery diner locale posto endroit ort".split(" "));
+const nameCore = (name: string): string => {
+  const tokens = foldNorm(name).split(" ").filter(Boolean);
+  while (tokens.length > 1 && KIND_TOKENS.has(tokens[0] as string)) tokens.shift();
+  return tokens.join(" ");
+};
+/** The places a job's answer may centre on: its own map places first, then every place a walk was measured to. */
+const factPool = (job: JobView): string[] =>
+  [...new Set([...(job.places ?? []).map((p) => p.name), ...(job.distances ?? []).map((d: Distance) => d.name)])].filter((n) => typeof n === "string" && foldNorm(n).length > 1);
+const hasName = (foldedHaystack: string, name: string): boolean => {
+  const full = foldNorm(name), core = nameCore(name);
+  return foldedHaystack.includes(` ${full} `) || (core.length >= 3 && foldedHaystack.includes(` ${core} `));
+};
+/**
+ * Every place name and every number the job's answer states must survive the retelling: the live model retelling
+ * an English answer in German lost both ("Ich habe nachgesehen: Es gibt keine Restaurants direkt in der Nähe.").
+ * What is missing, as a list for the log; empty means the retelling is complete.
+ */
+export const missingFacts = (job: JobView, retelling: string, lang: string): string[] => {
+  const aNorm = ` ${foldNorm(job.answer)} `;
+  const rNorm = ` ${foldNorm(retelling)} `;
+  const missing: string[] = [];
+  for (const name of factPool(job)) {
+    if (hasName(aNorm, name) && !hasName(rNorm, name)) missing.push(name);
+  }
+  for (const n of new Set(job.answer.match(/\d+(?:[.,]\d+)?/g) ?? [])) {
+    if (!numberPresent(n, retelling, rNorm, sessionLang(lang))) missing.push(n);
+  }
+  return missing;
+};
+
+/* ------------------------------------------------------------ the template retelling */
+type SpokenFact = { place: string; minutes?: number; mode?: "foot" | "transit" };
+const MODE_FOOT = /\b(on foot|a piedi|à pied|zu fu[ßs]|walking|walk|a pied\b)/i;
+const MODE_TRANSIT = /\b(tram|bus|busse|öffis|transit|public transport)\w*/i;
+/** The minutes+mode pairs of one sentence: each minutes mention paired with the closest mode word near it. */
+const minutesModes = (sentence: string): { minutes: number; mode?: "foot" | "transit" }[] => {
+  const out: { minutes: number; mode?: "foot" | "transit" }[] = [];
+  for (const m of sentence.matchAll(/(\d{1,3})\s*[-–]?\s*(minuten|minuti|minutes?|mins?)\b/gi)) {
+    const at = m.index ?? 0;
+    const window = sentence.slice(Math.max(0, at - 40), at + 70);
+    const foot = window.match(MODE_FOOT), transit = window.match(MODE_TRANSIT);
+    let mode: "foot" | "transit" | undefined;
+    if (foot && transit) {
+      const centre = at - Math.max(0, at - 40);
+      mode = Math.abs((foot.index ?? 0) - centre) <= Math.abs((transit.index ?? 0) - centre) ? "foot" : "transit";
+    } else mode = foot ? "foot" : transit ? "transit" : undefined;
+    out.push({ minutes: parseInt(m[1] as string, 10), ...(mode ? { mode } : {}) });
+  }
+  return out;
+};
+/**
+ * The facts the template retelling is built from, parsed out of the job's answer: each place it names with the
+ * minutes and the way there (on foot, by tram or bus) its sentence states, in the answer's order. A minutes-only
+ * sentence belongs to the place named just before it.
+ */
+export const parseFacts = (job: JobView): SpokenFact[] => {
+  const pool = factPool(job);
+  const sentences = job.answer.replace(/\s+/g, " ").match(/[^.!?]+[.!?]*/g) ?? [];
+  const facts: SpokenFact[] = [];
+  const seen = new Set<string>();
+  for (const piece of sentences) {
+    const folded = ` ${foldNorm(piece)} `;
+    const place = pool.find((name) => hasName(folded, name));
+    const mm = minutesModes(piece);
+    // A long walk leading with the tram (TRANSIT_RULE): the transit pair is the one the guest should hear.
+    const pair = mm.length > 1 ? mm.find((m) => m.mode === "transit" && (mm[0]?.minutes ?? 0) > 20) ?? mm[0] : mm[0];
+    if (place !== undefined && !seen.has(foldNorm(place))) {
+      seen.add(foldNorm(place));
+      facts.push({ place: place.replace(/\s*\|.*$/, ""), ...(pair?.minutes ? { minutes: pair.minutes } : {}), ...(pair?.mode ? { mode: pair.mode } : {}) });
+    } else if (pair && facts.length > 0 && (facts[facts.length - 1] as SpokenFact).minutes === undefined) {
+      const last = facts[facts.length - 1] as SpokenFact;
+      last.minutes = pair.minutes;
+      if (pair.mode) last.mode = pair.mode;
+    }
+  }
+  return facts.slice(0, 2);
+};
+/** "on foot"/"a piedi"/"à pied"/"zu Fuß" and the tram, per language. */
+const MODE_WORDS: Record<string, { foot: string; transit: string }> = {
+  en: { foot: "on foot", transit: "by tram or bus" },
+  it: { foot: "a piedi", transit: "in tram o bus" },
+  fr: { foot: "à pied", transit: "en tram ou en bus" },
+  de: { foot: "zu Fuß", transit: "mit Tram oder Bus" },
+};
+/**
+ * The template retelling: when the live model's retelling drops a place or a number of the job's answer, the
+ * answer is retold in the session language from its own facts instead — the nothing-next-door line, the closest
+ * place with its minutes and the way there, at most one other option. Never invented: only what the answer said.
+ */
+export const templateRetelling = (job: JobView, lang: string): string | undefined => {
+  const l = sessionLang(lang);
+  const facts = parseFacts(job);
+  if (facts.length === 0) return undefined;
+  const none = nothingNearClaim(job.answer);
+  const mm = (f: SpokenFact): string => f.minutes === undefined ? "" : {
+    en: `, about ${f.minutes} minutes ${(MODE_WORDS.en as { foot: string; transit: string })[f.mode ?? "foot"]}`,
+    it: `, a circa ${f.minutes} minuti ${(MODE_WORDS.it as { foot: string; transit: string })[f.mode ?? "foot"]}`,
+    fr: `, à environ ${f.minutes} minutes ${(MODE_WORDS.fr as { foot: string; transit: string })[f.mode ?? "foot"]}`,
+    de: `, etwa ${f.minutes} Minuten ${(MODE_WORDS.de as { foot: string; transit: string })[f.mode ?? "foot"]}`,
+  }[l] ?? "";
+  const f1 = facts[0] as SpokenFact, f2 = facts[1];
+  const first: string = {
+    en: none ? `I've looked into it: there's nothing right next to the hotel; the closest is ${f1.place}${mm(f1)}.`
+      : `I've looked into it: I suggest ${f1.place}${mm(f1)}.`,
+    it: none ? `Ho controllato: proprio accanto all'hotel non c'è nulla; il posto più vicino è ${f1.place}${mm(f1)}.`
+      : `Ho controllato: consiglio ${f1.place}${mm(f1)}.`,
+    fr: none ? `J'ai regardé : il n'y a rien juste à côté de l'hôtel ; l'endroit le plus proche est ${f1.place}${mm(f1)}.`
+      : `J'ai regardé : je suggère ${f1.place}${mm(f1)}.`,
+    de: none ? `Ich habe nachgesehen: direkt neben dem Hotel gibt es nichts; am nächsten ist ${f1.place}${mm(f1)}.`
+      : `Ich habe nachgesehen: ich empfehle ${f1.place}${mm(f1)}.`,
+  }[l] as string;
+  if (!f2) return first;
+  const second: string = {
+    en: `Another option is ${f2.place}${mm(f2)}.`, it: `Un'altra opzione è ${f2.place}${mm(f2)}.`,
+    fr: `Une autre option est ${f2.place}${mm(f2)}.`, de: `Eine weitere Option ist ${f2.place}${mm(f2)}.`,
+  }[l] as string;
+  return `${first} ${second}`;
+};
+
 /** The retelling: BellBot's own research, first person, the facts exactly as found. */
 export const DELIVER_SYSTEM = `You are BellBot, the night concierge robot at ${HOTEL_WHERE}, speaking aloud. ` +
   "You looked into the guest's request yourself, and below is what you found. Tell the guest, in the first person, as your own " +
@@ -936,13 +1128,12 @@ export const deliver = async (
   let text = "";
   let firstTokenMs: number | undefined;
   // The restatement is guarded sentence by sentence against the job's own answer and verified facts:
-  // a sentence that adds a time, price, place, status or nearest claim is not spoken.
+  // a sentence that adds a time, price, place, status or nearest claim is not spoken. It is buffered, not
+  // emitted while it streams: the fact guard below judges the whole retelling before a word of it is heard.
   let pending = "";
   const evidence = [job.answer, ...job.verified];
   const out = (piece: string): void => {
-    firstTokenMs ??= Math.round(performance.now() - t0);
     text += piece;
-    emit(asLive ? { t: "d", text: piece } : { t: "r", id: job.id, text: piece });
   };
   const flush = (all: boolean): void => {
     for (;;) {
@@ -977,8 +1168,35 @@ export const deliver = async (
   await run(system, `The guest's request: ${requestOf(job.question).slice(-400)}\nTell the guest what you found, in ${name}.`);
   // Every sentence was dropped (another language, an echo): once more, as a plain translation of the answer.
   if (!signal.aborted && text === "") await run(`Translate the text into ${name}. Keep every name and number. Output only the translation.`, job.answer);
+  if (!signal.aborted && text !== "") {
+    // The fact guard: every place name and every number of the job's answer must survive the retelling. When one
+    // is missing (a German retelling of an English answer lost both), the answer is retold from its own facts —
+    // verbatim when it already is in the session language, else as the template in the session language.
+    const missing = missingFacts(job, text, session);
+    if (missing.length > 0) {
+      const replacement = inLang(job.answer, session) ? job.answer : templateRetelling(job, session);
+      if (replacement) {
+        log(`tiers: the retelling lost ${missing.map((x) => JSON.stringify(x)).join(", ")}; ${replacement === job.answer ? "speaking the answer as written" : "retold from the template"}`);
+        trace("job.retell-guard", { id: job.id, missing, templated: replacement !== job.answer });
+        text = replacement;
+      } else {
+        log(`tiers: the retelling lost ${missing.map((x) => JSON.stringify(x)).join(", ")} and no template fits; keeping it`);
+      }
+    }
+  }
   // The live model failed: the job's own (guarded) answer when it is in the session language, else the fixed line.
-  if (!signal.aborted && text === "") out(inLang(job.answer, session) ? job.answer : line(FALLBACK_LINE, session));
+  if (!signal.aborted && text === "") text = inLang(job.answer, session) ? job.answer : line(FALLBACK_LINE, session);
+  if (!signal.aborted && text !== "") {
+    firstTokenMs = Math.round(performance.now() - t0);
+    // Sentence by sentence, as the stream would have carried them: the page's speech queue paces them the same.
+    // Each piece is trimmed and one space apart, exactly as the buffered text joins them.
+    const parts = text.trim().split(/(?<=[.!?])\s+/).filter(Boolean);
+    parts.forEach((piece, i) => {
+      const chunk = (i === 0 ? "" : " ") + piece;
+      emit(asLive ? { t: "d", text: chunk } : { t: "r", id: job.id, text: chunk });
+    });
+    text = parts.join(" ");
+  }
   return { text, ...(firstTokenMs === undefined ? {} : { firstTokenMs }), doneMs: Math.round(performance.now() - t0) };
 };
 
@@ -1154,7 +1372,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
         input.signal.addEventListener("abort", () => clearInterval(ticker), { once: true });
       } else partial = setTimeout(() => {
         void jobs.get(id).then((v) => {
-          if (v?.status === "running") emit({ t: "hold", id, text: holdLine(v.progress[v.progress.length - 1]?.text), ms: since() });
+          if (v?.status === "running") emit({ t: "hold", id, text: holdLine(v.progress[v.progress.length - 1]?.text, input.lang), ms: since() });
         });
       }, eps.partialAfterMs ?? 8000);
       // It may have settled before the watch was attached.
@@ -1228,7 +1446,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
       emit({ t: "d", text: liveText });
     } else {
       const l = sessionLang(input.lang);
-      liveText = job.status === "running" ? (l === "en" ? holdLine(job.progress[job.progress.length - 1]?.text) + " The answer is coming." : `${line(STILL_LINE, l)} ${line(COMING_LINE, l)}`)
+      liveText = job.status === "running" ? `${holdLine(job.progress[job.progress.length - 1]?.text, l)} ${line(COMING_LINE, l)}`
         : job.status === "cancelled" ? line(STOPPED_LINE, l) : line(FALLBACK_LINE, l);
       timings.firstTokenMs = since();
       emit({ t: "d", text: liveText });

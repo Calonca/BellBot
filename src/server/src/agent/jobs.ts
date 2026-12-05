@@ -41,7 +41,7 @@ type Settled = { status: "done"; answer?: unknown; detail?: unknown } | { status
 import type { Context } from "@earendil-works/chord/context";
 import type { Config } from "../config.ts";
 import { log, trace } from "../log.ts";
-import { DOING_LINE, ECHO_YES, sessionLang } from "./lang.ts";
+import { DOING_LINE, ECHO_YES, deaccent, sessionLang } from "./lang.ts";
 import { HOTEL, placesForModel, type Destination, type Maps, type Place, type Route } from "../maps/google.ts";
 
 /* ------------------------------------------------------------------------------------ prompt */
@@ -101,7 +101,7 @@ export const LANGUAGE_LINE = (lang: string): string => {
   const language = LANGUAGE[lang.slice(0, 2).toLowerCase()];
   return language ? `\n\nAnswer the guest in ${language} only, whatever language the facts or the guest's words are in. Speak to the guest directly; never repeat their words or start with a yes.` : "";
 };
-const NOTHING_NEAR: Record<string, string> = {
+export const NOTHING_NEAR: Record<string, string> = {
   en: "There's nothing right next to the hotel.", it: "Proprio accanto all'hotel non c'è nulla.",
   fr: "Il n'y a rien juste à côté de l'hôtel.", de: "Direkt neben dem Hotel gibt es nichts.",
 };
@@ -325,9 +325,12 @@ export const answerPlaces = (answer: string, candidates: readonly MapPlace[]): M
 };
 /** Find, compare, best-rated, plan, recommend several: research. One fact (a time, a walk, a place): quick. */
 const RESEARCH = /\b(vicin\w*|dintorni|nearby|closer|nearest|closest|n[äa]her\w*|n[äa]he|proche\w*|restaurants?|ristoranti|mangiare|manger|find|search|look(?:ing)? for|compare|best|top|highest|rated|ratings?|reviews?|plan|itinerary|recommend\w*|suggest\w*|which (?:one|should|is better)|options|alternatives|research|trov\w*|cerc\w*|confront\w*|miglior\w*|consigl\w*|raccomand\w*|pianific\w*|quale (?:scegliere|mi)|finde\w*|suche[nt]?|vergleich\w*|beste\w*|empfehl\w*|trouve\w*|cherche\w*|compar\w*|meilleur\w*|recommand\w*|conseill\w*)\b/i;
+/** A place word is the same word however speech recognition wrote its accent: the text is tested as written
+ * and diacritic-stripped ("caffè", "caffé", "cafè", "cafe" all count). */
+export const accentTest = (re: RegExp, text: string): boolean => re.test(text) || re.test(deaccent(text));
 /** The decision model may hint; code decides too: a hint of research wins, a hint of quick only stands when the words agree. */
 export const classifyJob = (question: string, hint?: JobDepth): JobDepth =>
-  hint === "research" || (hint !== "quick" && (RESEARCH.test(question) || KINDS.some(([re]) => re.test(question)) || CUISINES.some(([re]) => re.test(question)))) ? "research" : "quick";
+  hint === "research" || (hint !== "quick" && (accentTest(RESEARCH, question) || KINDS.some(([re]) => accentTest(re, question)) || CUISINES.some(([re]) => accentTest(re, question)))) ? "research" : "quick";
 
 /** A cuisine the guest names, in their words: its English label and the map searches it takes. */
 const CUISINES: [RegExp, string, string[]][] = [
@@ -352,9 +355,9 @@ const KINDS: [RegExp, string, RegExp][] = [
 export const RESEARCH_TOP = 3;
 /** The map searches for a question in any language: its cuisine's searches, then its kind of place, then "restaurant". */
 export const mapQueries = (question: string): string[] => {
-  const cuisine = CUISINES.find(([re]) => re.test(question));
-  const kind = KINDS.find(([re]) => re.test(question)) ?? (cuisine ? KINDS[0] : undefined);
-  const said = cuisine?.[2].find((q) => new RegExp(`\\b${q}`, "i").test(question));
+  const cuisine = CUISINES.find(([re]) => accentTest(re, question));
+  const kind = KINDS.find(([re]) => accentTest(re, question)) ?? (cuisine ? KINDS[0] : undefined);
+  const said = cuisine?.[2].find((q) => accentTest(new RegExp(`\\b${q}`, "i"), question));
   const out = [...(said ? [said] : cuisine?.[2].slice(0, 1) ?? []), kind?.[1] ?? "restaurant"];
   if (!out.includes("restaurant") && kind?.[1] !== "museum" && kind?.[1] !== "park") out.push("restaurant");
   return [...new Set(out)].slice(0, 3);
@@ -397,8 +400,8 @@ const list = (names: string[]): string => names.length <= 1 ? names.join("") : `
 export const gatherResearch = async (
   deps: JobDeps, question: string, reference: string, step: (text: string) => Promise<void>, tool: ToolSink = noSink,
 ): Promise<{ text: string; places: string[]; top: string[]; mapped: MapPlace[]; distances: Distance[]; nearNone?: string } | undefined> => {
-  const cuisine = CUISINES.find(([re]) => re.test(question));
-  const kind = KINDS.find(([re]) => re.test(question)) ?? (cuisine ? KINDS[0] : undefined);
+  const cuisine = CUISINES.find(([re]) => accentTest(re, question));
+  const kind = KINDS.find(([re]) => accentTest(re, question)) ?? (cuisine ? KINDS[0] : undefined);
   const maps = deps.maps;
   if (kind === undefined || !maps?.configured) return undefined;
   const parts: string[] = [];
@@ -860,6 +863,15 @@ const META = /\b(I only (?:suggest|recommend|name|mention|use|list)|only (?:sugg
 const GUIDE_DISCLAIMER = /\s*,?\s*\b(?:from|in|of|on) the hotel['’]s own (?:city )?guide\b,?/gi;
 const FILLER = /\s*,?\s*\bas (?:expected|requested|you asked|listed|mentioned)\b,?/gi;
 const OPENING = /^(?:Alternatively|Also|Additionally|However|Otherwise|Instead|Besides|Moreover|Furthermore|Plus|Still|Anyway|And|But|Or|So|In addition|On the other hand|As an alternative|That said)\b[,:]?\s+/i;
+/** An apology opening a sentence ("Entschuldigung,", "Sorry,", "Mi scusi,"): filler a spoken answer never needs;
+ * stripped so what follows can be told on its merits — or dropped when it only repeats what was just said. */
+export const APOLOGY = /^(?:sorry|entschuldigung(?:\s+bitte)?|(?:es\s+)?tut mir leid|scusi|mi scusi|scusa|mi dispiace|mi spiace|scusatemi|d[ée]sol[ée]e?|pardon|je (?:m'excuse|regrette))\b\s*[,!.:;—–-]*\s*/i;
+/** Absence said in any of the four languages: "nothing", "there is no", "nichts/kein", "non c'è/nessun", "il n'y a rien/pas". */
+export const ABSENT = /\b(nothing|nichts|kein\w*|nulla|niente|nessun\w*|rien|aucun\w*)\b|there(?:'s|'re| is| are) no\b|non c'(?:è|e)\b|non ci sono|il n'y a (?:rien|pas|aucun\w*)|gibt es (?:nichts|kein\w*)/i;
+/** The hotel's doorstep, in any of the four languages: "right next to", "direkt neben", "proprio accanto", "juste à côté". */
+export const DOORSTEP = /\b(?:right next to|next to (?:the |our )?hotel|directly next to|next door|direkt neben(?: dem hotel)?|neben dem hotel|unmittelbar (?:neben|bei)(?: dem)? hotel|proprio accanto(?: all'hotel)?|accanto all'hotel|juste à côté(?: de l'hôtel)?|à côté de l'hôtel)\b/i;
+/** "Nothing right next to the hotel", whichever language says it: an absence claim about the doorstep. */
+export const nothingNearClaim = (s: string): boolean => ABSENT.test(s) && DOORSTEP.test(s);
 const BOTH = /\b(both (?:places|options|restaurants|spots|cafes|bars|of them|are|serve|offer)|either (?:place|one|option|of them)|the other (?:one|place|option|restaurant)|these two|the two (?:places|options|restaurants)|neither)\b/i;
 const NEAR = /\s*\b(?:right |just |very )?(?:near(?:by)?(?: the hotel| here| us| you)?|close by|close to (?:the hotel|here|us|you)|next to the hotel|around the corner|within (?:easy |a short )?walking distance|a short walk(?: away| from the hotel)?|steps from the hotel)(?![\p{L}])/giu;
 const NEGATION = /\b(no|nothing|none|not|isn['’]t|aren['’]t|nowhere|neither)\b/i;
@@ -882,6 +894,10 @@ const namedIn = (sentence: string, distances: readonly Distance[]): Distance[] =
 export const tidySentence = (sentence: string, distances: readonly Distance[], opts: { first?: boolean; names?: number } = {}): string => {
   let s = sentence.trim();
   if (!s) return "";
+  // A leading apology is filler ("Entschuldigung, direkt neben dem Hotel gibt es …"): what follows stands alone.
+  for (;;) { const cut = s.match(APOLOGY); if (!cut) break; s = s.slice(cut[0].length); }
+  if (!s) return "";
+  s = s.replace(/^(\p{Ll})/u, (c) => c.toUpperCase());
   const named = namedIn(s, distances);
   if (META.test(s)) return "";
   if (GUIDE_DISCLAIMER.test(s)) { GUIDE_DISCLAIMER.lastIndex = 0; if (named.length === 0) return ""; s = s.replace(GUIDE_DISCLAIMER, ""); }
@@ -921,13 +937,21 @@ export const tidyAnswer = (text: string, distances: readonly Distance[], nearNon
   const names = namedIn(text, distances).length;
   const kept: string[] = [];
   const fixed: string[] = [];
+  let saidNothingNear = false;
   for (const raw of sentences) {
     // The answer opens with what was found: never the guest's yes echoed back, never "I'm searching for …".
     const sentence = kept.length === 0 ? raw.replace(ECHO_YES, "").replace(/^\p{Ll}/u, (c) => c.toUpperCase()) : raw;
     if (kept.length === 0 && DOING_LINE.test(sentence) && sentence.replace(DOING_LINE, "").trim() === "") continue;
     if (FIXED_LINES.has(sentence)) { if (sentence !== PLACE_LINE && !fixed.includes(sentence)) fixed.push(sentence); continue; }
     const s = tidySentence(sentence, distances, { first: kept.length === 0, names });
-    if (s) kept.push(s);
+    if (!s) continue;
+    // "Direkt neben dem Hotel gibt es nichts. Entschuldigung, direkt neben dem Hotel gibt es kein Restaurant.":
+    // the doorstep absence is said once; a sentence that only says it again (often behind an apology) is dropped.
+    if (nothingNearClaim(s)) {
+      if (saidNothingNear) continue;
+      saidNothingNear = true;
+    }
+    kept.push(s);
   }
   const l = lang.slice(0, 2).toLowerCase();
   if (nearNone && !kept.some((s) => NEGATION.test(s) && /\b(near|close|next to|around|walk|nearby)\b/i.test(s)) &&

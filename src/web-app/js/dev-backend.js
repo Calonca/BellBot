@@ -1169,7 +1169,11 @@
   // dropped; a waiting line that went stale is dropped. Nothing is said twice (claimedJobs).
   const ANSWER_GAP_MS = 600, PROGRESS_GAP_MS = 400, PROGRESS_STALE_MS = 4000;
   const RESUME = { en: 'So, as I was saying.', de: 'Also, wie gesagt.', fr: 'Donc, comme je disais.', it: 'Dunque, dicevo.' };
-  const JOB_FALLBACK = 'I couldn\'t put a good answer together just now. Reception can help you with that.';
+  // Spoken when a job fails, in the session language like every line the guest hears (the server's FALLBACK_LINE).
+  const JOB_FALLBACKS = { en: 'I couldn\'t put a good answer together just now. Reception can help you with that.',
+    it: 'Non sono riuscito a mettere insieme una buona risposta. La reception può aiutarla.',
+    fr: 'Je n\'ai pas pu préparer une bonne réponse. La réception peut vous aider.',
+    de: 'Ich konnte gerade keine gute Antwort zusammenstellen. Die Rezeption hilft Ihnen gerne weiter.' };
   const speech = { items: [], cur: null, timer: null };
   const jobsById = new Map();     // id -> { id, turnAt, state: running|ready|spoken|cancelled|dropped, startedAt }
   let guestTurns = 0, floorBusyAt = 0;
@@ -1206,7 +1210,7 @@
     traceEvent('speech.ready', { id, status, ms: Math.round(performance.now() - j.startedAt) });
     const item = { kind: 'answer', prio: 2, jobId: id, at: performance.now(), text: '', fetched: false, resumes: 0, prefix: 0, start: 0,
       run: { sentences: [], spoken: 0, speaker: null, done: false, firstCut: false } };
-    if (status !== 'done') { item.fetched = true; item.text = JOB_FALLBACK; item.run.sentences.push(JOB_FALLBACK); item.run.done = true; emit('concierge.next', { id, text: JOB_FALLBACK, final: true }); }
+    if (status !== 'done') { const fb = JOB_FALLBACKS[guestLang] || JOB_FALLBACKS.en; item.fetched = true; item.text = fb; item.run.sentences.push(fb); item.run.done = true; emit('concierge.next', { id, text: fb, final: true }); }
     speech.items = speech.items.filter((x) => !(x.kind === 'progress' && x.jobId === id));
     speech.items.push(item);
     pumpSpeech();
@@ -1242,7 +1246,7 @@
       });
       pending = cutClauses(item.run, pending, true);
     } catch (e) {
-      if (!item.text) { item.text = JOB_FALLBACK; item.run.sentences.push(JOB_FALLBACK); }
+      if (!item.text) { const fb = JOB_FALLBACKS[guestLang] || JOB_FALLBACKS.en; item.text = fb; item.run.sentences.push(fb); }
     }
     item.run.done = true;
     feedAnswer(item.run);
