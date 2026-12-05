@@ -4335,13 +4335,33 @@
   // A face just came into view (the first tracked camera frame, before any identity match): BellBot reacts now.
   N.on('presence.state', (p) => { if (p && p.present) avatarReact('arrive'); presenceLook(p && p.present ? (p.faces || 1) : 0, true); });
   // The guest's face left the camera (0.4 s) or came back: BellBot looks around for them, then lights up.
-  N.on('face.inView', (p) => avatarReact(p && p.inView ? 'arrive' : 'lost'));
+  N.on('face.inView', (p) => {
+    avatarReact(p && p.inView ? 'arrive' : 'lost');
+    if (p && p.inView) { clearTimeout(helloGoneTimer); helloGoneTimer = 0; return; }
+    // The recognized guest walked off without signing in: drop the sign and listen again.
+    if (S.recognize.hello && !S.signIn && !helloGoneTimer) {
+      helloGoneTimer = setTimeout(() => {
+        helloGoneTimer = 0;
+        if (!S.recognize.hello || S.signIn) return;
+        S.recognize.hello = ''; S.recognize.invite = ''; S.recognize.spokenInvite = '';
+        armedAt = 0;
+        render();
+        resumeListening();
+      }, 2500);
+    }
+  });
   N.on('kiosk.arrival', ({ known, guestName }) => {
     if (!kioskEligible()) return;
     // On the check-in screen only a recognized guest who has not started a booking or a scan is greeted.
     if (S.screen === 'gate' && (!known || S.gate?.busy || S.arrival?.reservation || S.arrivalPending)) return;
     if (!known) return onUnknown();
+    // A recognized guest signs in with a tap: the microphone stops (and the native session that arms it on
+    // presence ends), so nothing they say opens a chat over the Sign back in sign.
+    const hadSession = !!S.session;
     clearGuestUI();
+    call('voice.stop').catch(() => {});
+    if (hadSession) call('session.end').catch(() => {});
+    clearTimeout(helloGoneTimer); helloGoneTimer = 0;
     if (N.backend === 'native') setView('2d', true);
     avatarReact('arrive');
     // The face model knows them: a big "Hello <name>" sign with Sign back in (face verification opens the stay).
@@ -4575,6 +4595,13 @@
   let presentAt = 0, armedAt = 0, goneTimer = 0;
   // One presence signal from two sources: the browser's own look (face.recognize every 0.4 s, with facing)
   // and the iPad's presence.state (KioskFaceWatcher, first tracked face; no facing, so present = looking).
+  let helloGoneTimer = 0;
+  // Listening again after a recognized guest left: the home screen's visitor chat, or the open chat's microphone.
+  function resumeListening() {
+    if (S.devSheet || S.screen === 'gate' || S.screen === 'arrival' || S.screen === 'setup' || S.signIn) return;
+    if (S.screen === 'home' && !S.session && visitorChat()) { armedAt = Date.now(); openVisitor(); return; }
+    if (S.chat && S.screen === 'concierge' && S.chat.voice.state === 'idle') call('voice.start').then(render).catch(() => {});
+  }
   function presenceLook(faces, facing) {
     if (faces > 0) {
       clearTimeout(goneTimer); goneTimer = 0;
@@ -4586,6 +4613,7 @@
   }
   function presenceArms() {
     if (S.devSheet || S.screen === 'gate' || S.screen === 'arrival' || S.screen === 'setup') return;
+    if (S.recognize.hello || S.signIn) return; // a recognized guest taps Sign back in; no microphone meanwhile
     const home = S.screen === 'home' && !S.session && visitorChat();
     // One session is opened, then the chat is up and this branch is not taken again; a failed open is
     // retried after 15 s, never every look.
@@ -4612,6 +4640,9 @@
     // Switching models is the operator's gesture, not a guest saying hello.
     if (e && e.target && e.target.closest && e.target.closest('.model-capsule, .menu-layer, [data-act="pickModel"], [data-act="refreshModels"], [data-act="present"]')) return;
     if (S.devSheet || S.screen === 'gate' || S.screen === 'arrival' || S.screen === 'setup') return;
+    // Tapping Sign back in (or anything while the sign or its dialog is up) is not a hello: no visitor chat.
+    if (S.recognize.hello || S.signIn) return;
+    if (e && e.target && e.target.closest && e.target.closest('[data-act="signBackIn"], .hello-sign, .signin-dialog')) return;
     const home = S.screen === 'home' && !S.session && visitorChat();
     if (!home && !(S.chat && S.screen === 'concierge')) return;
     armedByGesture = true;
@@ -4714,6 +4745,9 @@
       // "Hello <name>, Sign back in": straight to the face verification camera for the recognized stay.
       case 'signBackIn': {
         // Face check in a dialog over BellBot's face; the stay opens from session.opened as usual.
+        // The face model recognized them, so the gate may just be stale: read it before giving up on the dialog.
+        if (!S.gate?.enrolled) { try { const g = await call('gate.load'); if (g) S.gate = g; } catch (e) { /* keep the old state */ } }
+        call('voice.stop').catch(() => {});
         if (!S.gate?.enrolled || S.gate.deskRequired) {
           S.automaticArrival = false; S.screen = 'gate'; S.recognize.invite = ''; S.recognize.hello = '';
           return render();
