@@ -680,7 +680,75 @@
     syncRecognize();
     requestAnimationFrame(syncPreview);
     mirrorMood();
+    traceUI();
   }
+
+  /* ------------------------------------------------------------ UI trace: what is on screen */
+  /* Compact ui.* events through the page trace (POST /api/dev/trace): the route and screen, the open sheet,
+     what the map shows and the viewport, each with the turn that caused it, so a later reader can line up
+     what was said with what was on screen. Screen names, sheet kinds and place names only: never ID or
+     passport fields, booking data or images. */
+  const uiTrace = (name, payload) => { if (typeof window.bellbotTrace === 'function') window.bellbotTrace(name, payload); };
+  let uiTurn = null; // the last turn the server named (turn.id, concierge.show)
+  if (typeof window.bellbotTraceSubscribe === 'function') {
+    window.bellbotTraceSubscribe((name, p) => {
+      if (name === 'turn.id' && p?.turnId) uiTurn = p.turnId;
+      else if (name === 'concierge.show' && p?.turn) uiTurn = p.turn;
+    });
+  }
+  const uiLast = {};
+  const uiEmit = (key, name, payload) => {
+    const s = JSON.stringify(payload);
+    if (uiLast[key] === s) return;
+    uiLast[key] = s;
+    uiTrace(name, { ...payload, turn: uiTurn || undefined });
+  };
+  function uiScreen() {
+    if (S.screen === 'gate') return { screen: 'arrival', step: tablet?.content.querySelector('[data-guide-key]')?.dataset.guideKey || null };
+    if (S.screen === 'concierge') return { screen: S.chat?.showingChat ? 'concierge' : 'dash' };
+    return { screen: S.screen === 'home' ? 'lobby' : S.screen };
+  }
+  function uiSheet() {
+    const c = S.screen === 'concierge' ? S.chat : null;
+    if (S.sheet) return { kind: S.sheet.screen, value: S.sheet.screen === 'carEditor' ? (S.sheet.dropoff || null) : null };
+    if (!c) return { kind: null };
+    if (c.indoor) return { kind: 'indoor', value: c.indoor.place || null, state: c.indoor.state };
+    if (c.map) return { kind: c.map.action.kind, value: c.map.action.value || null, mode: mapMode(c.map) };
+    if (c.showingEditor) return { kind: 'editor' };
+    if (c.showingHistory) return { kind: 'history' };
+    return { kind: null };
+  }
+  function uiMap() {
+    const m = S.screen === 'concierge' ? S.chat?.map : null;
+    if (!m) return null;
+    const matches = mapMatches(m);
+    const selected = matches.find((s) => s.id === m.selection) || null;
+    const live = !!matches[0]?.live;
+    const routing = !!selected && (m.walking || m.action.kind === 'navigate');
+    const rs = routing && selected.live ? m.routes?.[`${selected.id}|${mapMode(m)}`] : null;
+    const r = rs?.status === 'ready' ? rs.data : null;
+    return {
+      places: matches.slice(0, 6).map((s) => s.name), count: matches.length, selected: selected?.name || null,
+      loading: m.places?.status === 'loading',
+      source: m.places?.status === 'loading' ? 'loading' : live ? mapSource(m) : 'guide', // guide: the bundled offline schematic of central Basel
+      route: r ? { drawn: (r.path?.length || 0) > 1, distance: r.distance || null, time: routeTime(r), mode: r.mode }
+        : routing ? { drawn: !selected.live && !!selected.path, status: rs?.status || (selected.live ? 'none' : 'guide') } : null,
+      fallback: m.places?.status === 'loading' ? null : !live ? 'static-guide' : rs?.status === 'failed' ? 'route-failed' : m.places?.status === 'failed' ? 'places-failed' : null,
+    };
+  }
+  function traceUI() {
+    const url = location.pathname + location.search + location.hash;
+    uiEmit('route', 'ui.route', { url, view: S.view, ...uiScreen() });
+    const sheet = uiSheet();
+    uiEmit('sheet', 'ui.sheet', sheet.kind ? { open: true, ...sheet } : { open: false });
+    const map = uiMap();
+    if (map) uiEmit('map', 'ui.map', map); else uiLast.map = '';
+  }
+  const uiViewport = () => uiTrace('ui.viewport', { w: window.innerWidth, h: window.innerHeight, dpr: window.devicePixelRatio || 1,
+    tablet: tabletPreview, view: S.view, touch: navigator.maxTouchPoints > 0 });
+  let uiResize = 0;
+  window.addEventListener('resize', () => { clearTimeout(uiResize); uiResize = setTimeout(uiViewport, 400); });
+  setTimeout(uiViewport, 0);
 
   function lobbyCard() {
     const live = !REDUCED && S.sceneReady;
@@ -3018,6 +3086,7 @@
   // the walking route when it is one place; a job's places carry coordinates, a bare name goes through the places lookup.
   N.on('concierge.show', (p) => {
     const c = S.chat;
+    if (p?.turn) uiTurn = p.turn;
     if (!c || !p || !p.value) return;
     const kind = ['map', 'navigate', 'nearby'].includes(p.kind) ? p.kind : 'map';
     const located = (p.places || []).filter((x) => typeof x.lat === 'number' && typeof x.lng === 'number');
