@@ -61,7 +61,10 @@ export const LIVE_SYSTEM = "You are BellBot, the night concierge robot at Maison
   "A question about you yourself (your name, your surname, where you are, what you are) is always meaningful: " +
   "answer it from the facts, never ask them to say it again. " +
   "Never name a tool, a function, an API or a service: you are speaking aloud to a guest, so say only what you can tell them or check for them. " +
-  "Never say you booked, ordered, reserved or arranged anything, and never give directions yourself.\n" + HOTEL_FACTS;
+  "Never say you booked, ordered, reserved or arranged anything, and never give directions yourself. " +
+  "Never say you are showing, opening or displaying a map, a route, a photo or anything on the screen unless a line \"map shown:\" below " +
+  "says the screen is showing it this turn; without that line, say you can show it on the map if they want. " +
+  "Never invent a phone number, an email address, a website or a contact: state only contacts written in the facts below.\n" + HOTEL_FACTS;
 
 /** Added when the rules already delegated before Tier 1 started. */
 export const LIVE_DELEGATED = "\nThe full answer to this message is being prepared right now. Reply with one short sentence that " +
@@ -109,12 +112,14 @@ export const decisionJobs = (jobs: readonly { status: string; question: string }
   jobs.map((j, i) => `${i + 1}. ${j.status}: ${j.question.replace(/\s+/g, " ").slice(-160)}`).join("\n") +
   "\nstatus = the guest asks how one of these is going, whether there is news, or what you found so far (\"how's it going?\", \"any news?\"). " +
   "followup = the guest adds to, corrects or continues one of these requests (\"make it vegetarian\", \"actually tomorrow\", \"and after that?\"). " +
-  "For status and followup set job to the job number; otherwise job is empty. A new, unrelated request that needs thinking is delegate.";
+  "For status and followup set job to the job number; otherwise job is empty. A new, unrelated request that needs thinking is delegate. " +
+  "A remark, praise or comment about how BellBot behaves (\"this is exactly what we were thinking of\", \"the models are collaborating and we can see the flow\") " +
+  "is never followup and never delegate: it is side.";
 /**
  * Talk about BellBot's own machinery ("use the tool", "delegate the thinking", "the backlog"): never a job. A 70B run
  * on such a sentence comes back as filler, and the retelling then explains the meta-talk to the guest.
  */
-export const META_TALK = /\b(the tools?|a tool|delegat\w*|the thinking|the model|the prompt|backlog|the system|the demo|the code|we ship|ship (it|this)|built yet|latency|crackl\w*|the pipeline|the agent)\b/i;
+export const META_TALK = /\b(the tools?|a tool|delegat\w*|the thinking|the models?|the prompt|backlog|the system|the demo|the code|we ship|ship (it|this)|built yet|latency|crackl\w*|the pipeline|the agent)\b/i;
 /** Lines that carry no finding: the fact guard's caveats and the fallback. */
 const HOLLOW_SENTENCE = /worth checking|reception can (help|tell)|check with reception|city guide|couldn'?t put a good answer|I'?m not sure|I don'?t (know|have)/i;
 /**
@@ -375,7 +380,85 @@ export const noisePrior = (text: string): boolean => {
 
 /** The zero-latency triage: a segment the kiosk can rule out before any model call. */
 export const triageEarly = (text: string, segment: SegmentSignals | undefined): "side" | "noise" | undefined =>
-  noisePrior(text) ? "noise" : sidePrior(text, segment) ? "side" : undefined;
+  noisePrior(text) ? "noise" : sidePrior(text, segment) || isRemark(text) ? "side" : undefined;
+
+/**
+ * Praise and meta commentary about BellBot itself ("this is exactly what we were thinking of", "the models are collaborating
+ * and we can see the flow"): not a request, never a job follow-up, never a new job. Side talk.
+ */
+const REMARK = /\b(exactly what (we|i) (were|was|are|am) (thinking|looking for|expecting|hoping)|what we (were thinking|wanted|had in mind)|how it should (behave|work|be)|(is|are|looks?|was) (great|perfect|amazing|awesome|impressive|cool|nice|beautiful|brilliant)|we can see|very well|works? (well|great|nicely|fine)|collaborat\w*|the models?|the flow|well done|good job|love (it|this|that))\b/i;
+export const isRemark = (text: string): boolean => {
+  const t = text.trim();
+  return REMARK.test(t) && !/\?\s*$/.test(t) && !concreteRequest(t) && !FOLLOW_CUE.test(t) && !SHOW_ASK.test(t);
+};
+
+/* -------------------------------------------------------------------- the page's map tool */
+/** A place the page can put on its map: a job's own places (lat/lng/placeId), else a name the places lookup resolves. */
+export type ShownPlace = { name: string; lat?: number; lng?: number; placeId?: string };
+/** "Are you showing us the map?", "show me the route", "can I see it on the map": the guest asks to see a place. */
+export const SHOW_ASK = /\b(show(ing)?|see|display(ing)?|open(ing)?|pull up|bring up)\b[^.?!]{0,30}\b(map|route|directions|way there|where it is)\b|\b(the|a|on the) map\b[^.!]{0,12}\?\s*$/i;
+/** A short yes ("If you have it, yes.", "yes please", "sure", "gerne"). */
+const AFFIRM = /^(?:(?:oh|well|ok(?:ay)?|if you (?:have|can|could|do)(?: it| that| one)?|that would be (?:great|nice|good|lovely))[\s,.]*)*(?:yes|yeah|yep|sure|please|ok(?:ay)?|of course|definitely|absolutely|go ahead|why not|great|ja|gerne|oui|volontiers|s[iì]|certo|volentieri)\b[^?]{0,40}$/i;
+/** BellBot's own offer, ending its last line ("Would you like the exact step-by-step route?"). */
+const OFFER = /([^.!?]*\b(would you like|do you want|shall i|should i|want me to|can i|may i|vuoi|voulez-vous|m[öo]chten sie|soll ich)\b[^.!?]*\?)\s*$/i;
+const ROUTE_OFFER = /\b(route|map|directions?|way there|walk(ing)? (route|directions|path)|show you|the way|wegbeschreibung|karte|itinéraire|carte|percorso|mappa)\b/i;
+const PLACE_KIND = "Restaurant|Ristorante|Trattoria|Pizzeria|Osteria|Caf[ée]|Bar|Brasserie|Bistro|Gasthaus|Gasthof|Wirtshaus|Hotel|Museum|Kunstmuseum|Galerie|Gallery|Park|Kirche|Church|Theater|Theatre|Markthalle|Bäckerei|Konditorei|Club|Pub|Zoo";
+const NAME_WORD = "[A-ZÄÖÜÉÈ][\\p{L}'’&-]+";
+const PLACE_NAME = new RegExp(`\\b((?:${PLACE_KIND})\\s+(?:(?:zum|zur|am|im|de|du|la|le|del|della|des|of|the)\\s+)?${NAME_WORD}(?:\\s+${NAME_WORD})?)`, "u");
+const NAMED = new RegExp(`(?<=[a-zà-ÿ,;:]\\s)(${NAME_WORD}(?:\\s+(?:zum|zur|am|im|de|du|la|le|des)?\\s*${NAME_WORD})*)`, "gu");
+const NOT_A_PLACE = /^(Basel|Maison du Rhin|BellBot|Rhine|Rhein|Switzerland|I|Would|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|English|German|French|Italian|CHF)$/;
+/** The specific place a text is about: a kind and a name ("Restaurant Löwenzorn"), else a capitalized name mid-sentence. */
+export const placeFromText = (text: string): string | undefined => {
+  const kind = text.match(PLACE_NAME)?.[1];
+  if (kind) return kind.trim();
+  for (const m of text.matchAll(NAMED)) { const n = (m[1] as string).trim(); if (!NOT_A_PLACE.test(n) && n.length > 3) return n; }
+  return undefined;
+};
+/** A job's places: its own list when the research tool kept one, else the name its answer is about. */
+export const jobPlaces = (view: JobView | undefined): ShownPlace[] => {
+  if (!view) return [];
+  const own = (view as JobView & { places?: ShownPlace[] }).places;
+  if (Array.isArray(own) && own.length > 0) return own.filter((p) => p && typeof p.name === "string" && p.name.trim() !== "").slice(0, 6);
+  const name = view.status === "done" ? placeFromText(view.answer) : undefined;
+  return name ? [{ name }] : [];
+};
+/** What a guest turn asks of the page's map, or of the job whose offer it accepts. */
+export type MapAsk = { show: { kind: "map" | "navigate"; value: string; places: ShownPlace[] } } | { resume: JobView } | undefined;
+export const mapAsk = (text: string, history: readonly Message[], views: readonly JobView[]): MapAsk => {
+  const t = text.trim();
+  const lastBot = [...history].reverse().find((m) => m.role === "assistant")?.content.trim() ?? "";
+  const done = [...views].reverse().filter((v) => v.status === "done");
+  // The place in play: one the guest names, else the newest answered job's, else BellBot's last line's.
+  const placesInPlay = (): ShownPlace[] => {
+    const named = placeFromText(t) ?? placeFromText(lastBot);
+    const all = done.flatMap((v) => jobPlaces(v));
+    if (named) {
+      const n = named.toLowerCase();
+      const own = all.find((p) => p.name.toLowerCase().includes(n) || n.includes(p.name.toLowerCase()));
+      return [own ?? { name: named }];
+    }
+    for (const v of done) { const ps = jobPlaces(v); if (ps.length > 0) return ps; }
+    return [];
+  };
+  const offer = lastBot.match(OFFER)?.[1];
+  if (offer && t.split(/\s+/).length <= 8 && AFFIRM.test(t)) {
+    if (ROUTE_OFFER.test(offer)) {
+      const places = placesInPlay();
+      if (places.length > 0) return { show: { kind: "navigate", value: (places[0] as ShownPlace).name, places: places.slice(0, 1) } };
+    }
+    const job = done.find((v) => norm(lastBot).includes(norm(v.answer).slice(-60))) ?? done[0];
+    if (job) return { resume: job };
+    return undefined;
+  }
+  if (SHOW_ASK.test(t)) {
+    const places = placesInPlay();
+    if (places.length > 0) {
+      const route = /\b(route|directions|way there|walk)\b/i.test(t) || places.length === 1;
+      return { show: { kind: route ? "navigate" : "map", value: (places[0] as ShownPlace).name, places } };
+    }
+  }
+  return undefined;
+};
 /** Tier 2's one call: `{decision, value}` under a JSON schema, temperature 0, a handful of tokens. */
 export const modelDecision = async (ep: Endpoint, text: string, segment?: SegmentSignals, signal?: AbortSignal, jobs: readonly JobView[] = []): Promise<{ decision: Decision; value: string; job?: string }> => {
   const response = await fetch(`${ep.baseUrl}/chat/completions`, {
@@ -519,7 +602,9 @@ export type TurnEvent =
   | { t: "progress"; id: string; text: string; ms: number; say?: string }
   | { t: "hold"; id: string; text: string; ms: number }
   | { t: "r"; id: string; text: string }
-  | { t: "job-done"; id: string; status: JobStatus; ms: number; answer: string };
+  | { t: "job-done"; id: string; status: JobStatus; ms: number; answer: string }
+  /** The page's map tool: show these places (a job's own, or names the page's places lookup resolves). */
+  | { t: "show"; kind: "map" | "navigate" | "nearby"; value: string; places: ShownPlace[]; by: string; ms: number };
 
 export type TurnTimings = {
   decision?: Decided;
@@ -563,6 +648,17 @@ export const ASK_UPDATE = /\b(any (update|news|luck)|how long|still (working|loo
 export const ASK_STATUS = /^(?:so,?\s*|and,?\s*|hey,?\s*)?(?:how('s| is) it going|how are you getting on|how far are you|any (progress|news)|news\??|what have you (found|got)( so far)?|what do you have so far|status)\b/i;
 /** A correction, an addition or a continuation of an earlier request: it goes into that job's conversation. */
 export const FOLLOW_UP = /^(?:oh,?\s*)?(?:and |also |actually|wait|instead|make it|change (it|that)|but |what about|how about|and what about|plus |no,? (make|i meant|rather)|rather )|\b(make it|instead|actually|rather than|vegetarian|vegan|gluten|for (two|three|four|five|\d+)( people| of us)?|tomorrow|after that|then what|cheaper|closer|nearer|with (kids|children|a baby|my (wife|husband|family|partner))|take that into account|one more thing)\b/i;
+/** A real correction or addition: words that change the request, not a bare "and"/"but"/"also" opening a remark. */
+export const FOLLOW_CUE = /^(?:oh,?\s*)?(?:actually|wait|instead|make it|change (it|that)|what about|how about|and what about|no,? (make|i meant|rather)|rather )|\b(make it|instead|rather than|vegetarian|vegan|gluten|for (two|three|four|five|\d+)( people| of us)?|tomorrow|after that|then what|cheaper|closer|nearer|with (kids|children|a baby|my (wife|husband|family|partner))|take that into account|one more thing)\b/i;
+/**
+ * A follow-up needs a request: a correction cue, or a question, or the words of the job's own topic. "And yeah, this is
+ * exactly what we were thinking of" opens like one ("and ...") and is a remark, never a steer or a resume.
+ */
+export const followsJob = (text: string, job: JobView): boolean => {
+  const t = text.trim();
+  if (isRemark(t) || META_TALK.test(t)) return false;
+  return FOLLOW_CUE.test(t) || (FOLLOW_UP.test(t) && (/\?\s*$/.test(t) || refersBack(t, job.question + " " + job.steers.join(" ") + " " + job.answer)));
+};
 /** How a segment reaches an existing job: a status question, a follow-up (steer or resume), or "never mind". */
 export type JobRoute = { kind: "status" | "followup" | "cancel"; job: JobView; by: "rules" | "model" };
 
@@ -585,13 +681,16 @@ export const routeJob = (text: string, views: readonly JobView[], now = Date.now
   if (ASK_UPDATE.test(text) || (running.length > 0 && ASK_STATUS.test(text.trim()))) {
     return { kind: "status", job: targetJob(text, running.length > 0 ? running : views) as JobView, by: "rules" };
   }
-  if (FOLLOW_UP.test(text)) {
-    if (running.length > 0) return { kind: "followup", job: targetJob(text, running) as JobView, by: "rules" };
+  if (FOLLOW_UP.test(text) && !isRemark(text)) {
+    if (running.length > 0) {
+      const target = targetJob(text, running) as JobView;
+      return followsJob(text, target) ? { kind: "followup", job: target, by: "rules" } : undefined;
+    }
     // A finished job is resumed only on a fresh follow-up that is about it (or opens like one, within 10 min).
     const recent = views.filter((v) => v.status === "done" && now - (v.doneAt || 0) < 10 * 60_000);
     const job = targetJob(text, recent);
     // Within three minutes any follow-up cue continues the newest answered job ("actually, make it vegetarian").
-    if (job && (refersBack(text, job.question + " " + job.answer) || now - (job.doneAt || 0) < 3 * 60_000 ||
+    if (job && followsJob(text, job) && (refersBack(text, job.question + " " + job.answer) || now - (job.doneAt || 0) < 3 * 60_000 ||
       /^(?:and |also |what about|how about|and what about|then what|after that)/i.test(text.trim()))) {
       return { kind: "followup", job, by: "rules" };
     }
@@ -676,8 +775,9 @@ const refersBack = (text: string, answer: string): boolean => {
   return [...content(answer)].some((word) => said.has(word));
 };
 
-const liveSystem = (input: TurnInput, delegated: boolean, job: JobView | undefined, cancelled: boolean, askedUpdate: boolean): string => {
+const liveSystem = (input: TurnInput, delegated: boolean, job: JobView | undefined, cancelled: boolean, askedUpdate: boolean, shown?: string): string => {
   let system = LIVE_SYSTEM + inLanguage(input.lang);
+  if (shown) system += `\nmap shown: ${shown}. The screen is showing it on the map with the walking route right now; say so in one short sentence and add no directions, times or contacts of your own.`;
   // A fresh remark gets a fresh reply: a finished answer in the prompt is not something to say again.
   system += "\nAnswer only what the guest just said. Never repeat one of your own earlier replies word for word: " +
     "if they did not ask about it again, say something new or ask what they need.";
@@ -796,8 +896,12 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
     for (const id of wanted) { const v = await eps.jobs.get(id); if (v) views.push(v); }
     timings.jobReadMs = Math.round((performance.now() - r0) * 10) / 10;
   }
+  // The page's map tool: "show us the map" or a yes to BellBot's own route offer shows the place; a yes to another
+  // offer of a job resumes that job.
+  const asked = mapAsk(input.text, history, views);
+  const shown = asked && "show" in asked ? asked.show : undefined;
   // Zero-latency routing to an existing job: a status question, a follow-up into it, or "never mind".
-  let route = routeJob(input.text, views);
+  let route = shown ? undefined : asked && "resume" in asked ? { kind: "followup" as const, job: asked.resume, by: "rules" as const } : routeJob(input.text, views);
   job = route?.job ?? views.find((v) => v.id === input.job) ?? [...views].reverse().find((v) => v.status === "running") ?? views[views.length - 1];
   if (route?.kind === "cancel" && eps.jobs) {
     cancelled = await eps.jobs.cancel(route.job.id);
@@ -812,9 +916,9 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
   // Tier 2, the zero-latency half: a rule known before Tier 1 starts shapes its first clause. A rule never
   // delegates while the addressee is in doubt (two faces, none turned to the kiosk): two people talking to each
   // other must not start a 70B job on one phrase, so the model decides inside the window instead.
-  const ruledByRule = cancelled || askedUpdate || followUp ? "none" : filled !== undefined ? "delegate" : ruleDecision(input.text);
+  const ruledByRule: Decision | undefined = shown ? shown.kind : cancelled || askedUpdate || followUp ? "none" : filled !== undefined ? "delegate" : ruleDecision(input.text);
   // A filler or a half sentence is no message yet ("and um", "that's the"): noise, so nothing is said.
-  const early = cancelled || askedUpdate || followUp ? undefined : triageEarly(input.text, input.segment);
+  const early = shown || cancelled || askedUpdate || followUp ? undefined : triageEarly(input.text, input.segment);
   const ruled = early !== undefined ? undefined : ruledByRule === "delegate" && addresseeInDoubt(input.segment) ? undefined : ruledByRule;
   const pinned = !cancelled && !askedUpdate && !followUp && ruledByRule !== "delegate" && staysLocal(input.text);
   let decided: Decided | undefined;
@@ -829,12 +933,17 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
     timings.decision = d;
     timings.decisionBeforeFirstToken = timings.firstTokenMs === undefined;
     emit({ t: "decision", decision: d.decision, value: d.value, by: d.by, ms: d.ms, beforeFirstToken: timings.decisionBeforeFirstToken });
+    // The map tool fires: the page shows the place (with its coordinates when a job found them).
+    if ((d.decision === "map" || d.decision === "navigate" || d.decision === "nearby") && d.value) {
+      emit({ t: "show", kind: d.decision, value: d.value, places: shown && shown.value === d.value ? shown.places : [], by: d.by, ms: since() });
+    }
     if (d.decision === "side" || d.decision === "noise") { ignored = d.decision; releaseIgnored(); emit({ t: "route", target: d.decision, by: d.by, ms: since() }); }
     else if (d.decision === "delegate") following = delegate();
     else if (d.decision === "followup" && d.job && !route) {
-      // The model routed it to a job the rules missed: the words go into that job's conversation.
+      // The model routed it to a job the rules missed: the words go into that job's conversation, only when they
+      // carry a request or the job's topic (a remark while a job exists is not a follow-up).
       const target = views.find((v) => v.id === d.job);
-      if (target) { route = { kind: "followup", job: target, by: "model" }; following = intoJob(target); }
+      if (target && followsJob(input.text, target)) { route = { kind: "followup", job: target, by: "model" }; following = intoJob(target); }
     } else if (d.decision === "status" && d.job && !route) {
       const target = views.find((v) => v.id === d.job);
       if (target) { route = { kind: "status", job: target, by: "model" }; emit({ t: "route", target: "status", job: target.id, by: "model", ms: since() }); }
@@ -935,6 +1044,9 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
       return;
     }
     emit({ t: "job-done", id, status: settledView.status, ms: timings.jobDoneMs, answer: settledView.status === "done" ? settledView.answer : "" });
+    // An answer about a specific place puts it on the page's map.
+    const places = settledView.status === "done" ? jobPlaces(settledView) : [];
+    if (places.length > 0) emit({ t: "show", kind: places.length === 1 ? "navigate" : "map", value: (places[0] as ShownPlace).name, places, by: "job", ms: since() });
     if (input.pageDelivers) return;
     if (settledView.status === "done") {
       const d0 = performance.now();
@@ -947,7 +1059,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
   };
 
   if (early !== undefined) announce({ decision: early, value: "", by: "rules", ms: since() });
-  if (ruled !== undefined) announce({ decision: ruled, value: "", by: "rules", ms: since() });
+  if (ruled !== undefined) announce({ decision: ruled, value: shown?.value ?? "", by: "rules", ms: since() });
 
   // Tier 2, the model half: beside Tier 1, never in front of it.
   const decision = ruled !== undefined || early !== undefined ? Promise.resolve() : modelDecision(eps.decision, input.text, input.segment, input.signal, views)
@@ -1030,7 +1142,7 @@ export const runTurn = async (eps: TierEndpoints, input: TurnInput, emit: (event
       }
     };
     const primary = stream(ruled === "delegate" ? ackMessages({ ...input, text: jobQuestion }) : [
-      { role: "system", content: liveSystem(input, false, job, cancelled, askedUpdate) + (pinned ? LIVE_PINNED : "") }, ...history, { role: "user", content: input.text },
+      { role: "system", content: liveSystem(input, false, job, cancelled, askedUpdate, shown?.value) + (pinned ? LIVE_PINNED : "") }, ...history, { role: "user", content: input.text },
     ], liveCtrl.signal);
     if (!open) {
       // The wait ends on the decision, on a side/noise triage, or on the window: whichever comes first.

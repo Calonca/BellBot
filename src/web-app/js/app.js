@@ -3007,6 +3007,27 @@
     chatActiveAt = Date.now();
     render();
   });
+  // The map tool: the server says a turn or a job is about a specific place. The page's own map sheet shows it, with
+  // the walking route when it is one place; a job's places carry coordinates, a bare name goes through the places lookup.
+  N.on('concierge.show', (p) => {
+    const c = S.chat;
+    if (!c || !p || !p.value) return;
+    const kind = ['map', 'navigate', 'nearby'].includes(p.kind) ? p.kind : 'map';
+    const located = (p.places || []).filter((x) => typeof x.lat === 'number' && typeof x.lng === 'number');
+    if (located.length) {
+      const stops = located.map((x, i) => ({ ...toStop({ id: x.placeId || 'job-' + i, name: x.name, category: 'Place',
+        location: { lat: x.lat, lng: x.lng }, meters: metersFromHotel({ lat: x.lat, lng: x.lng }) }), placeId: x.placeId || undefined }));
+      c.map = { action: { kind, value: p.value, mode: 'walk' }, places: { status: 'ready', stops }, selection: stops[0].id, walking: kind === 'navigate' };
+      render();
+    } else {
+      c.map = { action: { kind, value: p.value, mode: 'walk' }, selection: null, walking: kind === 'navigate' };
+      loadLivePlaces(c.map).then(() => {
+        const m = c.map;
+        if (m && m.action.value === p.value && !m.selection && m.places?.stops?.length) { m.selection = m.places.stops[0].id; render(); }
+      });
+      render();
+    }
+  });
   // Streamed words and live captions change one line of text: patch it when it is on screen, else render.
   const patchText = (selector, text) => {
     const el = tablet && tablet.kind === 'chat' && tablet.content.querySelector(selector);

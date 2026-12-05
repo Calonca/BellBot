@@ -985,6 +985,8 @@
             emit('concierge.job', e);
           } else if (e.t === 'progress' && e.say) queueProgress(e.id, e.say, e.text);
           else if (e.t === 'job-done') jobDone(e.id, e.status);
+          // The map tool fired (a job's place, or the guest asked to see it): the page shows it.
+          else if (e.t === 'show') { traceEvent('concierge.show', e); emit('concierge.show', e); }
         });
       } catch (e) { /* closed: the guest spoke, or the page cancelled */ }
       endLive();
