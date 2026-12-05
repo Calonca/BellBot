@@ -613,7 +613,8 @@ def guess_lang(text):
     """The language of a transcript Parakeet decoded, from the words themselves ("" when nothing stands out).
     Only en/de/fr/it come out; Dutch-looking words count as German."""
     t = text.lower().replace("’", "'")
-    words = re.findall(r"[a-zà-ÿœ]+(?:'[a-zà-ÿ]*)?|[a-zà-ÿ]+-[a-zà-ÿ]+", t)
+    # ß is below à: without it "scheiße" split into "schei" and "e", and the Italian "e" made it Italian.
+    words = re.findall(r"[a-zßà-ÿœ]+(?:'[a-zßà-ÿ]*)?|[a-zßà-ÿ]+-[a-zßà-ÿ]+", t)
     score = {k: 3 * sum(1 for w in words if w in v or w.split("'")[0] + "'" in v) for k, v in LANG_WORDS.items()}
     score["de"] += 3 * sum(1 for w in words if w in DUTCH_WORDS and not any(w in v for k, v in LANG_WORDS.items() if k != "de"))
     for k, suffixes in LANG_SUFFIXES.items():
@@ -622,6 +623,12 @@ def guess_lang(text):
         score[k] += 2 * sum(t.count(c) for c in letters)
     best = sorted(score.items(), key=lambda kv: -kv[1])
     return best[0][0] if best[0][1] > 0 and best[0][1] > best[1][1] else ""
+
+
+def strong_lang(text, lang):
+    """Two or more of the language's own words: enough to leave the German route for it."""
+    words = re.findall(r"[a-zßà-ÿœ']+", text.lower().replace("’", "'"))
+    return sum(1 for w in words if w in LANG_WORDS.get(lang, ())) >= 2
 
 
 class ParakeetSTT:
@@ -743,7 +750,12 @@ class ParakeetSTT:
         hint = lang if lang and lang != "auto" else ""
         # The Swiss German model writes Standard German (and en/fr/it as heard): no clear words means German.
         fallback = "de" if self.last_engine == "parakeet-swiss" else hint
-        return text, (reply.get("language") or guess_lang(text) or fallback) if text else hint, []
+        heard = reply.get("language") or guess_lang(text) or fallback
+        # On the German route a short turn needs two clear words of another language to leave German: "Chasch mer
+        # hälfe?" came out as "Scheiße mehr Hilfe?" and one stray word made it Italian, and the session switched.
+        if self.last_engine == "parakeet-swiss" and heard not in ("de", "") and (lang or "") in ("de", "gsw", "nl"):
+            heard = heard if strong_lang(text, heard) else "de"
+        return text, heard if text else hint, []
 
     def _ask(self, req):
         self.proc.stdin.write(json.dumps(req) + "\n")

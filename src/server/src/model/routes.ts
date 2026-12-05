@@ -36,6 +36,11 @@ export { SELECTION_ERROR } from "../agent/orchestrator.ts";
 
 const INVALID_RESPONSE = "Keera returned an invalid response.";
 const ANSWER_FAILED = "Keera couldn’t answer right now.";
+/** The turn's language code: Swiss German (gsw), and Swiss German misread as Dutch (nl), is German; "gsw" was cut to "gs". */
+const turnLang = (v: unknown): string | undefined => {
+  const l = typeof v === "string" ? v.toLowerCase().replace(/[^a-z]/g, "").slice(0, 3) : "";
+  return l === "gsw" || l === "nl" ? "de" : l.slice(0, 2) || undefined;
+};
 /** Separates the spoken reply from its trailing suggestions JSON in the `/api/dev/answer` stream. */
 export const ANSWER_SUGGESTIONS = "\u001e";
 export const TEST_PROMPT = "In which Swiss city is Basel SBB station? Answer with the city name.";
@@ -271,7 +276,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
       json(response, { ok: false, error: "Enter a request." }, 400);
       return;
     }
-    const lang = typeof body.lang === "string" ? body.lang.replace(/[^a-z]/g, "").slice(0, 2) || undefined : undefined;
+    const lang = turnLang(body.lang);
     // Plain-text callers (the iPad's HotelServer, which reads the body as one string) keep the
     // one-shot answer with main's area tools. The browser page asks for the tiers.
     const booking = isRecord(body.booking) ? body.booking as BookingInput : undefined;
@@ -483,7 +488,7 @@ export const modelRoutes = ({ gateway, store, cfg, roots, orchestrator, localLlm
     response.on("close", () => { if (!response.writableFinished) ctrl.abort(); });
     response.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-store", Connection: "close" });
     response.flushHeaders();
-    const lang = typeof request.lang === "string" ? request.lang.replace(/[^a-z]/g, "").slice(0, 2) || undefined : undefined;
+    const lang = turnLang(request.lang);
     const t0 = performance.now();
     const spoken = await deliver(tierEndpoints(), view, lang, ctrl.signal, (event) => { if (!response.writableEnded) response.write(JSON.stringify(event) + "\n"); }, false, request.moved === true);
     trace("job.delivered", { id: view.id, moved: request.moved === true, firstTokenMs: spoken.firstTokenMs, ms: Math.round(performance.now() - t0), text: spoken.text });

@@ -2020,7 +2020,12 @@
     en: 'the a an is are was what where when how can could would should you your my me i it to of for and do does did this that please thanks thank yes hello hi have has sorry here there with about from tonight help need want know think okay'.split(' '),
     fr: "bonjour merci oui parle parles parlez français francais vous nous avec pour bien s'il plaît plait bonsoir où comment pourquoi combien petit déjeuner chambre je j' suis est les des une qui que quoi voudrais pouvez peux c'est d' l' qu' n' votre notre ici aussi très ce cette au aux du pas".split(' '),
     it: "ciao grazie sì parli parla italiano buongiorno buonasera arrivederci dove come perché perche quanto colazione camera sono non capisci capisce capisco favore mi tu lei posso può puoi della dello nella alle dalle gli il che è c'è un' dell' anche questo questa vorrei molto bene cosa di per po' abbiamo bisogno potrei".split(' '),
-    de: 'hallo guten morgen abend tag danke bitte ja nein sprechen spreche deutsch frühstück fruhstuck zimmer wie wo warum nicht ich sie wir und ist das der die mit für fur gibt es ein eine einen kann können haben möchte uhr bis von im zum zur'.split(' '),
+    de: ('hallo guten morgen abend tag danke bitte ja nein sprechen spreche deutsch frühstück fruhstuck zimmer wie wo warum nicht ich sie wir und ist das der die mit für fur gibt es ein eine einen kann können haben möchte uhr bis von im zum zur ' +
+      'du dich dir mich mir auch wenn aber noch schon mal gut gerne verstehen kannst weißt weisst wann hier sehr hochdeutsch schweizerdeutsch ' +
+      // Swiss German, typed or as speech recognition writes it, is German: the reply is Standard German.
+      'isch nöd nid chasch weisch gsi hesch het öppis chönd mer dr gärn grüezi hoi sali salü uf luege hälfe verstoh schwiizerdütsch ' +
+      // Swiss German misread as Dutch ("Oké, dat is niet slecht") is German too: the hotel speaks no Dutch.
+      'niet dat een veel slecht ook maar wat zijn jij heb').split(' '),
   };
   const LANG_SETS = (() => {
     const all = Object.values(LANG_WORDS).flat();

@@ -4,8 +4,9 @@
 // It fails when a reply is not in the turn's language, a sentence is voiced in another language than its own
 // words, or a one-word turn switches the session language.
 //
-// Guest lines are voiced by the server's Kokoro in their own language; Kokoro has no German voice, so the German
-// line is read by the English voice (and Piper, when installed, speaks German replies; without it they are text).
+// Guest lines are voiced by the server in their own language: Kokoro for en/fr/it, Piper thorsten for German. The
+// Swiss German lines ("Weisch wo s Hotel isch?") are Piper reading dialect spelling with German phonemes: a rough
+// Swiss accent, enough to check that the turn is German, answered in Standard German and never judged side talk.
 
 // The order matters: an Italian conversation first, so the French turns that follow have Italian history (the
 // live demo answered French in Italian after exactly that), then one-word turns in another language.
@@ -16,9 +17,14 @@ const TURNS = [
   { lang: 'fr', text: 'Et je voudrais aussi un peu de...' },
   { lang: 'fr', text: 'Hello?', oneWord: true },
   { lang: 'fr', text: "Est-ce qu'il y a une salle de sport dans l'hôtel ?" },
-  // No local German voice to record the guest with: the English voice reads it, Parakeet rarely gets it, so it is
-  // reported and not asserted (German replies are checked by the unit replay instead).
-  { lang: 'de', text: 'Guten Abend, wann gibt es morgen Frühstück?', voice: 'en', unasserted: true },
+  // German, then a one-word English turn that must not flip it (the live test: "Yes." switched de to en), then
+  // Swiss German requests, which must be answered in Standard German and never ignored as side talk.
+  { lang: 'de', text: 'Guten Abend, wann gibt es morgen Frühstück?' },
+  { lang: 'de', text: 'Yes.', oneWord: true, voice: 'en' },
+  // Piper reading dialect is not a Basel guest: a German "say that again" is reported, not failed, on these.
+  { lang: 'de', text: 'Weisch wo s Hotel isch?', answered: true, repeatOk: true },
+  { lang: 'de', text: 'Chasch mer hälfe?', answered: true, repeatOk: true },
+  { lang: 'de', text: 'Wo isch dr Bahnhof?', answered: true, repeatOk: true },
   { lang: 'en', text: 'Okay, the French is still better. Thank you for confirming.' },
   { lang: 'en', text: 'Merci.', oneWord: true },
   { lang: 'fr', text: 'Merci beaucoup, et à quelle heure est le petit-déjeuner ?' },
@@ -29,7 +35,7 @@ const WORDS = {
   en: 'the is are was what where when how can could would you your my it to of for and do this that please thanks thank yes hello have sorry here there with about from tonight help need want know think breakfast room'.split(' '),
   fr: "bonjour merci oui vous nous avec pour bien est les des une qui que je voudrais pouvez c'est votre notre ici très ce cette au aux du pas petit-déjeuner chambre heures salle".split(' '),
   it: "ciao grazie sì dove come sono non posso può della nella alle dalle gli il che è c'è anche questo questa molto camera colazione ore stasera".split(' '),
-  de: 'hallo danke bitte ja nein ich sie wir und ist das der die mit für gibt es ein eine kann uhr bis von im zum zur morgen frühstück zimmer'.split(' '),
+  de: 'hallo danke bitte ja nein ich sie wir und ist das der die mit für gibt es ein eine kann uhr bis von im zum zur morgen frühstück zimmer ihnen gerne helfen bahnhof auf den dem nach'.split(' '),
 };
 const shared = (() => { const all = Object.values(WORDS).flat(); return new Set(all.filter((w, i) => all.indexOf(w) !== i)); })();
 export const replyLang = (text) => {
@@ -141,12 +147,13 @@ export async function runLanguage({ playwright, executablePath, origin, args }) 
     else if (ans.lang !== expectSession) problems.push('session ' + ans.lang + '≠' + expectSession);
     if (rl && rl !== expectSession) problems.push('reply in ' + rl);
     if (ttsMismatch.length) problems.push('voice ' + ttsMismatch.map((x) => x.lang).join('/') + ' for ' + ttsMismatch.map((x) => replyLang(x.text)).join('/'));
-    if (/say that again|ripetere|répéter|wiederholen/i.test(reply) && !turn.oneWord) problems.push('asked to repeat');
-    if (/(don'?t|do not|cannot|can'?t) speak (italian|french|german)|non parlo|ne parle pas/i.test(reply)) problems.push('denies a language');
+    if (/say that again|ripetere|répéter|wiederholen|noch einmal/i.test(reply) && !turn.oneWord) problems.push(turn.repeatOk ? '(asked to repeat)' : 'asked to repeat');
+    if (/(don'?t|do not|cannot|can'?t) speak (italian|french|german)|non parlo|ne parle pas|spreche kein/i.test(reply)) problems.push('denies a language');
     if (ans.lang) session = ans.lang;
-    if (!reply && ans.lang) problems.push('silent');
+    if (!reply && ans.lang) problems.push(turn.answered ? 'ignored' : 'silent');
+    if (/schweizerdeutsch nicht|kein schweizerdeutsch|nur (englisch|hochdeutsch)|only (speak )?english/i.test(reply)) problems.push('denies Swiss German');
     if (turn.unasserted && problems.length) problems.unshift('(unasserted)');
-    if (problems.length && !turn.unasserted && !(problems.length === 1 && problems[0] === 'silent')) failures++;
+    if (problems.some((p) => p !== 'silent' && !p.startsWith('(')) && !turn.unasserted) failures++;
     rows.push({ turn: turn.lang + (turn.oneWord ? '*' : ''), said: turn.text, stt: (stt.engine || '') + ':' + (stt.hint || '') + '>' + (stt.lang || '') + ' ' + JSON.stringify(stt.text || ''), asked: ans.lang || '-', reply: reply.slice(0, 90), replyLang: rl || '?', voice: [...new Set(tts.map((x) => x.lang))].join('/') || 'text', ok: problems.length ? 'FAIL ' + problems.join('; ') : 'ok', voiced: tts.map((x) => x.lang + ':' + x.text.slice(0, 50)) });
   }
   await browser.close();
