@@ -38,14 +38,16 @@ type Settled = { status: "done"; answer?: unknown; detail?: unknown } | { status
 import type { Context } from "@earendil-works/chord/context";
 import type { Config } from "../config.ts";
 import { log, trace } from "../log.ts";
-import { placesForModel, type Maps } from "../maps/google.ts";
+import { HOTEL, placesForModel, type Maps } from "../maps/google.ts";
 
 /* ------------------------------------------------------------------------------------ prompt */
+/** Where the hotel is, said once: maps/google.ts HOTEL is the only source. */
+export const HOTEL_WHERE = `${HOTEL.name}, at ${HOTEL.site}, ${HOTEL.address}, in the Dreispitz quarter of Basel`;
 const JOB_RULES = "Answer in at most four short spoken sentences, plain text, no lists or markdown. " +
   "Never say you booked, ordered or reserved anything: rides and bookings are offered separately by the kiosk.";
 /** The default, for a thinking model that takes no tools: code gathered the facts before it runs. */
 export const JOB_SYSTEM_FACTS =
-  "You are the planning mind behind BellBot, the night concierge robot at Maison du Rhin, Marktplatz, Basel. " +
+  `You are the planning mind behind BellBot, the night concierge robot at ${HOTEL_WHERE}. ` +
   "BellBot told the guest it is looking into their question; your final reply is spoken next, in BellBot's voice. " +
   "The message gives you the facts the hotel has verified: the hotel's own facts, places from its city guide with " +
   "walking times and directions, and the guest's booking when there is one. Those are the only facts you may state. " +
@@ -53,7 +55,7 @@ export const JOB_SYSTEM_FACTS =
   "not in them. When the facts do not cover something, say so or say it is worth checking. " + JOB_RULES;
 /** The fallback (plain 70B), which looks the facts up itself through the tools. */
 export const JOB_SYSTEM_TOOLS = (facts: string): string =>
-  "You are the planning mind behind BellBot, the night concierge robot at Maison du Rhin, Marktplatz, Basel. " +
+  `You are the planning mind behind BellBot, the night concierge robot at ${HOTEL_WHERE}. ` +
   "BellBot told the guest it is looking into their question; your final reply is spoken next, in BellBot's voice. " +
   "Use the tools to look up the hotel's facts, places in the city guide, walking routes and the guest's booking " +
   "before you answer. Name only places a tool returned, and never state an opening hour, a time, a price or a " +
@@ -585,7 +587,9 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
         if (!usedFallback && (reason === "model_error" || reason === "no_model")) {
           usedFallback = true;
           const live = await harness.snapshot(LiveDoc, conversationId as never, ctx);
-          log(`jobs: ${id} ${big.modelId} failed (${reason}: ${JSON.stringify(live?.runFailure?.detail ?? settled.detail ?? "").slice(0, 300)}); continuing on ${fallback.modelId}`);
+          // The endpoint and the model, never the key: a 403 "invalid API key" from the gateway can only be
+          // traced if the journal says which URL and model the failing request went to.
+          log(`jobs: ${id} ${big.modelId} at ${cfg.bigBaseUrl} failed (${reason}: ${JSON.stringify(live?.runFailure?.detail ?? settled.detail ?? "").slice(0, 300)}); continuing on ${fallback.modelId}`);
           await conversation.configure({ model: fallback, extensions: [extension] }, ctx);
           try {
             const again = await conversation.submit({ type: "continue" }, ctx);
@@ -596,6 +600,7 @@ export const openJobs = async (options: JobsOptions): Promise<Jobs> => {
             log(`jobs: ${id} could not continue:`, error instanceof Error ? error.message : String(error));
           }
         }
+        log(`jobs: ${id} ended ${reason} on ${now.model} at ${cfg.bigBaseUrl}`);
         await update(conversationId, (j) => {
           j.status = reason === "interrupted" || reason === "restart_limit" ? "interrupted" : reason === "aborted" ? "cancelled" : "failed";
           j.reason = reason;

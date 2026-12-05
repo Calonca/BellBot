@@ -898,6 +898,21 @@
       }
     }
   }
+  /** The loudest the microphone has been since the last turn: a cheap near/far proxy for the triage. */
+  let lastLevel = 0;
+  // The kiosk's cheap signals for one segment (src/server/src/agent/tiers.ts `SegmentSignals`): the last camera
+  // look if it is recent, how long ago BellBot stopped speaking, how loud the room was. Empty when nothing is
+  // known, and the server then treats the segment as addressed, as before the triage.
+  function segmentSignals() {
+    const out = {};
+    const look = recognizer.look;
+    if (look && Date.now() - look.at < 4000) {
+      out.faces = look.faces; out.facing = look.facing; out.near = look.near; out.known = look.known;
+    }
+    if (lastSpokeAt) out.sinceBotMs = Math.round(performance.now() - lastSpokeAt);
+    if (lastLevel > 0) out.loud = Math.round(lastLevel * 100) / 100;
+    return Object.keys(out).length ? out : null;
+  }
   async function conciergeAnswer({ text, history, booking }) {
     if (ctl.offline || localOnly) fail(OFFLINE);
     await ready;
@@ -912,8 +927,11 @@
     const live = new Promise((res, rej) => { liveDone = res; liveFailed = rej; });
     const interrupted = lastReply && lastReply.truncated && !lastReply.sent ? { spoken: lastReply.spoken, unsaid: lastReply.unsaid } : null;
     if (interrupted) lastReply.sent = true;
+    // The segment carries what the kiosk already knows for free: the last camera look, the time since BellBot
+    // last spoke, how loud the room was. The server triages "was this said to me?" with them (agent/tiers.ts).
+    const segment = segmentSignals();
     const body = { tiers: true, text, history: (history || []).slice(-6), lang: guestLang, known: knownAnswers.slice(-3), duringReply: replyActive(), ...(booking ? { booking, reference: booking.reference } : {}),
-      ...(interrupted ? { interrupted } : {}), ...(pendingJob ? { job: pendingJob } : {}) };
+      ...(segment ? { segment } : {}), ...(interrupted ? { interrupted } : {}), ...(pendingJob ? { job: pendingJob } : {}) };
     (async () => {
       let r;
       try {
@@ -930,7 +948,7 @@
         feedAnswer(run);
         // From here on the stream is the job's: a new turn's cancel must not cut it.
         aborts.delete(ctrl);
-        liveDone({ text: run.text.trim() });
+        liveDone({ text: run.text.trim(), ...(run.ignored ? { ignored: true, reason: run.ignored } : {}) });
       };
       try {
         await readNdjson(r, (e) => {
@@ -940,6 +958,12 @@
             if (answerRun === run) emit('concierge.delta', { text: run.text });
             pending = cutClauses(run, pending, false);
             feedAnswer(run);
+          } else if (e.t === 'ignored') {
+            // Said to someone else (side talk) or not speech: no reply, no line, no job. A reply that had
+            // already started (a triage that landed after the window) is cut here.
+            run.ignored = e.reason;
+            if (run.spoken > 0 || run.sentences.length) stopPlayback();
+            emit('concierge.ignored', { reason: e.reason });
           } else if (e.t === 'live-done') endLive();
           else if (e.t === 'decision') emit('concierge.decision', e);
           else if (e.t === 'models') emit('concierge.models', e);
@@ -1097,7 +1121,15 @@
     autoListen: !localOnly && ctl.mic !== 'typed' && !!navigator.mediaDevices && !!window.MediaRecorder,
     // the guest's language, as speech recognition last heard it (the hotel video's narration follows it)
     language: guestLang });
-  function setVoice(state) { if (state === 'recording' && voice.state !== 'recording') voice.since = performance.now(); voice.state = state; emit('voice.state', voiceStatus()); }
+  // When BellBot last stopped talking: the segment triage reads it as sinceBotMs (a guest right after a reply
+  // is likely answering; one long after it is likely talking to someone else).
+  let lastSpokeAt = 0;
+  function setVoice(state) {
+    if (state === 'recording' && voice.state !== 'recording') voice.since = performance.now();
+    if (state !== 'speaking' && state !== 'preparingSpeech' && (voice.state === 'speaking' || voice.state === 'preparingSpeech')) lastSpokeAt = performance.now();
+    voice.state = state;
+    emit('voice.state', voiceStatus());
+  }
   // A turn starts on an empty buffer: what the microphone heard while nobody was speaking (standby, a
   // finished reply) is not the guest's words. The stream and its meter stay open, so nothing is reopened.
   function freshRecorder(r) {
@@ -1258,43 +1290,54 @@
     return text;
   }
   // Sends the mic volume (0–1) as voice.level about 20 times a second, like the iPad's recorder meter.
-  // Whether the guest is speaking comes from Silero VAD (r.vad) on 32 ms frames: speech starts after 250 ms
-  // above 0.5 and ends after 400 ms below 0.35. Without the model, loudness decides, with a higher bar.
+  // Whether the guest is speaking comes from Silero VAD (r.vad) on 32 ms frames. A segment is one speech run:
+  // it starts after 250 ms above 0.5 and ends after 300 ms below 0.5 (one threshold, no 0.35-0.5 dead zone, or
+  // two people talking in the room never reach "quiet"), with a forced cut at the first quiet frame after 6 s.
+  // Without the model, loudness decides, with a higher bar.
   function meterLevel(stream, attempt, r) {
     const ac = new AudioContext();
     const an = ac.createAnalyser();
     an.fftSize = 1024;
     ac.createMediaStreamSource(stream).connect(an);
     const buf = new Float32Array(an.fftSize);
-    let spoke = false, endedAt = 0, run = 0, runFrom = 0, quiet = 0;
-    // One step of the turn gate: `on` is clear speech, `off` clear silence, `ms` the step, `at` its last sample.
-    const gate = (on, off, ms, at, endMs = 250) => {
+    let spoke = false, endedAt = 0, run = 0, runFrom = 0, quiet = 0, seg = 0;
+    // One step of the segment gate: `on` is speech, anything else is quiet, `ms` the step, `at` its last sample,
+    // `endMs` how much quiet ends the segment. A segment is one speech run, never more: 300 ms of quiet below
+    // 0.5 on the VAD path, or a forced cut at the first quiet frame after 6 s, so background talk becomes
+    // several short segments (each triaged on its own) instead of one long turn.
+    const gate = (on, off, ms, at, endMs = 300) => {
       const now = performance.now();
       if (on) {
         if (!run) runFrom = at - Math.round(ms * 16);
         run += ms;
         quiet = 0;
-        if (spoke) r.speechMs += ms;
+        if (spoke) { r.speechMs += ms; seg += ms; }
         else if (run >= 250) {
           spoke = true;
+          seg = run;
           r.speechMs = (r.speechMs || 0) + run;
           // Whisper gets the audio from 300 ms before the speech began, not the silence before it.
           if (!r.spoke) r.from = Math.max(0, runFrom - 0.3 * 16000);
           r.spoke = true;
           if (voice.state === 'standby') setVoice('recording'); // the guest took the turn back
-          if (endedAt && now - endedAt < 1600) { endedAt = 0; emit('voice.resumed', {}); }
+          // Speech that returns inside the grace window keeps the same segment (500 ms, not 1.6 s: two people
+          // talking should not be glued into one turn).
+          if (endedAt && now - endedAt < 500) { endedAt = 0; emit('voice.resumed', {}); }
         }
       } else if (!spoke) run = 0;
-      else if (!off) { quiet = 0; r.speechMs += ms; }
-      else if ((quiet += ms) > endMs && r === rec && r.stream === stream && voice.state === 'recording') {
-        // End of speech: 250 ms of quiet ends the turn; speech that returns inside the grace window
-        // keeps the same turn, as it does on the iPad. The stream outlives a turn (full duplex), so the
-        // live microphone is recognised by identity: the attempt counter moves with every reply.
-        spoke = false;
-        run = 0;
-        endedAt = now;
-        mark('endpoint');
-        emit('voice.endpoint', {});
+      else {
+        quiet += ms; seg += ms; r.speechMs += ms;
+        const forced = seg >= 6000 && quiet <= endMs; // the first quiet frame after 6 s of speech
+        if ((quiet > endMs || forced) && r === rec && r.stream === stream && voice.state === 'recording') {
+          // End of the segment: 300 ms of quiet, or the 6 s forced cut. The next words are a new task.
+          spoke = false;
+          run = 0;
+          quiet = 0;
+          seg = 0;
+          endedAt = now;
+          mark(forced ? 'segment-cut' : 'endpoint');
+          emit('voice.endpoint', {});
+        }
       }
     };
     // Barge-in on Silero frames: duck after 2 voiced frames, confirm after 250 ms, un-duck after 200 ms quiet.
@@ -1323,7 +1366,7 @@
     r.capture = window.BellBotVAD.capture(stream, ({ prob, end }) => {
       if (r.vad && prob !== null) {
         bargeFrame(prob);
-        gate(prob > 0.5, prob < 0.35, 32, end);
+        gate(prob > 0.5, prob < 0.5, 32, end);
         // The last 300 frames, for the latency harness and the iPad web inspector (debug only).
         if (!debugOn()) return;
         const tr = window.bellbotVadTrace || (window.bellbotVadTrace = []);
@@ -1337,8 +1380,9 @@
       for (const x of buf) sum += x * x;
       const db = 20 * Math.log10(Math.sqrt(sum / buf.length) + 1e-6);
       const level = Math.max(0, Math.min(1, (db + 55) / 40));
+      lastLevel = level;
       emit('voice.level', { level: r.vad && !spoke ? Math.min(level, 0.3) : level });
-      if (!r.vad) gate(level > 0.5, level < 0.2, 50, r.capture.samples(), 400);
+      if (!r.vad) gate(level > 0.5, level < 0.2, 50, r.capture.samples(), 300);
       // Silence is not a turn: a guest who has not said a word after 5 s (mic noise, a chair, a
       // passing trolley) has nothing to answer yet, so the turn stands by instead of ending: the
       // recorder stays open, the partial is cleared, and nothing is transcribed until the guest
@@ -1636,7 +1680,27 @@
      Real when face-models/ is installed (YuNet + SFace in the browser), compared only with guests who enrolled
      in this browser; otherwise "not configured". Nothing is kept for a face that matches nobody. */
   const MATCH = 0.363; // SFace's demo cosine threshold: a starting point, not a calibrated operating point
-  const recognizer = { video: null, stream: null, as: null, last: new Map() };
+  // The last camera look, kept for the segment triage: how many faces, whether the closest one is turned to the
+  // kiosk and near it, whether one of them is enrolled. Stamped, so a stale look (camera off, loop stopped) is
+  // simply not sent with a turn.
+  const recognizer = { video: null, stream: null, as: null, last: new Map(), look: null };
+
+/** Facing and proximity from the largest face's keypoints and box (Look and Talk's cheap tricks). */
+function lookSignals(faces, video, matched) {
+  const face = faces[0];
+  if (!face) return { faces: 0, facing: false, near: false, known: matched > 0 };
+  const [, , w, h] = face.box;
+  const [rightEye, leftEye, nose] = face.kps || [];
+  let facing = false;
+  if (rightEye && leftEye && nose) {
+    // Looking at the kiosk the nose sits between the eyes; turned away it drifts past one of them.
+    const eyeMid = (rightEye[0] + leftEye[0]) / 2;
+    const eyeDist = Math.abs(leftEye[0] - rightEye[0]) || 1;
+    facing = Math.abs(nose[0] - eyeMid) < 0.35 * eyeDist;
+  }
+  const frame = ((video && video.videoWidth) || 640) * ((video && video.videoHeight) || 480);
+  return { faces: faces.length, facing, near: (w * h) / frame > 0.05, known: matched > 0 };
+}
   async function enrollEmbedding(video) {
     try {
       const F = window.bellbotFace;
@@ -1769,7 +1833,11 @@
       throw error;
     }
     if (generation !== cameraVersion) return { status: 'paused' };
-    if (!faces.length) { debugCamera('live', faces); return { status: 'noFace', recognized: [], unknown: 0 }; }
+    if (!faces.length) {
+      recognizer.look = { at: Date.now(), faces: 0, facing: false, near: false, known: false };
+      debugCamera('live', faces);
+      return { status: 'noFace', recognized: [], unknown: 0 };
+    }
     const enrolled = Object.entries(records()).filter(([, r]) => r && r.embedding && r.expiresAt > Date.now());
     const seen = new Map();
     let unknown = 0;
@@ -1789,6 +1857,7 @@
         score: best ? bestScore : undefined, threshold: MATCH, enrolledFaces: enrolled.length };
     }
     if (generation !== cameraVersion) return { status: 'paused' };
+    recognizer.look = { at: Date.now(), ...lookSignals(faces, recognizer.video, seen.size) };
     debugCamera('live', faces);
     const list = [...seen.values()].map((r) => ({ reference: r.reference, guestName: r.guestName, checkedIn: r.checkedIn }));
     const first = list[0];

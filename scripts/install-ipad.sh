@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 usage() {
   echo "Usage: scripts/install-ipad.sh [--native | --web] [--configure-keera]"
+  echo "  BELLBOT_KEERA_KEY_FILE=<file with the Keera API key> sets the key without a prompt (implies --configure-keera)."
   echo "Select BellBot or BellBot Web. With no interface flag, run the BellBot guest walkthrough."
 }
 variant=
@@ -76,8 +77,12 @@ if [[ -z "$variant" ]]; then
   export DEVICECTL_CHILD_BELLBOT_OFFLINE_CHECK="$check_id"
   export DEVICECTL_CHILD_CONCIERGE_FLOW_CHECK="$check_id"
 fi
+# The Keera key saved to the iPad's Keychain: the picker lists the Apertus cloud models (8B, 70B, thinking).
+if [[ -n ${BELLBOT_KEERA_KEY_FILE:-} ]]; then configure_keera=1; fi
 if (( configure_keera )); then
-  if [[ -t 0 ]]; then
+  if [[ -n ${BELLBOT_KEERA_KEY_FILE:-} ]]; then
+    gateway_key=$(tr -d '\r\n' < "$BELLBOT_KEERA_KEY_FILE")
+  elif [[ -t 0 ]]; then
     IFS= read -rs -p "Keera API key for this iPad: " gateway_key
     echo >&2
   else
